@@ -92,6 +92,11 @@ function makeElement(extra = {}) {
     querySelector(sel) {
       return sel === 'span' ? span : null;
     },
+    children: [],
+    replaceChildren(...nodes) {
+      this.children = nodes;
+      this.textContent = nodes.map((n) => n.textContent).join(' · ');
+    },
     addEventListener(type, fn) {
       const list = listeners.get(type) || [];
       list.push(fn);
@@ -110,6 +115,9 @@ function createHarness({ apiImpl, initialSchedule = 'weekly' } = {}) {
   const statusEl = makeElement({ id: 'music-graph-status' });
   const pillEl = makeElement({ id: 'music-graph-pill', hidden: true });
   const metricsEl = makeElement({ id: 'music-graph-metrics', hidden: true });
+  const noteEl = makeElement({ id: 'music-graph-note', tagName: 'P', hidden: true });
+  const noteTextEl = makeElement({ id: 'music-graph-note-text', tagName: 'SPAN' });
+  const issueEl = makeElement({ id: 'music-graph-issue', tagName: 'P', hidden: true });
   const updateBtn = makeElement({ id: 'music-graph-update', labelText: 'Update now' });
   const scheduleEl = makeElement({
     id: 'f-music-graph-schedule',
@@ -139,6 +147,9 @@ function createHarness({ apiImpl, initialSchedule = 'weekly' } = {}) {
     'music-graph-status': statusEl,
     'music-graph-pill': pillEl,
     'music-graph-metrics': metricsEl,
+    'music-graph-note': noteEl,
+    'music-graph-note-text': noteTextEl,
+    'music-graph-issue': issueEl,
     'music-graph-update': updateBtn,
     'f-music-graph-schedule': scheduleEl,
     'music-graph-quiet-row': quietRow,
@@ -165,6 +176,7 @@ function createHarness({ apiImpl, initialSchedule = 'weekly' } = {}) {
     },
     document: {
       getElementById: id => byId[id] ?? null,
+      createElement: (tag) => makeElement({ tagName: tag.toUpperCase() }),
     },
     note: (anchor, message, kind = 'ok') => {
       notes.push({ anchor, message, kind });
@@ -178,6 +190,9 @@ function createHarness({ apiImpl, initialSchedule = 'weekly' } = {}) {
     statusEl,
     pillEl,
     metricsEl,
+    noteEl,
+    noteTextEl,
+    issueEl,
     updateBtn,
     scheduleEl,
     quietRow,
@@ -211,12 +226,16 @@ const SAMPLE_MOUNTED = {
   lastError: null,
 };
 
-test('musicGraphStatusText renders mounted state with counts, size, learned links, and next check', () => {
+test('musicGraphStatusText renders mounted state with counts, size, and learned links; the next check is a fact', () => {
   const { context } = createHarness();
   const text = context.musicGraphStatusText(SAMPLE_MOUNTED);
-  assert.match(text, /^120,000 artists, 202,329 songs, and 722 styles \(56\.8 MB\)\./);
-  assert.match(text, /Learned 14 fresh release links\./);
-  assert.match(text, /Next automatic check: .+\./);
+  assert.equal(text, '120,000 artists, 202,329 songs, and 722 styles (56.8 MB). Learned 14 fresh release links.');
+  assert.doesNotMatch(text, /Next/);
+  assert.match(context.musicGraphMetricsText(SAMPLE_MOUNTED), / · Next check [^·]+$/);
+  assert.equal(
+    context.musicGraphMetricsText({ ...SAMPLE_MOUNTED, schedule: 'off' }).includes('Next check'),
+    false,
+  );
   assert.doesNotMatch(text, /b32242731ef0/);
   assert.doesNotMatch(text, /Last update issue/);
   for (const re of BANNED_JARGON) {
@@ -250,32 +269,28 @@ test('musicGraphStatusText covers updating, unmounted, schedule off, singular co
     updating: false,
     lastError: 'Connection timed out',
   });
+  assert.equal(singularText, '1 artist, 1 song, and 1 style. Learned 1 fresh release link.');
   assert.equal(
-    singularText,
-    '1 artist, 1 song, and 1 style. Learned 1 fresh release link. Last update issue: Connection timed out.',
+    context.musicGraphIssueText({ mounted: true, lastError: 'Connection timed out' }),
+    'Last update issue: Connection timed out.',
   );
 
-  const unmountedText = context.musicGraphStatusText({
-    mounted: false,
-    updating: false,
-    lastError: null,
-  });
-  assert.equal(
-    unmountedText,
-    'No catalog loaded yet. If this copy of Octo was built without its music catalog, download the file named in music-graph.pin once into your server config folder, then click Update now.',
-  );
-  assert.doesNotMatch(unmountedText, /update address/);
+  const advice =
+    'If this copy of Octo was built without its music catalog, download the file named in music-graph.pin into your server config folder once, then click Update now.';
+  const unmounted = { mounted: false, updating: false, lastError: null };
+  assert.equal(context.musicGraphStatusText(unmounted), 'No catalog loaded yet.');
+  assert.equal(context.musicGraphNoteText(unmounted), advice);
+  assert.equal(context.musicGraphNoteIsWarning(unmounted), false);
+  assert.doesNotMatch(context.musicGraphNoteText(unmounted), /update address/);
+  assert.equal(context.musicGraphIssueText(unmounted), '');
 
-  const unmountedErr = context.musicGraphStatusText({
-    mounted: false,
-    updating: false,
-    lastError: 'Catalog file could not be opened.',
-  });
-  assert.equal(
-    unmountedErr,
-    'No catalog loaded yet. If this copy of Octo was built without its music catalog, download the file named in music-graph.pin once into your server config folder, then click Update now. Last update issue: Catalog file could not be opened.',
-  );
+  const unmountedErr = { mounted: false, updating: false, lastError: 'Catalog file could not be opened.' };
+  assert.equal(context.musicGraphStatusText(unmountedErr), 'No catalog loaded yet.');
+  assert.equal(context.musicGraphNoteText(unmountedErr), advice);
+  assert.equal(context.musicGraphIssueText(unmountedErr), 'Last update issue: Catalog file could not be opened.');
 
+  assert.equal(context.musicGraphNoteText({ ...SAMPLE_MOUNTED, updating: true, note: 'Held.' }), '');
+  assert.equal(context.musicGraphIssueText({ ...SAMPLE_MOUNTED, updating: true, lastError: 'Held.' }), '');
   assert.equal(context.musicGraphStatusText(null), 'Not loaded yet.');
 });
 
@@ -294,7 +309,7 @@ test('musicGraphMetricsText and musicGraphPillState avoid jargon and reflect liv
   assert.deepEqual({ ...context.musicGraphPillState(SAMPLE_MOUNTED) }, { label: 'Ready', tone: 'ok' });
   assert.deepEqual({ ...context.musicGraphPillState({ ...SAMPLE_MOUNTED, updating: true }) }, { label: 'Updating', tone: 'busy' });
   assert.deepEqual({ ...context.musicGraphPillState({ ...SAMPLE_MOUNTED, enabled: false }) }, { label: 'Paused', tone: 'off' });
-  assert.deepEqual({ ...context.musicGraphPillState({ ...SAMPLE_MOUNTED, lastError: 'Retry soon' }) }, { label: 'Ready with note', tone: 'warn' });
+  assert.deepEqual({ ...context.musicGraphPillState({ ...SAMPLE_MOUNTED, lastError: 'Retry soon' }) }, { label: 'Ready, update failed', tone: 'warn' });
   assert.deepEqual({ ...context.musicGraphPillState({ mounted: false, lastError: 'Missing file' }) }, { label: 'Needs attention', tone: 'bad' });
   assert.deepEqual({ ...context.musicGraphPillState({ mounted: false }) }, { label: 'Not loaded', tone: 'off' });
 });
@@ -474,7 +489,12 @@ test('index.html has exact OpenMusicGraph controls, quiet hours 0..23, weight ro
   assert.match(weightsHtml, /name="RadioSources\.OpenMusicGraphWeight"[^>]*type="number"[^>]*min="0"[^>]*max="3"[^>]*step="0\.1"/);
 
   const mgSectionHtml = formHtml.slice(0, ytPos);
-  assert.match(mgSectionHtml, /Octo's own music catalog that powers smart radio and recommendations, built into Octo\./);
+  assert.match(mgSectionHtml, /Octo's own music catalog for smart radio and recommendations, built in\./);
+  assert.match(
+    mgSectionHtml,
+    /<p class="music-graph-note" id="music-graph-note" aria-live="polite" hidden><span class="visually-hidden">Note: <\/span><span id="music-graph-note-text"><\/span><\/p>/,
+  );
+  assert.match(mgSectionHtml, /<p class="music-graph-issue" id="music-graph-issue" aria-live="polite" hidden><\/p>/);
   assert.match(mgSectionHtml, /Works offline on your server with no outside lookups, and Octo updates bring newer catalogs\./);
   assert.doesNotMatch(mgSectionHtml, /stays fresh with scheduled catalog updates/);
   assert.doesNotMatch(mgSectionHtml, /open listening and genre data/);
@@ -502,7 +522,8 @@ test('admin.js wires loadMusicGraph on Radio tab open, boot, 30s poll, and save 
 
 test('musicGraphSourceText names where the catalog came from in plain words', () => {
   const { context } = createHarness();
-  const builtIn = { ...SAMPLE_MOUNTED, source: 'builtIn', builtUnixS: 1797052908 };
+  const unscheduled = { ...SAMPLE_MOUNTED, nextScheduledUtc: null };
+  const builtIn = { ...unscheduled, source: 'builtIn', builtUnixS: 1797052908 };
   assert.equal(context.musicGraphSourceText(builtIn), 'Built in, December 2026');
   assert.equal(
     context.musicGraphMetricsText(builtIn),
@@ -510,21 +531,21 @@ test('musicGraphSourceText names where the catalog came from in plain words', ()
   );
   assert.equal(context.musicGraphSourceText({ ...builtIn, builtUnixS: 0 }), 'Built in');
 
-  const named = { ...SAMPLE_MOUNTED, source: 'named' };
-  assert.equal(context.musicGraphSourceText(named), 'From the file OCTO_MUSIC_GRAPH_FILE names');
+  const named = { ...unscheduled, source: 'named' };
+  assert.equal(context.musicGraphSourceText(named), 'From the file set in OCTO_MUSIC_GRAPH_FILE');
   assert.equal(
     context.musicGraphMetricsText(named),
-    'From the file OCTO_MUSIC_GRAPH_FILE names \u00b7 2,610,000 artist links \u00b7 2,060,000 song links',
+    'From the file set in OCTO_MUSIC_GRAPH_FILE \u00b7 2,610,000 artist links \u00b7 2,060,000 song links',
   );
 
-  const downloaded = { ...SAMPLE_MOUNTED, source: 'configFolder', sourceUrlConfigured: true };
+  const downloaded = { ...unscheduled, source: 'configFolder', sourceUrlConfigured: true };
   assert.match(context.musicGraphSourceText(downloaded), /^Downloaded \S.*$/);
   const downloadedMetrics = context.musicGraphMetricsText(downloaded);
   assert.match(downloadedMetrics, /^Downloaded .+ \u00b7 2,610,000 artist links \u00b7 2,060,000 song links$/);
   assert.doesNotMatch(downloadedMetrics, /Updated /);
   assert.equal(context.musicGraphSourceText({ ...downloaded, lastUpdatedUtc: null }), 'Downloaded');
 
-  const local = { ...SAMPLE_MOUNTED, source: 'configFolder', sourceUrlConfigured: false };
+  const local = { ...unscheduled, source: 'configFolder', sourceUrlConfigured: false };
   assert.equal(context.musicGraphSourceText(local), 'From your config folder');
   assert.match(
     context.musicGraphMetricsText(local),
@@ -551,24 +572,25 @@ test('a server note reads as a note under a green pill, apart from real update i
 
   const { context } = createHarness();
   const text = context.musicGraphStatusText(noted);
-  assert.match(text, /Note: The catalog at your update address is not newer than the built-in one/);
-  assert.doesNotMatch(text, /Last update issue/);
+  assert.doesNotMatch(text, /Note:|update address|Last update issue/);
+  assert.equal(context.musicGraphNoteText(noted), olderNote);
+  assert.equal(context.musicGraphNoteIsWarning(noted), false);
+  assert.equal(context.musicGraphIssueText(noted), '');
   assert.deepEqual({ ...context.musicGraphPillState(noted) }, { label: 'Ready', tone: 'ok' });
-  assert.match(
-    context.musicGraphStatusText({ ...noted, lastError: 'Could not download the catalog update.' }),
-    /Note: .+ Last update issue: Could not download the catalog update\./,
-  );
+  const notedAndFailed = { ...noted, lastError: 'Could not download the catalog update.' };
+  assert.doesNotMatch(context.musicGraphStatusText(notedAndFailed), /Note:|Last update issue/);
+  assert.equal(context.musicGraphNoteText(notedAndFailed), olderNote);
+  assert.equal(context.musicGraphIssueText(notedAndFailed), 'Last update issue: Could not download the catalog update.');
+  assert.deepEqual({ ...context.musicGraphPillState(notedAndFailed) }, { label: 'Ready, update failed', tone: 'warn' });
 
   const olderConfigNote =
     'The catalog file in your config folder is older than the built-in one and is not used, so you can delete it.';
-  assert.match(
-    context.musicGraphStatusText({ ...builtIn, note: olderConfigNote }),
-    /Note: The catalog file in your config folder is older than the built-in one and is not used, so you can delete it\./,
-  );
+  assert.doesNotMatch(context.musicGraphStatusText({ ...builtIn, note: olderConfigNote }), /Note:|config folder/);
+  assert.equal(context.musicGraphNoteText({ ...builtIn, note: olderConfigNote }), olderConfigNote);
 
   for (const [body, words] of [
     [{ ...builtIn, sourceUrlConfigured: false }, 'Using the built-in catalog. Newer ones come with Octo updates.'],
-    [{ ...SAMPLE_MOUNTED, source: 'named', sourceUrlConfigured: false }, 'Using the catalog file OCTO_MUSIC_GRAPH_FILE names.'],
+    [{ ...SAMPLE_MOUNTED, source: 'named', sourceUrlConfigured: false }, 'Using the catalog file set in OCTO_MUSIC_GRAPH_FILE.'],
     [noted, olderNote],
   ]) {
     const { context: clicked, updateBtn, notes } = createHarness({
@@ -582,22 +604,101 @@ test('a server note reads as a note under a green pill, apart from real update i
   }
 });
 
+const NAMED_UNUSABLE =
+  'The catalog file set in OCTO_MUSIC_GRAPH_FILE is missing or damaged, so it is not used. Fix the path or clear the variable.';
+
 test('an unmounted status with a note shows the note in place of the generic advice', () => {
-  const namedUnusable =
-    'The catalog file OCTO_MUSIC_GRAPH_FILE names is missing or damaged, so it is not used. Fix the path or clear the variable to use the built-in one.';
   const { context } = createHarness();
-  const text = context.musicGraphStatusText({ mounted: false, updating: false, lastError: null, note: namedUnusable });
-  assert.equal(text, `No catalog loaded yet. Note: ${namedUnusable}`);
-  assert.doesNotMatch(text, /music-graph\.pin/);
-  assert.equal(
-    context.musicGraphStatusText({ mounted: false, updating: false, lastError: 'No catalog file found.', note: namedUnusable }),
-    `No catalog loaded yet. Note: ${namedUnusable} Last update issue: No catalog file found.`,
-  );
+  const status = { mounted: false, updating: false, lastError: null, note: NAMED_UNUSABLE };
+  assert.equal(context.musicGraphStatusText(status), 'No catalog loaded yet.');
+  const text = context.musicGraphNoteText(status);
+  assert.equal(text, NAMED_UNUSABLE);
+  assert.doesNotMatch(text, /music-graph\.pin|built-in/);
+  const failed = { ...status, lastError: 'No catalog file found.' };
+  assert.equal(context.musicGraphNoteText(failed), NAMED_UNUSABLE);
+  assert.equal(context.musicGraphIssueText(failed), 'Last update issue: No catalog file found.');
   assert.deepEqual(
-    { ...context.musicGraphPillState({ mounted: false, note: namedUnusable }) },
+    { ...context.musicGraphPillState({ mounted: false, note: null }) },
     { label: 'Not loaded', tone: 'off' },
   );
   for (const re of BANNED_JARGON) assert.doesNotMatch(text, re);
+});
+
+test('a named catalog file that cannot be used, with nothing loaded, needs attention in amber', () => {
+  const { context, pillEl, noteEl, noteTextEl, issueEl, metricsEl } = createHarness();
+  const status = { mounted: false, updating: false, lastError: null, note: NAMED_UNUSABLE };
+  assert.deepEqual({ ...context.musicGraphPillState(status) }, { label: 'Needs attention', tone: 'warn' });
+  assert.equal(context.musicGraphNoteIsWarning(status), true);
+  context.applyMusicGraphStatus(status);
+  assert.equal(pillEl.textContent, 'Needs attention');
+  assert.equal(pillEl.className, 'music-graph-pill is-warn');
+  assert.equal(noteEl.hidden, false);
+  assert.equal(noteEl.classList.contains('is-warn'), true);
+  assert.equal(noteTextEl.textContent, NAMED_UNUSABLE);
+  assert.equal(issueEl.hidden, true);
+  assert.equal(metricsEl.hidden, true);
+
+  context.applyMusicGraphStatus({ mounted: false, updating: false, lastError: null, note: null });
+  assert.equal(pillEl.textContent, 'Not loaded');
+  assert.equal(pillEl.className, 'music-graph-pill is-off');
+  assert.equal(noteEl.classList.contains('is-warn'), false);
+  assert.match(noteTextEl.textContent, /^If this copy of Octo was built without its music catalog/);
+
+  const fellBack = { ...SAMPLE_MOUNTED, source: 'builtIn', note: NAMED_UNUSABLE };
+  assert.deepEqual({ ...context.musicGraphPillState(fellBack) }, { label: 'Ready', tone: 'ok' });
+  assert.equal(context.musicGraphNoteIsWarning(fellBack), false);
+});
+
+test('while an update runs, the last status stays and only the pill and button say busy', () => {
+  const { context, statusEl, pillEl, metricsEl, noteEl, noteTextEl, issueEl, updateBtn } = createHarness();
+  const settled = {
+    ...SAMPLE_MOUNTED,
+    source: 'builtIn',
+    sourceUrlConfigured: true,
+    note: 'The catalog at your update address is not newer than the built-in one, so the built-in one stays in use.',
+    lastError: 'Could not download the catalog update.',
+  };
+  context.applyMusicGraphStatus(settled);
+  const counts = statusEl.textContent;
+  const facts = metricsEl.textContent;
+  const noteText = noteTextEl.textContent;
+  const issueText = issueEl.textContent;
+  assert.equal(pillEl.textContent, 'Ready, update failed');
+  assert.ok(counts && facts && noteText && issueText);
+
+  context.applyMusicGraphStatus({ updating: true });
+  assert.equal(pillEl.textContent, 'Updating');
+  assert.equal(pillEl.className, 'music-graph-pill is-busy');
+  assert.equal(updateBtn.disabled, true);
+  assert.equal(updateBtn._span.textContent, 'Updating...');
+  assert.equal(statusEl.textContent, counts);
+  assert.equal(metricsEl.textContent, facts);
+  assert.equal(metricsEl.hidden, false);
+  assert.equal(noteTextEl.textContent, noteText);
+  assert.equal(noteEl.hidden, false);
+  assert.equal(issueEl.textContent, issueText);
+  assert.equal(issueEl.hidden, false);
+
+  context.applyMusicGraphStatus({ ...settled, lastError: null, note: null });
+  assert.equal(pillEl.textContent, 'Ready');
+  assert.equal(updateBtn.disabled, false);
+  assert.equal(noteEl.hidden, true);
+  assert.equal(issueEl.hidden, true);
+});
+
+test('the facts line is whole facts, one span each, with no dot of its own', () => {
+  const { context, metricsEl } = createHarness();
+  context.applyMusicGraphStatus({ ...SAMPLE_MOUNTED, source: 'configFolder', sourceUrlConfigured: false });
+  assert.ok(metricsEl.children.length >= 4);
+  for (const fact of metricsEl.children) {
+    assert.equal(fact.tagName, 'SPAN');
+    assert.doesNotMatch(fact.textContent, /\u00b7/);
+    assert.ok(fact.textContent.trim().length > 0);
+  }
+  assert.match(metricsEl.children.at(-1).textContent, /^Next check /);
+  const css = adminCss.slice(adminCss.indexOf('.music-graph-metrics {'), adminCss.indexOf('.music-graph-actions {'));
+  assert.match(css, /\.music-graph-metrics > span \{[^}]*white-space: nowrap;/);
+  assert.match(css, /\.music-graph-metrics > span \+ span::before \{[^}]*content: "\\00B7";/);
 });
 
 test('Update now says Already up to date when the catalog did not change', async () => {

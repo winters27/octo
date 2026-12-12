@@ -2072,7 +2072,7 @@
             <div class="set-row">
               <div class="set-info">
                 <div class="set-info-t">Octo Music Graph</div>
-                <div class="set-info-d">Octo's own music catalog that powers smart radio and recommendations, built into Octo. Works offline on your server with no outside lookups, and Octo updates bring newer catalogs.</div>
+                <div class="set-info-d">Octo's own music catalog for smart radio and recommendations, built in. Works offline on your server with no outside lookups, and Octo updates bring newer catalogs.</div>
               </div>
               <label class="switch"><input type="checkbox" id="f-music-graph-enabled" name="RadioSources.OpenMusicGraph" aria-label="Enable Octo Music Graph" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
@@ -2081,6 +2081,8 @@
                 <div class="set-info-t music-graph-status-head"><span>Catalog status</span><span class="music-graph-pill" id="music-graph-pill" hidden></span></div>
                 <div class="set-info-d music-graph-status-copy" id="music-graph-status" aria-live="polite">Checking catalog status...</div>
                 <div class="music-graph-metrics" id="music-graph-metrics" hidden></div>
+                <p class="music-graph-note" id="music-graph-note" aria-live="polite" hidden><span class="visually-hidden">Note: </span><span id="music-graph-note-text"></span></p>
+                <p class="music-graph-issue" id="music-graph-issue" aria-live="polite" hidden></p>
               </div>
               <div class="set-ctrl music-graph-actions">
                 <button class="btn btn-ghost" type="button" id="music-graph-update"><svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg><span>Update now</span></button>

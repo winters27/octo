@@ -5749,39 +5749,43 @@ function musicGraphErrorLine(err) {
 function musicGraphStatusText(status) {
   if (!status || typeof status !== 'object') return 'Not loaded yet.';
   if (status.updating) return 'Updating catalog now...';
-  const parts = [];
-  if (status.mounted) {
-    const artists = musicGraphCount(status.artists, 'artist');
-    const songs = musicGraphCount(status.recordings, 'song');
-    const styles = musicGraphCount(status.tags, 'style');
-    const size = musicGraphFormatSize(status.sizeBytes);
-    parts.push(`${artists}, ${songs}, and ${styles}${size ? ` (${size})` : ''}.`);
-    if (Number(status.overlayEntries) > 0) {
-      parts.push(`Learned ${musicGraphCount(status.overlayEntries, 'fresh release link')}.`);
-    }
-    const schedule = String(status.schedule || '').toLowerCase();
-    if (schedule && schedule !== 'off' && status.nextScheduledUtc) {
-      const next = musicGraphFormatTime(status.nextScheduledUtc);
-      if (next) parts.push(`Next automatic check: ${next}.`);
-    }
-  } else if (status.note) {
-    parts.push('No catalog loaded yet.');
-  } else {
-    parts.push('No catalog loaded yet. If this copy of Octo was built without its music catalog, download the file named in music-graph.pin once into your server config folder, then click Update now.');
+  if (!status.mounted) return 'No catalog loaded yet.';
+  const artists = musicGraphCount(status.artists, 'artist');
+  const songs = musicGraphCount(status.recordings, 'song');
+  const styles = musicGraphCount(status.tags, 'style');
+  const size = musicGraphFormatSize(status.sizeBytes);
+  const parts = [`${artists}, ${songs}, and ${styles}${size ? ` (${size})` : ''}.`];
+  if (Number(status.overlayEntries) > 0) {
+    parts.push(`Learned ${musicGraphCount(status.overlayEntries, 'fresh release link')}.`);
   }
-  if (status.note) parts.push(`Note: ${String(status.note).trim()}`);
-  const err = musicGraphErrorLine(status.lastError);
-  if (err) parts.push(err);
   return parts.join(' ');
+}
+
+function musicGraphNoteText(status) {
+  if (!status || typeof status !== 'object' || status.updating) return '';
+  const note = String(status.note || '').trim();
+  if (note) return note;
+  if (status.mounted) return '';
+  return 'If this copy of Octo was built without its music catalog, download the file named in music-graph.pin into your server config folder once, then click Update now.';
+}
+
+function musicGraphNoteIsWarning(status) {
+  return Boolean(status && !status.mounted && String(status.note || '').trim());
+}
+
+function musicGraphIssueText(status) {
+  if (!status || typeof status !== 'object' || status.updating) return '';
+  return musicGraphErrorLine(status.lastError);
 }
 
 function musicGraphPillState(status) {
   if (!status || typeof status !== 'object') return null;
   if (status.updating) return { label: 'Updating', tone: 'busy' };
   if (status.lastError && !status.mounted) return { label: 'Needs attention', tone: 'bad' };
-  if (status.mounted && status.lastError) return { label: 'Ready with note', tone: 'warn' };
+  if (status.mounted && status.lastError) return { label: 'Ready, update failed', tone: 'warn' };
   if (status.mounted && status.enabled === false) return { label: 'Paused', tone: 'off' };
   if (status.mounted) return { label: 'Ready', tone: 'ok' };
+  if (status.note) return { label: 'Needs attention', tone: 'warn' };
   return { label: 'Not loaded', tone: 'off' };
 }
 
@@ -5797,15 +5801,15 @@ function musicGraphSourceText(status) {
     const month = musicGraphBuiltMonth(status.builtUnixS);
     return month ? `Built in, ${month}` : 'Built in';
   }
-  if (status.source === 'named') return 'From the file OCTO_MUSIC_GRAPH_FILE names';
+  if (status.source === 'named') return 'From the file set in OCTO_MUSIC_GRAPH_FILE';
   if (status.source !== 'configFolder') return '';
   if (!status.sourceUrlConfigured) return 'From your config folder';
   const when = musicGraphFormatTime(status.lastUpdatedUtc);
   return when ? `Downloaded ${when}` : 'Downloaded';
 }
 
-function musicGraphMetricsText(status) {
-  if (!status || typeof status !== 'object' || !status.mounted || status.updating) return '';
+function musicGraphMetricsItems(status) {
+  if (!status || typeof status !== 'object' || !status.mounted || status.updating) return [];
   const source = musicGraphSourceText(status);
   const items = source ? [source] : [];
   if (Number(status.artistEdges) > 0) items.push(musicGraphCount(status.artistEdges, 'artist link'));
@@ -5816,7 +5820,16 @@ function musicGraphMetricsText(status) {
     const updated = musicGraphFormatTime(status.lastUpdatedUtc);
     if (updated) items.push(`Updated ${updated}`);
   }
-  return items.join(' · ');
+  const schedule = String(status.schedule || '').toLowerCase();
+  if (schedule && schedule !== 'off' && status.nextScheduledUtc) {
+    const next = musicGraphFormatTime(status.nextScheduledUtc);
+    if (next) items.push(`Next check ${next}`);
+  }
+  return items;
+}
+
+function musicGraphMetricsText(status) {
+  return musicGraphMetricsItems(status).join(' · ');
 }
 
 function syncMusicGraphQuietHours() {
@@ -5834,10 +5847,14 @@ function syncMusicGraphQuietHours() {
   if (end) end.disabled = isOff;
 }
 
+function musicGraphSetText(el, text) {
+  if (el && el.textContent !== text) el.textContent = text;
+}
+
 function applyMusicGraphStatus(status) {
   if (status && typeof status === 'object' && !status.updating) musicGraphLastStatus = status;
-  const statusEl = document.getElementById('music-graph-status');
-  if (statusEl) statusEl.textContent = musicGraphStatusText(status);
+  const shown = status?.updating && musicGraphLastStatus ? musicGraphLastStatus : status;
+  musicGraphSetText(document.getElementById('music-graph-status'), musicGraphStatusText(shown));
   const pill = document.getElementById('music-graph-pill');
   if (pill) {
     const state = musicGraphPillState(status);
@@ -5849,9 +5866,26 @@ function applyMusicGraphStatus(status) {
   }
   const metrics = document.getElementById('music-graph-metrics');
   if (metrics) {
-    const line = musicGraphMetricsText(status);
-    metrics.textContent = line;
-    metrics.hidden = !line;
+    const items = musicGraphMetricsItems(shown);
+    metrics.replaceChildren(...items.map((text) => {
+      const fact = document.createElement('span');
+      fact.textContent = text;
+      return fact;
+    }));
+    metrics.hidden = items.length === 0;
+  }
+  const noteEl = document.getElementById('music-graph-note');
+  if (noteEl) {
+    const text = musicGraphNoteText(shown);
+    musicGraphSetText(document.getElementById('music-graph-note-text'), text);
+    noteEl.classList?.toggle?.('is-warn', musicGraphNoteIsWarning(shown));
+    noteEl.hidden = !text;
+  }
+  const issueEl = document.getElementById('music-graph-issue');
+  if (issueEl) {
+    const text = musicGraphIssueText(shown);
+    musicGraphSetText(issueEl, text);
+    issueEl.hidden = !text;
   }
   const button = document.getElementById('music-graph-update');
   if (button) {
@@ -5873,10 +5907,10 @@ async function loadMusicGraph() {
     applyMusicGraphStatus(s);
   } catch (error) {
     statusEl.textContent = failureWords(error, 'Could not load catalog status right now.');
-    const pill = document.getElementById('music-graph-pill');
-    if (pill) pill.hidden = true;
-    const metrics = document.getElementById('music-graph-metrics');
-    if (metrics) metrics.hidden = true;
+    for (const id of ['music-graph-pill', 'music-graph-metrics', 'music-graph-note', 'music-graph-issue']) {
+      const el = document.getElementById(id);
+      if (el) el.hidden = true;
+    }
   }
 }
 
@@ -5900,7 +5934,7 @@ async function triggerMusicGraphUpdate(button) {
       note(button, 'Using the built-in catalog. Newer ones come with Octo updates.', 'info');
     }
     else if (body.mounted && body.source === 'named' && !body.sourceUrlConfigured) {
-      note(button, 'Using the catalog file OCTO_MUSIC_GRAPH_FILE names.', 'info');
+      note(button, 'Using the catalog file set in OCTO_MUSIC_GRAPH_FILE.', 'info');
     }
     else if (body.mounted && !musicGraphChanged(before, body)) note(button, 'Already up to date.', 'info');
     else if (body.mounted) note(button, 'Catalog updated.');

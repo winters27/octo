@@ -5839,16 +5839,64 @@ textarea.set-input.layout-template {
   font-variant-numeric: tabular-nums;
 }
 .music-graph-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: var(--s-l);
+  overflow: hidden;
   margin-top: var(--s-xs);
   font-size: var(--t-label);
   line-height: 1.45;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
+.music-graph-metrics > span {
+  position: relative;
+  white-space: nowrap;
+}
+.music-graph-metrics > span + span::before {
+  content: "\00B7";
+  position: absolute;
+  left: calc(-1 * var(--s-l));
+  width: var(--s-l);
+  text-align: center;
+}
+.music-graph-note,
+.music-graph-issue {
+  position: relative;
+  margin: var(--s-l) 0 0;
+  padding-left: 22px;
+  max-width: 62ch;
+  font-size: var(--t-meta);
+  line-height: 1.5;
+  color: var(--ink-1);
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+.music-graph-note + .music-graph-issue {
+  margin-top: var(--s-xs);
+}
+.music-graph-note::before,
+.music-graph-issue::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 2px;
+  width: 15px;
+  height: 15px;
+  background: var(--accent);
+  -webkit-mask: var(--glyph-info) center / contain no-repeat;
+  mask: var(--glyph-info) center / contain no-repeat;
+}
+.music-graph-note.is-warn::before,
+.music-graph-issue::before {
+  background: var(--warn);
+  -webkit-mask-image: var(--glyph-warning);
+  mask-image: var(--glyph-warning);
+}
 .music-graph-actions {
   flex-wrap: wrap;
   justify-content: flex-end;
-  padding-top: 2px;
+  margin-top: calc((var(--t-body) * 1.35 - 34px) / 2);
 }
 .music-graph-actions .btn.is-busy .icon {
   animation: spin 0.9s linear infinite;
@@ -5903,7 +5951,7 @@ textarea.set-input.layout-template {
   }
   .music-graph-actions {
     justify-content: flex-start;
-    padding-top: 0;
+    margin-top: 0;
   }
   .music-graph-quiet-pair {
     grid-template-columns: 1fr;
@@ -5917,6 +5965,7 @@ textarea.set-input.layout-template {
   }
   .music-graph-actions {
     justify-content: flex-start;
+    margin-top: 0;
   }
   .music-graph-quiet-pair {
     grid-template-columns: 1fr;
