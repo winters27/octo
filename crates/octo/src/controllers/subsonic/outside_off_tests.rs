@@ -10,8 +10,11 @@ use axum::http::Method;
 use bytes::Bytes;
 use chrono::Utc;
 use octo_core::family::abilities::{Abilities, Preset};
+use octo_core::models::domain::Album;
 use octo_core::models::radio::{LastFmRadioStation, LastFmRadioTrack};
-use octo_core::settings::{AppSettings, FamilySettings, OutsideMusic, SubsonicSettings};
+use octo_core::settings::{
+    AppSettings, FamilySettings, OutsideMusic, ServerMode, ServerSettings, SubsonicSettings,
+};
 use octo_subsonic::subsonic_request_parser::Parameters;
 use serde_json::{Value, json};
 use wiremock::matchers::any;
@@ -28,7 +31,11 @@ use crate::services::family::list_rules;
 use crate::services::family::rules::{AnswerContext, AnswerRules};
 use crate::services::family::{FamilyCaller, SavedSong};
 use crate::services::library::for_you_lists::tests::ForYouUpstream;
+use crate::services::library_server::routing_for_external_track;
+use crate::services::metadata::{AlbumFillIns, FillIn};
 use crate::services::outside_music::OUTSIDE_OFF;
+use crate::services::soulseek::ExternalIdRegistry;
+use crate::services::user_data::ExternalTrackRecord;
 
 const FOUND: &str = "ext-deezer-song-77";
 
@@ -636,4 +643,185 @@ async fn artist_top_songs_list_nothing_under_off() {
     assert_eq!(reply.envelope()["status"], "ok", "{}", reply.text());
     assert!(!reply.text().contains("ext-"), "{}", reply.text());
     assert_eq!(off.deezer_asked().await, 0);
+}
+
+async fn save_a_track_the_registry_forgot(state: &AppState) -> String {
+    let mut record = ExternalTrackRecord {
+        ext_id: String::new(),
+        track_key: "yt:vid-forgot".into(),
+        title: "Found".into(),
+        artist: "Someone".into(),
+        album: String::new(),
+        duration_secs: Some(200),
+        isrc: None,
+        spotify_uri: None,
+        youtube_video_id: Some("vid-forgot".into()),
+        source_kind: "youtube".into(),
+        bound_song_id: None,
+        bound_utc: None,
+        created_utc: "2026-01-01T00:00:00Z".into(),
+        source_path: None,
+        source_roots_json: None,
+        path_prefix_from: None,
+        path_prefix_to: None,
+    };
+    record.ext_id = ExternalIdRegistry::in_memory().register(routing_for_external_track(&record));
+    state
+        .user_data
+        .upsert_external_tracks(std::slice::from_ref(&record))
+        .await
+        .expect("the outside track is saved");
+    assert!(
+        state.external_id_registry.lookup(&record.ext_id).is_none(),
+        "the registry forgot the saved track"
+    );
+    assert!(
+        !state.local_library.parse_song_id(&record.ext_id).0,
+        "a forgotten id reads as a library id"
+    );
+    record.ext_id
+}
+
+async fn fill_in_probe(state: &AppState, album_id: &str) -> FillIn {
+    state
+        .album_fill_ins
+        .get(
+            AlbumFillIns::key(Some(album_id), "", ""),
+            Duration::from_secs(5),
+            || async { Some(Album::default()) },
+        )
+        .await
+}
+
+#[tokio::test]
+async fn an_album_page_under_off_starts_no_fill_in_and_is_never_pending() {
+    let off = Off::new(false).await;
+    let album = get(
+        &off.app,
+        &format!("/rest/getAlbum.view?{}&f=json&id=al-1", alice()),
+    )
+    .await;
+    let envelope = album.envelope();
+    let page = &envelope["album"];
+    assert!(page.get("octoFillInPending").is_none(), "{}", album.text());
+    let id = page["id"].as_str().expect("the album's id").to_string();
+    let probe = fill_in_probe(&off.state, &id).await;
+    assert!(
+        matches!(probe, FillIn::Ready(Some(_))),
+        "no fill-in was started or remembered for {id}: {probe:?}"
+    );
+    assert_eq!(off.deezer_asked().await, 0, "no fill-in asked the catalog");
+
+    let shown = Off::new(false).await;
+    shown.mode(OutsideMusic::StreamOnly);
+    get(
+        &shown.app,
+        &format!("/rest/getAlbum.view?{}&f=json&id=al-1", alice()),
+    )
+    .await;
+    let probe = fill_in_probe(&shown.state, &id).await;
+    assert!(
+        !matches!(probe, FillIn::Ready(Some(_))),
+        "while outside music shows the same page starts a fill-in under {id}: {probe:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_saved_outside_track_the_registry_forgot_is_not_found_under_off() {
+    for endpoint in ["stream", "getCoverArt"] {
+        let off = Off::new(false).await;
+        let id = save_a_track_the_registry_forgot(&off.state).await;
+        let answer = get(
+            &off.app,
+            &format!("/rest/{endpoint}.view?{}&f=json&id={id}", alice()),
+        )
+        .await;
+        let envelope = answer.envelope();
+        assert_eq!(envelope["error"]["code"], 70, "{endpoint}: {}", answer.text());
+        assert_eq!(envelope["error"]["message"], OUTSIDE_OFF, "{endpoint}");
+    }
+}
+
+#[tokio::test]
+async fn octo_mode_saves_no_favorite_or_rating_for_a_saved_outside_track_the_registry_forgot_under_off() {
+    const OWNER: &str = "u=owner&p=OwnerPass123!&v=1.16.1&c=test";
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let config = dir.path().join("config");
+    let music = dir.path().join("music");
+    std::fs::create_dir_all(&config).expect("a config folder");
+    std::fs::create_dir_all(&music).expect("a music folder");
+    let state = AppState::for_tests_with(
+        AppSettings {
+            server: ServerSettings {
+                mode: ServerMode::Octo,
+                ..Default::default()
+            },
+            subsonic: SubsonicSettings {
+                url: Some(String::new()),
+                auto_detect_download_path: false,
+                enable_search_discovery: false,
+                outside_music: OutsideMusic::Off,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        TestServices {
+            config_dir: Some(config),
+            deezer_base_url: Some("http://127.0.0.1:1".into()),
+            last_fm_base_url: Some("http://127.0.0.1:1".into()),
+            raw_settings: vec![(
+                "Library:DownloadPath".into(),
+                music.to_string_lossy().into_owned(),
+            )],
+            ..Default::default()
+        },
+    );
+    state
+        .accounts
+        .bootstrap_owner("owner", "OwnerPass123!", None, None)
+        .await
+        .expect("an owner");
+    let app = app(&state);
+    let id = save_a_track_the_registry_forgot(&state).await;
+
+    for call in [
+        format!("star.view?{OWNER}&f=json&id={id}"),
+        format!("setRating.view?{OWNER}&f=json&id={id}&rating=4"),
+    ] {
+        let reply = get(&app, &format!("/rest/{call}")).await;
+        let envelope = reply.envelope();
+        assert_eq!(envelope["error"]["code"], 70, "{call}: {}", reply.text());
+        assert_eq!(envelope["error"]["message"], OUTSIDE_OFF, "{call}");
+    }
+    assert!(
+        state
+            .user_data
+            .list_pending_favorite_states("owner")
+            .await
+            .expect("pending favorites read")
+            .is_empty(),
+        "nothing found online was saved under Off"
+    );
+    let unstarred = get(&app, &format!("/rest/unstar.view?{OWNER}&f=json&id={id}")).await;
+    assert_eq!(unstarred.envelope()["status"], "ok", "{}", unstarred.text());
+
+    set_mode(&state, OutsideMusic::StreamAndSave);
+    let starred = get(&app, &format!("/rest/star.view?{OWNER}&f=json&id={id}")).await;
+    assert_eq!(starred.envelope()["status"], "ok", "{}", starred.text());
+    let rated = get(
+        &app,
+        &format!("/rest/setRating.view?{OWNER}&f=json&id={id}&rating=4"),
+    )
+    .await;
+    assert_eq!(rated.envelope()["status"], "ok", "{}", rated.text());
+    let saved = state
+        .user_data
+        .list_pending_favorite_states("owner")
+        .await
+        .expect("pending favorites read");
+    assert_eq!(
+        saved.get(&id).map(|(_, rating)| *rating),
+        Some(4),
+        "the same calls reach the library server and save while outside music saves"
+    );
 }

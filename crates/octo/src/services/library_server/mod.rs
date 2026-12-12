@@ -43,6 +43,7 @@ use crate::services::accounts::{
 use crate::services::i_download_service::DirectStreamInfo;
 use crate::services::manage::service::{ManageClock, SystemClock};
 use crate::services::manage::smart::{SmartRead, duration_of, matching};
+use crate::services::outside_music::OUTSIDE_OFF;
 use crate::services::own_library::service::OwnLibraryService;
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::subsonic::subsonic_proxy_service::{
@@ -294,6 +295,10 @@ impl LibraryServer {
 
     fn query_engine(&self) -> Option<LibraryQuery> {
         self.own_library.live_store().map(LibraryQuery::new)
+    }
+
+    fn shows_outside(&self) -> bool {
+        self.settings.current().subsonic.outside_music.shows_outside()
     }
 
     async fn authenticate(
@@ -1009,12 +1014,15 @@ impl LibraryServer {
         let album_ids = param_id_list(params, "albumId");
         let artist_ids = param_id_list(params, "artistId");
         let query = self.query_engine();
+        let shows_outside = self.shows_outside();
 
         let mut items: Vec<(ItemType, String)> = Vec::new();
         for raw_id in song_ids {
             if let Ok(Some(ext)) = self.user_data.get_external_track(&raw_id).await {
                 if let Some(bound_id) = ext.bound_song_id {
                     items.push((ItemType::Song, bound_id));
+                } else if starred && !shows_outside {
+                    return response::error(fmt, 70, OUTSIDE_OFF);
                 } else if starred {
                     if let Err(e) = self
                         .user_data
@@ -1095,6 +1103,9 @@ impl LibraryServer {
                     Ok(()) => response::ok_empty(fmt),
                     Err(e) => map_user_data_error(fmt, e),
                 };
+            }
+            if !self.shows_outside() {
+                return response::error(fmt, 70, OUTSIDE_OFF);
             }
             return match self
                 .user_data
