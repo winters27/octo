@@ -86,6 +86,15 @@ use crate::services::subsonic::NavidromeIdentityService;
 /// The library's file, beside `settings.json`.
 pub const LIBRARY_DB: &str = "library.db";
 
+/// How long a request waits for a library database that is still opening. It covers an ordinary
+/// start and the five seconds a server watches another one's owner file, and an app still gets
+/// its answer before it gives up on the server.
+pub const REQUEST_OPEN_WAIT: Duration = Duration::from_secs(8);
+
+/// How long an import waits for a library database that is still opening. The person who started
+/// it expects minutes of work, so a slow first open (a schema upgrade) is worth waiting out.
+pub const IMPORT_OPEN_WAIT: Duration = Duration::from_secs(30);
+
 const NO_FOLDER: &str =
     "Octo does not know the music folder yet. It learns it from Navidrome, or from the download path.";
 const NO_FOLDER_OCTO: &str = "Octo does not know the music folder yet. Choose it on the Library folder page.";
@@ -253,6 +262,14 @@ impl Refusal {
             }
             Refusal::NotDamaged => "Only a damaged library database is rebuilt; this one is fine.".to_owned(),
             Refusal::Store(error) => format!("The library database did not answer: {error}."),
+        }
+    }
+
+    /// The bare reason, for a caller that names what it was doing.
+    pub fn reason(&self) -> String {
+        match self {
+            Refusal::NotOpen(why) | Refusal::Store(why) => why.clone(),
+            other => other.words(),
         }
     }
 }
@@ -643,6 +660,26 @@ fn stored_main(conn: &rusqlite::Connection) -> rusqlite::Result<Option<LibraryRo
     }
 }
 
+/// The main library: the one the store names, else the one over `root`, else a new one, which the
+/// store then names. Whoever asks first after an open makes it, and everyone after finds it.
+fn main_library(
+    conn: &rusqlite::Connection,
+    root: &Path,
+    navidrome_library_id: i64,
+    prefix: &LibPath,
+    now_ms: i64,
+) -> rusqlite::Result<i64> {
+    if let Some(row) = stored_main(conn)? {
+        return Ok(row.lib);
+    }
+    let lib = match meta::library_over(conn, root)? {
+        Some(lib) => lib,
+        None => meta::create_library(conn, "Music", root, navidrome_library_id, prefix, now_ms)?,
+    };
+    meta::set(conn, MAIN_LIBRARY, &lib.to_string())?;
+    Ok(lib)
+}
+
 /// The placement the store holds, for when Navidrome cannot be asked.
 fn stored_target(stored: &Option<LibraryRow>, music_root: &Path) -> Target {
     match stored {
@@ -779,6 +816,79 @@ impl OwnLibraryService {
     /// The live SQLite store handle while Octo's own library is running.
     pub fn live_store(&self) -> Option<Store> {
         self.live.lock().store.clone()
+    }
+
+    /// Waits while the library database is opening, for at most `wait`. Returns at once in every
+    /// other state, and as soon as the library is told to stop.
+    pub async fn wait_while_opening(&self, wait: Duration) {
+        let Some(store) = self.live_store() else {
+            return;
+        };
+        if *store.state().borrow() != StoreLife::Opening {
+            return;
+        }
+        let Some(stopping) = self.life.lock().as_ref().map(|life| life.cancel.clone()) else {
+            return;
+        };
+        let until = self.seams.timer.now() + wait;
+        tokio::select! {
+            _ = store.wait_state(|state| *state != StoreLife::Opening) => {}
+            () = stopping.cancelled() => {}
+            () = self.seams.timer.sleep_until(until) => {}
+        }
+    }
+
+    /// [`Self::live_store`] for a request, after an opening database had [`REQUEST_OPEN_WAIT`] to
+    /// open. A store that is not open then, or cannot name its main library, answers the request's
+    /// own read or write with its own words.
+    pub async fn request_store(&self) -> Option<Store> {
+        if *self.live_store()?.state().borrow() == StoreLife::Opening {
+            let _ = self.opened_store(REQUEST_OPEN_WAIT).await;
+        }
+        self.live_store()
+    }
+
+    /// The library's store, once it takes reads and writes and, in Octo mode, has its main library.
+    /// An opening store is waited for, for at most `wait`; one that is held, damaged, too new, taken
+    /// over, failed or closed refuses at once with its own words.
+    pub async fn opened_store(&self, wait: Duration) -> Result<Store, Refusal> {
+        self.wait_while_opening(wait).await;
+        let store = self.open_store()?;
+        let state = store.state().borrow().clone();
+        if !state.is_usable() {
+            return Err(Refusal::NotOpen(state.describe()));
+        }
+        self.name_main_library(&store)
+            .await
+            .map_err(|error| Refusal::Store(error.to_string()))?;
+        Ok(store)
+    }
+
+    /// Octo mode: gives a new store its main library, so a caller that arrives before the library's
+    /// own start never adds another one over the same folder.
+    async fn name_main_library(&self, store: &Store) -> Result<(), StoreError> {
+        if !self.octo_mode() || store.read(stored_main).await?.is_some() {
+            return Ok(());
+        }
+        let Some(root) = (self.music_root)() else {
+            return Ok(());
+        };
+        let now = self.seams.clock.now_ms();
+        store
+            .write_with(WriteOptions { durable: true }, move |ctx| {
+                Ok(main_library(ctx, &root, 1, &LibPath::root(), now)?)
+            })
+            .await?;
+        self.committed();
+        Ok(())
+    }
+
+    /// [`Self::opened_store`] while Octo's own library runs, and `None` while it does not.
+    pub async fn opened_store_if_on(&self, wait: Duration) -> Result<Option<Store>, Refusal> {
+        if self.live_store().is_none() {
+            return Ok(None);
+        }
+        self.opened_store(wait).await.map(Some)
     }
 
     /// Path of the own-library SQLite database file in the config folder.
@@ -1477,10 +1587,7 @@ impl OwnLibraryService {
                 let (root, prefix, now) = (target.root.clone(), target.prefix.clone(), clock.now_ms());
                 let created = store
                     .write_with(WriteOptions { durable: true }, move |ctx| {
-                        let lib =
-                            meta::create_library(ctx, "Music", &root, navidrome_library_id, &prefix, now)?;
-                        meta::set(ctx, MAIN_LIBRARY, &lib.to_string())?;
-                        Ok(lib)
+                        Ok(main_library(ctx, &root, navidrome_library_id, &prefix, now)?)
                     })
                     .await;
                 match created {
@@ -3220,6 +3327,14 @@ impl MusicRootChecker for OwnLibraryService {
 #[cfg(test)]
 #[path = "service_kit.rs"]
 pub(crate) mod service_kit;
+
+#[cfg(test)]
+#[path = "opening_kit_tests.rs"]
+pub(crate) mod opening_kit;
+
+#[cfg(test)]
+#[path = "opening_tests.rs"]
+mod opening_tests;
 
 #[cfg(test)]
 #[path = "service_tests.rs"]

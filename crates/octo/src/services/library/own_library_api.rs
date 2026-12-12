@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::DateTime;
+use futures::future::BoxFuture;
 use octo_core::settings::SettingsStore;
 use octo_store::Store;
 use octo_subsonic::SubsonicCredential;
@@ -33,8 +34,11 @@ const WALK_PAGE: i64 = 1000;
 /// Where `library.db` is read from: the live store while Octo's library is open.
 pub type LibraryStore = Arc<dyn Fn() -> Option<Store> + Send + Sync>;
 
+/// [`LibraryStore`] for a caller that can wait while the library is opening.
+pub type SettledLibraryStore = Arc<dyn Fn() -> BoxFuture<'static, Option<Store>> + Send + Sync>;
+
 pub struct OwnLibraryParts {
-    pub library: LibraryStore,
+    pub library: SettledLibraryStore,
     pub user_data: Arc<UserDataService>,
     pub accounts: Arc<AccountService>,
     pub settings: Arc<SettingsStore>,
@@ -42,7 +46,7 @@ pub struct OwnLibraryParts {
 }
 
 pub struct OwnLibraryApi {
-    library: LibraryStore,
+    library: SettledLibraryStore,
     user_data: Arc<UserDataService>,
     accounts: Arc<AccountService>,
     settings: Arc<SettingsStore>,
@@ -412,7 +416,7 @@ impl OwnLibraryApi {
         T: Send + 'static,
         F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     {
-        let store = (self.library)()?;
+        let store = (self.library)().await?;
         match store.read(f).await {
             Ok(value) => Some(value),
             Err(e) => {

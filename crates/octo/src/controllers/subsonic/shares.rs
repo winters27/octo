@@ -71,7 +71,7 @@ async fn share_page(State(state): State<AppState>, Path(id): Path<String>, req: 
 
     let _ = state.user_data.increment_share_visit(&share.id).await;
 
-    let songs = match state.own_library.live_store() {
+    let songs = match state.own_library.request_store().await {
         Some(store) => LibraryQuery::new(store)
             .get_songs_by_ids(share.entry_ids.clone(), LibraryScope::All)
             .await
@@ -110,7 +110,7 @@ async fn share_stream(
         return StatusCode::GONE.into_response();
     }
 
-    let Some(store) = state.own_library.live_store() else {
+    let Some(store) = state.own_library.request_store().await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let query = LibraryQuery::new(store);
@@ -210,7 +210,7 @@ async fn share_cover(
         return StatusCode::GONE.into_response();
     }
 
-    let Some(store) = state.own_library.live_store() else {
+    let Some(store) = state.own_library.request_store().await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let query = LibraryQuery::new(store);

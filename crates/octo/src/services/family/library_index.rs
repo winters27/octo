@@ -29,7 +29,7 @@ use crate::services::common::MusicFolder;
 use crate::services::library::navidrome_song_list::{combine, each_song, full_path};
 use crate::services::library::navidrome_song_walk::{READER_RETRY_AFTER_DEEP, WalkStep};
 use crate::services::local::ILocalLibraryService;
-use crate::services::own_library::service::OwnLibraryService;
+use crate::services::own_library::service::{OwnLibraryService, REQUEST_OPEN_WAIT};
 use crate::services::subsonic::NavidromeIdentityService;
 
 /// One song as the index keeps it (about 80 bytes plus its strings).
@@ -344,9 +344,13 @@ impl LibraryIndex {
     async fn refresh_from_own_library(&self) -> anyhow::Result<usize> {
         *self.tried.lock() = Some(Utc::now());
         let own = self.own_library.read().clone();
-        let Some(store) = own.and_then(|o| o.live_store()) else {
+        let Some(own) = own else {
             anyhow::bail!("Octo's library store is not open yet");
         };
+        let store = own
+            .opened_store(REQUEST_OPEN_WAIT)
+            .await
+            .map_err(|refusal| anyhow::anyhow!(refusal.words()))?;
         let rows = store
             .read(|conn| {
                 let mut stmt = conn.prepare(

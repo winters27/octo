@@ -31,6 +31,7 @@ use self::playlists::TrackRef;
 use super::LibraryServer;
 use super::query::LibraryScope;
 use crate::services::accounts::{AccountAuthOutcome, AuthUser, Principal, extract_bearer_header};
+use crate::services::own_library::service::REQUEST_OPEN_WAIT;
 use crate::services::subsonic::subsonic_proxy_service::RawRelayResult;
 use crate::services::user_data::{UserAnnotation, UserDataError};
 
@@ -505,6 +506,7 @@ impl LibraryServer {
             Ok(user) => user,
             Err(refused) => return Some((refused, None)),
         };
+        self.own_library.wait_while_opening(REQUEST_OPEN_WAIT).await;
         let call = Call {
             user: &user,
             principal: Principal::User(user.clone()),

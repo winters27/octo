@@ -19,6 +19,7 @@ use crate::services::manage::attention::app_host::AppHost;
 use crate::services::manage::attention::host::{Caller, Done};
 use crate::services::manage::attention::hub::{ActAsk, Page, TrashPage};
 use crate::services::manage::attention::{PAGE_DEFAULT, Refusal, TRASH, canonical_kind, octo_codes, words};
+use crate::services::own_library::service::REQUEST_OPEN_WAIT;
 
 pub fn routes() -> RouteSet {
     RouteSet::new()
@@ -96,6 +97,7 @@ async fn admin_call(state: &AppState, req: Request) -> Result<(SubsonicCall, Cal
         }
         Principal::System => "octo".to_string(),
     };
+    state.own_library.wait_while_opening(REQUEST_OPEN_WAIT).await;
     Ok((call, Caller { username, principal }))
 }
 

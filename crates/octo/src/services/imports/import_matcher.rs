@@ -153,6 +153,8 @@ impl ImportMatcher {
                 if !settings.startup_mode().is_octo() {
                     return fallback(sink).await;
                 }
+                own.wait_while_opening(crate::services::own_library::service::IMPORT_OPEN_WAIT)
+                    .await;
                 let Some(store) = own.live_store() else {
                     return Ok(crate::services::library::navidrome_song_walk::WalkEnd {
                         rows: 0,

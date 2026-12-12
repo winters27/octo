@@ -54,7 +54,7 @@ pub async fn reply(state: &AppState, call: &SubsonicCall) -> Response {
     let Some(id) = call.param("id").map(str::trim).filter(|id| !id.is_empty()) else {
         return response::error(&fmt, 10, "Required parameter 'id' is missing").into_response();
     };
-    let Some(store) = state.own_library.live_store() else {
+    let Some(store) = state.own_library.request_store().await else {
         return not_found(&fmt);
     };
     let scope = LibraryScope::for_principal(&principal, None);
@@ -230,7 +230,7 @@ pub async fn get_album_image(
     if !valid_cover_id(id) || size == 0 || size > MAX_SIZE || !check(&key, id, size, sig) {
         return refused();
     }
-    let Some(store) = state.own_library.live_store() else {
+    let Some(store) = state.own_library.request_store().await else {
         return missing();
     };
     let requested = i32::try_from(size).ok();

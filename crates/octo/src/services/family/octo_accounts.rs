@@ -16,7 +16,7 @@ use super::navidrome_admin::{AdminError, NavidromeAdmin, NdLibrary, NdUser};
 use crate::services::accounts::{AccountError, AccountService, CreateUserInput, UpdateUserInput, UserRoles};
 use crate::services::common::MusicFolder;
 use crate::services::own_library::libraries;
-use crate::services::own_library::service::OwnLibraryService;
+use crate::services::own_library::service::{OwnLibraryService, REQUEST_OPEN_WAIT};
 use crate::services::user_data::UserDataService;
 use octo_store::Store;
 
@@ -71,6 +71,14 @@ impl OctoMemberAccounts {
     pub fn with_user_data(mut self, user_data: Arc<UserDataService>) -> Self {
         self.user_data = Some(user_data);
         self
+    }
+
+    /// The library's store once it is open; a refusal says `failed` and why.
+    async fn store(&self, failed: &str) -> Result<Store, AdminError> {
+        self.own_library
+            .opened_store(REQUEST_OPEN_WAIT)
+            .await
+            .map_err(|refusal| AdminError::Http(format!("{failed}: {}", refusal.reason())))
     }
 
     /// Settles, before library `id` is deleted, every open move or replacement that touches it
@@ -186,11 +194,7 @@ impl MemberAccounts for OctoMemberAccounts {
     }
 
     async fn libraries(&self) -> Result<Vec<NdLibrary>, AdminError> {
-        let Some(store) = self.own_library.live_store() else {
-            return Err(AdminError::Http(
-                "Octo's library store is not open yet.".to_string(),
-            ));
-        };
+        let store = self.store("Could not read libraries").await?;
         let mut libs = store
             .read(|conn| {
                 let mut stmt = conn.prepare("SELECT lib, name, root FROM library ORDER BY lib ASC")?;
@@ -238,11 +242,7 @@ impl MemberAccounts for OctoMemberAccounts {
     }
 
     async fn create_library(&self, name: &str, path: &str) -> Result<i64, AdminError> {
-        let Some(store) = self.own_library.live_store() else {
-            return Err(AdminError::Http(
-                "Octo's library store is not open yet.".to_string(),
-            ));
-        };
+        let store = self.store("Could not create library").await?;
         let lib_name = name.trim().to_string();
         let norm_path = path.trim().trim_end_matches(['/', '\\']).to_string();
         let now_ms = self.clock.now().timestamp_millis();
@@ -305,11 +305,7 @@ impl MemberAccounts for OctoMemberAccounts {
                 body: "The primary shared library cannot be deleted.".to_string(),
             });
         }
-        let Some(store) = self.own_library.live_store() else {
-            return Err(AdminError::Http(
-                "Octo's library store is not open yet.".to_string(),
-            ));
-        };
+        let store = self.store(&format!("Could not delete library {id}")).await?;
         self.settle_open_intents(&store, id).await?;
         store
             .write(move |tx| {
@@ -474,6 +470,7 @@ mod tests {
     use crate::services::family::family_store::Member;
     use crate::services::family::player_caps::PlayerCaps;
     use crate::services::library_server::query::{LibraryQuery, LibraryScope};
+    use crate::services::own_library::service::opening_kit::{Ending, LOCK_FAILED, OpeningKit};
     use tokio_util::sync::CancellationToken;
 
     fn insert_test_song(
@@ -518,6 +515,52 @@ mod tests {
             ],
         )?;
         Ok(())
+    }
+
+    fn member_folder(kit: &OpeningKit) -> String {
+        let folder = kit.dir.path().join("alice");
+        std::fs::create_dir_all(&folder).expect("a member folder");
+        folder.to_string_lossy().into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_member_library_made_while_octos_library_opens_waits_for_it() {
+        let kit = OpeningKit::start().await;
+        let folder = member_folder(&kit);
+        let accounts = kit.state.family.hooks(&kit.state).accounts;
+        let libraries = kit
+            .while_waiting(accounts.libraries(), async || kit.end(Ending::Open))
+            .await
+            .expect("the libraries");
+        assert_eq!(libraries.len(), 1);
+        let made = accounts
+            .create_library("Alice's library", &folder)
+            .await
+            .expect("a member library");
+        let listed = accounts.libraries().await.expect("the libraries again");
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|library| library.id == made));
+    }
+
+    #[tokio::test]
+    async fn a_member_library_made_while_octos_library_cannot_open_is_refused_in_its_words() {
+        for (ending, why) in [
+            (Ending::Held, "library database is in use by "),
+            (Ending::Failed, LOCK_FAILED),
+        ] {
+            let kit = OpeningKit::start().await;
+            let folder = member_folder(&kit);
+            let accounts = kit.state.family.hooks(&kit.state).accounts;
+            let refused = kit
+                .while_waiting(accounts.create_library("Alice's library", &folder), async || {
+                    kit.end(ending);
+                })
+                .await
+                .expect_err("no library takes it");
+            assert!(refused.to_string().contains(why), "{refused}");
+            let again = accounts.libraries().await.expect_err("it still cannot open");
+            assert!(again.to_string().contains(why), "{again}");
+        }
     }
 
     #[tokio::test]

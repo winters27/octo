@@ -407,7 +407,7 @@ fn song_json(song: &crate::services::library_server::query::SongItem) -> Value {
 /// process; otherwise Navidrome's `search3`. None when the library could not be asked.
 async fn admin_songs(state: &AppState, text: &str) -> Option<Vec<Value>> {
     if state.settings.startup_mode().is_octo() {
-        let store = state.own_library.live_store()?;
+        let store = state.own_library.request_store().await?;
         let songs = crate::services::library_server::in_process::InProcessLibrary::new(store)
             .search_songs(text, 25)
             .await
@@ -432,7 +432,7 @@ async fn admin_songs(state: &AppState, text: &str) -> Option<Vec<Value>> {
 /// One library song by id, as Octo's admin sees it, shaped as a Subsonic answer gives it.
 async fn admin_song(state: &AppState, id: &str) -> Option<Value> {
     if state.settings.startup_mode().is_octo() {
-        let store = state.own_library.live_store()?;
+        let store = state.own_library.request_store().await?;
         let song = crate::services::library_server::in_process::InProcessLibrary::new(store)
             .song(id)
             .await

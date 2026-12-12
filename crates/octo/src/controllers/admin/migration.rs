@@ -167,7 +167,7 @@ async fn list_sources(State(state): State<AppState>, caller: Option<Extension<Ad
     let detected_paths = tokio::task::spawn_blocking(detect_local_sources)
         .await
         .unwrap_or_default();
-    let library_song_count = match state.own_library.live_store() {
+    let library_song_count = match state.own_library.request_store().await {
         Some(store) => store
             .read(|conn| {
                 conn.query_row(

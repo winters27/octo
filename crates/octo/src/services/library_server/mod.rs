@@ -280,7 +280,20 @@ impl LibraryServer {
         self.settings.current().subsonic.outside_music.shows_outside()
     }
 
+    /// Signs the caller in for a call that reads the library, so it waits for one still opening.
     async fn authenticate(
+        &self,
+        params: &[(String, String)],
+        headers: &HeaderMap,
+        client_ip: Option<IpAddr>,
+        fmt: &WireFormat,
+    ) -> Result<Principal, Box<RenderedReply>> {
+        let principal = self.sign_in(params, headers, client_ip, fmt).await?;
+        Ok(folder_scope::with_admin_libraries(principal, self.own_library.request_store().await).await)
+    }
+
+    /// Signs the caller in alone: an app's check that the server answers never waits.
+    async fn sign_in(
         &self,
         params: &[(String, String)],
         headers: &HeaderMap,
@@ -295,11 +308,7 @@ impl LibraryServer {
             .authenticate_params(&map, bearer.as_deref(), ip)
             .await
         {
-            AccountAuthOutcome::Accepted(user) => Ok(folder_scope::with_admin_libraries(
-                Principal::User(user),
-                self.own_library.live_store(),
-            )
-            .await),
+            AccountAuthOutcome::Accepted(user) => Ok(Principal::User(user)),
             AccountAuthOutcome::MissingCredentials => Err(Box::new(response::error(
                 fmt,
                 10,
@@ -343,6 +352,14 @@ impl LibraryServer {
             return self.handle_token_info(params, client_ip, &fmt).await;
         }
 
+        if action.eq_ignore_ascii_case("ping") || action.eq_ignore_ascii_case("getLicense") {
+            return match self.sign_in(params, headers, client_ip, &fmt).await {
+                Ok(_) if action.eq_ignore_ascii_case("ping") => response::ok_empty(&fmt),
+                Ok(_) => response::license(&fmt),
+                Err(reply) => *reply,
+            };
+        }
+
         let principal = match self.authenticate(params, headers, client_ip, &fmt).await {
             Ok(p) => p,
             Err(reply) => return *reply,
@@ -354,9 +371,6 @@ impl LibraryServer {
         };
 
         match action.to_ascii_lowercase().as_str() {
-            "ping" => response::ok_empty(&fmt),
-            "getlicense" => response::license(&fmt),
-
             // User management endpoints when invoked via proxy relay.
             "getuser" => self.handle_get_user(&principal, params, &fmt).await,
             "getusers" => self.handle_get_users(&principal, &fmt).await,
@@ -3206,7 +3220,7 @@ impl LocalUpstream for LibraryServer {
             std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(64)));
 
         let fmt = wire_format(params);
-        if let Err(reply) = self.authenticate(params, headers, client_ip, &fmt).await {
+        if let Err(reply) = self.sign_in(params, headers, client_ip, &fmt).await {
             return reply.into_response();
         }
         let Ok(permit) = Arc::clone(&*SSE_SEMAPHORE).try_acquire_owned() else {

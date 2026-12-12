@@ -242,6 +242,16 @@ pub fn create_library(
     Ok(conn.last_insert_rowid())
 }
 
+/// The first library over the folder `root`.
+pub fn library_over(conn: &Connection, root: &Path) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT lib FROM library WHERE root = ?1 ORDER BY lib LIMIT 1",
+        params![LibPath::from_os(root.as_os_str()).into_bytes()],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
 pub fn library(conn: &Connection, lib: i64) -> rusqlite::Result<Option<LibraryRow>> {
     conn.query_row(
         "SELECT lib, navidrome_library_id, navidrome_prefix, name, root, created_utc

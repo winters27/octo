@@ -24,6 +24,7 @@ use crate::services::library_server::response::{RenderedReply, WireFormat};
 use crate::services::manage::errors::{ManageError, octo_code, words};
 use crate::services::manage::selection::{Params, Viewer, read_number};
 use crate::services::manage::service::ManageService;
+use crate::services::own_library::service::REQUEST_OPEN_WAIT;
 
 /// One Manage request, read and signed in.
 pub struct ManageCall {
@@ -60,6 +61,7 @@ impl ManageCall {
         };
         let admin = state.accounts.is_active_admin(&username).await;
         let caller = family_caller(&call.parts.extensions).cloned();
+        state.own_library.wait_while_opening(REQUEST_OPEN_WAIT).await;
         Ok(ManageCall {
             call,
             principal,

@@ -100,13 +100,14 @@ impl Refused {
     }
 }
 
-fn live_store(state: &AppState) -> Result<Store, Refused> {
+async fn live_store(state: &AppState) -> Result<Store, Refused> {
     if !octo_mode(state) {
         return Err(Refused::new(StatusCode::CONFLICT, NAVIDROME_MODE));
     }
     state
         .own_library
-        .live_store()
+        .request_store()
+        .await
         .ok_or_else(|| Refused::new(StatusCode::SERVICE_UNAVAILABLE, STARTING))
 }
 
@@ -183,7 +184,7 @@ pub fn family_user_ids(state: &AppState) -> Vec<String> {
 /// The libraries a new account gets when none are named: every library but Family members' own,
 /// as Navidrome's default is every library (library 1 when Octo's library is not open).
 pub async fn default_library_ids(state: &AppState) -> Vec<i64> {
-    let Some(store) = state.own_library.live_store().filter(|_| octo_mode(state)) else {
+    let Some(store) = live_store(state).await.ok() else {
         return vec![MAIN_LIBRARY_ID];
     };
     match libraries::records(&store).await {
@@ -219,7 +220,7 @@ pub async fn checked_library_ids(
             ));
         }
     }
-    let Some(store) = state.own_library.live_store().filter(|_| octo_mode(state)) else {
+    let Some(store) = live_store(state).await.ok() else {
         return Ok(ids);
     };
     let Ok(known) = libraries::ids(&store).await else {
@@ -295,7 +296,7 @@ async fn list(State(state): State<AppState>) -> Response {
     if !octo_mode(&state) {
         return ok(&json!({ "octoMode": false, "libraries": [], "words": NAVIDROME_MODE }));
     }
-    let Some(store) = state.own_library.live_store() else {
+    let Some(store) = state.own_library.request_store().await else {
         return ok(&json!({ "octoMode": true, "libraries": [], "words": STARTING }));
     };
     let records = match records_of(&store).await {
@@ -377,7 +378,7 @@ async fn add(State(state): State<AppState>, caller: Option<Extension<AdminCaller
             r#"Send {"name": "…", "path": "/folder"}."#,
         );
     };
-    let store = match live_store(&state) {
+    let store = match live_store(&state).await {
         Ok(store) => store,
         Err(refused) => return refused.reply(),
     };
@@ -447,7 +448,7 @@ async fn rename(
     let Ok(asked) = serde_json::from_slice::<RenameBody>(&body) else {
         return error_json(StatusCode::BAD_REQUEST, r#"Send {"name": "…"}."#);
     };
-    let store = match live_store(&state) {
+    let store = match live_store(&state).await {
         Ok(store) => store,
         Err(refused) => return refused.reply(),
     };
@@ -498,7 +499,7 @@ async fn remove(
     if let Some(refused) = refuse_recovery(caller.as_ref().map(|Extension(c)| c)) {
         return refused;
     }
-    let store = match live_store(&state) {
+    let store = match live_store(&state).await {
         Ok(store) => store,
         Err(refused) => return refused.reply(),
     };
@@ -580,7 +581,7 @@ async fn scan(State(state): State<AppState>, UrlPath(id): UrlPath<i64>, body: By
             }
         }
     };
-    if let Err(refused) = live_store(&state) {
+    if let Err(refused) = live_store(&state).await {
         return refused.reply();
     }
     match state.own_library.scan_library(id, asked.full) {

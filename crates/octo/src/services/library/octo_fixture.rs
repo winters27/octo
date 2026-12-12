@@ -98,7 +98,7 @@ impl OctoRig {
         music_folder.set_for_tests(&root);
         let source = store.clone();
         let api: Arc<dyn LibraryApi> = Arc::new(OwnLibraryApi::new(OwnLibraryParts {
-            library: Arc::new(move || Some(source.clone())),
+            library: Arc::new(move || Box::pin(std::future::ready(Some(source.clone())))),
             user_data,
             accounts,
             settings: Arc::clone(&settings),

@@ -27,6 +27,7 @@ use crate::services::manage::artist_images;
 use crate::services::manage::candidates::PREVIEW_PX;
 use crate::services::manage::errors::{ManageError, octo_code, words};
 use crate::services::manage::image_in::{self, Branch, UploadBody};
+use crate::services::own_library::service::REQUEST_OPEN_WAIT;
 use crate::services::subsonic::IncomingRequest;
 
 pub const LINK_NOT_VALID: &str = "That picture link is not valid.";
@@ -74,6 +75,7 @@ async fn upload_call(state: &AppState, call: SubsonicCall) -> Result<ManageCall,
         return Err(manage_err(&call, &ManageError::not_admin()));
     }
     let caller = family_caller(&call.parts.extensions).cloned();
+    state.own_library.wait_while_opening(REQUEST_OPEN_WAIT).await;
     Ok(ManageCall {
         call,
         principal,
@@ -274,7 +276,7 @@ pub async fn get_artist_image(
     let Some(service) = state.manage.clone() else {
         return missing();
     };
-    let library = state.own_library.live_store();
+    let library = state.own_library.request_store().await;
     let Some(picture) = artist_pictures::find(&service.parts().data_dir, library, id).await else {
         return missing();
     };

@@ -760,7 +760,7 @@ impl WantedWorld for LiveWorld {
         let Some(state) = self.state() else {
             return HereAnswer::Unknown;
         };
-        if let Some(library) = state.own_library.live_store() {
+        if let Some(library) = state.own_library.request_store().await {
             let Some(filter) = visible_libs(&state, user).await else {
                 return HereAnswer::Unknown;
             };

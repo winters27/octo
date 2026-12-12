@@ -95,12 +95,13 @@ fn saved_rules(value: &Value) -> Result<Rules, RuleError> {
 }
 
 /// The `library.db` the counts read: the Manage service's, else the own library's.
-fn library_store(state: &AppState) -> Option<Store> {
+async fn library_store(state: &AppState) -> Option<Store> {
+    let own = state.own_library.request_store().await;
     state
         .manage
         .as_ref()
         .and_then(|manage| manage.library().ok())
-        .or_else(|| state.own_library.live_store())
+        .or(own)
 }
 
 fn owner_of(pl: &PlaylistRecord, fallback: &str) -> String {
@@ -125,7 +126,7 @@ async fn check_bound(
     rules: &Rules,
     self_id: Option<&str>,
 ) -> Result<(), Response> {
-    let Some(store) = library_store(state) else {
+    let Some(store) = library_store(state).await else {
         return Ok(());
     };
     let ctx = ListCtx {
@@ -172,7 +173,7 @@ async fn smart_playlist_summary_json(state: &AppState, pl: &PlaylistRecord, owne
         "createdUtc": pl.created_utc,
         "updatedUtc": pl.updated_utc,
     });
-    let counted = match (library_store(state), pl.rules()) {
+    let counted = match (library_store(state).await, pl.rules()) {
         (Some(store), Some(Ok(rules))) => {
             match matching(&read_for(state, &store, owner), &rules, Some(&pl.id)).await {
                 Ok(songs) => {
@@ -394,7 +395,7 @@ async fn preview_smart_playlist(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| caller_owner(&state, caller.as_ref().map(|Extension(c)| c)));
-    let Some(store) = library_store(&state) else {
+    let Some(store) = library_store(&state).await else {
         return ok(&json!({ "total": 0, "plays": 0, "songs": [] }));
     };
     let (songs, matches) = match matching_counted(&read_for(&state, &store, &username), &rules, None).await {

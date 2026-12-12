@@ -2197,7 +2197,10 @@ fn fill_own_library_api(
     navidrome
         .library_slot
         .fill(Arc::new(OwnLibraryApi::new(OwnLibraryParts {
-            library: Arc::new(move || source.live_store()),
+            library: Arc::new(move || {
+                let source = Arc::clone(&source);
+                Box::pin(async move { source.request_store().await })
+            }),
             user_data: Arc::clone(user_data),
             accounts: Arc::clone(accounts),
             settings: Arc::clone(settings),

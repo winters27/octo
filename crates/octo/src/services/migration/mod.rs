@@ -51,6 +51,7 @@ mod tests {
     use super::aes_gcm::{DEFAULT_NAVIDROME_KEY, encode_navidrome_password};
     use super::*;
     use crate::app::{AppState, TestServices};
+    use crate::services::own_library::service::opening_kit::{Ending, LOCK_FAILED, OpeningKit};
 
     fn build_fixture_navidrome_db(path: &Path, goose_version: i64, password_key: &str) {
         let conn = Connection::open(path).expect("create fixture navidrome.db");
@@ -234,6 +235,68 @@ mod tests {
         // Zero WAL/SHM sidecars created in Navidrome's directory!
         assert!(!dir.path().join("custom.db-wal").exists());
         assert!(!dir.path().join("custom.db-shm").exists());
+    }
+
+    fn fixture_move(kit: &OpeningKit) -> MigrationOptions {
+        let nd_db = kit.dir.path().join("navidrome.db");
+        build_fixture_navidrome_db(&nd_db, 20250601000000, DEFAULT_NAVIDROME_KEY);
+        MigrationOptions {
+            db_path: nd_db.to_string_lossy().into_owned(),
+            switch_to_octo_mode: true,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_move_started_while_the_library_opens_waits_for_it_and_comes_through() {
+        let kit = OpeningKit::start().await;
+        let opts = fixture_move(&kit);
+        let report = kit
+            .while_waiting(run_navidrome_migration(&kit.state, &opts), async || {
+                kit.end(Ending::Open);
+            })
+            .await
+            .expect("the move");
+        assert_eq!(report.users_created, 2);
+        assert_eq!(report.annotations_imported, 1);
+        assert_eq!(report.playlists_imported, 2);
+        assert_eq!(report.smart_playlists_imported, 1);
+        assert_eq!(report.shares_imported, 1);
+    }
+
+    #[tokio::test]
+    async fn a_move_into_a_library_that_cannot_open_says_why_and_writes_nothing() {
+        for (ending, why) in [
+            (Ending::Held, "library database is in use by "),
+            (Ending::Failed, LOCK_FAILED),
+        ] {
+            let kit = OpeningKit::start().await;
+            let opts = fixture_move(&kit);
+            let refused = kit
+                .while_waiting(run_navidrome_migration(&kit.state, &opts), async || {
+                    kit.end(ending);
+                })
+                .await
+                .expect_err("a library that cannot open takes no move");
+            let words = refused.to_string();
+            assert!(
+                words.contains("Could not open library.db") && words.contains(why),
+                "{words}"
+            );
+            assert!(
+                kit.state
+                    .accounts
+                    .list_users()
+                    .await
+                    .expect("accounts")
+                    .is_empty()
+            );
+
+            let again = run_navidrome_migration(&kit.state, &opts)
+                .await
+                .expect_err("it still cannot open");
+            assert_eq!(again.to_string(), words);
+        }
     }
 
     #[tokio::test]

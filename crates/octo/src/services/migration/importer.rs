@@ -26,6 +26,7 @@ use super::reader::{
 use crate::app::AppState;
 use crate::services::accounts::{CreateUserInput, UpdateUserInput, UserRoles};
 use crate::services::backup::snapshot::SnapshotReason;
+use crate::services::own_library::service::IMPORT_OPEN_WAIT;
 use crate::services::user_data::{ItemType, PendingSourceAliasRecord, PlayQueueRecord};
 
 /// Detailed result returned after running `import_navidrome_db`.
@@ -191,6 +192,11 @@ pub async fn run_navidrome_migration_with(
         .open_store()
         .await
         .map_err(|e| MigrationError::Failed(format!("Could not open userdata.db: {e}")))?;
+    let lib_store = state
+        .own_library
+        .opened_store_if_on(IMPORT_OPEN_WAIT)
+        .await
+        .map_err(|e| MigrationError::Failed(format!("Could not open library.db: {}", e.reason())))?;
 
     let planned_passwords =
         plan_passwords(&state.accounts, &snap, opts.password_key.as_deref(), choices).await?;
@@ -240,7 +246,7 @@ pub async fn run_navidrome_migration_with(
 
     let mut libraries_imported = 0usize;
     let mut landings = library_map::Landings::same_ids();
-    if let Some(lib_store) = state.own_library.live_store() {
+    if let Some(lib_store) = lib_store {
         let nd_libs = std::mem::take(&mut snap.libraries);
         let (added, landed) = lib_store
             .write(move |tx| Ok(library_map::land(tx, &nd_libs, now_ms)?))

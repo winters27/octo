@@ -32,7 +32,7 @@ use crate::services::backup::snapshot::SnapshotReason;
 use crate::services::imports::{ImportKeys, ImportTrack};
 use crate::services::library_server::routing_for_external_track;
 use crate::services::own_library::id_authority::{IdKind, live_key};
-use crate::services::own_library::service::OwnLibraryService;
+use crate::services::own_library::service::{IMPORT_OPEN_WAIT, OwnLibraryService};
 use crate::services::own_library::state::Mounted;
 use crate::services::user_data::{
     ExternalTrackRecord, ItemType, MigrationJobItemError, MigrationJobRecord, UpdatePlaylistPatch,
@@ -141,6 +141,24 @@ async fn allowed_libraries_for_user(
     }
 }
 
+/// The songs of Octo's own library in `allowed_libs`; empty while Octo keeps no library of its own.
+async fn library_index(
+    state: &AppState,
+    allowed_libs: Option<&[i64]>,
+) -> Result<MigrationLibraryIndex, MigrationError> {
+    let store = state
+        .own_library
+        .opened_store_if_on(IMPORT_OPEN_WAIT)
+        .await
+        .map_err(|e| MigrationError::Failed(format!("Could not read Octo library.db: {}", e.reason())))?;
+    match store {
+        Some(store) => MigrationLibraryIndex::load_from_store_scoped(&store, allowed_libs)
+            .await
+            .map_err(|e| MigrationError::Failed(format!("Could not read Octo library.db: {e}"))),
+        None => Ok(MigrationLibraryIndex::default()),
+    }
+}
+
 /// Runs read-only extraction + single-pass `FastTrackMatcher` dry-run and caches the preview
 /// session so Step 4 commits immediately with zero re-reading.
 pub async fn inspect_universal(
@@ -156,12 +174,7 @@ pub async fn inspect_universal(
     let target_user = resolve_target_username(state, req.target_username.as_deref()).await;
     let allowed_libs = allowed_libraries_for_user(&state.accounts, &target_user).await?;
 
-    let lib_index = match state.own_library.live_store() {
-        Some(store) => MigrationLibraryIndex::load_from_store_scoped(&store, allowed_libs.as_deref())
-            .await
-            .map_err(|e| MigrationError::Failed(format!("Could not read Octo library.db: {e}")))?,
-        None => MigrationLibraryIndex::default(),
-    };
+    let lib_index = library_index(state, allowed_libs.as_deref()).await?;
     let library_song_count = lib_index.len();
     let prefix_from = req
         .path_prefix_from
@@ -363,12 +376,7 @@ pub async fn run_universal_migration(
 
     let target_user = resolve_target_username(state, req.target_username.as_deref()).await;
     let allowed_libs = allowed_libraries_for_user(&state.accounts, &target_user).await?;
-    let allowed_index = Arc::new(match state.own_library.live_store() {
-        Some(store) => MigrationLibraryIndex::load_from_store_scoped(&store, allowed_libs.as_deref())
-            .await
-            .map_err(|e| MigrationError::Failed(format!("Could not read Octo library.db: {e}")))?,
-        None => MigrationLibraryIndex::default(),
-    });
+    let allowed_index = Arc::new(library_index(state, allowed_libs.as_deref()).await?);
 
     let started_utc = state.user_data.now_utc_str();
     let job_id = format!("job-{}", uuid::Uuid::new_v4().simple());
