@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Datelike, TimeDelta, Utc};
 use indexmap::IndexMap;
+use octo_core::common::dotnet_random::DotnetRandom;
 use octo_core::common::{SingleFlight, dotnet};
 use octo_core::json::dom::Node;
 use octo_core::last_fm::last_fm_radio_recommendation_service::ARTIST_RADIO_NEIGHBOURS;
@@ -56,6 +57,10 @@ use super::for_you_lists::{CatalogSeed, Entry, NewReleasesBuilder, mint};
 use crate::services::family::{FamilyStore, kid_filter};
 use crate::services::framework::{DotnetDictionary, MemoryCache};
 use crate::services::last_fm::{LastFmService, OperationCanceled};
+use crate::services::radio::library_radio::{
+    IndexRow, LibraryAsk, LibraryIndex, LibraryRadio, MIX_SLOT_WAIT,
+};
+use crate::services::radio::open_music_graph_store::GraphView;
 use crate::services::state_file;
 use crate::services::subsonic::SubsonicProxyService;
 
@@ -293,9 +298,12 @@ pub struct GeneratedPlaylistService {
     listener_songs: Mutex<HashMap<String, Arc<HashSet<String>>>>,
     /// The family, whose kid profiles get clean lists.
     family: Option<Arc<FamilyStore>>,
-    /// Last.fm, for the artists like each artist mix's own. None: artist mixes are the artist's
-    /// own songs.
+    /// Last.fm, for the artists like each artist mix's own.
     last_fm: Option<Arc<LastFmService>>,
+    /// Octo's own radio, which draws each artist mix from the listener's library and names the
+    /// artists like each artist when Last.fm does not. With neither, an artist mix is the
+    /// artist's own songs.
+    library_radio: Option<Arc<LibraryRadio>>,
 }
 
 /// The services New Releases is made with: the catalog walk, and the outside song's JSON.
@@ -341,6 +349,7 @@ impl GeneratedPlaylistService {
             listener_songs: Mutex::new(HashMap::new()),
             family: None,
             last_fm: None,
+            library_radio: None,
         };
         service.load();
         service.load_draws();
@@ -350,6 +359,12 @@ impl GeneratedPlaylistService {
     /// The service with Last.fm, which names the artists like each artist mix's own.
     pub fn with_last_fm(mut self, last_fm: Arc<LastFmService>) -> Self {
         self.last_fm = Some(last_fm);
+        self
+    }
+
+    /// The service with Octo's own radio, which draws the artist mixes.
+    pub fn with_library_radio(mut self, library_radio: Arc<LibraryRadio>) -> Self {
+        self.library_radio = Some(library_radio);
         self
     }
 
@@ -794,6 +809,10 @@ impl GeneratedPlaylistService {
         let countries_on = country_mixes_on(&settings) && self.countries.is_some();
         let years_on = year_mixes_on(&settings);
         let artists_on = artist_mixes_on(&settings);
+        let library_version = self
+            .library_radio
+            .as_ref()
+            .map_or(0, |radio| radio.library_version());
         let library = if settings.any_for_you() || countries_on || years_on || artists_on {
             self.walk_library(auth, cancellation_token).await?
         } else {
@@ -846,9 +865,17 @@ impl GeneratedPlaylistService {
             library => (library, None),
         };
         let artist_mixes = if artists_on {
+            let own_radio = match library.as_deref() {
+                Some(songs) => {
+                    self.own_radio_index(username, songs, auth, library_version, cancellation_token)
+                        .await
+                }
+                None => None,
+            };
             self.build_artist_mixes(
                 username,
                 library.as_deref().zip(artist_index.as_ref()),
+                own_radio,
                 &settings,
                 before.as_ref(),
                 cancellation_token,
@@ -931,12 +958,18 @@ impl GeneratedPlaylistService {
 
     /// The listener's artist mixes for this period, from their walk and its
     /// [`for_you_lists::ArtistIndex`] (None when the walk failed, which keeps the artist mixes
-    /// they had): their most played artists by [`kept_artist_mixes`], each drawn again from
-    /// their own songs and the songs of the artists Last.fm calls like them.
+    /// they had): their most played artists by [`kept_artist_mixes`], each drawn again by Octo's
+    /// own radio over their library (`own_radio`: the artist every fifth song, among the artists
+    /// like them), topped up when short by [`for_you_lists::top_up_artist_mix`] (the artist never
+    /// past a third, never twice in a row) and, when that is still a handful, filled to
+    /// [`for_you_lists::TOP_UP_FEWEST`] with the artist's own songs, none of them rated one star;
+    /// or, when the smart radio links nothing in the library to the artist, from the artist's own
+    /// songs and the songs of the artists like them.
     async fn build_artist_mixes(
         &self,
         username: &str,
         walk: Option<(&[Node], &for_you_lists::ArtistIndex)>,
+        own_radio: Option<(GraphView, Arc<LibraryIndex>)>,
         settings: &GeneratedPlaylistSettings,
         before: Option<&UserMixes>,
         cancellation_token: &CancellationToken,
@@ -956,6 +989,19 @@ impl GeneratedPlaylistService {
             .collect();
         let now = Utc::now();
         let period = period_index(now, settings.effective_refresh_hours());
+        let track_count = usize::try_from(settings.effective_track_count()).unwrap_or(0);
+        let by_id: HashMap<&str, &Node> = library
+            .iter()
+            .filter_map(|song| str_of(song, "id").map(|id| (id, song)))
+            .collect();
+        let one_starred = |song: &Node| {
+            own_radio
+                .as_ref()
+                .zip(str_of(song, "id"))
+                .is_some_and(|((_, radio_index), id)| radio_index.left_out(id))
+        };
+        let no_exclusions = HashSet::new();
+        let explicit = self.explicit_filter_now(username);
         let mut mixes: IndexMap<String, ArtistMix> = IndexMap::new();
         for key in kept_artist_mixes(&keys, &began, count, now) {
             if cancellation_token.is_cancelled() {
@@ -971,16 +1017,66 @@ impl GeneratedPlaylistService {
             if name.is_empty() {
                 continue;
             }
-            let similar = self.similar_artists(&name).await;
-            let songs = for_you_lists::artist_mix_in(
-                library,
-                index,
-                artist,
-                &similar,
-                usize::try_from(settings.effective_track_count()).unwrap_or(0),
-                settings.effective_max_per_artist(),
-                seed(username, &key, period),
-            );
+            let picks: Vec<(Node, bool)> = own_radio
+                .as_ref()
+                .map(|(graph, radio_index)| {
+                    let ask = LibraryAsk {
+                        seed_song: None,
+                        seed_title: "",
+                        seed_recording_mbid: None,
+                        seed_artist: &name,
+                        count: track_count,
+                        most_per_artist: usize::try_from(settings.effective_max_per_artist()).unwrap_or(1),
+                        explicit,
+                        exclude: &no_exclusions,
+                        now,
+                    };
+                    radio_index.radio(
+                        Some(graph),
+                        &ask,
+                        &mut DotnetRandom::new(seed(username, &key, period)),
+                    )
+                })
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|pick| {
+                    by_id
+                        .get(pick.id.as_str())
+                        .map(|song| ((*song).clone(), pick.why.is_graph_link()))
+                })
+                .collect();
+            let linked = picks.iter().any(|(_, linked)| *linked);
+            let drawn: Vec<Node> = picks.into_iter().map(|(song, _)| song).collect();
+            let songs: Vec<Node> = if linked && drawn.len() >= track_count {
+                drawn
+            } else {
+                let similar = self.similar_artists(&name).await;
+                let (most, draw_seed) = (settings.effective_max_per_artist(), seed(username, &key, period));
+                if linked {
+                    let mut draws = for_you_lists::artist_mix_draws(
+                        library,
+                        index,
+                        artist,
+                        &similar,
+                        track_count,
+                        most,
+                        draw_seed,
+                    );
+                    draws.own.retain(|song| !one_starred(song));
+                    let topped = for_you_lists::top_up_artist_mix(drawn, &draws, artist, track_count, most);
+                    for_you_lists::fill_short_artist_mix(topped, draws.own, artist)
+                } else {
+                    for_you_lists::artist_mix_in(
+                        library,
+                        index,
+                        artist,
+                        &similar,
+                        track_count,
+                        most,
+                        draw_seed,
+                    )
+                }
+            };
             // An artist whose songs have all left the library has no mix.
             if songs.is_empty() {
                 continue;
@@ -997,18 +1093,59 @@ impl GeneratedPlaylistService {
         Ok(mixes)
     }
 
-    /// The artists Last.fm calls like `artist`, by name; none without a Last.fm key or when
-    /// Last.fm does not answer. Asked for as many as the artist stations ask for, so the two
-    /// share Last.fm's answer.
+    /// The artists Last.fm calls like `artist`, by name, else the ones Octo's smart radio links
+    /// to it; none when neither knows. Asked for as many as the artist stations ask for, so the
+    /// two share Last.fm's answer.
     async fn similar_artists(&self, artist: &str) -> Vec<String> {
-        let Some(last_fm) = self.last_fm.as_ref().filter(|last_fm| last_fm.has_api_key()) else {
-            return Vec::new();
-        };
-        last_fm
-            .get_similar_artists(artist, ARTIST_RADIO_NEIGHBOURS)
-            .await
-            .map(|similar| similar.into_iter().map(|similar| similar.name).collect())
+        if let Some(last_fm) = self.last_fm.as_ref().filter(|last_fm| last_fm.has_api_key())
+            && let Ok(similar) = last_fm.get_similar_artists(artist, ARTIST_RADIO_NEIGHBOURS).await
+            && !similar.is_empty()
+        {
+            return similar.into_iter().map(|similar| similar.name).collect();
+        }
+        self.library_radio
+            .as_ref()
+            .map(|radio| {
+                radio.similar_artist_names(artist, usize::try_from(ARTIST_RADIO_NEIGHBOURS).unwrap_or(0))
+            })
             .unwrap_or_default()
+    }
+
+    /// The listener's library index for their artist mixes, with the graph it reads: their radio
+    /// index while it is fresh, else one built from this walk (`library`, read with the library
+    /// at `version`) when the walk read the whole library (kept for their radio if it fits
+    /// without dropping another listener's), else the index they have. A library too big for
+    /// this walk gets its radio's own walk started instead, for the next refresh. Waits up to
+    /// [`MIX_SLOT_WAIT`] for another listener's build, and not past `cancellation_token`. None
+    /// without Octo's own radio, while it is off, or with no index.
+    async fn own_radio_index(
+        &self,
+        username: &str,
+        library: &[Node],
+        auth: &IndexMap<String, String>,
+        version: u64,
+        cancellation_token: &CancellationToken,
+    ) -> Option<(GraphView, Arc<LibraryIndex>)> {
+        let radio = self.library_radio.as_ref()?;
+        let graph = radio.graph()?;
+        let now = Utc::now();
+        if !radio.stale(username, now)
+            && let Some(index) = radio.index(username, now)
+        {
+            return Some((graph, index));
+        }
+        if !walk_finished(library) {
+            radio.rebuild(username, &self.proxy, auth);
+            return radio.index(username, now).map(|index| (graph, index));
+        }
+        let rows: Vec<IndexRow> = library.iter().filter_map(IndexRow::of_node).collect();
+        match radio
+            .index_rows(username, rows, version, cancellation_token, MIX_SLOT_WAIT)
+            .await
+        {
+            Some(index) => Some((graph, index)),
+            None => radio.index(username, Utc::now()).map(|index| (graph, index)),
+        }
     }
 
     /// An artist mix's songs as stored for this period.
@@ -2167,6 +2304,12 @@ pub(crate) async fn walk_library(
         all.len()
     );
     Ok(Some(all))
+}
+
+/// Whether [`walk_library`] read the whole library: it stops short of its last page only when
+/// the library ran out.
+pub(crate) fn walk_finished(songs: &[Node]) -> bool {
+    (songs.len() as i64) < i64::from(MAX_WALK_PAGES) * i64::from(POOL_PAGE)
 }
 
 /// The songs of one Subsonic call, or None when it did not answer: an empty list is a real

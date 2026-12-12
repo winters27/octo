@@ -237,9 +237,10 @@ pub fn songs_by_artists_in<'a>(songs: &'a [Node], index: &ArtistIndex, names: &[
 
 /// An artist mix's songs: a seeded draw of `count`, half the artist's own songs and half songs
 /// by `similar` artists in the library, at most `max_per_artist` by any one of those. When one
-/// half cannot fill its share the other fills the rest; with no similar artist's song in the
-/// library the mix is the artist's own songs alone. The cap never applies to the artist
-/// themself. `artist` is the artist's key in the walk ([`artist_key`]).
+/// half cannot fill its share the other fills the rest, and the shorter half is spread evenly
+/// through the longer; with no similar artist's song in the library the mix is the artist's own
+/// songs alone. The cap never applies to the artist themself. `artist` is the artist's key in
+/// the walk ([`artist_key`]).
 pub fn artist_mix(
     songs: &[Node],
     artist: &str,
@@ -259,8 +260,15 @@ pub fn artist_mix(
     )
 }
 
-/// [`artist_mix`] read from `index`, built from `songs`.
-pub fn artist_mix_in(
+/// The two seeded draws an artist mix takes its songs from: all the artist's own songs, and up
+/// to `count` songs by `similar` artists, at most `max_per_artist` by any one of those.
+pub struct ArtistMixDraws {
+    pub own: Vec<Node>,
+    pub others: Vec<Node>,
+}
+
+/// [`ArtistMixDraws`] read from `index`, built from `songs`.
+pub fn artist_mix_draws(
     songs: &[Node],
     index: &ArtistIndex,
     artist: &str,
@@ -268,7 +276,7 @@ pub fn artist_mix_in(
     count: usize,
     max_per_artist: i32,
     seed: i32,
-) -> Vec<Node> {
+) -> ArtistMixDraws {
     debug_assert_eq!(index.len(), songs.len());
     let own: Vec<&Node> = index
         .by_key
@@ -283,29 +291,169 @@ pub fn artist_mix_in(
         .filter(|at| index.keys.get(*at).is_some_and(|key| key != artist))
         .filter_map(|at| songs.get(at))
         .collect();
-    let own_drawn = draw(&own, own.len(), i32::MAX, seed);
-    let others_drawn = draw(&others, count, max_per_artist, seed.wrapping_add(1));
-    let own_share = if others_drawn.is_empty() {
+    ArtistMixDraws {
+        own: draw(&own, own.len(), i32::MAX, seed),
+        others: draw(&others, count, max_per_artist, seed.wrapping_add(1)),
+    }
+}
+
+/// [`artist_mix`] read from `index`, built from `songs`.
+pub fn artist_mix_in(
+    songs: &[Node],
+    index: &ArtistIndex,
+    artist: &str,
+    similar: &[String],
+    count: usize,
+    max_per_artist: i32,
+    seed: i32,
+) -> Vec<Node> {
+    let ArtistMixDraws { own, others } =
+        artist_mix_draws(songs, index, artist, similar, count, max_per_artist, seed);
+    let own_share = if others.is_empty() {
         count
     } else {
         count.div_ceil(2)
     };
-    let mut own_taken = own_drawn.len().min(own_share);
-    let others_taken = others_drawn.len().min(count - own_taken);
-    own_taken = own_drawn.len().min(count - others_taken);
+    let mut own_taken = own.len().min(own_share);
+    let others_taken = others.len().min(count - own_taken);
+    own_taken = own.len().min(count - others_taken);
+    let own: Vec<Node> = own.into_iter().take(own_taken).collect();
+    let others: Vec<Node> = others.into_iter().take(others_taken).collect();
+    if own.len() >= others.len() {
+        spread_evenly(own, others)
+    } else {
+        spread_evenly(others, own)
+    }
+}
 
-    // Alternated, so neither half sits in one block.
-    let mut mix: Vec<Node> = Vec::with_capacity(own_taken + others_taken);
-    let mut own_iter = own_drawn.into_iter().take(own_taken);
-    let mut others_iter = others_drawn.into_iter().take(others_taken);
-    loop {
-        let a = own_iter.next();
-        let b = others_iter.next();
-        if a.is_none() && b.is_none() {
+/// `spread` placed evenly through `base`, each list keeping its order.
+pub fn spread_evenly<T>(base: Vec<T>, spread: Vec<T>) -> Vec<T> {
+    let total = base.len() + spread.len();
+    let wanted = spread.len();
+    let (mut base, mut spread) = (base.into_iter(), spread.into_iter());
+    let mut out = Vec::with_capacity(total);
+    for at in 0..total {
+        let spread_here = (at + 1) * wanted / total > at * wanted / total;
+        let next = if spread_here {
+            spread.next().or_else(|| base.next())
+        } else {
+            base.next().or_else(|| spread.next())
+        };
+        out.extend(next);
+    }
+    out
+}
+
+/// The most of an artist's own songs a topped-up artist mix holds: one song in this many.
+pub const TOP_UP_ARTIST_SHARE: usize = 3;
+
+/// An artist mix Octo's own radio drew (`drawn`), topped up toward `count` from `draws`: first
+/// the songs by similar artists it left out (at most `max_per_artist` by any one across the
+/// mix), spread evenly through it, then the artist's own songs while they stay at most one in
+/// [`TOP_UP_ARTIST_SHARE`], each between two other artists' songs and as far from the artist's
+/// others as the mix allows. A mix that cannot place one more apart stays short.
+pub fn top_up_artist_mix(
+    drawn: Vec<Node>,
+    draws: &ArtistMixDraws,
+    artist: &str,
+    count: usize,
+    max_per_artist: i32,
+) -> Vec<Node> {
+    let id = |song: &Node| str_of(song, "id").unwrap_or_default().to_string();
+    let taken: HashSet<String> = drawn.iter().map(id).collect();
+    let most = usize::try_from(max_per_artist).unwrap_or(0);
+    let mut per_artist: HashMap<String, usize> = HashMap::new();
+    for song in &drawn {
+        *per_artist.entry(artist_key(song)).or_insert(0) += 1;
+    }
+    let mut others: Vec<Node> = Vec::new();
+    for song in &draws.others {
+        if drawn.len() + others.len() >= count {
             break;
         }
-        mix.extend(a);
-        mix.extend(b);
+        let held = per_artist.entry(artist_key(song)).or_insert(0);
+        if taken.contains(&id(song)) || *held >= most {
+            continue;
+        }
+        *held += 1;
+        others.push(song.clone());
+    }
+    let mut own_count = drawn.iter().filter(|song| artist_key(song) == artist).count();
+    let mut length = drawn.len() + others.len();
+    let mut own: Vec<Node> = Vec::new();
+    for song in &draws.own {
+        if length >= count || (own_count + 1) * TOP_UP_ARTIST_SHARE > length + 1 {
+            break;
+        }
+        if taken.contains(&id(song)) {
+            continue;
+        }
+        own.push(song.clone());
+        own_count += 1;
+        length += 1;
+    }
+    let base = if others.is_empty() {
+        drawn
+    } else {
+        spread_evenly(drawn, others)
+    };
+    place_apart(base, own, artist)
+}
+
+/// The fewest songs a topped-up artist mix stands on its own with.
+pub const TOP_UP_FEWEST: usize = 10;
+
+/// `mix` as it is from [`TOP_UP_FEWEST`] songs up; a shorter one filled to that many with the
+/// artist's `own` songs, the shorter side spread evenly through the longer.
+pub fn fill_short_artist_mix(mix: Vec<Node>, own: Vec<Node>, artist: &str) -> Vec<Node> {
+    if mix.len() >= TOP_UP_FEWEST {
+        return mix;
+    }
+    let others: Vec<Node> = mix
+        .into_iter()
+        .filter(|song| artist_key(song) != artist)
+        .collect();
+    let wanted = TOP_UP_FEWEST.saturating_sub(others.len());
+    let own: Vec<Node> = own.into_iter().take(wanted).collect();
+    if own.len() >= others.len() {
+        spread_evenly(own, others)
+    } else {
+        spread_evenly(others, own)
+    }
+}
+
+/// Each of `own` (the artist's songs) put into `mix` where neither neighbor is the artist and
+/// the nearest of the artist's songs is farthest, the earliest such place on a tie; stops at
+/// the first that has no such place.
+fn place_apart(mut mix: Vec<Node>, own: Vec<Node>, artist: &str) -> Vec<Node> {
+    for song in own {
+        let mine: Vec<bool> = mix.iter().map(|other| artist_key(other) == artist).collect();
+        let slots = mine.len();
+        let mut ahead = vec![0usize; slots + 1];
+        let mut next_own = None;
+        for at in (0..=slots).rev() {
+            if at < slots && mine[at] {
+                next_own = Some(at);
+            }
+            ahead[at] = next_own.map_or(slots - at, |own_at| own_at - at);
+        }
+        let mut best: Option<(usize, usize)> = None;
+        let mut last_own: Option<usize> = None;
+        for at in 0..=slots {
+            let free = !(at > 0 && mine[at - 1]) && !(at < slots && mine[at]);
+            let back = last_own.map_or(at, |own_at| at - 1 - own_at);
+            let room = back.min(ahead[at]);
+            if free && best.is_none_or(|(most_room, _)| room > most_room) {
+                best = Some((room, at));
+            }
+            if at < slots && mine[at] {
+                last_own = Some(at);
+            }
+        }
+        let Some((_, at)) = best else {
+            break;
+        };
+        mix.insert(at, song);
     }
     mix
 }
