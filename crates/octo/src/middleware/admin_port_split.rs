@@ -14,39 +14,31 @@ use super::admin_guard::is_admin_path;
 use super::admin_headers::{insert_security_headers, is_dashboard_path};
 use super::has_segment_prefix;
 
-/// What the dashboard's page says on the main port, in the Family pages' own styles. It is the
-/// same for everyone and names neither the admin port nor an address.
+/// What the dashboard's page says on the main port, in the look every sign-in page has
+/// (`/brand/signin.css`). It is the same for everyone and names neither the admin port nor an
+/// address.
 const DASHBOARD_ELSEWHERE_PAGE: &str = r#"<!doctype html>
-<html lang="en">
+<html lang="en" data-hz="system">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <title>Dashboard | Octo</title>
-<link rel="stylesheet" href="/admin/admin.css">
-<link rel="stylesheet" href="/family/family.css">
+<link rel="preload" href="/fonts/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/brand/grain.png" as="image" crossorigin>
+<link rel="preload" href="/brand/octopus-backlit.svg" as="image">
 <link rel="stylesheet" href="/fonts/inter.css">
+<link rel="stylesheet" href="/brand/signin.css">
+<link rel="stylesheet" href="/brand/signin-light.css" media="(prefers-color-scheme: light)">
 <link rel="icon" type="image/png" href="/Assets/octo_logo.png">
-<style>
-html { scrollbar-gutter: auto; }
-.fam-solo-brand { gap: var(--s-xs); padding-left: calc(var(--s-page) - var(--s-m)); }
-.fam-solo-title { line-height: 1.2; text-wrap: balance; }
-@media (max-width: 760px) { .fam-solo-brand { padding-left: var(--s-m); } }
-</style>
 </head>
-<body class="fam">
-<div class="ambient" aria-hidden="true"><span class="ambient-light a1"></span><span class="ambient-light a2"></span><span class="ambient-light a3"></span></div>
-<div class="fam-center">
-<main class="fam-solo">
-<div class="sidebar-brand fam-solo-brand">
-<img src="/Assets/octo_logo.png" alt="" class="sidebar-logo">
-<div class="sidebar-brand-name">Octo</div>
-</div>
-<section class="info-card fam-card">
-<h1 class="fam-solo-title">The dashboard has its own port</h1>
-<p>It doesn't open from this address. Whoever runs this server knows where to find it.</p>
-<div class="fam-actions"><a class="btn btn-primary btn-block fam-big" href="/player/">Back to the player</a></div>
-</section>
+<body>
+<div class="hz">
+<div class="hz-scene" aria-hidden="true"><div class="hz-sky"></div><div class="hz-bloom"></div><div class="hz-planet"></div><div class="hz-rim"></div><div class="hz-sweep"></div><div class="hz-mark"></div></div>
+<main class="hz-stack">
+<h1 class="hz-title">The dashboard has its own port</h1>
+<p class="hz-sub">It doesn't open from this address. Whoever runs this server knows where to find it.</p>
+<a class="hz-go hz-solo" href="/player/">Back to the player</a>
 </main>
 </div>
 </body>
@@ -59,8 +51,8 @@ html { scrollbar-gutter: auto; }
 pub struct LocalPort(pub u16);
 
 /// Whether a path is a file both ports serve because the dashboard and the Family pages draw
-/// with it: the logo under `/Assets`, the pages' font under `/fonts`, the store marks under
-/// `/brand` and the Get the apps table at `/apps.js`.
+/// with it: the logo under `/Assets`, the pages' font under `/fonts`, the sign-in look and the
+/// store marks under `/brand` and the Get the apps table at `/apps.js`.
 fn is_shared_path(path: &str) -> bool {
     has_segment_prefix(path, &["assets"])
         || has_segment_prefix(path, &["fonts"])
@@ -216,7 +208,11 @@ mod tests {
 
     #[test]
     fn the_admin_port_serves_only_the_dashboard() {
-        let cases: [(u16, &str, u16); 44] = [
+        let cases: [(u16, &str, u16); 48] = [
+            (5275, "/brand/signin.css", 0),
+            (8080, "/brand/signin.css", 0),
+            (5275, "/brand/grain.png", 0),
+            (8080, "/brand/octopus-backlit.svg", 0),
             (8080, "/admin/index.html", 404),
             (8080, "/dashboard", 404),
             (8080, "/api/admin/status", 404),

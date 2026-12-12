@@ -1,42 +1,41 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-hz="system">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="color-scheme" content="light dark" />
   <meta name="referrer" content="no-referrer" />
   <title>Join Octo Family</title>
+  <link rel="preload" href="/fonts/InterVariable.woff2" as="font" type="font/woff2" crossorigin />
+  <link rel="preload" href="/brand/grain.png" as="image" crossorigin />
+  <link rel="preload" href="/brand/octopus-backlit.svg" as="image" />
   <link rel="stylesheet" href="/admin/admin.css" />
   <link rel="stylesheet" href="/family/family.css" />
   <link rel="icon" type="image/png" href="/Assets/octo_logo.png" />
   <link rel="stylesheet" href="/fonts/inter.css" />
+  <link rel="stylesheet" href="/brand/signin.css" />
+  <link rel="stylesheet" href="/brand/signin-light.css" media="(prefers-color-scheme: light)" />
 </head>
 <body class="fam fam-join">
-  <div class="ambient" aria-hidden="true"><span class="ambient-light a1"></span><span class="ambient-light a2"></span><span class="ambient-light a3"></span></div>
-  <div class="fam-join-shell">
-    <header class="sidebar-brand fam-solo-brand">
-      <img src="/Assets/octo_logo.png" alt="" class="sidebar-logo" />
-      <div class="sidebar-brand-text">
-        <div class="sidebar-brand-name">Octo Family</div>
-        <div class="sidebar-brand-tag" id="host"></div>
-      </div>
-    </header>
-    <main id="join" aria-live="polite" aria-busy="true">
+  <div class="hz">
+    <div class="hz-scene" aria-hidden="true"><div class="hz-sky"></div><div class="hz-bloom"></div><div class="hz-planet"></div><div class="hz-rim"></div><div class="hz-sweep"></div><div class="hz-mark"></div></div>
+    <main class="hz-stack" id="join" aria-live="polite" aria-busy="true">
       <section class="fam-page-skel" aria-label="Loading">
         <span class="visually-hidden">Loading</span>
         <span class="fam-skel fam-skel-title"></span>
         <span class="fam-skel fam-skel-sub"></span>
         <span class="fam-skel fam-skel-card"></span>
       </section>
+      <noscript><p class="hz-sub">This page needs JavaScript.</p></noscript>
     </main>
   </div>
   <dialog class="fam-sheet" id="sheet" aria-labelledby="sheet-title"></dialog>
   <div class="activity" role="region" aria-label="Messages">
     <div id="toast" popover="manual" role="status" aria-live="polite"></div>
   </div>
-  <noscript><p class="state">This page needs JavaScript.</p></noscript>
   <script src="/family/qr.js" defer></script>
   <script src="/apps.js" defer></script>
+  <script src="/brand/signin.js" defer></script>
   <script src="/family/common.js" defer></script>
   <script src="/family/join.js" defer></script>
 </body>

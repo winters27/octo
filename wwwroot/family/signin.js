@@ -15,7 +15,6 @@
   var F = window.OctoFamily;
   var el = F.el;
   var root = document.getElementById('signin');
-  document.getElementById('host').textContent = location.host;
 
   var fragment = location.hash.replace(/^#/, '');
   var p = new URLSearchParams(fragment);
@@ -35,8 +34,7 @@
   }
 
   function heading(text, lede) {
-    return el('header', { class: 'page-header fam-join-head' },
-      el('div', null, el('h1', { tabindex: '-1' }, text), lede ? el('p', null, lede) : null));
+    return [el('h1', { class: 'hz-title', tabindex: '-1' }, text), el('p', { class: 'hz-sub' }, lede)];
   }
 
   // What the Octo app takes: the hand-over token, the key, the server and the home address.
@@ -82,26 +80,27 @@
       F.clear(root);
       F.append(root, [
         heading('This code is not complete', 'Show a new code on your other device, then scan it again.'),
-        card(el('div', { class: 'fam-actions', style: 'margin:0' }, el('a', { class: 'btn btn-primary fam-big', href: '/family/' }, 'Open the Family page')))
+        el('a', { class: 'hz-go hz-solo', href: '/family/' }, 'Open the Family page')
       ]);
       return;
     }
     var link = openLink();
-    var octo = card(
-      el('h2', { class: 'info-card-title' }, 'With the Octo app'),
-      el('p', { class: 'fam-card-desc' }, 'Press Open in Octo, then allow it on your other device. If nothing happens, Octo is not installed yet: see Get Octo below.'),
-      el('div', { class: 'fam-actions' }, el('a', { class: 'btn btn-primary fam-big', href: link }, 'Open in Octo')),
-      back ? el('p', { class: 'inline-note info' }, F.icon('info'), 'Octo did not open, so it may not be installed on this phone.') : null,
-      el('ol', { class: 'fam-steps fam-signin-steps' },
-        el('li', null, 'Octo opens and asks your other device.'),
-        el('li', null, 'On your other device, press Allow.'),
-        el('li', null, 'This device is signed in, with nothing to type.')));
     F.clear(root);
     F.append(root, [
       heading('Sign in on this device', 'Your other device made this code to sign this one in to ' + hostOf(server) + '.'),
-      octo,
-      card(el('h2', { class: 'info-card-title' }, 'Get Octo'), el('div', { class: 'fam-gap' }, F.getOcto())),
-      otherApp()
+      el('a', { class: 'hz-go hz-solo', href: link }, 'Open in Octo'),
+      el('p', { class: 'hz-help' }, back
+        ? [el('strong', null, 'Octo did not open,'), ' so it may not be installed on this phone. Get it below.']
+        : 'If nothing happens, Octo isn’t installed yet. Get it below.'),
+      el('div', { class: 'hz-wide' },
+        card(
+          el('h2', { class: 'info-card-title' }, 'What happens next'),
+          el('ol', { class: 'fam-steps fam-gap' },
+            el('li', null, 'Octo opens and asks your other device.'),
+            el('li', null, 'On your other device, press Allow.'),
+            el('li', null, 'This device is signed in, with nothing to type.'))),
+        card(el('h2', { class: 'info-card-title' }, 'Get Octo'), el('div', { class: 'fam-gap' }, F.getOcto())),
+        otherApp())
     ]);
     var h1 = root.querySelector('h1');
     if (h1) h1.focus({ preventScroll: true });

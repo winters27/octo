@@ -422,38 +422,35 @@
 
   // ── Sign in ──────────────────────────────────────────────────────────────────────────
   function renderSignIn(message) {
-    var user = el('input', { class: 'set-input', id: 'username', name: 'username', autocomplete: 'username', autocapitalize: 'none', spellcheck: 'false', required: true });
-    var pass = el('input', { class: 'set-input', id: 'password', name: 'password', type: 'password', autocomplete: 'current-password', required: true });
-    var error = el('p', { class: 'field-error', role: 'alert' }, message || '');
-    var button = el('button', { class: 'btn btn-primary btn-block fam-big', type: 'submit' }, 'Sign in');
-    var form = el('form', { class: 'fam-form', onsubmit: async function (e) {
+    var sign = window.OctoSignIn;
+    var user = el('input', { id: 'username', name: 'username', autocomplete: 'username', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false', required: true });
+    var pass = el('input', { id: 'password', name: 'password', type: 'password', autocomplete: 'current-password', required: true });
+    var error = el('p', { class: 'hz-error', role: 'alert' }, message || '');
+    var button = el('button', { class: 'hz-go', type: 'submit' }, 'Sign in');
+    var form = el('form', { class: 'hz-form', onsubmit: async function (e) {
       e.preventDefault();
-      button.disabled = true;
-      error.textContent = '';
+      sign.say(error, '');
+      sign.busy(form, button, 'Checking');
       var reply = await api('POST', '/auth', { username: user.value.trim(), password: pass.value });
-      button.disabled = false;
-      if (!reply.ok) {
-        error.textContent = F.errorOf(reply);
-        pass.value = '';
-        pass.focus();
-        return;
-      }
-      start();
+      if (reply.ok) return start();
+      sign.busy(form, button, '');
+      if (reply.status === 401) pass.value = '';
+      sign.say(error, F.errorOf(reply), reply.status === 401 ? pass : null);
+      pass.focus();
     } },
-    el('label', { class: 'fam-label', for: 'username' }, 'Username', user),
-    el('label', { class: 'fam-label', for: 'password' }, 'Password', pass),
+    el('div', { class: 'hz-fields hz-group' },
+      F.fieldRow('Username', 'user', user),
+      F.fieldRow('Password', 'lock', pass)),
     error,
     button);
-    F.clear(app).appendChild(el('div', { class: 'fam-center' },
-      el('div', { class: 'fam-solo' },
-        el('div', { class: 'sidebar-brand fam-solo-brand' },
-          el('img', { src: '/Assets/octo_logo.png', alt: '', class: 'sidebar-logo' }),
-          el('div', { class: 'sidebar-brand-text' }, el('div', { class: 'sidebar-brand-name' }, 'Octo Family'), el('div', { class: 'sidebar-brand-tag' }, location.host))),
-        el('section', { class: 'info-card fam-card' },
-          el('h1', { class: 'fam-solo-title' }, 'Sign in'),
-          el('p', { class: 'fam-card-desc' }, 'Family members use the password they set from their invite link. The owner uses their server admin sign-in.'),
-          form,
-          el('p', { class: 'fam-help fam-gap' }, 'Forgot your password? Ask whoever runs this server for a new sign-in link.')))));
+    F.clear(app).appendChild(el('div', { class: 'hz' },
+      F.scene(),
+      el('main', { class: 'hz-stack' },
+        el('h1', { class: 'hz-title' }, 'Welcome back'),
+        el('p', { class: 'hz-sub' }, 'Sign in to Octo Family at ' + location.host),
+        form,
+        el('p', { class: 'hz-help' }, el('strong', null, 'Forgot your password?'), ' Ask whoever runs this server for a new sign-in link.'),
+        el('p', { class: 'hz-help' }, 'Members use the password from their invite link. The owner uses the server admin sign-in.'))));
     user.focus();
   }
 

@@ -654,10 +654,29 @@
         F.appList(login)));
   };
 
+  // ── Horizon ──────────────────────────────────────────────────────────────────────────
+  // The parts of a sign-in page in /brand/signin.css: the light over the planet's edge, and one
+  // row of the joined fields (a label, an input and, for a password, the eye that shows it).
+  F.scene = function () {
+    return F.el('div', { class: 'hz-scene', 'aria-hidden': 'true' },
+      ['sky', 'bloom', 'planet', 'rim', 'sweep', 'mark'].map(function (part) { return F.el('div', { class: 'hz-' + part }); }));
+  };
+
+  F.fieldRow = function (label, glyph, input) {
+    input.setAttribute('placeholder', ' ');
+    return F.el('div', { class: 'hz-row', 'data-glyph': glyph },
+      F.el('label', { for: input.id }, label),
+      input,
+      input.type === 'password'
+        ? F.el('button', { class: 'hz-eye', type: 'button', 'data-hz-eye': 'password', 'aria-label': 'Show password', 'aria-pressed': 'false', 'aria-controls': input.id })
+        : null);
+  };
+
   // ── Passwords ────────────────────────────────────────────────────────────────────────
-  // A plain-words hint on how strong a new password is, under `input`.
-  F.strengthHint = function (input) {
-    var hint = F.el('span', { class: 'fam-help fam-strength', 'aria-live': 'polite' }, 'At least 8 characters.');
+  // A plain-words hint on how strong a new password is, under `input`, in the classes `look`.
+  F.strengthHint = function (input, look) {
+    var base = look || 'fam-help fam-strength';
+    var hint = F.el('span', { class: base, 'aria-live': 'polite' }, 'At least 8 characters.');
     var update = function () {
       var value = input.value;
       var kinds = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter(function (re) { return re.test(value); }).length;
@@ -668,7 +687,7 @@
       else if (value.length >= 16 || words >= 4 || (value.length >= 12 && kinds >= 3)) level = ['strong', 'Strong.'];
       else if (value.length >= 12 || kinds >= 3) level = ['good', 'Good. A few more characters make it stronger.'];
       else level = ['fair', 'Fair. Longer is stronger: try a short phrase.'];
-      hint.className = 'fam-help fam-strength' + (level[0] ? ' ' + level[0] : '');
+      hint.className = base + (level[0] ? ' ' + level[0] : '');
       hint.textContent = level[1];
     };
     input.addEventListener('input', update);

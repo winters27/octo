@@ -1,0 +1,65 @@
+/*
+ * Horizon's light scene, a pale dawn with the same grain and rim. The Family pages and the page
+ * about the dashboard's own port load it for a light system; the web player always loads it, for
+ * its Daylight theme, so data-hz marks the pages that follow the system.
+ */
+:root[data-hz='system'], :root[data-theme='daylight'] {
+  --hz-ground: #f8f6fb;
+  --hz-sky-ground: #f1eff8;
+  --hz-ink: #17131f;
+  --hz-ink-2: rgb(23 19 31 / 0.74);
+  --hz-ink-3: rgb(23 19 31 / 0.68);
+  --hz-icon: rgb(23 19 31 / 0.60);
+  --hz-strong: rgb(23 19 31 / 0.90);
+  --hz-bad: #b3261e;
+  --hz-bad-fill: rgb(196 40 40 / 0.07);
+  --hz-good: #136c30;
+
+  --hz-core: rgb(255 250 254 / 1);
+  --hz-core-2: rgb(196 172 255 / 0.95);
+  --hz-core-3: rgb(160 158 240 / 0.62);
+  --hz-left: rgb(84 182 232 / 0.88);
+  --hz-left-2: rgb(138 200 236 / 0.50);
+  --hz-right: rgb(255 138 172 / 0.82);
+  --hz-right-2: rgb(255 184 190 / 0.50);
+  --hz-under: rgb(176 154 255 / 0.36);
+  --hz-veil: rgb(241 239 248 / 0.06);
+  --hz-under-veil: rgb(248 246 251 / 0.40);
+  --hz-speck: 0.60;
+  --hz-speck-gain: 1.18;
+  --hz-speck-blend: screen;
+  --hz-dark: 0.42;
+
+  --hz-cyan: rgb(40 186 240 / 0.70);
+  --hz-magenta: rgb(255 84 180 / 0.58);
+  --hz-halo: rgb(255 255 255 / 0.40);
+  --hz-mark-glow: rgb(255 255 255 / 0.75);
+  --hz-sweep-glow: rgb(255 255 255 / 0.95);
+
+  --hz-glass: rgb(255 255 255 / 0.78);
+  --hz-glass-solid: #fff;
+  --hz-glass-edge: inset 0 1px 0 #fff, inset 0 0 0 1px rgb(40 28 80 / 0.12), 0 18px 40px -24px rgb(60 40 120 / 0.35);
+  --hz-row-hover: rgb(40 28 80 / 0.02);
+  --hz-row-on: rgb(94 66 190 / 0.065);
+  --hz-row-ring: rgb(60 40 140 / 0.36);
+  --hz-line: rgb(40 28 80 / 0.12);
+  --hz-caret: #5a35d6;
+
+  --hz-go: linear-gradient(180deg, #2a2436, #17131f);
+  --hz-go-hover: linear-gradient(180deg, #373046, #221c2e);
+  --hz-go-press: linear-gradient(180deg, #100d16, #100d16);
+  --hz-go-ink: #fff;
+  --hz-go-depth: inset 0 1px 0 rgb(255 255 255 / 0.18), 0 16px 34px -14px rgb(84 54 200 / 0.60);
+  --hz-go-busy: rgb(40 28 80 / 0.09);
+  --hz-go-busy-ink: rgb(23 19 31 / 0.78);
+  --hz-focus: #3d1fb0;
+  --hz-focus-halo: 0 0 0 5px rgb(120 90 240 / 0.28);
+}
+
+/* On a pale sky the darker specks are the light's own color, deepened, so they too are gone
+   where the light is. */
+:root:is([data-hz='system'], [data-theme='daylight']) :is(.hz-sky, .hz-planet)::after {
+  background: var(--hz-light);
+  filter: brightness(0.74) saturate(1.5);
+  mix-blend-mode: multiply;
+}

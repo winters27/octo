@@ -815,52 +815,24 @@
 @keyframes fam-pulse { 50% { opacity: 0.5; } }
 
 /* ── Sign in and join ──────────────────────────────────────────────────────────────────── */
-.fam-center { min-height: 100dvh; display: grid; place-items: center; padding: var(--s-xl); }
-.fam-solo { width: min(460px, 100%); }
-.fam-solo-wide { width: min(720px, 100%); }
-html:has(.fam-center, .fam-join-shell) { scrollbar-gutter: auto; }
-/* Octo's mark lines up with the words under it: --mark-inset is the clear edge inside the logo. */
-.fam-solo-brand {
-  --mark-inset: 9px;
-  justify-content: flex-start;
-  gap: var(--s-xs);
-  padding: 0 0 var(--s-xl);
-}
-.fam-solo-brand .sidebar-brand-text { display: flex; }
-.fam-solo > .fam-solo-brand { padding-left: calc(var(--s-page) + 1px - var(--mark-inset)); }
-.fam-join-shell > .fam-solo-brand { margin-left: calc(-1 * var(--mark-inset)); }
-@media (max-width: 760px) {
-  .fam-solo > .fam-solo-brand { padding-left: calc(var(--s-xl) + 1px - var(--mark-inset)); }
-}
-.fam-solo-title { margin: 0 0 var(--s-s); font-size: 26px; font-weight: 800; letter-spacing: -0.02em; color: var(--ink); }
-.fam-solo .fam-form { margin-top: var(--s-xl); }
+/* Their look is Horizon, /brand/signin.css. Here is only what they show of the Family pages: the
+   cards under an invite's login and a new device's sign-in, in Horizon's glass, and the outline
+   of a page that takes a moment. */
+.hz-wide { width: min(640px, 100%); margin-top: var(--s-section); text-align: left; }
+.hz-wide .info-card { margin: 0; border: 0; border-radius: 20px; background: var(--hz-glass); box-shadow: var(--hz-glass-edge); }
+.hz-wide .info-card + .info-card { margin-top: var(--s-xl); }
+.hz .fam-page-skel { width: min(364px, 100%); margin: 0; padding: 0; justify-items: center; border: 0; background: none; box-shadow: none; }
+.hz .fam-page-skel .fam-skel-title { width: 62%; height: 34px; }
+.hz .fam-page-skel .fam-skel-card { width: 100%; height: 128px; margin-top: var(--s-xl); border-radius: 20px; }
+.hz .fam-page-skel.hz-wide { width: min(640px, 100%); margin-top: var(--s-section); }
+.hz .fam-page-skel.hz-wide .fam-skel-card { height: 220px; margin-top: 0; }
+#app > .fam-page-skel, .hz-stack > .fam-page-skel { animation: fam-fade-in 240ms 400ms linear both; }
 .fam-get { display: grid; gap: var(--s-m); }
 .fam-get + .fam-get { padding-top: var(--s-xl); border-top: 1px solid var(--hairline); }
 .fam-get-title { margin: 0; font-size: var(--t-body); font-weight: 650; color: var(--ink); }
 
-/* The join page's steps: 1 Your name and password, 2 Get the app, 3 Done. */
-.fam-progress { display: flex; gap: var(--s-s); margin: 0 0 var(--s-xl); padding: 0; list-style: none; }
-.fam-progress li {
-  flex: 1 1 0;
-  min-width: 0;
-  display: grid;
-  gap: 6px;
-  font-size: var(--t-meta);
-  font-weight: 600;
-  color: var(--text-muted);
-}
-.fam-progress li::before { content: ''; height: 4px; border-radius: 2px; background: var(--ink-4); }
-.fam-progress li.on { color: var(--text-secondary); }
-.fam-progress li.on::before { background: var(--accent); }
-.fam-progress li.now { color: var(--ink); }
-.fam-join-shell { width: min(760px, 100%); margin: 0 auto; padding: var(--s-page) var(--s-xl) 96px; }
-.fam-join-head { margin-bottom: var(--s-xl); }
-.fam-signin-steps { margin-top: var(--s-xl); }
-.fam-join .info-card + .info-card { margin-top: var(--s-xl); }
-.fam-join .fam-actions { margin-top: var(--s-xl); }
 @media (pointer: coarse) {
   .fam-join .btn { min-height: 48px; }
-  .fam-join .set-input { min-height: 48px; font-size: 16px; }
 }
 
 /* Your login: the server with the home address under it, the username and the password. */

@@ -1167,7 +1167,28 @@ async fn opening_the_dashboard_on_the_main_port_says_it_has_its_own() {
             loaded += 1;
         }
     }
-    assert_eq!(loaded, 6, "{page}");
+    assert_eq!(loaded, 8, "{page}");
+}
+
+#[tokio::test]
+async fn every_file_of_the_sign_in_look_answers_on_both_ports() {
+    let split = real_files_app(5275);
+    let shared = real_files_app(0);
+    for (file, content_type) in [
+        ("signin.css", "text/css"),
+        ("signin-light.css", "text/css"),
+        ("signin.js", "text/javascript"),
+        ("grain.png", "image/png"),
+        ("octopus-backlit.svg", "image/svg+xml"),
+    ] {
+        let uri = format!("/brand/{file}");
+        for (app, port) in [(&split, 8080), (&split, 5275), (&shared, 8080)] {
+            let r = send_on_port(app, Method::GET, &uri, &[], Some(port)).await;
+            assert_eq!(r.status, StatusCode::OK, "{uri} on {port}");
+            assert_eq!(r.header("content-type"), Some(content_type), "{uri} on {port}");
+            assert!(r.body.len() < 60 * 1024, "{uri} is {} bytes", r.body.len());
+        }
+    }
 }
 
 #[tokio::test]
