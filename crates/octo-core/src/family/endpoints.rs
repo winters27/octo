@@ -222,6 +222,7 @@ pub const REST_ENDPOINTS: &[(&str, EndpointClass)] = &[
     ("deleteSmartPlaylist", Read),
     ("libraryBulk", Read),
     ("getArtistImage", Read),
+    ("getAlbumImage", Read),
     // Wanted (`octoWanted`): a person's own watches and requests; asking for a release or a
     // retry adds to the library.
     ("getWanted", Read),

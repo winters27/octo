@@ -6,6 +6,7 @@ pub mod action_helpers;
 pub mod animated_art;
 pub mod info;
 pub mod internet_radio;
+pub mod library_album_info;
 pub mod native;
 pub mod ping;
 pub mod places;
@@ -64,6 +65,8 @@ mod fresh_marks_tests;
 mod import_streaming_tests;
 #[cfg(test)]
 mod keep_anyway_tests;
+#[cfg(test)]
+mod library_album_info_tests;
 #[cfg(test)]
 mod library_edit_tests;
 #[cfg(test)]
@@ -194,6 +197,7 @@ pub fn routes() -> RouteSet {
             get(info::get_artist_info).post(info::get_artist_info),
         )
         .merge(browsing::routes())
+        .merge(library_album_info::routes())
         .merge(accounts::routes())
         .merge(dashboard_address::routes())
         .merge(media::routes())

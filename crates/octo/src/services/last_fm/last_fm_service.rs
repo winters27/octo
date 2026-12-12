@@ -1109,6 +1109,12 @@ impl LastFmService {
         cache.insert(key, (self.cache_expiry(), value));
     }
 
+    /// One web-service answer for `method` with `parameters`, through the same key checks, gate
+    /// and refusal marks as every other call: None when it is not asked or not answered.
+    pub async fn ask_document(&self, method: &str, parameters: &[(&str, &str)]) -> Option<Value> {
+        self.get_document(method, parameters).await
+    }
+
     async fn get_document(&self, method: &str, parameters: &[(&str, &str)]) -> Option<Value> {
         let lower = method.to_ascii_lowercase();
         if !self.may_ask(&lower) {

@@ -40,6 +40,10 @@ pub async fn get_album_info2(State(state): State<AppState>, req: Request) -> Res
             .into_response();
     }
 
+    if state.settings.startup_mode().is_octo() {
+        return super::library_album_info::reply(&state, &call).await;
+    }
+
     // Always the v2 endpoint upstream, even for a v1 request.
     match call
         .proxy

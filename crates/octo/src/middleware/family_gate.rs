@@ -803,11 +803,16 @@ async fn rest(state: AppState, req: Request, next: Next, at: Whereabouts, gate_p
     if let Some(refused) = outside_off::refusal(&state, &request.endpoint, &request.parameters) {
         return refused;
     }
-    // A new device redeeming a sign-in hand-over has no sign-in yet, and an artist picture link
-    // is signed in place of a sign-in, so nobody is named.
-    if ["redeemFamilySignIn", "getFamilySignInRedeem", "getArtistImage"]
-        .iter()
-        .any(|open| eq_ignore_case(&request.endpoint, open))
+    // A new device redeeming a sign-in hand-over has no sign-in yet, and an artist or album
+    // picture link is signed in place of a sign-in, so nobody is named.
+    if [
+        "redeemFamilySignIn",
+        "getFamilySignInRedeem",
+        "getArtistImage",
+        "getAlbumImage",
+    ]
+    .iter()
+    .any(|open| eq_ignore_case(&request.endpoint, open))
     {
         return pass_rest(&state, request, next, None).await;
     }

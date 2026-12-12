@@ -477,6 +477,8 @@ pub struct AppInner {
     /// `LastFmService`, with its own HTTP client: the web service the radio and the search bar
     /// read, its Accept-Language captured at startup.
     pub last_fm: Arc<LastFmService>,
+    /// Album notes for Octo mode's `getAlbumInfo`, kept in `info-cache.db`.
+    pub album_notes: Arc<crate::services::album_notes::AlbumNotes>,
     /// `LastFmScrobbleService` ("lastfm-scrobble" client): the scrobble queue and the
     /// dashboard's Connect flow, saving sessions through `settings_writer`.
     pub last_fm_scrobbles: Arc<LastFmScrobbleService>,
@@ -5346,6 +5348,7 @@ impl AppState {
             ambient_palettes: Arc::new(crate::services::admin::AmbientPaletteService::new()),
             fetched_covers: Arc::new(crate::services::admin::FetchedCovers::new()),
             last_fm: integrations.last_fm,
+            album_notes: Arc::new(crate::services::album_notes::AlbumNotes::new(&config_dir)),
             last_fm_scrobbles: integrations.last_fm_scrobbles,
             listen_brainz: integrations.listen_brainz,
             notifications: integrations.notifications,
@@ -6215,6 +6218,7 @@ impl AppState {
             ambient_palettes: Arc::new(crate::services::admin::AmbientPaletteService::new()),
             fetched_covers: Arc::new(crate::services::admin::FetchedCovers::new()),
             last_fm: integrations.last_fm,
+            album_notes: Arc::new(crate::services::album_notes::AlbumNotes::new(&config_dir)),
             last_fm_scrobbles: integrations.last_fm_scrobbles,
             listen_brainz: integrations.listen_brainz,
             notifications: integrations.notifications,

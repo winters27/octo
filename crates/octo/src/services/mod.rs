@@ -4,6 +4,7 @@
 
 pub mod accounts;
 pub mod admin;
+pub mod album_notes;
 pub mod apple;
 pub mod backup;
 pub mod charts;
@@ -19,6 +20,7 @@ pub mod http_client_factory;
 pub mod i_download_service;
 pub mod i_music_metadata_service;
 pub mod imports;
+pub mod info_cache;
 pub(crate) mod journal_lines;
 pub mod last_fm;
 pub mod library;
@@ -45,6 +47,7 @@ pub mod subsonic;
 pub mod updates;
 pub mod user_data;
 pub mod validation;
+pub mod wiki_summary;
 pub mod you_tube;
 
 #[cfg(test)]
