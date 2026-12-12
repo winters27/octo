@@ -52,6 +52,8 @@ jobs:
           free -h
 
       - name: Test
+        env:
+          OCTO_TESTS_NEED_FFMPEG: "1"
         run: cargo test --workspace -j 2
 
       - name: sonic stays outside the workspace
