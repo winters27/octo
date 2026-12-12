@@ -214,12 +214,14 @@ run
 cmp -s "$work/first.env" "$work/octo/.env" \
   && pass "running it again changes nothing" || { fail "a second run changed .env:"; diff "$work/first.env" "$work/octo/.env"; }
 
-# A first install takes the defaults the questions show: no Navidrome yet, so the starter stack.
+# A first install takes the defaults the questions show: Octo's own music server, no Navidrome.
 fresh
 run
 [ ! -e "$work/octo/spotiflac-data" ] \
   && pass "a first install makes no SpotiFLAC folder" || fail "a first install made a SpotiFLAC folder"
-for want in SUBSONIC_URL=http://navidrome:4533 COMPOSE_PROFILES=navidrome SUBSONIC_ADMIN_USERNAME=admin "DOWNLOAD_PATH=$work/octo/downloads" \
+[[ ",$(value_of "$work/octo/.env" COMPOSE_PROFILES)," != *",navidrome,"* ]] \
+  && pass "a first install starts no Navidrome" || fail "a first install turned on the navidrome profile"
+for want in SERVER_MODE=Octo SUBSONIC_URL= SUBSONIC_ADMIN_USERNAME= "DOWNLOAD_PATH=$work/octo/downloads" \
     DOWNLOAD_SOURCE=YouTube SLSKD_ENABLED=false STORAGE_MODE=Stream FOLDER_STRUCTURE=Flat SLSKD_USERNAME=admin \
     LIDARR_QUALITY_PROFILE_ID=0 LIDARR_COMPLETION_MODE=Accepted EXPLICIT_FILTER=All LYRICS_BESIDE_DOWNLOADS=true; do
   grep -qx "$want" "$work/octo/.env" && pass "a first install writes $want" || fail "a first install did not write $want"
