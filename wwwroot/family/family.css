@@ -180,7 +180,7 @@
 }
 .fam-help { margin: 0; font-size: var(--t-meta); color: var(--text-muted); line-height: 1.5; font-weight: 400; }
 .fam-quiet { margin: 0; color: var(--text-muted); font-size: var(--t-table); }
-.fam-gap { margin-top: var(--s-l); }
+.fam-gap, .info-card .fam-gap { margin-top: var(--s-l); }
 .fam-mono { font-family: var(--mono); letter-spacing: 0.01em; overflow-wrap: anywhere; }
 .fam-small { font-size: var(--t-meta); }
 .fam-warn-text { color: var(--warn); }

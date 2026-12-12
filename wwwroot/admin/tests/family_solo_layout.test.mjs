@@ -45,3 +45,8 @@ test("Octo's mark starts where the words under it do", () => {
   );
   assert.match(declarations('.fam-join-shell > .fam-solo-brand')[0], /margin-left: calc\(-1 \* var\(--mark-inset\)\)/);
 });
+
+test("a gap above a line inside a card outranks the card's own paragraph spacing", () => {
+  assert.match(declarations('.info-card p', adminCss)[0], /margin:/);
+  assert.match(declarations('.fam-gap, .info-card .fam-gap')[0], /margin-top: var\(--s-l\)/);
+});
