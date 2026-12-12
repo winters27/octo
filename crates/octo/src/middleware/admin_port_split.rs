@@ -1,7 +1,7 @@
 //! The admin port split: with `Admin:Port` set, the dashboard and the admin API answer
 //! only on that port and everything else only on Octo's main port. A proxy or a port-forward can
 //! then expose the main port for music apps while the admin port stays on this machine or the
-//! home network.
+//! home network. The few files both kinds of page draw with answer on both ports.
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -18,10 +18,36 @@ use super::has_segment_prefix;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalPort(pub u16);
 
-/// Whether a path is the logo under `/Assets` or the pages' font under `/fonts`, which both
-/// ports serve: the dashboard and the Family pages draw with them.
+/// Whether a path is a file both ports serve because the dashboard and the Family pages draw
+/// with it: the logo under `/Assets`, the pages' font under `/fonts`, the store marks under
+/// `/brand` and the Get the apps table at `/apps.js`.
 fn is_shared_path(path: &str) -> bool {
-    has_segment_prefix(path, &["assets"]) || has_segment_prefix(path, &["fonts"])
+    has_segment_prefix(path, &["assets"])
+        || has_segment_prefix(path, &["fonts"])
+        || has_segment_prefix(path, &["brand"])
+        || is_exact_path(path, &["apps.js"])
+}
+
+/// The dashboard's own files the Family pages, on the main port, load: its stylesheet, the
+/// listening card's stylesheet and script, and its icon sprite.
+const FAMILY_PAGE_DASHBOARD_FILES: [&[&str]; 4] = [
+    &["admin", "admin.css"],
+    &["admin", "listening.css"],
+    &["admin", "listening.js"],
+    &["admin", "icons.svg"],
+];
+
+/// Whether a path is one of [`FAMILY_PAGE_DASHBOARD_FILES`], which the main port serves too.
+fn is_family_page_path(path: &str) -> bool {
+    FAMILY_PAGE_DASHBOARD_FILES
+        .iter()
+        .any(|file| is_exact_path(path, file))
+}
+
+/// Whether `path`'s non-empty `/`-separated segments are exactly `segments`, ignoring ASCII case.
+fn is_exact_path(path: &str, segments: &[&str]) -> bool {
+    has_segment_prefix(path, segments)
+        && path.split('/').filter(|segment| !segment.is_empty()).count() == segments.len()
 }
 
 /// The answer when the request is on the wrong port for its path: a redirect to the dashboard,
@@ -39,7 +65,7 @@ pub fn refuse(path: &str, local_port: Option<u16>, admin_port: u16) -> Option<Re
     let allowed = if on_admin_port {
         admin || is_shared_path(path)
     } else {
-        !admin
+        !admin || is_family_page_path(path)
     };
     if allowed {
         return None;
@@ -109,7 +135,7 @@ mod tests {
 
     #[test]
     fn the_admin_port_serves_only_the_dashboard() {
-        let cases: [(u16, &str, u16); 22] = [
+        let cases: [(u16, &str, u16); 44] = [
             (8080, "/admin/index.html", 404),
             (8080, "/dashboard", 404),
             (8080, "/api/admin/status", 404),
@@ -132,6 +158,28 @@ mod tests {
             (5275, "/fontsx/inter.css", 404),
             (5275, "//fontsx/inter.css", 404),
             (5275, "/family/index.html", 404),
+            (5275, "/apps.js", 0),
+            (8080, "/apps.js", 0),
+            (5275, "//apps.js", 0),
+            (5275, "/brand/testflight-40.png", 0),
+            (8080, "/brand/testflight-60.png", 0),
+            (5275, "//brand//testflight-60.png", 0),
+            (5275, "/apps.json", 404),
+            (5275, "/apps.js.map", 404),
+            (5275, "/apps.js/index.html", 404),
+            (5275, "/player/apps.js", 404),
+            (5275, "/brandx/testflight-40.png", 404),
+            (5275, "/brand.png", 404),
+            (8080, "/admin/admin.css", 0),
+            (8080, "/admin/listening.css", 0),
+            (8080, "/admin/listening.js", 0),
+            (8080, "/admin/icons.svg", 0),
+            (8080, "//admin//admin.css", 0),
+            (8080, "/admin/admin.js", 404),
+            (8080, "/admin/admin.css/x", 404),
+            (8080, "/admin/listening.json", 404),
+            (8080, "/dashboard/admin.css", 404),
+            (5275, "/family/family.css", 404),
         ];
         for (local_port, path, answered) in cases {
             let refused = refuse(path, Some(local_port), 5275);
