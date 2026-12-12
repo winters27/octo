@@ -98,6 +98,9 @@ pub struct SoulseekRouting {
     pub kind: RoutingKind,
     pub you_tube_id: Option<String>,
     pub artist: Option<String>,
+    /// The names `artist` joins, when the source that minted a song listed its artists apart.
+    /// Served as one artist entry each; not part of the id, which stays the joined name's.
+    pub artists: Vec<String>,
     pub title: Option<String>,
     pub album: Option<String>,
     /// The length the song's id was minted from, as its source handed it in. Read only where
@@ -698,6 +701,7 @@ impl Serialize for SoulseekRouting {
             self.facts_changed_at.is_some(),
             self.not_provable,
             self.song_row_video,
+            !self.artists.is_empty(),
         ]
         .into_iter()
         .filter(|known| *known)
@@ -790,6 +794,9 @@ impl Serialize for SoulseekRouting {
         }
         if self.song_row_video {
             s.serialize_field("SongRowVideo", &true)?;
+        }
+        if !self.artists.is_empty() {
+            s.serialize_field("Artists", &self.artists)?;
         }
         if from_file {
             s.serialize_field(SHOWN_FROM_FILE, &true)?;
@@ -910,6 +917,24 @@ mod tests {
         assert_eq!(value["RefusedVideos"], serde_json::json!(["v"]));
         let back: SoulseekRouting = serde_json::from_str(&json).expect("reads back");
         assert_eq!(back.refused_videos, ["v"]);
+    }
+
+    #[test]
+    fn credited_artists_are_written_only_when_set_and_older_routings_read_without_them() {
+        let none = serde_json::to_value(SoulseekRouting::default()).unwrap();
+        assert!(none.get("Artists").is_none());
+        let older: SoulseekRouting = serde_json::from_value(none).expect("reads back");
+        assert!(older.artists.is_empty());
+
+        let routing = SoulseekRouting {
+            artists: vec!["A".into(), "B".into()],
+            ..Default::default()
+        };
+        let json = crate::json::to_string(&routing);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["Artists"], serde_json::json!(["A", "B"]));
+        let back: SoulseekRouting = serde_json::from_str(&json).expect("reads back");
+        assert_eq!(back.artists, ["A", "B"]);
     }
 
     #[test]

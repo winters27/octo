@@ -85,6 +85,7 @@ impl YouTubeMusicRadioSource {
 fn tracks<'a>(rows: impl Iterator<Item = &'a YtmRow>, count: i32) -> Vec<SimilarTrack> {
     rows.map(|row| {
         SimilarTrack::new(row.artists.join(", "), row.title.clone(), 1.0)
+            .with_artists(row.artists.clone())
             .with_duration(row.duration_seconds)
             .with_you_tube_id(Some(row.video_id.clone()))
             .with_you_tube_seconds(row.duration_seconds)

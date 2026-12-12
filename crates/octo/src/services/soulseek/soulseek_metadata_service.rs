@@ -1348,9 +1348,27 @@ impl IMusicMetadataService for SoulseekMetadataService {
         duration_seconds: Option<i32>,
         catalog: Option<(i32, CatalogSource)>,
     ) -> Vec<Song> {
+        self.search_songs_by_artists(artist, &[], title, duration_seconds, catalog)
+            .await
+    }
+
+    async fn search_songs_by_artists(
+        &self,
+        artist: &str,
+        artists: &[String],
+        title: &str,
+        duration_seconds: Option<i32>,
+        catalog: Option<(i32, CatalogSource)>,
+    ) -> Vec<Song> {
         if dotnet::is_blank(artist) && dotnet::is_blank(title) {
             return Vec::new();
         }
+        // Only several names are kept: one name is the joined artist.
+        let split: Vec<String> = if artists.len() > 1 {
+            artists.to_vec()
+        } else {
+            Vec::new()
+        };
 
         // INSTANT placeholder. We do NOT call YouTube here: at queue-build time we'd
         // rate-limit ourselves into oblivion (Arpeggio fans out 5-10 search3 calls
@@ -1360,6 +1378,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
         let external_id = registry.register(SoulseekRouting {
             // YouTubeId intentionally null: resolved lazily on play.
             artist: Some(artist.to_string()),
+            artists: split,
             title: Some(title.to_string()),
             duration: duration_seconds,
             ..Default::default()
@@ -1377,18 +1396,25 @@ impl IMusicMetadataService for SoulseekMetadataService {
         // No length is known: the song goes out without one rather than with a guess. A
         // made-up length misleads a player planning a crossfade, while a missing one only
         // waits for the stream to report the real length.
-        let (catalog_seconds, explicit) = registry
+        let (catalog_seconds, explicit, credited) = registry
             .lookup(&external_id)
             .map(|routing| {
                 let r = routing.lock();
-                (ExternalIdRegistry::catalog_of(&r), r.explicit_content)
+                // The merged routing's names, so a mint without them serves an earlier mint's.
+                let credited = if r.artists.len() > 1 {
+                    r.artists.clone()
+                } else {
+                    Vec::new()
+                };
+                (ExternalIdRegistry::catalog_of(&r), r.explicit_content, credited)
             })
-            .unwrap_or((None, None));
+            .unwrap_or((None, None, Vec::new()));
 
         vec![Song {
             id: external_id.clone(),
             title: title.to_string(),
             artist: artist.to_string(),
+            credited_artists: credited,
             album: String::new(),
             duration: catalog_seconds,
             catalog_seconds,
@@ -1928,6 +1954,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
             id: external_id.to_string(),
             title: routing.title.clone().unwrap_or_default(),
             artist: routing.artist.clone().unwrap_or_default(),
+            credited_artists: routing.artists.clone(),
             // Carried from the routing so an album download tags the album the user
             // actually hearted rather than whatever Deezer guesses from artist+title,
             // and keeps its position so the album stays in order.

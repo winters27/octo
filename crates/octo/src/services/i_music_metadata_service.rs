@@ -46,6 +46,21 @@ pub trait IMusicMetadataService: Send + Sync {
         catalog: Option<(i32, CatalogSource)>,
     ) -> Vec<Song>;
 
+    /// [`Self::search_songs_by_artist_title`] for a track whose source listed its artists apart:
+    /// `artist` joins the names in `artists`, each of which a provider that keeps them serves on
+    /// its own. Providers that do not keep them answer as the joined search does.
+    async fn search_songs_by_artists(
+        &self,
+        artist: &str,
+        _artists: &[String],
+        title: &str,
+        duration_seconds: Option<i32>,
+        catalog: Option<(i32, CatalogSource)>,
+    ) -> Vec<Song> {
+        self.search_songs_by_artist_title(artist, title, 1, duration_seconds, catalog)
+            .await
+    }
+
     /// Fills in real duration/album/year on external placeholder songs (which
     /// otherwise go out with no length) from a metadata provider. Bounded, cached,
     /// best-effort; does not block or fail the search if the provider is down.

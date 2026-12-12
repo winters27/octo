@@ -157,14 +157,13 @@ impl LastFmRadioTrackResolver {
         }
     }
 
-    /// The library's copy when it has the recording, else the first external placeholder.
-    ///
-    /// `duration` is the placeholder's mint length (its id's input); `catalog` the track's own
-    /// catalog length with its source; `you_tube`: a video a source already named for this song
-    /// (YouTube Music), with that row's length of it.
+    /// The library's copy when it has the recording, else the first external placeholder, minted
+    /// from the track's fields: `artists` are the names `artist` joins, `you_tube` a video a source
+    /// named for it.
     pub async fn resolve(
         &self,
         artist: &str,
+        artists: &[String],
         title: &str,
         duration: Option<i32>,
         catalog: Option<(i32, CatalogSource)>,
@@ -226,7 +225,7 @@ impl LastFmRadioTrackResolver {
     ) -> Option<Song> {
         let hit = self
             .metadata
-            .search_songs_by_artist_title(artist, title, 1, duration, catalog)
+            .search_songs_by_artists(artist, artists, title, duration, catalog)
             .await
             .into_iter()
             .next()?;
@@ -705,6 +704,7 @@ mod tests {
         let song = resolver
             .resolve(
                 "The Artist",
+                &[],
                 "The Song",
                 Some(200),
                 None,
@@ -742,7 +742,7 @@ mod tests {
         )
         .await;
         let song = resolver
-            .resolve("A", "T", Some(180), None, &auth(&[("u", "alice")]), None)
+            .resolve("A", &[], "T", Some(180), None, &auth(&[("u", "alice")]), None)
             .await;
         assert_eq!(song.map(|song| song.id), Some(expected.id));
     }
@@ -787,6 +787,7 @@ mod tests {
         resolver
             .resolve(
                 "A",
+                &[],
                 "T",
                 Some(180),
                 None,
@@ -799,6 +800,7 @@ mod tests {
         resolver
             .resolve(
                 "A",
+                &[],
                 "T",
                 Some(180),
                 None,
@@ -834,6 +836,7 @@ mod tests {
         resolver
             .resolve(
                 "Kavinsky",
+                &[],
                 "Nightcall",
                 Some(258),
                 Some((257, CatalogSource::LastFm)),

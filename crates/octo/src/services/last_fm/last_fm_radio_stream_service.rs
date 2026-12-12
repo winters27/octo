@@ -636,6 +636,7 @@ impl LastFmRadioStreamService {
                             .resolver
                             .resolve(
                                 &prepared.track.artist,
+                                &[],
                                 &prepared.track.title,
                                 prepared.track.duration,
                                 prepared.track.catalog_seconds.zip(prepared.track.catalog_from),
@@ -1273,6 +1274,7 @@ impl LastFmRadioStreamService {
             .resolver
             .resolve(
                 &track.artist,
+                &[],
                 &track.title,
                 track.duration,
                 track.catalog_seconds.zip(track.catalog_from),

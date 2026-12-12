@@ -213,9 +213,9 @@ fn score(
         .collect()
 }
 
-/// Takes what `track`, the same song from another source, knows that `kept` lacks, each length
-/// apart. A source that knows the song's video (YouTube Music) gives the video and that video's
-/// length together, whichever source answered first, so the song plays what that source named;
+/// Takes what `track`, the same song from another source, knows that `kept` lacks: each length
+/// apart, and the names its artist was split into. A source that knows the song's video (YouTube
+/// Music) gives the video and that video's length together, whichever source answered first, so the song plays what that source named;
 /// the length the song's id is made from is filled only then. The catalog's length for the track
 /// comes from whichever source ranks higher ([`CatalogSource::replaces`]).
 fn take_lengths(kept: &mut SimilarTrack, track: &SimilarTrack) {
@@ -225,6 +225,10 @@ fn take_lengths(kept: &mut SimilarTrack, track: &SimilarTrack) {
         kept.duration = kept.duration.or(track.duration);
     } else if kept.you_tube_id.is_some() && kept.you_tube_id == track.you_tube_id {
         kept.you_tube_seconds = kept.you_tube_seconds.or(track.you_tube_seconds);
+    }
+    // The names only mean something beside the joined artist they were split from.
+    if kept.artists.is_empty() && kept.artist == track.artist {
+        kept.artists = track.artists.clone();
     }
     if let Some(seconds) = track.catalog_seconds.filter(|seconds| *seconds > 0) {
         let from = track.catalog_from.unwrap_or(CatalogSource::LastFm);

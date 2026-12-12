@@ -943,6 +943,7 @@ async fn resolve_station_tracks(
             let mut song = match resolver
                 .resolve(
                     &track.artist,
+                    &[],
                     &track.title,
                     track.duration,
                     track.catalog_seconds.zip(track.catalog_from),
