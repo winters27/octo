@@ -818,7 +818,20 @@
 .fam-center { min-height: 100dvh; display: grid; place-items: center; padding: var(--s-xl); }
 .fam-solo { width: min(460px, 100%); }
 .fam-solo-wide { width: min(720px, 100%); }
-.fam-solo-brand { padding: 0 0 var(--s-xl); }
+html:has(.fam-center, .fam-join-shell) { scrollbar-gutter: auto; }
+/* Octo's mark lines up with the words under it: --mark-inset is the clear edge inside the logo. */
+.fam-solo-brand {
+  --mark-inset: 9px;
+  justify-content: flex-start;
+  gap: var(--s-xs);
+  padding: 0 0 var(--s-xl);
+}
+.fam-solo-brand .sidebar-brand-text { display: flex; }
+.fam-solo > .fam-solo-brand { padding-left: calc(var(--s-page) + 1px - var(--mark-inset)); }
+.fam-join-shell > .fam-solo-brand { margin-left: calc(-1 * var(--mark-inset)); }
+@media (max-width: 760px) {
+  .fam-solo > .fam-solo-brand { padding-left: calc(var(--s-xl) + 1px - var(--mark-inset)); }
+}
 .fam-solo-title { margin: 0 0 var(--s-s); font-size: 26px; font-weight: 800; letter-spacing: -0.02em; color: var(--ink); }
 .fam-solo .fam-form { margin-top: var(--s-xl); }
 .fam-get { display: grid; gap: var(--s-m); }
