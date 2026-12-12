@@ -357,7 +357,7 @@ impl ArtistInfoService {
             biography = old.biography.clone();
         }
 
-        let graph_on = self.settings.current().radio_sources.open_music_graph;
+        let graph_on = self.settings.current().radio_sources.open_music_graph_counts();
         let graph = if graph_on {
             sources.graph_similar(&wanted.name, mbid.as_deref())
         } else {

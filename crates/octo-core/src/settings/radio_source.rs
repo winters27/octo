@@ -105,6 +105,12 @@ impl RadioSourceSettings {
         }
     }
 
+    /// Whether Octo's smart radio is on and weighs something: the one rule for radio, mixes and
+    /// artist pages alike.
+    pub fn open_music_graph_counts(&self) -> bool {
+        self.open_music_graph && Self::effective_weight(self.open_music_graph_weight) > 0.0
+    }
+
     pub fn effective_open_music_graph_schedule(&self) -> &'static str {
         let schedule = self.open_music_graph_schedule.trim();
         ["off", "daily", "weekly", "monthly"]

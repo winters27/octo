@@ -12,7 +12,7 @@ use bytes::Bytes;
 use http_body_util::BodyExt;
 use image::codecs::jpeg::JpegEncoder;
 use image::{Rgb, RgbImage};
-use octo_core::settings::{AppSettings, ServerMode, ServerSettings, SubsonicSettings};
+use octo_core::settings::{AppSettings, RadioSourceSettings, ServerMode, ServerSettings, SubsonicSettings};
 use octo_media::cover::cover_image;
 use octo_media::tags::TagFile;
 use serde_json::{Value, json};
@@ -665,27 +665,33 @@ async fn a_library_artist_gets_its_biography_links_similar_artists_and_a_fetched
 }
 
 #[tokio::test]
-async fn with_the_graph_source_off_similar_artists_skip_the_graph() {
-    let harness = Harness::start(true).await;
-    mount_the_midnight(&harness.mock).await;
-    install_graph(&harness);
-    let mut off = (*harness.state.settings.current()).clone();
-    off.radio_sources.open_music_graph = false;
-    harness.state.settings.set(off);
-    let midnight = harness.artist_id("The Midnight").await;
+async fn with_the_graph_source_off_or_weighed_at_nothing_similar_artists_skip_the_graph() {
+    let switches: [fn(&mut RadioSourceSettings); 2] = [
+        |sources| sources.open_music_graph = false,
+        |sources| sources.open_music_graph_weight = 0.0,
+    ];
+    for off in switches {
+        let harness = Harness::start(true).await;
+        mount_the_midnight(&harness.mock).await;
+        install_graph(&harness);
+        let mut changed = (*harness.state.settings.current()).clone();
+        off(&mut changed.radio_sources);
+        harness.state.settings.set(changed);
+        let midnight = harness.artist_id("The Midnight").await;
 
-    let info = get(
-        &harness.app,
-        &format!("/rest/getArtistInfo2?{LISTENER}&f=json&id={midnight}&includeNotPresent=true"),
-    )
-    .await
-    .json();
-    assert_eq!(
-        names(&info["subsonic-response"]["artistInfo2"]["similarArtist"]),
-        ["FM-84", "Boards of Canada", "Timecop1983"],
-        "Deezer's, then ListenBrainz's; nothing from the graph the owner turned off"
-    );
-    harness.shutdown().await;
+        let info = get(
+            &harness.app,
+            &format!("/rest/getArtistInfo2?{LISTENER}&f=json&id={midnight}&includeNotPresent=true"),
+        )
+        .await
+        .json();
+        assert_eq!(
+            names(&info["subsonic-response"]["artistInfo2"]["similarArtist"]),
+            ["FM-84", "Boards of Canada", "Timecop1983"],
+            "Deezer's, then ListenBrainz's; nothing from the graph the owner turned off"
+        );
+        harness.shutdown().await;
+    }
 }
 
 #[tokio::test]
