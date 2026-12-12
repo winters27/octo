@@ -1085,6 +1085,12 @@ function toast(msg, kindOrOpts = 'ok') {
 }
 toastEl.addEventListener('click', () => { toastEl.className = ''; });
 
+function announceError(message) {
+  if (!srAlert) return;
+  srAlert.textContent = '';
+  setTimeout(() => { srAlert.textContent = message; }, 50);
+}
+
 // The toast is for news from elsewhere, like Octo coming back after a restart. What a button did
 // is said beside that button, where the eye already is, and stays until the next thing happens
 // there. An error is also put in the assertive region, so a screen reader hears it.
@@ -1104,10 +1110,7 @@ function note(anchor, message, kind = 'ok') {
   holder.className = `inline-note ${kind}`;
   holder.innerHTML = `${icon(glyph)}<span>${esc(message)}</span>`;
   holder.hidden = false;
-  if (kind === 'error' && srAlert) {
-    srAlert.textContent = '';
-    setTimeout(() => { srAlert.textContent = message; }, 50);
-  }
+  if (kind === 'error') announceError(message);
   // Good news fades after a while; a problem stays until it is dealt with.
   if (kind === 'ok') noteTimers.set(holder, setTimeout(() => { holder.hidden = true; }, 8000));
 }
@@ -5754,7 +5757,8 @@ function musicGraphStatusText(status) {
   const songs = musicGraphCount(status.recordings, 'song');
   const styles = musicGraphCount(status.tags, 'style');
   const size = musicGraphFormatSize(status.sizeBytes);
-  const parts = [`${artists}, ${songs}, and ${styles}${size ? ` (${size})` : ''}.`];
+  const tail = `and ${styles}${size ? ` (${size})` : ''}.`.replaceAll(' ', ' ');
+  const parts = [`${artists}, ${songs}, ${tail}`];
   if (Number(status.overlayEntries) > 0) {
     parts.push(`Learned ${musicGraphCount(status.overlayEntries, 'fresh release link')}.`);
   }
@@ -5781,7 +5785,7 @@ function musicGraphIssueText(status) {
 function musicGraphPillState(status) {
   if (!status || typeof status !== 'object') return null;
   if (status.updating) return { label: 'Updating', tone: 'busy' };
-  if (status.lastError && !status.mounted) return { label: 'Needs attention', tone: 'bad' };
+  if (status.lastError && !status.mounted) return { label: 'Needs attention', tone: 'warn' };
   if (status.mounted && status.lastError) return { label: 'Ready, update failed', tone: 'warn' };
   if (status.mounted && status.enabled === false) return { label: 'Paused', tone: 'off' };
   if (status.mounted) return { label: 'Ready', tone: 'ok' };
@@ -5899,18 +5903,20 @@ function applyMusicGraphStatus(status) {
 
 async function loadMusicGraph() {
   const statusEl = document.getElementById('music-graph-status');
-  if (!statusEl) return;
+  if (!statusEl) return false;
   try {
     const response = await api('/api/admin/music-graph/status');
     if (!response.ok) throw await failure(response, 'Could not load catalog status right now.');
     const s = await response.json();
     applyMusicGraphStatus(s);
+    return true;
   } catch (error) {
     statusEl.textContent = failureWords(error, 'Could not load catalog status right now.');
     for (const id of ['music-graph-pill', 'music-graph-metrics', 'music-graph-note', 'music-graph-issue']) {
       const el = document.getElementById(id);
       if (el) el.hidden = true;
     }
+    return false;
   }
 }
 
@@ -5925,6 +5931,7 @@ async function triggerMusicGraphUpdate(button) {
   if (earlier?.classList?.contains('inline-note')) earlier.hidden = true;
   const before = musicGraphLastStatus;
   let said = null;
+  let drawn = false;
   try {
     const response = await api('/api/admin/music-graph/update', { method: 'POST' });
     if (!response.ok) throw await failure(response, 'Could not update the catalog right now.');
@@ -5939,23 +5946,20 @@ async function triggerMusicGraphUpdate(button) {
     button.disabled = false;
     button.classList?.remove?.('is-busy');
     if (label) label.textContent = 'Update now';
-    await loadMusicGraph();
+    drawn = await loadMusicGraph();
   }
-  if (said && !musicGraphCardSays(musicGraphLastStatus, said[0])) note(button, ...said);
+  if (!said) return;
+  if (!drawn || !musicGraphCardSays(musicGraphLastStatus, said[0])) note(button, ...said);
+  else if (said[1] === 'error') announceError(said[0]);
 }
 
 function musicGraphUpdateAnswer(before, body) {
   if (body.lastError) return [body.lastError, 'error'];
   if (body.updating) return ['Catalog update started.', 'info'];
-  if (body.note) return [body.note, 'info'];
-  if (body.mounted && body.source === 'builtIn' && !body.sourceUrlConfigured) {
-    return ['Using the built-in catalog. Newer ones come with Octo updates.', 'info'];
-  }
-  if (body.mounted && body.source === 'named' && !body.sourceUrlConfigured) {
-    return ['Using the catalog file set in OCTO_MUSIC_GRAPH_FILE.', 'info'];
-  }
-  if (body.mounted && !musicGraphChanged(before, body)) return ['Already up to date.', 'ok'];
-  if (body.mounted) return ['Catalog updated.', 'ok'];
+  if (body.note && body.note !== before?.note) return [body.note, 'info'];
+  if (body.mounted && musicGraphChanged(before, body)) return ['Catalog updated.', 'ok'];
+  if (body.mounted && body.source === 'builtIn' && !body.sourceUrlConfigured) return ['No newer file found.', 'ok'];
+  if (body.mounted) return ['Already up to date.', 'ok'];
   return ['No catalog file found yet.', 'info'];
 }
 

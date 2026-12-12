@@ -21,7 +21,9 @@ const MUSIC_GRAPH_BLOCK = slice(
   "// octo-sonic's analysis of every song",
 );
 const ERRORS_BLOCK = slice(adminJs, '// ── Errors', '// ── end Errors');
-const COLLECT_BLOCK = slice(adminJs, 'function collectPatch(form) {', '\n}\n') + '\n}\n';
+const ANNOUNCE_BLOCK = slice(adminJs, 'function announceError(message) {', '\n}\n') + '\n}\n';
+const plainSpaces = (text) => text.replaceAll(' ', ' ');
+const COLLECT_BLOCK =slice(adminJs, 'function collectPatch(form) {', '\n}\n') + '\n}\n';
 const DIRTY_BLOCK = slice(adminJs, 'function isFieldDirty(el) {', '\n}\n') + '\n}\n';
 
 const BANNED_JARGON = [
@@ -158,6 +160,7 @@ function createHarness({ apiImpl, initialSchedule = 'weekly' } = {}) {
   };
   const notes = [];
   const calls = [];
+  const srAlert = makeElement({ id: 'sr-alert' });
   const api = async (url, opts) => {
     calls.push({ url, opts: opts ?? {} });
     if (apiImpl) return apiImpl(url, opts ?? {});
@@ -181,9 +184,11 @@ function createHarness({ apiImpl, initialSchedule = 'weekly' } = {}) {
     note: (anchor, message, kind = 'ok') => {
       notes.push({ anchor, message, kind });
     },
+    srAlert,
+    setTimeout: (fn) => fn(),
   };
   vm.createContext(context);
-  vm.runInContext(`${ERRORS_BLOCK}\n${MUSIC_GRAPH_BLOCK}\n${COLLECT_BLOCK}\n${DIRTY_BLOCK}`, context);
+  vm.runInContext(`${ERRORS_BLOCK}\n${ANNOUNCE_BLOCK}\n${MUSIC_GRAPH_BLOCK}\n${COLLECT_BLOCK}\n${DIRTY_BLOCK}`, context);
   context.api = api;
   return {
     context,
@@ -200,6 +205,7 @@ function createHarness({ apiImpl, initialSchedule = 'weekly' } = {}) {
     quietEnd,
     notes,
     calls,
+    srAlert,
   };
 }
 
@@ -228,7 +234,9 @@ const SAMPLE_MOUNTED = {
 
 test('musicGraphStatusText renders mounted state with counts, size, and learned links; the next check is a fact', () => {
   const { context } = createHarness();
-  const text = context.musicGraphStatusText(SAMPLE_MOUNTED);
+  const drawn = context.musicGraphStatusText(SAMPLE_MOUNTED);
+  assert.ok(drawn.includes(', and 722 styles (56.8 MB).'), 'the last count and the size wrap together');
+  const text = plainSpaces(drawn);
   assert.equal(text, '120,000 artists, 202,329 songs, and 722 styles (56.8 MB). Learned 14 fresh release links.');
   assert.doesNotMatch(text, /Next/);
   assert.match(context.musicGraphMetricsText(SAMPLE_MOUNTED), / · Next check [^·]+$/);
@@ -256,7 +264,7 @@ test('musicGraphStatusText covers updating, unmounted, schedule off, singular co
     overlayEntries: 0,
     schedule: 'off',
   });
-  assert.equal(offText, '120,000 artists, 202,329 songs, and 722 styles (56.8 MB).');
+  assert.equal(plainSpaces(offText), '120,000 artists, 202,329 songs, and 722 styles (56.8 MB).');
 
   const singularText = context.musicGraphStatusText({
     mounted: true,
@@ -269,7 +277,7 @@ test('musicGraphStatusText covers updating, unmounted, schedule off, singular co
     updating: false,
     lastError: 'Connection timed out',
   });
-  assert.equal(singularText, '1 artist, 1 song, and 1 style. Learned 1 fresh release link.');
+  assert.equal(plainSpaces(singularText), '1 artist, 1 song, and 1 style. Learned 1 fresh release link.');
   assert.equal(
     context.musicGraphIssueText({ mounted: true, lastError: 'Connection timed out' }),
     'Last update issue: Connection timed out.',
@@ -310,7 +318,7 @@ test('musicGraphMetricsText and musicGraphPillState avoid jargon and reflect liv
   assert.deepEqual({ ...context.musicGraphPillState({ ...SAMPLE_MOUNTED, updating: true }) }, { label: 'Updating', tone: 'busy' });
   assert.deepEqual({ ...context.musicGraphPillState({ ...SAMPLE_MOUNTED, enabled: false }) }, { label: 'Paused', tone: 'off' });
   assert.deepEqual({ ...context.musicGraphPillState({ ...SAMPLE_MOUNTED, lastError: 'Retry soon' }) }, { label: 'Ready, update failed', tone: 'warn' });
-  assert.deepEqual({ ...context.musicGraphPillState({ mounted: false, lastError: 'Missing file' }) }, { label: 'Needs attention', tone: 'bad' });
+  assert.deepEqual({ ...context.musicGraphPillState({ mounted: false, lastError: 'Missing file' }) }, { label: 'Needs attention', tone: 'warn' });
   assert.deepEqual({ ...context.musicGraphPillState({ mounted: false }) }, { label: 'Not loaded', tone: 'off' });
 });
 
@@ -399,7 +407,7 @@ test('loadMusicGraph and Update now button call backend routes, lock during run,
   assert.equal(updateBtn.disabled, false);
   assert.equal(updateBtn.classList.contains('is-busy'), false);
   assert.equal(updateBtn._span.textContent, 'Update now');
-  assert.match(statusEl.textContent, /^120,000 artists, 202,329 songs, and 722 styles \(56\.8 MB\)\./);
+  assert.match(plainSpaces(statusEl.textContent), /^120,000 artists, 202,329 songs, and 722 styles \(56\.8 MB\)\./);
   assert.equal(pillEl.textContent, 'Ready');
   assert.equal(metricsEl.hidden, false);
   assert.deepEqual(
@@ -602,16 +610,17 @@ test('a server note reads as a note under a green pill, apart from real update i
   assert.equal(context.musicGraphNoteText({ ...builtIn, note: olderConfigNote }), olderConfigNote);
 
   for (const [body, words] of [
-    [{ ...builtIn, sourceUrlConfigured: false }, 'Using the built-in catalog. Newer ones come with Octo updates.'],
-    [{ ...SAMPLE_MOUNTED, source: 'named', sourceUrlConfigured: false }, 'Using the catalog file set in OCTO_MUSIC_GRAPH_FILE.'],
+    [{ ...builtIn, sourceUrlConfigured: false }, 'No newer file found.'],
+    [{ ...SAMPLE_MOUNTED, source: 'named', sourceUrlConfigured: false }, 'Already up to date.'],
   ]) {
     const { context: clicked, updateBtn, notes } = createHarness({
       apiImpl: async () => ({ ok: true, status: 200, json: async () => body }),
     });
+    clicked.applyMusicGraphStatus(body);
     await clicked.triggerMusicGraphUpdate(updateBtn);
     assert.equal(notes.length, 1);
     assert.equal(notes[0].message, words);
-    assert.equal(notes[0].kind, 'info');
+    assert.equal(notes[0].kind, 'ok');
     for (const re of BANNED_JARGON) assert.doesNotMatch(words, re);
   }
 });
@@ -637,6 +646,54 @@ test('Update now puts nothing beside the button that the card line already says 
   assert.equal(context.musicGraphCardSays(failed, 'Could not download the catalog update. Check the address and try again'), true);
   assert.equal(context.musicGraphCardSays(builtIn, 'Already up to date.'), false);
   assert.equal(context.musicGraphCardSays(null, 'Anything.'), false);
+});
+
+test('a note that was already on the card does not swallow the answer to a click (2b and 6a)', async () => {
+  const builtIn = { ...SAMPLE_MOUNTED, source: 'builtIn', builtUnixS: 1797052908, sourceUrlConfigured: false };
+  const older = {
+    ...builtIn,
+    note: 'The catalog file in your config folder is older than the built-in one and is not used, so you can delete it.',
+  };
+  const fellBack = { ...builtIn, note: NAMED_UNUSABLE };
+  for (const [label, status] of [['2b', older], ['6a', fellBack]]) {
+    const { context, updateBtn, notes, noteEl, noteTextEl } = createHarness({
+      apiImpl: async () => ({ ok: true, status: 200, json: async () => status }),
+    });
+    await context.loadMusicGraph();
+    await context.triggerMusicGraphUpdate(updateBtn);
+    assert.deepEqual(notes.map((n) => [n.message, n.kind]), [['No newer file found.', 'ok']], label);
+    assert.equal(noteEl.hidden, false, `${label}: the note stays on the card`);
+    assert.equal(noteTextEl.textContent, status.note);
+  }
+
+  const { context } = createHarness();
+  const repaired = { ...builtIn, source: 'named', sha256Prefix: 'c0ffee000000' };
+  assert.deepEqual([...context.musicGraphUpdateAnswer(fellBack, repaired)], ['Catalog updated.', 'ok']);
+  assert.deepEqual([...context.musicGraphUpdateAnswer(builtIn, older)], [older.note, 'info']);
+});
+
+test('an error is skipped beside the button only when the card drew it, and is announced either way', async () => {
+  const words = 'Update address did not reply.';
+  let statusFails = false;
+  const { context, updateBtn, notes, issueEl, srAlert } = createHarness({
+    apiImpl: async (url, opts) => {
+      if (url === '/api/admin/music-graph/update' && opts.method === 'POST') {
+        return { ok: false, status: 400, json: async () => ({ error: words }) };
+      }
+      if (statusFails) return { ok: false, status: 503, json: async () => ({ error: 'Try again soon.' }) };
+      return { ok: true, status: 200, json: async () => ({ ...SAMPLE_MOUNTED, lastError: words }) };
+    },
+  });
+
+  await context.triggerMusicGraphUpdate(updateBtn);
+  assert.equal(issueEl.hidden, false);
+  assert.equal(notes.length, 0, 'the card says it');
+  assert.equal(srAlert.textContent, words, 'a skipped error still reaches the assertive region');
+
+  statusFails = true;
+  await context.triggerMusicGraphUpdate(updateBtn);
+  assert.equal(issueEl.hidden, true, 'the failed status read hid the card line');
+  assert.deepEqual(notes.map((n) => [n.message, n.kind]), [[words, 'error']]);
 });
 
 test('the success messages fade, like every good answer beside a button', async () => {
@@ -667,7 +724,7 @@ test('the success messages fade, like every good answer beside a button', async 
   };
   vm.createContext(noteContext);
   vm.runInContext(slice(adminJs, 'const noteTimers = new WeakMap();', '\n}\n') + '\n}\n', noteContext);
-  for (const [message, kind] of [['Already up to date.', 'ok'], ['Catalog updated.', 'ok']]) {
+  for (const [message, kind] of [['Already up to date.', 'ok'], ['Catalog updated.', 'ok'], ['No newer file found.', 'ok']]) {
     timers.length = 0;
     noteContext.note(anchor, message, kind);
     assert.equal(holderEl.hidden, false);
@@ -676,7 +733,7 @@ test('the success messages fade, like every good answer beside a button', async 
     assert.equal(holderEl.hidden, true, `${message} fades`);
   }
   timers.length = 0;
-  noteContext.note(anchor, 'Using the built-in catalog. Newer ones come with Octo updates.', 'info');
+  noteContext.note(anchor, 'Catalog update started.', 'info');
   assert.equal(timers.length, 0);
 });
 
@@ -686,6 +743,8 @@ test('a message beside Update now wraps under it and never squeezes the status c
   assert.match(block, /\.music-graph-actions \{[^}]*flex-direction: column;[^}]*align-items: flex-end;[^}]*flex-shrink: 1;/);
   assert.match(block, /\.music-graph-actions > \.inline-note \{[^}]*max-width: 32ch;/);
   assert.doesNotMatch(block, /text-align: right/);
+  assert.match(block, /\.music-graph-note:not\(\[hidden\]\) \+ \.music-graph-issue \{\s*margin-top: var\(--s-xs\);/);
+  assert.doesNotMatch(block, /\.music-graph-note \+ \.music-graph-issue/);
   const narrow = [...block.matchAll(/@(?:container|media) \(max-width: (?:480|760)px\) \{([\s\S]*?)\n\}/g)].map((m) => m[1]);
   assert.equal(narrow.length, 2);
   for (const rules of narrow) {
