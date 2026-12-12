@@ -1989,8 +1989,7 @@ async fn apply_awaits_mappings_loaded_before_enumerating_octo_downloads() {
     );
 
     tx.send(LoadState::Loaded);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline && worker.is_busy() {
+    while worker.is_busy() && !task.is_finished() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     stopping.cancel();

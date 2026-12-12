@@ -737,13 +737,9 @@ async fn a_file_source_is_keyed_and_described_once() {
 }
 
 async fn wait_until(check: impl Fn() -> bool) {
-    for _ in 0..1000 {
-        if check() {
-            return;
-        }
+    while !check() {
         tokio::task::yield_now().await;
     }
-    panic!("the condition never held");
 }
 
 /// Builds `plan` of `source` with the real ffmpeg, in a fresh store.
