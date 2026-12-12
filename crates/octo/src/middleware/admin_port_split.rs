@@ -1,17 +1,57 @@
 //! The admin port split: with `Admin:Port` set, the dashboard and the admin API answer
 //! only on that port and everything else only on Octo's main port. A proxy or a port-forward can
 //! then expose the main port for music apps while the admin port stays on this machine or the
-//! home network. The few files both kinds of page draw with answer on both ports.
+//! home network. The few files both kinds of page draw with answer on both ports. Someone who
+//! opens the dashboard's page on the main port is told it has a port of its own, never which.
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
 
 use super::admin_guard::is_admin_path;
-use super::admin_headers::is_dashboard_path;
+use super::admin_headers::{insert_security_headers, is_dashboard_path};
 use super::has_segment_prefix;
+
+/// What the dashboard's page says on the main port, in the Family pages' own styles. It is the
+/// same for everyone and names neither the admin port nor an address.
+const DASHBOARD_ELSEWHERE_PAGE: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Dashboard | Octo</title>
+<link rel="stylesheet" href="/admin/admin.css">
+<link rel="stylesheet" href="/family/family.css">
+<link rel="stylesheet" href="/fonts/inter.css">
+<link rel="icon" type="image/png" href="/Assets/octo_logo.png">
+<style>
+html { scrollbar-gutter: auto; }
+.fam-solo-brand { gap: var(--s-xs); padding-left: calc(var(--s-page) - var(--s-m)); }
+.fam-solo-title { line-height: 1.2; text-wrap: balance; }
+@media (max-width: 760px) { .fam-solo-brand { padding-left: var(--s-m); } }
+</style>
+</head>
+<body class="fam">
+<div class="ambient" aria-hidden="true"><span class="ambient-light a1"></span><span class="ambient-light a2"></span><span class="ambient-light a3"></span></div>
+<div class="fam-center">
+<main class="fam-solo">
+<div class="sidebar-brand fam-solo-brand">
+<img src="/Assets/octo_logo.png" alt="" class="sidebar-logo">
+<div class="sidebar-brand-name">Octo</div>
+</div>
+<section class="info-card fam-card">
+<h1 class="fam-solo-title">The dashboard has its own port</h1>
+<p>It doesn't open from this address. Whoever runs this server knows where to find it.</p>
+<div class="fam-actions"><a class="btn btn-primary btn-block fam-big" href="/player/">Back to the player</a></div>
+</section>
+</main>
+</div>
+</body>
+</html>
+"#;
 
 /// The port a request came in on, put on each request by the listener that took it. A request
 /// without one (a test calling the app directly) came in on the main port.
@@ -50,9 +90,47 @@ fn is_exact_path(path: &str, segments: &[&str]) -> bool {
         && path.split('/').filter(|segment| !segment.is_empty()).count() == segments.len()
 }
 
+/// The addresses that open the dashboard's page, the ones a person types or a link leads to.
+const DASHBOARD_PAGES: [&[&str]; 4] = [
+    &["admin"],
+    &["admin", "index.html"],
+    &["dashboard"],
+    &["dashboard", "index.html"],
+];
+
+/// Whether a request opens the dashboard's page: a GET or HEAD of one of [`DASHBOARD_PAGES`].
+fn opens_the_dashboard(method: &Method, path: &str) -> bool {
+    (method == Method::GET || method == Method::HEAD)
+        && DASHBOARD_PAGES.iter().any(|page| is_exact_path(path, page))
+}
+
+/// The page for someone who opens the dashboard on the main port: still a 404, never cached, so
+/// it is gone as soon as the ports are shared again.
+fn dashboard_elsewhere(method: &Method) -> Response {
+    let body = if method == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from(DASHBOARD_ELSEWHERE_PAGE)
+    };
+    let mut res = Response::new(body);
+    *res.status_mut() = StatusCode::NOT_FOUND;
+    let headers = res.headers_mut();
+    insert_security_headers(headers);
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from(DASHBOARD_ELSEWHERE_PAGE.len()),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
 /// The answer when the request is on the wrong port for its path: a redirect to the dashboard,
-/// or a bare 404. None when it may go on.
-pub fn refuse(path: &str, local_port: Option<u16>, admin_port: u16) -> Option<Response> {
+/// the page that says the dashboard has its own port, or a bare 404. None when it may go on.
+pub fn refuse(method: &Method, path: &str, local_port: Option<u16>, admin_port: u16) -> Option<Response> {
     let admin = is_dashboard_path(path) || is_admin_path(path);
     let on_admin_port = local_port == Some(admin_port);
     if on_admin_port && (path.is_empty() || path == "/") {
@@ -70,6 +148,9 @@ pub fn refuse(path: &str, local_port: Option<u16>, admin_port: u16) -> Option<Re
     if allowed {
         return None;
     }
+    if opens_the_dashboard(method, path) {
+        return Some(dashboard_elsewhere(method));
+    }
     let mut res = Response::new(Body::empty());
     *res.status_mut() = StatusCode::NOT_FOUND;
     Some(res)
@@ -81,7 +162,7 @@ pub async fn admin_port_split(State(admin_port): State<u16>, req: Request, next:
         return next.run(req).await;
     }
     let local = req.extensions().get::<LocalPort>().map(|port| port.0);
-    match refuse(req.uri().path(), local, admin_port) {
+    match refuse(req.method(), req.uri().path(), local, admin_port) {
         Some(res) => res,
         None => next.run(req).await,
     }
@@ -182,7 +263,7 @@ mod tests {
             (5275, "/family/family.css", 404),
         ];
         for (local_port, path, answered) in cases {
-            let refused = refuse(path, Some(local_port), 5275);
+            let refused = refuse(&Method::GET, path, Some(local_port), 5275);
             assert_eq!(refused.is_some(), answered != 0, "{local_port} {path}");
             if let Some(res) = refused {
                 assert_eq!(res.status().as_u16(), answered, "{local_port} {path}");
@@ -191,6 +272,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn only_opening_the_dashboard_on_the_main_port_gets_the_page() {
+        let cases: [(Method, u16, &str, bool); 22] = [
+            (Method::GET, 8080, "/admin", true),
+            (Method::GET, 8080, "/admin/", true),
+            (Method::GET, 8080, "/Admin/Index.html", true),
+            (Method::GET, 8080, "///admin//index.html", true),
+            (Method::GET, 8080, "/dashboard", true),
+            (Method::GET, 8080, "/dashboard/", true),
+            (Method::GET, 8080, "/dashboard/index.html", true),
+            (Method::HEAD, 8080, "/admin", true),
+            (Method::HEAD, 8080, "/dashboard/", true),
+            (Method::POST, 8080, "/admin", false),
+            (Method::OPTIONS, 8080, "/admin/", false),
+            (Method::GET, 8080, "/admin/admin.js", false),
+            (Method::GET, 8080, "/admin/nope", false),
+            (Method::GET, 8080, "/admin/index.html/x", false),
+            (Method::GET, 8080, "/admin/index.htm", false),
+            (Method::GET, 8080, "/dashboard/admin.css", false),
+            (Method::GET, 8080, "/api/admin", false),
+            (Method::GET, 8080, "/api/admin/index.html", false),
+            (Method::HEAD, 8080, "/api//admin/status", false),
+            (Method::GET, 5275, "/player/", false),
+            (Method::GET, 5275, "/rest/ping", false),
+            (Method::GET, 5275, "/family/index.html", false),
+        ];
+        for (method, local_port, path, page) in cases {
+            let res = refuse(&method, path, Some(local_port), 5275).expect(path);
+            assert_eq!(
+                res.status(),
+                StatusCode::NOT_FOUND,
+                "{method} {local_port} {path}"
+            );
+            assert_eq!(
+                res.headers().contains_key(header::CONTENT_TYPE),
+                page,
+                "{method} {local_port} {path}"
+            );
+            assert_eq!(res.headers().is_empty(), !page, "{method} {local_port} {path}");
+        }
+        assert!(
+            refuse(&Method::GET, "/admin", None, 5275).is_some(),
+            "a request with no port came in on the main one"
+        );
+    }
+
+    #[test]
+    fn the_page_says_nothing_about_this_server() {
+        let words = DASHBOARD_ELSEWHERE_PAGE.to_ascii_lowercase();
+        for hint in [
+            "http:",
+            "https:",
+            "localhost",
+            "admin:port",
+            "version",
+            "\u{2014}",
+        ] {
+            assert!(!words.contains(hint), "the page says {hint}");
+        }
+        let text: String = words
+            .split("<body")
+            .nth(1)
+            .expect("a body")
+            .split('<')
+            .filter_map(|piece| piece.split_once('>'))
+            .map(|(_, text)| text)
+            .collect();
+        assert!(text.contains("the dashboard has its own port"), "{text}");
+        assert!(!text.contains(|c: char| c.is_ascii_digit()), "{text}");
+        assert!(words.contains(r#"href="/player/""#));
+        assert!(!words.contains("<script"), "{words}");
     }
 
     #[test]

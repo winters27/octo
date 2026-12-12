@@ -1104,3 +1104,116 @@ async fn double_slash_admin_and_dashboard_paths_are_refused_on_split_public_port
     assert_eq!(triple_slash.status, root.status);
     assert_eq!(triple_slash.header("location"), root.header("location"));
 }
+
+/// Octo's real web files, with the dashboard on `admin_port` (0 when it shares the main port).
+fn real_files_app(admin_port: u16) -> octo_gate_ticket::Guarded<App> {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let assets = StaticAssets::load(&StaticRoots::resolve(None, None, None, Some(&repo)));
+    AppState::for_tests(AppSettings::default()).map(|state| build(state, &assets, admin_port))
+}
+
+const DASHBOARD_PAGES: [&str; 9] = [
+    "/admin",
+    "/admin/",
+    "/admin/index.html",
+    "/Admin",
+    "///admin",
+    "//admin//index.html",
+    "/dashboard",
+    "/dashboard/",
+    "///dashboard",
+];
+
+#[tokio::test]
+async fn opening_the_dashboard_on_the_main_port_says_it_has_its_own() {
+    let app = real_files_app(5275);
+    let mut page = String::new();
+    for local_port in [Some(8080), None] {
+        for uri in DASHBOARD_PAGES {
+            let r = send_on_port(&app, Method::GET, uri, &[], local_port).await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "{uri}");
+            assert_eq!(
+                r.header("content-type"),
+                Some("text/html; charset=utf-8"),
+                "{uri}"
+            );
+            assert_eq!(r.header("cache-control"), Some("no-store"), "{uri}");
+            assert_eq!(
+                r.header("content-security-policy"),
+                Some("frame-ancestors 'self'"),
+                "{uri}"
+            );
+            assert_eq!(r.header("x-frame-options"), Some("SAMEORIGIN"), "{uri}");
+            page = r.text();
+            assert!(page.contains("The dashboard has its own port"), "{uri}: {page}");
+            assert!(
+                !format!("{page}{:?}", r.headers).contains("5275"),
+                "{uri}: {page}"
+            );
+
+            let head = send_on_port(&app, Method::HEAD, uri, &[], local_port).await;
+            assert_eq!(head.status, r.status, "HEAD {uri}");
+            assert_eq!(head.headers, r.headers, "HEAD {uri}");
+            assert!(head.body.is_empty(), "HEAD {uri}");
+        }
+    }
+
+    let mut loaded = 0;
+    for attribute in ["href=\"", "src=\""] {
+        for rest in page.split(attribute).skip(1) {
+            let url = rest.split('"').next().expect("a closed attribute");
+            let r = send_on_port(&app, Method::GET, url, &[], Some(8080)).await;
+            assert_eq!(r.status, StatusCode::OK, "{url}");
+            loaded += 1;
+        }
+    }
+    assert_eq!(loaded, 6, "{page}");
+}
+
+#[tokio::test]
+async fn the_main_port_still_refuses_every_other_dashboard_address_with_a_bare_404() {
+    let app = real_files_app(5275);
+    for (method, uri) in [
+        (Method::GET, "/admin/admin.js"),
+        (Method::GET, "/admin/nope"),
+        (Method::GET, "/dashboard/admin.css"),
+        (Method::POST, "/admin"),
+        (Method::POST, "/dashboard/"),
+        (Method::GET, "/api/admin"),
+        (Method::GET, "/api/admin/status"),
+        (Method::HEAD, "/api/admin/status"),
+        (Method::GET, "/api//admin/settings"),
+        (Method::POST, "/api/admin/settings"),
+    ] {
+        let r = send_on_port(&app, method.clone(), uri, &[], Some(8080)).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{method} {uri}");
+        assert!(r.headers.is_empty(), "{method} {uri}: {:?}", r.headers);
+        assert!(r.body.is_empty(), "{method} {uri}");
+    }
+}
+
+#[tokio::test]
+async fn the_dashboard_itself_opens_on_its_own_port_and_where_there_is_no_split() {
+    let split = real_files_app(5275);
+    let shared = real_files_app(0);
+    for (app, local_port) in [(&split, Some(5275)), (&shared, Some(8080)), (&shared, None)] {
+        for uri in ["/admin", "/admin/", "/admin/index.html", "///admin"] {
+            for method in [Method::GET, Method::HEAD] {
+                let r = send_on_port(app, method.clone(), uri, &[], local_port).await;
+                assert_eq!(r.status, StatusCode::OK, "{method} {uri} {local_port:?}");
+                assert!(
+                    !r.text().contains("The dashboard has its own port"),
+                    "{method} {uri} {local_port:?}"
+                );
+            }
+        }
+        for uri in ["/dashboard", "/dashboard/", "///dashboard"] {
+            let r = send_on_port(app, Method::GET, uri, &[], local_port).await;
+            assert_eq!(r.status, StatusCode::FOUND, "{uri} {local_port:?}");
+            assert_eq!(r.header("location"), Some("/admin/"), "{uri} {local_port:?}");
+        }
+    }
+    let wrong = send_on_port(&split, Method::GET, "/player/", &[], Some(5275)).await;
+    assert_eq!(wrong.status, StatusCode::NOT_FOUND);
+    assert!(wrong.headers.is_empty() && wrong.body.is_empty());
+}

@@ -7,7 +7,8 @@
 //! 2. [`request_log`]: the hosting layer's "Request starting/finished" lines.
 //! 3. [`forwarded`]: the forwarded scheme (only `X-Forwarded-Proto`).
 //! 4. [`admin_port_split`]: the dashboard's own port, before anything else answers, so the
-//!    wrong port never even serves a static file.
+//!    wrong port never even serves a static file. The dashboard's page on the main port answers
+//!    a small page that says the dashboard has its own port.
 //! 5. [`admin_headers`]: the admin security headers, on every /admin and /api/admin answer,
 //!    the guard's and the gate's refusals included.
 //! 6. [`admin_guard`]: the admin request guard, outside CORS so it strips CORS headers.

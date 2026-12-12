@@ -4,7 +4,7 @@
 //! (cover thumbnails do).
 
 use axum::extract::Request;
-use axum::http::{HeaderValue, header};
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::middleware::Next;
 use axum::response::Response;
 
@@ -25,6 +25,15 @@ pub async fn admin_security_headers(req: Request, next: Next) -> Response {
     }
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
+    insert_security_headers(headers);
+    if api && !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    res
+}
+
+/// Puts the headers every dashboard page and admin answer carries on `headers`.
+pub(super) fn insert_security_headers(headers: &mut HeaderMap) {
     headers.insert("x-frame-options", HeaderValue::from_static("SAMEORIGIN"));
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
@@ -35,10 +44,6 @@ pub async fn admin_security_headers(req: Request, next: Next) -> Response {
         HeaderValue::from_static("nosniff"),
     );
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("same-origin"));
-    if api && !headers.contains_key(header::CACHE_CONTROL) {
-        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    }
-    res
 }
 
 #[cfg(test)]
