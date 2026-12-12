@@ -645,17 +645,17 @@ async fn artist_top_songs_list_nothing_under_off() {
     assert_eq!(off.deezer_asked().await, 0);
 }
 
-async fn save_a_track_the_registry_forgot(state: &AppState) -> String {
+async fn save_outside_track(state: &AppState, video: &str) -> ExternalTrackRecord {
     let mut record = ExternalTrackRecord {
         ext_id: String::new(),
-        track_key: "yt:vid-forgot".into(),
-        title: "Found".into(),
+        track_key: format!("yt:{video}"),
+        title: format!("Found {video}"),
         artist: "Someone".into(),
         album: String::new(),
         duration_secs: Some(200),
         isrc: None,
         spotify_uri: None,
-        youtube_video_id: Some("vid-forgot".into()),
+        youtube_video_id: Some(video.into()),
         source_kind: "youtube".into(),
         bound_song_id: None,
         bound_utc: None,
@@ -671,6 +671,11 @@ async fn save_a_track_the_registry_forgot(state: &AppState) -> String {
         .upsert_external_tracks(std::slice::from_ref(&record))
         .await
         .expect("the outside track is saved");
+    record
+}
+
+async fn save_a_track_the_registry_forgot(state: &AppState) -> String {
+    let record = save_outside_track(state, "vid-forgot").await;
     assert!(
         state.external_id_registry.lookup(&record.ext_id).is_none(),
         "the registry forgot the saved track"
@@ -783,10 +788,20 @@ async fn octo_mode_saves_no_favorite_or_rating_for_a_saved_outside_track_the_reg
         .expect("an owner");
     let app = app(&state);
     let id = save_a_track_the_registry_forgot(&state).await;
+    let known = save_outside_track(&state, "vid-known").await;
+    let _ = state
+        .external_id_registry
+        .register(routing_for_external_track(&known));
+    let known = known.ext_id;
+    assert!(
+        state.local_library.parse_song_id(&known).0,
+        "a registered saved track reads as an outside id"
+    );
 
     for call in [
         format!("star.view?{OWNER}&f=json&id={id}"),
         format!("setRating.view?{OWNER}&f=json&id={id}&rating=4"),
+        format!("setRating.view?{OWNER}&f=json&id={known}&rating=5"),
     ] {
         let reply = get(&app, &format!("/rest/{call}")).await;
         let envelope = reply.envelope();
@@ -806,14 +821,14 @@ async fn octo_mode_saves_no_favorite_or_rating_for_a_saved_outside_track_the_reg
     assert_eq!(unstarred.envelope()["status"], "ok", "{}", unstarred.text());
 
     set_mode(&state, OutsideMusic::StreamAndSave);
-    let starred = get(&app, &format!("/rest/star.view?{OWNER}&f=json&id={id}")).await;
-    assert_eq!(starred.envelope()["status"], "ok", "{}", starred.text());
-    let rated = get(
-        &app,
-        &format!("/rest/setRating.view?{OWNER}&f=json&id={id}&rating=4"),
-    )
-    .await;
-    assert_eq!(rated.envelope()["status"], "ok", "{}", rated.text());
+    for call in [
+        format!("star.view?{OWNER}&f=json&id={id}"),
+        format!("setRating.view?{OWNER}&f=json&id={id}&rating=4"),
+        format!("setRating.view?{OWNER}&f=json&id={known}&rating=5"),
+    ] {
+        let reply = get(&app, &format!("/rest/{call}")).await;
+        assert_eq!(reply.envelope()["status"], "ok", "{call}: {}", reply.text());
+    }
     let saved = state
         .user_data
         .list_pending_favorite_states("owner")
@@ -822,6 +837,30 @@ async fn octo_mode_saves_no_favorite_or_rating_for_a_saved_outside_track_the_reg
     assert_eq!(
         saved.get(&id).map(|(_, rating)| *rating),
         Some(4),
-        "the same calls reach the library server and save while outside music saves"
+        "a star and a rating of a saved outside track are kept while outside music saves"
+    );
+    assert_eq!(
+        saved.get(&known).map(|(_, rating)| *rating),
+        Some(5),
+        "a rating of a known saved outside track reaches Octo's own server and is kept"
+    );
+
+    set_mode(&state, OutsideMusic::Off);
+    let refused = get(
+        &app,
+        &format!("/rest/setRating.view?{OWNER}&f=json&id={known}&rating=2"),
+    )
+    .await;
+    assert_eq!(refused.envelope()["error"]["code"], 70, "{}", refused.text());
+    assert_eq!(refused.envelope()["error"]["message"], OUTSIDE_OFF);
+    let kept = state
+        .user_data
+        .list_pending_favorite_states("owner")
+        .await
+        .expect("pending favorites read");
+    assert_eq!(
+        kept.get(&known).map(|(_, rating)| *rating),
+        Some(5),
+        "a rating refused under Off changes nothing"
     );
 }

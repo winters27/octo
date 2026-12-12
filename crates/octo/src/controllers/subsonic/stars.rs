@@ -1450,17 +1450,31 @@ pub async fn set_rating(State(state): State<AppState>, req: Request) -> AppResul
 
     // An external id is not a Navidrome song, and relaying one errors "data not found".
     if !item_id.is_empty() && state.local_library.parse_song_id(&item_id).0 {
-        // Nothing to relay, so a ping is the auth check before the listener's radio changes.
+        // Octo's own server keeps a saved outside song's rating; otherwise nothing takes it, so a
+        // ping is the auth check before the listener's radio changes.
         if let Some(external_stars) = try_parse_int(&rating_text) {
-            let mut auth = call.parameters.clone();
-            auth.shift_remove("id");
-            auth.shift_remove("rating");
-            if call
-                .proxy
-                .relay_safe("rest/ping", &auth)
-                .await
-                .is_some_and(|check| is_successful_subsonic_response(&check.body, &format))
+            let kept_here = octo_keeps_outside_rating(&state, &item_id).await;
+            let check = if kept_here {
+                call.proxy.relay_safe("rest/setRating", &call.parameters).await
+            } else {
+                let mut auth = call.parameters.clone();
+                auth.shift_remove("id");
+                auth.shift_remove("rating");
+                call.proxy.relay_safe("rest/ping", &auth).await
+            };
+            let accepted = check
+                .as_ref()
+                .is_some_and(|check| is_successful_subsonic_response(&check.body, &format));
+            if kept_here
+                && !accepted
+                && let Some(refused) = check
             {
+                let content_type = refused
+                    .content_type
+                    .unwrap_or_else(|| format!("application/{format}"));
+                return Ok(file(refused.body, &content_type));
+            }
+            if accepted {
                 let external_rater = listener_name(&state, &call).await;
                 if !external_rater.is_empty() {
                     let external_rater = external_rater.as_str();
@@ -1599,6 +1613,11 @@ async fn act_on_rating(
 /// The listener a request Navidrome accepted speaks for, named the way every request's identity
 /// is: `u`, or for an API key sign-in its owner as Navidrome names it. None when there is nobody
 /// to name or Navidrome could not be asked.
+async fn octo_keeps_outside_rating(state: &AppState, item_id: &str) -> bool {
+    state.settings.startup_mode().mode() == octo_core::settings::ServerMode::Octo
+        && matches!(state.user_data.get_external_track(item_id).await, Ok(Some(_)))
+}
+
 async fn listener(state: &AppState, call: &SubsonicCall) -> Option<String> {
     state
         .request_identity
