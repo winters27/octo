@@ -303,3 +303,53 @@ test('a new radio aborts the first radio\'s follow-up and nothing of it joins th
   await second;
   assert.deepEqual([...eng.getSnapshot().queue.map(t => t.id)], ['seed-2', 't1']);
 });
+
+test('a server without radio discovery is never asked for a discovery share and never shows the fewer-matches notice', { timeout: 10000 }, async () => {
+  const { seen, fetchImpl } = radioServer({
+    start: () => assert.fail('one list only'),
+    followUp: () => assert.fail('no follow-up'),
+    whole: () => okResponse({ similarSongs2: { song: lib(5) } }),
+  });
+  const eng = Eng.createEngine({
+    audio: makeAudio(),
+    audioB: makeAudio(),
+    client: signedClient(fetchImpl),
+    prefs: Prefs.createPrefsStore(),
+    radioDiscoveryAvailable: () => false,
+  });
+  const result = await eng.startSongRadio({ seed: song('seed') });
+  assert.equal(result.effectivePercent, 0);
+  assert.equal(result.notice, null);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].url.searchParams.get('octoDiscovery'), null);
+  assert.equal(seen[0].url.searchParams.get('octoOutsideOnly'), null);
+});
+
+test('a retune whose request fails keeps the queue and says so', { timeout: 10000 }, async () => {
+  let failing = false;
+  const { fetchImpl } = radioServer({
+    start: () => assert.fail('one list only'),
+    followUp: () => assert.fail('no follow-up'),
+    whole: () => {
+      if (failing) throw new TypeError('network changed');
+      return okResponse({ similarSongs2: { song: lib(40) } });
+    },
+  });
+  const errors = [];
+  const eng = Eng.createEngine({
+    audio: makeAudio(),
+    audioB: makeAudio(),
+    client: signedClient(fetchImpl),
+    prefs: Prefs.createPrefsStore(),
+    onError: msg => errors.push(msg),
+  });
+  await eng.startSongRadio({ seed: song('seed'), overridePercent: 0 });
+  const before = [...eng.getSnapshot().queue.map(t => t.id)];
+  assert.ok(before.length > 10);
+  failing = true;
+  const result = await eng.retuneRadioSession(100);
+  assert.deepEqual([...eng.getSnapshot().queue.map(t => t.id)], before);
+  assert.equal(result.pickedCount, 0);
+  assert.equal(eng.getSnapshot().radioRetuning, false);
+  assert.equal(errors.length, 1);
+});

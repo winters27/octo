@@ -2870,6 +2870,7 @@
       onChange: renderPlayerChrome,
       onTick: renderPlaybackTick,
       onError: msg => toast(msg, 'error'),
+      radioDiscoveryAvailable: () => ui.supportsRadioDiscovery,
     });
 
     function playTracksWithUndo(tracks, startIndex = 0, opts = {}) {

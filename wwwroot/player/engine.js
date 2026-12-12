@@ -151,6 +151,7 @@
     onChange,
     onTick,
     onError,
+    radioDiscoveryAvailable = null,
   } = {}) {
     const decks = audio ? (audioB && audioB !== audio ? [audio, audioB] : [audio]) : [];
     const radioEl = radioAudio || audio || null;
@@ -244,6 +245,19 @@
     let nextRadioSessionId = 0;
     let radioGeneration = 0;
     let radioFollowUpAbort = null;
+
+    function discoveryOffered() {
+      return typeof radioDiscoveryAvailable !== 'function' || Boolean(radioDiscoveryAvailable());
+    }
+
+    function radioShare(mix, defPct, override) {
+      if (!discoveryOffered()) return 0;
+      return mix ? mix.effectiveDiscoveryPercent(defPct, override) : defPct;
+    }
+
+    function discoveryAsk(percent) {
+      return discoveryOffered() ? percent : undefined;
+    }
     let autoRadioDoneForId = '';
     let lastObservedDiscoveryPercent = getUserPrefs().radioDiscoveryPercent ?? 50;
 
@@ -710,9 +724,7 @@
 
       const mix = root.OctoRadioMix;
       const override = state.radioSession?.overridePercent ?? null;
-      const effective = mix
-        ? mix.effectiveDiscoveryPercent(u.radioDiscoveryPercent ?? 50, override)
-        : 50;
+      const effective = radioShare(mix, u.radioDiscoveryPercent ?? 50, override);
       const requestCount = effective >= 50 ? 50 : 24;
       const startNonce = state.playNonce;
       const startGen = radioGeneration;
@@ -722,7 +734,7 @@
       try {
         let candidates = [];
         if (typeof client?.getSimilarSongs2 === 'function') {
-          candidates = await client.getSimilarSongs2(seedTrack.id, requestCount, { discoveryPercent: effective }).catch(() => []);
+          candidates = await client.getSimilarSongs2(seedTrack.id, requestCount, { discoveryPercent: discoveryAsk(effective) }).catch(() => []);
         }
         if (!candidates.length && effective < 100 && typeof client?.getRandomSongs === 'function') {
           candidates = await client.getRandomSongs(16).catch(() => []);
@@ -1021,7 +1033,7 @@
       const clampedOverride = (overridePercent !== null && overridePercent !== undefined)
         ? (mix ? mix.clampDiscoveryPercent(overridePercent) : Number(overridePercent))
         : null;
-      const effective = mix ? mix.effectiveDiscoveryPercent(defPct, clampedOverride) : defPct;
+      const effective = radioShare(mix, defPct, clampedOverride);
       const title = sourceName || `${seed.title || 'Song'} radio`;
       const querySeedId = similarSeedId || seed.id;
 
@@ -1079,7 +1091,7 @@
         let rest = [];
         if (typeof client?.radioInParts === 'function') {
           rest = await client.radioInParts(querySeedId, requestCount, {
-            discoveryPercent: effective,
+            discoveryPercent: discoveryAsk(effective),
             progressive,
             signal: abort?.signal || null,
             first: (songs, partial) => {
@@ -1090,7 +1102,7 @@
             },
           }).catch(() => []);
         } else if (typeof client?.getSimilarSongs2 === 'function') {
-          firstRaw = await client.getSimilarSongs2(querySeedId, requestCount, { discoveryPercent: effective }).catch(() => []);
+          firstRaw = await client.getSimilarSongs2(querySeedId, requestCount, { discoveryPercent: discoveryAsk(effective) }).catch(() => []);
         }
         if (radioFollowUpAbort === abort) radioFollowUpAbort = null;
         if (!sameRadio()) return null;
@@ -1135,9 +1147,14 @@
       const target = mix
         ? mix.clampDiscoveryPercent(rawPercent)
         : (Number.isFinite(Number(rawPercent)) ? Math.max(0, Math.min(100, Math.round(Number(rawPercent)))) : 50);
-      const effective = mix
-        ? mix.effectiveDiscoveryPercent(defPct, clearOverride ? null : target)
-        : target;
+      const effective = discoveryOffered()
+        ? (mix ? mix.effectiveDiscoveryPercent(defPct, clearOverride ? null : target) : target)
+        : 0;
+      let fetchFailed = false;
+      const markFailed = () => {
+        fetchFailed = true;
+        return [];
+      };
 
       radioGeneration += 1;
       const gen = radioGeneration;
@@ -1192,7 +1209,7 @@
       const querySeedId = session.similarSeedId || session.seedTrack?.id || '';
       if (needOutsideFetch && querySeedId && typeof client?.getSimilarSongs2 === 'function') {
         const requestCount = effective >= 50 ? 100 : 50;
-        const fetched = await client.getSimilarSongs2(querySeedId, requestCount, { discoveryPercent: effective }).catch(() => []);
+        const fetched = await client.getSimilarSongs2(querySeedId, requestCount, { discoveryPercent: discoveryAsk(effective) }).catch(markFailed);
         if (gen !== radioGeneration || state.radioSession?.id !== sessionId) return null;
         const merged = mix ? mix.splitCandidateBuckets(fetched, nextCache) : nextCache;
         nextCache = {
@@ -1206,7 +1223,7 @@
       }
 
       if (needLibraryFetch && querySeedId && typeof client?.getSimilarSongs2 === 'function') {
-        const fetchedLib = await client.getSimilarSongs2(querySeedId, 50, { discoveryPercent: 0 }).catch(() => []);
+        const fetchedLib = await client.getSimilarSongs2(querySeedId, 50, { discoveryPercent: discoveryAsk(0) }).catch(markFailed);
         if (gen !== radioGeneration || state.radioSession?.id !== sessionId) return null;
         const mergedLib = mix ? mix.splitCandidateBuckets(fetchedLib, nextCache) : nextCache;
         nextCache = { ...nextCache, ...mergedLib, libraryFetched: true };
@@ -1235,6 +1252,12 @@
           lastArtist: curArtist,
         })
         : [];
+      if (fetchFailed && picked.length === 0) {
+        state.radioRetuning = false;
+        reportErr('Could not change the radio mix. Check your connection and try again.');
+        notify();
+        return { sessionId, pickedCount: 0, effectivePercent: effective, notice: null };
+      }
       const outsideCount = mix ? picked.filter(mix.isOutsideTrack).length : 0;
       const notice = mix ? mix.radioShortfallNotice(effective, picked.length, targetCount, outsideCount) : null;
       session.cache = nextCache;
