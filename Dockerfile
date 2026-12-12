@@ -187,7 +187,7 @@ RUN file=octo-music-graph-v1.octograph \
          rm -f "$file"; \
          echo "The Octo Music Graph could not be downloaded from $url" >&2; \
        fi \
-    && if [ -f "$file" ] && ! echo "$sha  $file" | sha256sum -c --status -; then \
+    && if [ -f "$file" ] && ! echo "$sha  $file" | sha256sum -c --strict --status -; then \
          echo "The Octo Music Graph's SHA-256 is $(sha256sum "$file" | cut -d ' ' -f 1), not the $sha music-graph.pin names" >&2; \
          exit 1; \
        fi \

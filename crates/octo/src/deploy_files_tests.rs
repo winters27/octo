@@ -145,6 +145,10 @@ fn the_music_graph_pin_names_a_public_release_asset_and_its_sha256() {
         chrono::NaiveDate::parse_from_str(&built, "%Y-%m-%d").is_ok(),
         "{built}"
     );
+    assert_eq!(
+        built, "2026-12-12",
+        "the UTC day of the pinned graph's own build time (builtUnixS 1797052830)"
+    );
     assert_eq!(value("LICENSE="), "CC-BY-NC-4.0");
     let keys: Vec<&str> = pin
         .lines()
@@ -166,7 +170,10 @@ fn the_image_carries_the_music_graph_above_the_binary_where_the_server_looks() {
     assert!(dockerfile.contains("ARG MUSIC_GRAPH_REQUIRED=0"));
     assert!(dockerfile.contains(r#"if [ "$MUSIC_GRAPH_REQUIRED" = 1 ]; then"#));
     assert!(dockerfile.contains("COPY VERSION music-graph.pin music-graph-dat[a] /graph/"));
-    assert!(dockerfile.contains("sha256sum -c --status -"));
+    assert!(
+        dockerfile.contains("sha256sum -c --strict --status -"),
+        "a second, badly formed checksum line fails the check instead of being skipped"
+    );
     assert!(dockerfile.contains(r#"find /out -exec touch -h -d "$built 00:00:00 UTC" {} +"#));
     assert!(dockerfile.contains(&format!("/out/{BUNDLED_GRAPH_FILE}")));
     assert!(dockerfile.contains(&format!("file={GRAPH_FILENAME}")));
@@ -210,7 +217,7 @@ fn ci_requires_the_pinned_music_graph_for_the_octo_image_and_compose_passes_the_
     let workflow = repo_file(".github/workflows/docker.yml");
     assert!(workflow.contains("needs: [versions, checks, places, music-graph]"));
     assert!(workflow.contains("music-graph.pin"));
-    assert!(workflow.contains("sha256sum -c -"));
+    assert!(workflow.contains("sha256sum -c --strict -"));
     assert!(
         workflow.contains("::error::The Octo Music Graph release asset at $url could not be downloaded.")
     );

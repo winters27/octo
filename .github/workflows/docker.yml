@@ -132,7 +132,7 @@ jobs:
             echo "::error::The Octo Music Graph release asset at $url could not be downloaded. If music-graph.pin was just changed, publish the asset first (gh release create music-graph-<date> octo-music-graph-v1.octograph --repo winters27/octo --latest=false), then run this workflow again."
             exit 1
           fi
-          echo "$sha  music-graph-data/octo-music-graph-v1.octograph" | sha256sum -c -
+          echo "$sha  music-graph-data/octo-music-graph-v1.octograph" | sha256sum -c --strict -
           ls -l music-graph-data
 
       - name: Keep it for the builds
