@@ -269,5 +269,5 @@ test('the Family page points at Music server for the outside address', () => {
   assert.doesNotMatch(familyJs, /STATUS_ADDRESS|Status page|#status\/public-address/);
   assert.equal(familyJs.split('Set it on Music server').length - 1, 3);
   assert.equal(familyJs.split('Change it on Music server').length - 1, 1);
-  assert.equal(familyJs.split('href: OUTSIDE_ADDRESS').length - 1, 4);
+  assert.equal(familyJs.split('href: dashboardLink(OUTSIDE_ADDRESS)').length - 1, 4);
 });

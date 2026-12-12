@@ -308,6 +308,22 @@
     return pills;
   }
 
+  /**
+   * Where a link to the server dashboard's `path` goes. With no port of its own (`port` null)
+   * the dashboard shares this page's address, so the link stays the path. With one it names the
+   * host this page was opened on at that port, over the plain web address the dashboard's own
+   * listener serves.
+   */
+  function dashboardHref(port, hostname, path = '/admin') {
+    const scheme = 'http:';
+    const where = String(path || '/admin');
+    const own = Number(port);
+    const host = String(hostname || '').trim();
+    if (!where.startsWith('/') || !Number.isInteger(own) || own < 1 || own > 65535) return where;
+    if (!host || /[\s/\\@?#]/.test(host)) return where;
+    return `${scheme}//${host}:${own}${where}`;
+  }
+
   function greetingForHour(hour) {
     if (hour < 5) return 'Late night listening';
     if (hour < 12) return 'Good morning';
@@ -1424,6 +1440,7 @@
       stageArtists: new Map(),
       radioStations: new Map(),
       userProfile: null,
+      dashboardPort: null,
       extensions: [],
       supportsRadioDiscovery: false,
       supportsSongFix: false,
@@ -4023,7 +4040,7 @@
               </div>
             </div>
             <div class="octo-upgrade-strip-right">
-              <a class="btn btn-primary octo-upgrade-strip-cta" href="/admin#migration">Move to Octo</a>
+              <a class="btn btn-primary octo-upgrade-strip-cta" href="${esc(adminHref('/admin#migration'))}">Move to Octo</a>
               <button type="button" class="octo-upgrade-dismiss is-inline" data-dismiss-upgrade aria-label="Dismiss Move to Octo banner" title="Dismiss">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
               </button>
@@ -4067,7 +4084,7 @@
             </div>
           </div>
           <div class="octo-upgrade-actions">
-            <a class="btn btn-primary octo-upgrade-cta" href="/admin#migration">
+            <a class="btn btn-primary octo-upgrade-cta" href="${esc(adminHref('/admin#migration'))}">
               <span>Move to Octo</span>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
             </a>
@@ -4163,7 +4180,7 @@
           ? `${core.WORDS.navidromeLine} Switch to Octo's built-in server to edit tags and artwork, run Needs attention, and build live smart playlists.`
           : core.WORDS.navidromeLine;
         const action = canAdmin
-          ? '<a class="btn btn-primary" href="/admin#migration">Move to Octo</a>'
+          ? `<a class="btn btn-primary" href="${esc(adminHref('/admin#migration'))}">Move to Octo</a>`
           : '';
         showToolsCard(route, updateHash, 'Library tools', body, action);
         return true;
@@ -4962,7 +4979,7 @@
             html += upgradeSlot + stateCard(
               'No music here yet',
               'Point Octo at your music folder in the admin dashboard and run a scan. Your albums show up here as soon as it finishes.',
-              { icon: 'pi-disc', action: '<a class="btn btn-primary" href="/admin">Open admin</a>' },
+              { icon: 'pi-disc', action: `<a class="btn btn-primary" href="${esc(adminHref())}">Open admin</a>` },
             );
           }
         } else {
@@ -6209,7 +6226,7 @@
             if (initialScanStatus?.scanning && typeof renderScanningLibraryCard === 'function') {
               gridHost.innerHTML = renderScanningLibraryCard(initialScanStatus);
             } else {
-              gridHost.innerHTML = stateCard('No artists yet', 'Artists appear once a library scan finds music. Start one from the admin dashboard.', { icon: 'pi-users', action: '<a class="btn" href="/admin">Open admin</a>' });
+              gridHost.innerHTML = stateCard('No artists yet', 'Artists appear once a library scan finds music. Start one from the admin dashboard.', { icon: 'pi-users', action: `<a class="btn" href="${esc(adminHref())}">Open admin</a>` });
             }
           } else if (!visible.length) {
             gridHost.innerHTML = activeSort === 'starred' && !term
@@ -9521,7 +9538,7 @@
           <button type="button" class="modal-option" data-mob-action="settings"><span>Settings &amp; Equalizer</span><span>Audio &amp; Theme</span></button>
           <button type="button" class="modal-option" data-mob-action="apps"><span>Get Octo apps</span><span>Desktop &amp; Android</span></button>
           <button type="button" class="modal-option" data-mob-action="shuffle"><span>Shuffle library</span><span>50 tracks</span></button>
-          ${isAdmin ? '<a class="modal-option" href="/admin" style="text-decoration:none"><span>Admin Dashboard</span><span>Server</span></a>' : ''}
+          ${isAdmin ? `<a class="modal-option" href="${esc(adminHref())}" style="text-decoration:none"><span>Admin Dashboard</span><span>Server</span></a>` : ''}
           <button type="button" class="modal-option" data-mob-action="signout" style="color:#fecaca"><span>Sign out</span><span>Account</span></button>
         </div>`, body => {
         body.addEventListener('click', ev => {
@@ -9678,6 +9695,7 @@
       manage = null;
       if (capabilities) capabilities.reset();
       ui.userProfile = null;
+      ui.dashboardPort = null;
       ui.extensions = [];
       ui.supportsRadioDiscovery = false;
       ui.supportsSongFix = false;
@@ -9778,8 +9796,10 @@
       const userPromise = (typeof client.getUser === 'function' && username)
         ? client.getUser(username, { timeoutMs: 10000 }).catch(() => null)
         : Promise.resolve(null);
-      const [exts, prof] = await Promise.all([extPromise, userPromise]);
+      const dashboardPromise = userPromise.then(readDashboardPort);
+      const [exts, prof, dashboardPort] = await Promise.all([extPromise, userPromise, dashboardPromise]);
       if ((client.getSession()?.username || '') !== username) return null;
+      ui.dashboardPort = dashboardPort;
       const extList = Array.isArray(exts) ? exts : [];
       ui.extensions = extList;
       ui.supportsRadioDiscovery = typeof hasRadioDiscoveryExtension === 'function' ? hasRadioDiscoveryExtension(extList) : false;
@@ -9798,6 +9818,9 @@
       if (adminLink) adminLink.hidden = prof.adminRole === false;
       const topbarAdmin = $('btn-topbar-admin');
       if (topbarAdmin) topbarAdmin.hidden = prof.adminRole === false;
+      for (const link of [adminLink, topbarAdmin]) {
+        if (link) link.href = adminHref();
+      }
       const roleEl = $('sidebar-role');
       if (roleEl) roleEl.textContent = prof.adminRole === false ? 'Listener' : 'Owner';
       const immShare = $('imm-share');
@@ -9807,6 +9830,22 @@
         renderCommandPalette({ preserveActiveId: cmdPalette.items[cmdPalette.activeIdx]?.id || '' });
       }
       return prof;
+    }
+
+    /** The dashboard's own port for an admin, or null when it shares this page's port or can't be read. */
+    async function readDashboardPort(prof) {
+      if (!prof || prof.adminRole === false || typeof client.call !== 'function') return null;
+      try {
+        const answer = await client.call('getDashboardAddress', {}, null, { timeoutMs: 10000 });
+        return answer?.dashboardAddress?.split ? answer.dashboardAddress.port ?? null : null;
+      } catch {
+        return null;
+      }
+    }
+
+    /** A link to the server dashboard's `path` from this page, on its own port when the server named one. */
+    function adminHref(path = '/admin') {
+      return dashboardHref(ui.dashboardPort, globalThis.location?.hostname, path);
     }
 
     async function enterApp() {
@@ -11011,7 +11050,7 @@
           const label = item.value === 'oled' ? 'OLED' : (item.value === 'daylight' ? 'Daylight' : 'Dark');
           toast(`Switched theme to ${label}.`);
         } else if (item.action === 'admin') {
-          window.location.href = '/admin';
+          window.location.href = adminHref();
         }
         return;
       }
@@ -12200,6 +12239,7 @@
     stepCommandPaletteIndex,
     publishLiveState,
     updateDynamicFavicon,
+    dashboardHref,
     boot,
   };
   root.OctoPlayer = root.OctoWebPlayer;

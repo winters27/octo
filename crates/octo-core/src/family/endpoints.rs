@@ -238,6 +238,7 @@ pub const REST_ENDPOINTS: &[(&str, EndpointClass)] = &[
     ("unlinkLastFm", Read),
     ("linkListenBrainz", Read),
     ("unlinkListenBrainz", Read),
+    ("getDashboardAddress", Admin),
 ];
 
 /// The `/rest` endpoint a path names (`/rest/getAlbum.view` is `getAlbum`), or None for any

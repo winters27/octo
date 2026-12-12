@@ -454,7 +454,7 @@ function tabsAndRoutes(tools, caps) {
     client: { getSession: () => ({ username: 'sam' }) },
     openRoute: () => {},
   };
-  const fns = runApp(['libraryTabs', 'wantedOffered', 'routeHash', 'stateCard', 'showToolsCard', 'manageTakesRoute'], scope);
+  const fns = runApp(['libraryTabs', 'wantedOffered', 'routeHash', 'stateCard', 'showToolsCard', 'dashboardHref', 'adminHref', 'manageTakesRoute'], scope);
   return { ...fns, stage, pushed };
 }
 
@@ -853,7 +853,7 @@ test('external-server Move to Octo upgrade promo wires home and library slots, d
     ui,
     $: id => (id === 'octo-upgrade-slot' ? slot : null),
   };
-  const { syncUpgradePromo } = runApp(['isPlayerUpgradeDismissed', 'shouldShowUpgradePromo', 'renderUpgradePromoMarkup', 'syncUpgradePromo'], scope);
+  const { syncUpgradePromo } = runApp(['esc', 'dashboardHref', 'adminHref', 'isPlayerUpgradeDismissed', 'shouldShowUpgradePromo', 'renderUpgradePromoMarkup', 'syncUpgradePromo'], scope);
 
   syncUpgradePromo();
   assert.equal(slot.hidden, false);
@@ -1465,7 +1465,7 @@ test('closeOverlay finishes on animationend, syncSlidingThumb tracks active nav 
     },
   };
   const { closeOverlay, syncSlidingThumb, hydrateUserProfile, signOutUser } = runApp(
-    ['prefersReducedMotion', 'clearOverlayTimer', 'closeOverlay', 'syncSlidingThumb', 'hydrateUserProfile', 'signOutUser'],
+    ['prefersReducedMotion', 'clearOverlayTimer', 'closeOverlay', 'syncSlidingThumb', 'dashboardHref', 'adminHref', 'readDashboardPort', 'hydrateUserProfile', 'signOutUser'],
     scope,
   );
 

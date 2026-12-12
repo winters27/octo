@@ -40,6 +40,22 @@
     return (reply && reply.data && reply.data.error) || 'Something went wrong. Try again.';
   };
 
+  /**
+   * Where a link to the server dashboard's `path` goes. With no port of its own (`port` null)
+   * the dashboard shares this page's address, so the link stays the path. With one it names the
+   * host this page was opened on at that port, over the plain web address the dashboard's own
+   * listener serves.
+   */
+  F.dashboardHref = function (port, hostname, path) {
+    var scheme = 'http:';
+    var where = String(path || '/admin/');
+    var own = Number(port);
+    var host = String(hostname || '').trim();
+    if (where.charAt(0) !== '/' || !Number.isInteger(own) || own < 1 || own > 65535) return where;
+    if (!host || /[\s/\\@?#]/.test(host)) return where;
+    return scheme + '//' + host + ':' + own + where;
+  };
+
   // ── Elements ─────────────────────────────────────────────────────────────────────────
   // el('div', { class: 'x', onclick: fn }, child, 'text', [more]). Text is always text.
   F.el = function (tag, props) {

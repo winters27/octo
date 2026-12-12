@@ -325,6 +325,11 @@ pub async fn session(State(state): State<AppState>, web: Web) -> Response {
             .is_owner()
             .then(|| state.family.suggested_public_url())
             .flatten(),
+        "dashboardPort": signed
+            .actor
+            .is_owner()
+            .then(|| crate::controllers::subsonic::dashboard_address::dashboard_port(&state))
+            .flatten(),
     }))
 }
 

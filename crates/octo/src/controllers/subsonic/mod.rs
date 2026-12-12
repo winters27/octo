@@ -26,6 +26,7 @@ pub(crate) mod album_ownership;
 mod attention;
 pub mod browsing;
 pub(crate) mod caller_checks;
+pub(crate) mod dashboard_address;
 pub mod downloads;
 pub mod extensions;
 pub mod family;
@@ -194,6 +195,7 @@ pub fn routes() -> RouteSet {
         )
         .merge(browsing::routes())
         .merge(accounts::routes())
+        .merge(dashboard_address::routes())
         .merge(media::routes())
         .merge(stars::routes())
         .merge(extensions::routes())
