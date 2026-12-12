@@ -3,7 +3,7 @@
 //! sources answering at measured latencies (one of them hung) before and after, answering at a
 //! soft deadline, and the bounds on what two-part radios keep. Runs only by name, on a release
 //! test build, with `OCTO_RADIO_BENCH_GRAPH` naming the graph file:
-//! `cargo test --release -p octo --lib radio_speed_bench -- --ignored --nocapture --test-threads 1`.
+//! `cargo test --release -p octo --lib radio_speed_bench_tests -- --ignored --nocapture --test-threads 1`.
 //! `OCTO_RADIO_BENCH_SECTIONS` (graph, match, radio, deadline, bounds), `OCTO_RADIO_BENCH_SEEDS`
 //! and `OCTO_RADIO_BENCH_SCENARIOS` narrow a run; `OCTO_RADIO_BENCH_OWNED_ONE_IN` (3) is how
 //! many of each seed's neighbors the library owns one of; `OCTO_RADIO_BENCH_BEFORE_TWICE=1` also

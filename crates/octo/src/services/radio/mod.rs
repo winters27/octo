@@ -10,7 +10,7 @@ pub mod radio_outcome_store;
 pub mod radio_source;
 pub mod radio_source_set;
 #[cfg(test)]
-mod radio_speed_bench;
+mod radio_speed_bench_tests;
 pub mod song_radio_service;
 pub mod sounds_alike_radio_source;
 pub mod you_tube_music_radio_source;
