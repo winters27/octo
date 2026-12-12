@@ -106,6 +106,10 @@ pub async fn catch_all(State(state): State<AppState>, req: Request) -> Response 
         };
     }
 
+    if let Some(native) = relay.relay_native(&endpoint, &parameters).await {
+        return native;
+    }
+
     // Faithful relay: forward the caller's method + body + status so native Navidrome
     // endpoints (e.g. the POST /auth/login some clients use) work, not just GET-shaped
     // Subsonic calls.

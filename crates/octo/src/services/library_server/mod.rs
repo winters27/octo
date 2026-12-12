@@ -12,6 +12,7 @@ mod idle_cutoff;
 pub mod in_process;
 pub mod lyrics;
 pub mod media;
+mod native_api;
 pub mod os_fields;
 pub mod query;
 pub mod response;
@@ -3045,12 +3046,18 @@ impl LocalUpstream for LibraryServer {
     async fn handle_raw(
         &self,
         endpoint: &str,
-        _method: &Method,
+        method: &Method,
         params: &[(String, String)],
         headers: &HeaderMap,
         body: Option<&Bytes>,
         client_ip: Option<IpAddr>,
     ) -> Result<RawRelayResult, RelayError> {
+        if let Some(native) = self
+            .answer_native(endpoint, method, params, headers, body, client_ip)
+            .await
+        {
+            return Ok(native);
+        }
         let action = normalize_endpoint(endpoint);
         if action.eq_ignore_ascii_case("getCoverArt") {
             return match self.extract_cover_art(params, headers, client_ip).await {
@@ -3184,6 +3191,19 @@ impl LocalUpstream for LibraryServer {
                 Ok(None)
             }
         }
+    }
+
+    async fn handle_native(
+        self: Arc<Self>,
+        endpoint: &str,
+        method: &Method,
+        params: &[(String, String)],
+        headers: &HeaderMap,
+        body: Option<&Bytes>,
+        client_ip: Option<IpAddr>,
+    ) -> Option<Response> {
+        self.respond_native(endpoint, method, params, headers, body, client_ip)
+            .await
     }
 
     async fn handle_events(

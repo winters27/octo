@@ -389,6 +389,18 @@ pub trait LocalUpstream: Send + Sync {
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
     ) -> Response;
+
+    /// Navidrome's native API (`auth/login`, `api/*`) answered by Octo's own server as a response
+    /// sent on as it is written; `None` for every other endpoint.
+    async fn handle_native(
+        self: Arc<Self>,
+        endpoint: &str,
+        method: &Method,
+        params: &[(String, String)],
+        headers: &HeaderMap,
+        body: Option<&Bytes>,
+        client_ip: Option<IpAddr>,
+    ) -> Option<Response>;
 }
 
 struct ProxyShared {
@@ -1605,6 +1617,9 @@ fn file_result_precondition(headers: &HeaderMap) -> Precondition {
     }
     Precondition::Serve
 }
+
+#[path = "subsonic_native_relay.rs"]
+mod native_relay;
 
 #[cfg(test)]
 #[path = "subsonic_proxy_service_tests.rs"]
