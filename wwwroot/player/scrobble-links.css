@@ -1,21 +1,34 @@
 /* The Scrobbling settings section (scrobble-links.js): link rows, the token form, and notes. */
 .sl-host { display: flex; flex-direction: column; gap: 10px; }
 .sl-label { display: flex; align-items: center; gap: 8px; }
+.sl-logo { width: 18px; height: 18px; flex-shrink: 0; --lb-purple: #8d85d6; }
+html[data-theme="daylight"] .sl-logo { --lb-purple: #353070; }
 .sl-chip { margin: 0; }
 .sl-note-warn { color: var(--bad-ink); }
-.sl-banner { padding: 0 4px; }
-.sl-actions { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+.sl-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 0 0 auto; }
+.sl-host .btn { flex-shrink: 0; text-decoration: none; }
 .sl-token-form { display: flex; align-items: flex-end; gap: 10px; }
 .sl-token-field { flex: 1 1 auto; min-width: 0; }
 .sl-token-form .btn { flex: 0 0 auto; min-height: 42px; }
 .sl-error { margin: 0; }
 .sl-where {
+  display: inline-flex;
+  align-items: center;
   align-self: flex-start;
   font-size: 12.5px;
+  font-weight: 550;
   color: var(--accent-bright);
-  text-decoration: none;
+  text-decoration: underline;
+  text-decoration-color: var(--rim-strong);
+  text-underline-offset: 3px;
 }
-.sl-where:hover { text-decoration: underline; }
+.sl-where:hover { color: var(--ink); }
 @media (max-width: 560px) {
   .sl-token-form { flex-direction: column; align-items: stretch; }
+}
+@media (pointer: coarse) {
+  .sl-token-form .btn,
+  .sl-token-field input,
+  .sl-where { min-height: 44px; }
+  .sl-where { margin-bottom: -10px; }
 }

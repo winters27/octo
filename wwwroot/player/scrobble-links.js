@@ -44,7 +44,10 @@
     replaceToken: 'Replace token',
     checking: 'Checking…',
     lbDone: account => (account ? `Linked to ListenBrainz as ${account}.` : 'Linked to ListenBrainz.'),
-    failed: 'That did not work. Try again in a moment.',
+    noAnswer: "Octo didn't answer. Check your connection and try again.",
+    openDashboard: 'Open the dashboard',
+    openLastFmPage: 'Last.fm page',
+    openListenBrainzPage: 'ListenBrainz page',
   });
 
   function esc(value) {
@@ -55,6 +58,21 @@
       '"': '&quot;',
       "'": '&#39;',
     })[ch]);
+  }
+
+  function errorWords(err) {
+    const answered = err?.octoCode || (typeof err?.code === 'number' && err.code > 0 && err.name !== 'AbortError');
+    return (answered && err.message) || WORDS.noAnswer;
+  }
+
+  function logoHtml(id) {
+    return `<svg class="sl-logo" aria-hidden="true"><use href="#${id}"/></svg>`;
+  }
+
+  function dashboardHtml(ui, pages) {
+    if (!ui.owner || !ui.adminHref) return '';
+    const links = pages.map(([tab, label]) => `<a class="btn btn-ghost btn-sm" href="${esc(ui.adminHref(`/admin#${tab}`))}">${esc(label)}</a>`).join('');
+    return `<div class="sl-actions">${links}</div>`;
   }
 
   function callbackBase(loc) {
@@ -117,9 +135,12 @@
     return text ? `<span class="role-chip sl-chip">${esc(text)}</span>` : '';
   }
 
-  function lastFmRow(view, busy) {
+  function lastFmRow(view, ui) {
+    const busy = ui.busy;
     let action = '';
-    if (view.action === 'link') {
+    if (view.state === 'unavailable') {
+      action = dashboardHtml(ui, [['lastfm', WORDS.openDashboard]]);
+    } else if (view.action === 'link') {
       action = `<button type="button" class="btn btn-primary btn-sm" data-sl-lastfm-link${busy ? ' disabled' : ''}>${esc(view.actionLabel || WORDS.link)}</button>`;
     } else if (view.action === 'unlink') {
       action = `<button type="button" class="btn btn-ghost btn-sm" data-sl-lastfm-unlink${busy ? ' disabled' : ''}>${esc(WORDS.unlink)}</button>`;
@@ -132,7 +153,7 @@
     return `
       <div class="settings-row" data-sl-lastfm-state="${esc(view.state)}">
         <div class="settings-label-wrap">
-          <div class="settings-label sl-label">${esc(WORDS.lastFm)}${chipHtml(view.chip)}</div>
+          <div class="settings-label sl-label">${logoHtml('b-lastfm')}${esc(WORDS.lastFm)}${chipHtml(view.chip)}</div>
           ${notesHtml(view.notes)}
         </div>
         ${action}
@@ -150,7 +171,7 @@
     return `
       <div class="settings-row" data-sl-lb-state="${esc(view.state)}">
         <div class="settings-label-wrap">
-          <div class="settings-label sl-label">${esc(WORDS.listenBrainz)}${chipHtml(view.chip)}</div>
+          <div class="settings-label sl-label">${logoHtml('b-listenbrainz')}${esc(WORDS.listenBrainz)}${chipHtml(view.chip)}</div>
           ${notesHtml(view.notes)}
         </div>
         ${unlink}
@@ -161,7 +182,7 @@
             <span>${esc(WORDS.tokenLabel)}</span>
             <input type="password" name="token" data-sl-lb-token autocomplete="off" spellcheck="false" placeholder="${esc(WORDS.tokenPlaceholder)}"${ui.busy ? ' disabled' : ''} />
           </label>
-          <button type="submit" class="btn btn-primary btn-sm" data-sl-lb-submit${ui.busy ? ' disabled' : ''}>${esc(ui.lbChecking ? WORDS.checking : view.formLabel)}</button>
+          <button type="submit" class="btn ${view.state === 'linked' ? 'btn-ghost' : 'btn-primary'} btn-sm" data-sl-lb-submit${ui.busy ? ' disabled' : ''}>${esc(ui.lbChecking ? WORDS.checking : view.formLabel)}</button>
         </form>
         ${error}
         ${where}
@@ -176,14 +197,17 @@
       const retry = ui.state === 'error'
         ? `<button type="button" class="btn btn-ghost btn-sm" data-sl-retry>${esc(WORDS.retry)}</button>`
         : '';
-      return `<div class="settings-card"><div class="settings-row"><div class="settings-note">${esc(ui.message || WORDS.unreachable)}</div>${retry}</div></div>`;
+      const pages = ui.state === 'notOcto'
+        ? dashboardHtml(ui, [['lastfm', WORDS.openLastFmPage], ['listenbrainz', WORDS.openListenBrainzPage]])
+        : '';
+      return `<div class="settings-card"><div class="settings-row"><div class="settings-label-wrap"><div class="settings-note">${esc(ui.message || WORDS.unreachable)}</div></div>${pages || retry}</div></div>`;
     }
     const off = links && links.scrobblingAllowed === false && links.scrobblingOffMessage
-      ? `<div class="settings-note sl-note-warn sl-banner">${esc(links.scrobblingOffMessage)}</div>`
+      ? `<div class="settings-card" data-sl-off><div class="settings-row"><div class="settings-label-wrap"><div class="settings-note sl-note-warn">${esc(links.scrobblingOffMessage)}</div></div>${dashboardHtml(ui, [['users', WORDS.openDashboard]])}</div></div>`
       : '';
     return `
       ${off}
-      <div class="settings-card">${lastFmRow(lastFmView(links, ui), ui.busy)}</div>
+      <div class="settings-card">${lastFmRow(lastFmView(links, ui), ui)}</div>
       <div class="settings-card">${listenBrainzRows(listenBrainzView(links), ui, links?.listenBrainz?.tokenPage)}</div>`;
   }
 
@@ -202,15 +226,31 @@
     const win = deps.window || root;
     const toast = typeof deps.toast === 'function' ? deps.toast : () => {};
     const timers = deps.timers || { set: (fn, ms) => setTimeout(fn, ms), clear: id => clearTimeout(id) };
-    const ui = { state: 'loading', busy: false, waiting: false, blockedUrl: null, lbError: '', lbChecking: false };
+    const ui = { state: 'loading', busy: false, waiting: false, blockedUrl: null, lbError: '', lbChecking: false, owner: deps.owner === true, adminHref: deps.adminHref };
     let links = null;
     let tab = null;
     let pollTimer = null;
     let waitUntil = 0;
+    let painted = '';
 
-    function paint() {
+    function paint({ keepToken = true } = {}) {
       if (!host.isConnected && deps.requireConnected !== false) return;
-      host.innerHTML = contentHtml(links, ui);
+      const html = contentHtml(links, ui);
+      if (html === painted && keepToken) return;
+      const before = keepToken ? host.querySelector('[data-sl-lb-token]') : null;
+      const typed = before && {
+        value: before.value,
+        focused: before === host.ownerDocument?.activeElement,
+        range: [before.selectionStart, before.selectionEnd],
+      };
+      host.innerHTML = html;
+      painted = html;
+      const field = host.querySelector('[data-sl-lb-token]');
+      if (!typed || !field) return;
+      field.value = typed.value;
+      if (!typed.focused || field.disabled) return;
+      field.focus();
+      field.setSelectionRange?.(...typed.range);
     }
 
     async function load({ verify = false } = {}) {
@@ -308,7 +348,7 @@
         tab = null;
         ui.busy = false;
         paint();
-        toast(err?.message || WORDS.failed, 'error');
+        toast(errorWords(err), 'error');
         if (err && err.octoCode === CODES.noLastFmKey) load();
       }
     }
@@ -320,7 +360,7 @@
         const env = await client.call('unlinkLastFm');
         toast(env.scrobbleLink?.message || WORDS.notLinked, 'info');
       } catch (err) {
-        toast(err?.message || WORDS.failed, 'error');
+        toast(errorWords(err), 'error');
       }
       ui.busy = false;
       await load();
@@ -343,11 +383,12 @@
         ui.busy = false;
         ui.lbChecking = false;
         toast(WORDS.lbDone(env.scrobbleLink?.account), 'info');
+        paint({ keepToken: false });
         await load({ verify: true });
       } catch (err) {
         ui.busy = false;
         ui.lbChecking = false;
-        ui.lbError = err?.message || WORDS.failed;
+        ui.lbError = errorWords(err);
         paint();
         const input = host.querySelector('[data-sl-lb-token]');
         if (input) {
@@ -365,7 +406,7 @@
         const env = await client.post('unlinkListenBrainz', {});
         toast(env.scrobbleLink?.message || WORDS.notLinked, 'info');
       } catch (err) {
-        toast(err?.message || WORDS.failed, 'error');
+        toast(errorWords(err), 'error');
       }
       ui.busy = false;
       await load();

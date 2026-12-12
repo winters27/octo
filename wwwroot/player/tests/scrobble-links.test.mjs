@@ -213,3 +213,115 @@ test('an Octo running beside Navidrome says where linking happens instead', asyn
   assert.ok(host.innerHTML.includes('Ask your admin'), host.innerHTML);
   assert.ok(!host.innerHTML.includes('data-sl-retry'), host.innerHTML);
 });
+
+// A host whose token field is rebuilt with every paint, as innerHTML does
+function liveHost() {
+  const handlers = {};
+  const doc = { activeElement: null };
+  let html = '';
+  let field = null;
+  const host = {
+    isConnected: true,
+    ownerDocument: doc,
+    paints: 0,
+    addEventListener: (name, fn) => { handlers[name] = fn; },
+    handlers,
+    get innerHTML() { return html; },
+    set innerHTML(next) {
+      html = next;
+      host.paints += 1;
+      if (doc.activeElement === field) doc.activeElement = null;
+      field = next.includes('data-sl-lb-token')
+        ? { value: '', disabled: /data-sl-lb-token[^>]* disabled/.test(next), selectionStart: 0, selectionEnd: 0, focus() { doc.activeElement = this; }, setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; } }
+        : null;
+    },
+    querySelector: sel => (sel === '[data-sl-lb-token]' ? field : null),
+  };
+  return host;
+}
+
+test('waiting for Last.fm never wipes a half-typed ListenBrainz token or takes the keyboard away', async () => {
+  const { api, win } = load({ open: () => ({ location: {}, closed: false }) });
+  const host = liveHost();
+  let lastSent = null;
+  const client = {
+    call: async name => (name === 'linkLastFm'
+      ? { lastFmLink: { url: 'https://www.last.fm/api/auth/', expiresInSeconds: 600 } }
+      : { scrobbleLinks: links({ listenBrainz: { trouble: lastSent } }) }),
+    post: async () => ({ scrobbleLink: { account: 'lee' } }),
+  };
+  const timers = manualTimers();
+  const view = api.mount(fakePane(host), { client, window: win, timers });
+  await view.ready;
+  host.handlers.click(clickOn('[data-sl-lastfm-link]'));
+  await settle();
+  const typing = host.querySelector('[data-sl-lb-token]');
+  Object.assign(typing, { value: 'half-a-tok', selectionStart: 4, selectionEnd: 4 });
+  typing.focus();
+
+  const before = host.paints;
+  timers.runNext();
+  await settle();
+  await settle();
+  assert.equal(host.paints, before, 'a check that changes nothing leaves the page alone');
+  assert.equal(host.ownerDocument.activeElement, typing);
+
+  view.state();
+  host.handlers.click(clickOn('[data-sl-lastfm-cancel]'));
+  const after = host.querySelector('[data-sl-lb-token]');
+  assert.notEqual(after, typing, 'the section was drawn again');
+  assert.equal(after.value, 'half-a-tok');
+  assert.equal(after.selectionStart, 4);
+  assert.equal(host.ownerDocument.activeElement, after);
+
+  host.handlers.submit({ preventDefault() {}, target: { closest: () => ({ querySelector: () => after }) } });
+  assert.equal(host.querySelector('[data-sl-lb-token]').value, 'half-a-tok', 'it stays in sight while Octo checks it');
+  await settle();
+  await settle();
+  assert.equal(host.querySelector('[data-sl-lb-token]').value, '', 'a linked token is cleared');
+});
+
+test('the owner gets the way to the dashboard wherever linking needs setting up there', () => {
+  const { api } = load();
+  const adminHref = path => `https://octo.test${path}`;
+  const noKey = links({ lastFm: { available: false, message: NO_KEY } });
+  const owner = api.contentHtml(noKey, { state: 'ready', owner: true, adminHref });
+  assert.ok(owner.includes('href="https://octo.test/admin#lastfm"'), owner);
+  const off = links({});
+  Object.assign(off, { scrobblingAllowed: false, scrobblingOffMessage: 'Scrobbling is turned off for your account.', dashboardPage: 'users' });
+  assert.ok(api.contentHtml(off, { state: 'ready', owner: true, adminHref }).includes('href="https://octo.test/admin#users"'));
+  assert.ok(!api.contentHtml(off, { state: 'ready', owner: false, adminHref }).includes('/admin'));
+  const listener = api.contentHtml(noKey, { state: 'ready', owner: false, adminHref });
+  assert.ok(!listener.includes('/admin'), listener);
+  const beside = api.contentHtml(null, { state: 'notOcto', message: 'x', owner: true, adminHref });
+  assert.ok(beside.includes('/admin#lastfm') && beside.includes('/admin#listenbrainz'), beside);
+});
+
+test('a link that never reached Octo says so, not what the browser calls it', async () => {
+  const { api, win } = load({ open: () => null });
+  const host = fakeHost();
+  const toasts = [];
+  const client = {
+    call: async name => {
+      if (name === 'linkLastFm') throw new TypeError('Failed to fetch');
+      return { scrobbleLinks: links() };
+    },
+    post: async () => { throw new TypeError('Failed to fetch'); },
+  };
+  const view = api.mount(fakePane(host), { client, window: win, toast: m => toasts.push(m), requireConnected: false });
+  await view.ready;
+  host.handlers.click(clickOn('[data-sl-lastfm-link]'));
+  await settle();
+  assert.deepEqual(toasts, [api.WORDS.noAnswer]);
+  host.handlers.submit({ preventDefault() {}, target: { closest: () => ({ querySelector: () => ({ value: 'tok' }) }) } });
+  await settle();
+  assert.equal(view.state().ui.lbError, api.WORDS.noAnswer);
+});
+
+test('once ListenBrainz is linked, replacing the token is the quiet button', () => {
+  const { api } = load();
+  const submit = html => /<button type="submit" class="([^"]+)"/.exec(html)[1];
+  assert.match(submit(api.contentHtml(links(), { state: 'ready' })), /btn-primary/);
+  assert.match(submit(api.contentHtml(links({ listenBrainz: { linked: true, valid: true } }), { state: 'ready' })), /btn-ghost/);
+  assert.match(submit(api.contentHtml(links({ listenBrainz: { linked: true, valid: false } }), { state: 'ready' })), /btn-primary/);
+});
