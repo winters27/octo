@@ -983,7 +983,7 @@ pub struct LibraryActionExecutor {
     /// Whether a copy is the very master of a library file, window by window.
     master: OnceLock<Arc<HeardMasterCheck>>,
     /// The library's version check, which Check version hands each request to.
-    version_checker: OnceLock<Arc<dyn super::version_check::VersionChecker>>,
+    version_checker: OnceLock<Weak<dyn super::version_check::VersionChecker>>,
     /// Where a replacement's R comes from.
     identities: OnceLock<Arc<dyn ReplacementIdentity>>,
     /// Told of each file whose title is written in place.
@@ -1532,9 +1532,11 @@ impl LibraryActionExecutor {
         let _ = self.identities.set(identities);
     }
 
-    /// Hands every Check version request to the library's version check.
-    pub fn use_version_checker(&self, checker: Arc<dyn super::version_check::VersionChecker>) {
-        let _ = self.version_checker.set(checker);
+    /// Hands every Check version request to the library's version check. The check edits files
+    /// through services that own this executor, so it is held weakly: neither keeps the other
+    /// alive.
+    pub fn use_version_checker(&self, checker: &Arc<dyn super::version_check::VersionChecker>) {
+        let _ = self.version_checker.set(Arc::downgrade(checker));
     }
 
     /// What the last few Check version requests found, newest first, for the action playlist's
@@ -1550,7 +1552,7 @@ impl LibraryActionExecutor {
     /// does. Never changes a file, so a dry run checks too. Consumed whatever it finds: what it
     /// found waits in Library health and on the playlist's description.
     async fn check_version(&self, request: &LibraryActionRequest) -> LibraryActionOutcome {
-        let Some(checker) = self.version_checker.get() else {
+        let Some(checker) = self.version_checker.get().and_then(Weak::upgrade) else {
             return LibraryActionOutcome::said(
                 LibraryActionState::Skipped,
                 "This server cannot check versions.",

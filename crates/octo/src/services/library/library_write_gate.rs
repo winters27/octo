@@ -7,7 +7,7 @@
 //! being moved or gets its tags written twice at once. A job waits for the placements already
 //! under way to finish before it starts.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use octo_gate_ticket::{
     GatedExclusiveWrite, GatedOwnedRwLockReadGuard, GatedRwLock, Loan, PausedExclusiveWrite,
@@ -35,8 +35,9 @@ struct Inner {
     /// Placement gate parts wired by `AppState` so services that already hold a `LibraryWriteGate`
     /// can reach the gate without widening their constructor signatures.
     gate_parts: OnceLock<GateParts>,
-    /// Pool checker registered by `FamilyPool` before or after `set_gate_parts` runs.
-    pool_checker: OnceLock<Arc<dyn PoolChecker>>,
+    /// Pool checker registered by `FamilyPool` before or after `set_gate_parts` runs. Held weakly:
+    /// the pool owns this gate.
+    pool_checker: OnceLock<Weak<dyn PoolChecker>>,
 }
 
 struct JobSlot {
@@ -211,18 +212,21 @@ impl LibraryWriteGate {
     /// already-registered pool checker onto the placement gate.
     pub(crate) fn set_gate_parts(&self, parts: GateParts) {
         let _ = self.inner.gate_parts.set(parts);
-        if let (Some(parts), Some(pool)) = (self.inner.gate_parts.get(), self.inner.pool_checker.get()) {
-            parts.gate.attach_pool_checker(Arc::clone(pool));
+        self.attach_pool_checker();
+    }
+
+    fn attach_pool_checker(&self) {
+        let pool = self.inner.pool_checker.get().and_then(Weak::upgrade);
+        if let (Some(parts), Some(pool)) = (self.inner.gate_parts.get(), pool) {
+            parts.gate.attach_pool_checker(pool);
         }
     }
 
     /// Registers `FamilyPool`'s checker so it attaches to `PlacementGate` whether registered
     /// before or after `set_gate_parts`.
     pub(crate) fn register_pool_checker(&self, pool: Arc<dyn PoolChecker>) {
-        let _ = self.inner.pool_checker.set(pool);
-        if let (Some(parts), Some(pool)) = (self.inner.gate_parts.get(), self.inner.pool_checker.get()) {
-            parts.gate.attach_pool_checker(Arc::clone(pool));
-        }
+        let _ = self.inner.pool_checker.set(Arc::downgrade(&pool));
+        self.attach_pool_checker();
     }
 
     /// Returns the server's [`GateParts`] when wired through `AppState`.

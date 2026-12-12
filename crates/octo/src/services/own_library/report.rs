@@ -373,20 +373,25 @@ pub fn retagged(
     Ok(())
 }
 
-/// The Navidrome-mode sink: any music write asks the library server to rescan soon.
+/// The Navidrome-mode sink: any music write asks the library server to rescan soon. The gate keeps
+/// this sink, and the library the rescan asks keeps the gate, so the rescan is held weakly.
 pub struct NavidromeSink {
-    rescan: Arc<LibraryRescan>,
+    rescan: Weak<LibraryRescan>,
 }
 
 impl NavidromeSink {
-    pub fn new(rescan: Arc<LibraryRescan>) -> Arc<NavidromeSink> {
-        Arc::new(NavidromeSink { rescan })
+    pub fn new(rescan: &Arc<LibraryRescan>) -> Arc<NavidromeSink> {
+        Arc::new(NavidromeSink {
+            rescan: Arc::downgrade(rescan),
+        })
     }
 }
 
 impl MusicReports for NavidromeSink {
     fn report(&self, _event: MusicEvent) {
-        self.rescan.soon();
+        if let Some(rescan) = self.rescan.upgrade() {
+            rescan.soon();
+        }
     }
 }
 

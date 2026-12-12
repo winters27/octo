@@ -13,8 +13,8 @@
 //!   late import is still Octo's, taken out of the library and put back with the pick.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use octo_core::common::dotnet;
@@ -85,7 +85,34 @@ fn canceled() -> LidarrError {
     LidarrError::Canceled("A task was canceled.".into())
 }
 
+/// The replacements of a heart service held weakly, for the track fetcher that service's own
+/// downloads go through: neither keeps the other alive.
+struct WeakReplacements(Weak<Inner>);
+
+#[async_trait]
+impl LidarrReplacements for WeakReplacements {
+    async fn fetch_from(
+        &self,
+        album: LidarrAlbumCandidate,
+        request: &LidarrTrackRequest,
+        destination: &str,
+        ct: &CancellationToken,
+    ) -> Result<LidarrFetched, LidarrError> {
+        let inner = self.0.upgrade().ok_or_else(canceled)?;
+        inner.fetch_from(album, request, destination, ct).await
+    }
+
+    async fn first_pick(&self, request: &LidarrTrackRequest) -> Option<String> {
+        self.0.upgrade()?.first_pick(request).await
+    }
+}
+
 impl LidarrHeartAcquisitionService {
+    /// What the track fetcher runs a replacement's pick and follow with.
+    pub fn replacements(&self) -> Arc<dyn LidarrReplacements> {
+        Arc::new(WeakReplacements(Arc::downgrade(&self.inner)))
+    }
+
     /// How many replacements' fetches wait for a song of the album, for tests that start two.
     #[cfg(test)]
     pub(crate) fn fetches_waiting(&self, foreign_album_id: &str) -> usize {

@@ -2398,7 +2398,7 @@ impl OwnLibraryService {
         });
         let reports: MusicSink = match &sink {
             Some(sink) => Arc::clone(sink) as MusicSink,
-            None => NavidromeSink::new(parts.rescan) as MusicSink,
+            None => NavidromeSink::new(&parts.rescan) as MusicSink,
         };
         self.gate.gate.set_write_hooks(WriteHooks {
             sink: reports,

@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -578,12 +578,13 @@ pub trait PoolChecker: Send + Sync {
 }
 
 /// Default checker delegating to attached `MusicRootChecker` and `PoolChecker` backends when
-/// present, falling back to basic directory-open verification before services attach.
+/// present, falling back to basic directory-open verification before services attach. The backends
+/// own the gate this checker belongs to, so they are held weakly: neither keeps the other alive.
 pub struct DefaultTargetChecker {
     settings: Arc<SettingsStore>,
     music_folder: MusicFolder,
-    music_root: RwLock<Option<Arc<dyn MusicRootChecker>>>,
-    pool: RwLock<Option<Arc<dyn PoolChecker>>>,
+    music_root: RwLock<Option<Weak<dyn MusicRootChecker>>>,
+    pool: RwLock<Option<Weak<dyn PoolChecker>>>,
     last_music_report: Mutex<Option<CheckReport>>,
 }
 
@@ -598,12 +599,20 @@ impl DefaultTargetChecker {
         }
     }
 
-    pub fn set_music_root(&self, checker: Arc<dyn MusicRootChecker>) {
-        *self.music_root.write() = Some(checker);
+    pub fn set_music_root(&self, checker: &Arc<dyn MusicRootChecker>) {
+        *self.music_root.write() = Some(Arc::downgrade(checker));
     }
 
-    pub fn set_pool(&self, checker: Arc<dyn PoolChecker>) {
-        *self.pool.write() = Some(checker);
+    pub fn set_pool(&self, checker: &Arc<dyn PoolChecker>) {
+        *self.pool.write() = Some(Arc::downgrade(checker));
+    }
+
+    fn music_root(&self) -> Option<Arc<dyn MusicRootChecker>> {
+        self.music_root.read().as_ref().and_then(Weak::upgrade)
+    }
+
+    fn pool(&self) -> Option<Arc<dyn PoolChecker>> {
+        self.pool.read().as_ref().and_then(Weak::upgrade)
     }
 
     pub fn last_music_report(&self) -> Option<CheckReport> {
@@ -616,11 +625,9 @@ impl TargetChecker for DefaultTargetChecker {
     fn root_path(&self, target: Target) -> PathBuf {
         match target {
             Target::MusicRoot => self
-                .music_root
-                .read()
-                .as_ref()
+                .music_root()
                 .map_or_else(|| self.music_folder.current(), |c| c.root_path()),
-            Target::Pool => self.pool.read().as_ref().map_or_else(
+            Target::Pool => self.pool().map_or_else(
                 || PathBuf::from(members_place::resolve(&self.settings, &self.music_folder)),
                 |c| c.root_path(),
             ),
@@ -635,16 +642,14 @@ impl TargetChecker for DefaultTargetChecker {
     ) -> CheckVerdict {
         match target {
             Target::MusicRoot => {
-                let backend = self.music_root.read().clone();
-                if let Some(backend) = backend {
+                if let Some(backend) = self.music_root() {
                     let (verdict, report) = backend.check_music_root(root, tracker).await;
                     *self.last_music_report.lock() = Some(report);
                     return verdict;
                 }
             }
             Target::Pool => {
-                let backend = self.pool.read().clone();
-                if let Some(backend) = backend {
+                if let Some(backend) = self.pool() {
                     return backend.check_pool(root, tracker).await;
                 }
             }
@@ -696,7 +701,7 @@ impl TargetChecker for DefaultTargetChecker {
 
     fn request_proof_pass(&self, target: Target) {
         if target == Target::MusicRoot
-            && let Some(backend) = self.music_root.read().clone()
+            && let Some(backend) = self.music_root()
         {
             backend.request_proof_pass();
         }
@@ -1159,14 +1164,14 @@ impl PlacementGate {
     /// Attaches the real `MusicRoot` checker backend onto the default checker without replacing
     /// any custom checker installed via `GateOptions` or `set_checker`.
     pub fn attach_music_root_checker(&self, checker: Arc<dyn MusicRootChecker>) {
-        self.default_checker.set_music_root(checker);
+        self.default_checker.set_music_root(&checker);
         set_live_roots(self.live_roots());
     }
 
     /// Attaches the real `Pool` checker backend onto the default checker without replacing any
     /// custom checker installed via `GateOptions` or `set_checker`.
     pub fn attach_pool_checker(&self, checker: Arc<dyn PoolChecker>) {
-        self.default_checker.set_pool(checker);
+        self.default_checker.set_pool(&checker);
         set_live_roots(self.live_roots());
     }
 

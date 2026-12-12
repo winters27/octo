@@ -76,5 +76,8 @@ tokio = { workspace = true, features = ["test-util"] }
 octo-media = { workspace = true, features = ["fixtures"] }
 wiremock.workspace = true
 
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["process"] }
+
 [lints]
 workspace = true

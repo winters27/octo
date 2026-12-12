@@ -66,7 +66,7 @@ use crate::services::family::LibraryWriteGate as FamilyWriteGate;
 use crate::services::family::family_playlist_store::FamilyKept;
 use crate::services::family::pool::MemberStars;
 use crate::services::family::request_service::{
-    FamilyEvents, LiveRequestCatalog, LiveRequestFetcher, RequestParts, RequestService,
+    FamilyEvents, FixRequestRunner, LiveRequestCatalog, LiveRequestFetcher, RequestParts, RequestService,
 };
 use crate::services::family::{
     AnswerRules, AudioGate, DeviceRegistry, FamilyPlacement, FamilyPlaylistStore, FamilyPool,
@@ -866,10 +866,15 @@ fn wire_written_files(
         navidrome.navidrome_song_path_resolver.clone(),
         navidrome.song_path_roots.clone(),
     )));
-    // Members' own songs are written too, so the memory settles them by their rows as well.
+    // Members' own songs are written too, so the memory settles them by their rows as well. It reads
+    // the snapshot, so the snapshot holds it weakly: neither keeps the other alive.
     snapshot.on_still_read_whole({
-        let written = Arc::clone(&stores.edit_written);
-        Arc::new(move |index| written.settle(index))
+        let written = Arc::downgrade(&stores.edit_written);
+        Arc::new(move |index| {
+            if let Some(written) = written.upgrade() {
+                written.settle(index);
+            }
+        })
     });
     album_rule.use_joins(Arc::new(JournalJoins::new(stores.tag_edit_journal.clone())));
 }
@@ -1400,7 +1405,7 @@ impl Acquisition {
             },
         );
         // A replacement's fetch is picked and followed as a heart's search is.
-        lidarr_fetcher.use_replacements(Arc::new(lidarr_heart_service.clone()));
+        lidarr_fetcher.use_replacements(lidarr_heart_service.replacements());
         // A pick a restart cut short before its search is put back, and every search a restart
         // cut short is followed on.
         lidarr_heart_service.resume_after_restart();
@@ -1523,14 +1528,16 @@ impl Acquisition {
                     );
                 })
             }));
-            let kept = kept_rechecks.clone();
+            let kept = Arc::downgrade(&kept_rechecks);
             stores
                 .external_id_registry
                 .on_heard(Arc::new(move |id: &str, _: &str, _: &HeardRecord| {
-                    let (kept, id) = (kept.clone(), id.to_string());
-                    tokio::spawn(async move {
-                        kept.song_event(SoulseekMetadataService::PROVIDER_NAME, &id).await
-                    });
+                    if let Some(kept) = kept.upgrade() {
+                        let id = id.to_string();
+                        tokio::spawn(async move {
+                            kept.song_event(SoulseekMetadataService::PROVIDER_NAME, &id).await
+                        });
+                    }
                 }));
         }
         let heart_acquisition_coordinator = HeartAcquisitionCoordinator::new(
@@ -1745,7 +1752,7 @@ impl Acquisition {
         }
         // Connect Album-mode background walks to heart take-back and late-load journal recovery.
         if let Some(base) = &base_download {
-            struct CoordinatorWalkTakeBackHook(Arc<HeartAcquisitionCoordinator>);
+            struct CoordinatorWalkTakeBackHook(std::sync::Weak<HeartAcquisitionCoordinator>);
             impl crate::services::common::WalkTakeBackHook for CoordinatorWalkTakeBackHook {
                 fn register_walk(
                     &self,
@@ -1754,10 +1761,12 @@ impl Acquisition {
                     person: &str,
                     stop: CancellationToken,
                 ) -> Box<dyn Send + Sync> {
-                    Box::new(self.0.register_walk_run(provider, trigger_song, person, stop))
+                    Box::new(self.0.upgrade().map(|coordinator| {
+                        coordinator.register_walk_run(provider, trigger_song, person, stop)
+                    }))
                 }
             }
-            base.set_walk_take_back(Arc::new(CoordinatorWalkTakeBackHook(Arc::clone(
+            base.set_walk_take_back(Arc::new(CoordinatorWalkTakeBackHook(Arc::downgrade(
                 &heart_acquisition_coordinator,
             ))));
             base.set_held_settle_queue(Arc::clone(&track_acquisition_queue));
@@ -2180,6 +2189,26 @@ fn own_library_parts(
         gate,
         seams,
     }
+}
+
+/// Starts an approved fix request in `song_fix`. The fix service owns the request service this is
+/// given to, so it is held weakly: neither keeps the other alive.
+fn fix_runner(song_fix: &Arc<SongFixService>) -> FixRequestRunner {
+    let song_fix = Arc::downgrade(song_fix);
+    Arc::new(move |song_id, spec, owner| {
+        let song_fix = song_fix.clone();
+        Box::pin(async move {
+            let could_not = || "Could not start fixing this song.".to_string();
+            let service = song_fix.upgrade().ok_or_else(could_not)?;
+            match service.start_approved_fix_request(&song_id, &spec, &owner).await {
+                Ok(snapshot) if matches!(snapshot.state.as_str(), "failed" | "busy") => {
+                    Err(snapshot.detail.unwrap_or_else(could_not))
+                }
+                Ok(_) => Ok(()),
+                Err(err) => Err(err.message),
+            }
+        })
+    })
 }
 
 /// Fills the library slot with Octo's own library when nothing filled it at build (Octo mode).
@@ -4436,13 +4465,23 @@ impl AppState {
         let lists = self.list_changed.clone();
         self.generated_playlists
             .on_draws_saved(Arc::new(move || lists.flush()));
-        let held = self.held_files();
-        self.local_library
-            .on_mapping_paths(Arc::new(move |paths: &[String]| held.forget_lengths(paths)));
+        self.wire_mapping_paths();
         if let Some(manage) = self.manage.as_ref() {
             let attention = Arc::clone(&self.attention);
             manage.on_change(Arc::new(move || attention.bump()));
         }
+    }
+
+    /// Has the held files forget the lengths of files whose mapping changed. They read the local
+    /// library, so its hook holds them weakly: neither keeps the other alive.
+    fn wire_mapping_paths(&self) {
+        let held = Arc::downgrade(&self.held_files());
+        self.local_library
+            .on_mapping_paths(Arc::new(move |paths: &[String]| {
+                if let Some(held) = held.upgrade() {
+                    held.forget_lengths(paths);
+                }
+            }));
     }
 
     /// Wires the held files as [`Self::wire_answers`] and [`Self::wire_bpm`] wire them, for a test
@@ -4450,9 +4489,7 @@ impl AppState {
     /// they are built again over the stores it holds now.
     #[cfg(test)]
     pub(crate) fn rewire_held_files(&self) {
-        let held = self.held_files();
-        self.local_library
-            .on_mapping_paths(Arc::new(move |paths: &[String]| held.forget_lengths(paths)));
+        self.wire_mapping_paths();
         self.held_files().set_bpm(self.sonic_worker.transitions().clone());
     }
 
@@ -4903,10 +4940,10 @@ impl AppState {
                 },
             )),
         );
-        library_actions
-            .executor
-            .use_version_checker(library_identity_sweep.clone()
-                as Arc<dyn crate::services::library::version_check::VersionChecker>);
+        library_actions.executor.use_version_checker(
+            &(library_identity_sweep.clone()
+                as Arc<dyn crate::services::library::version_check::VersionChecker>),
+        );
         let identity_sweep = library_identity_sweep.clone();
         workers.register("LibraryIdentitySweep", move |stopping| {
             identity_sweep.clone().run(stopping)
@@ -5058,21 +5095,7 @@ impl AppState {
         library_jobs
             .upgrade_worker
             .use_fix_observer(Arc::clone(&song_fix) as Arc<dyn FixJobObserver>);
-        let song_fix_for_requests = Arc::clone(&song_fix);
-        family_requests
-            .service
-            .use_fix_runner(Arc::new(move |song_id, spec, owner| {
-                let service = Arc::clone(&song_fix_for_requests);
-                Box::pin(async move {
-                    match service.start_approved_fix_request(&song_id, &spec, &owner).await {
-                        Ok(snapshot) if matches!(snapshot.state.as_str(), "failed" | "busy") => Err(snapshot
-                            .detail
-                            .unwrap_or_else(|| "Could not start fixing this song.".to_string())),
-                        Ok(_) => Ok(()),
-                        Err(err) => Err(err.message),
-                    }
-                })
-            }));
+        family_requests.service.use_fix_runner(fix_runner(&song_fix));
         let (journal, run_journal) = edit_journal(
             &config_dir,
             &own_library,
@@ -5581,6 +5604,8 @@ impl AppState {
         settings: AppSettings,
         mut overrides: TestServices,
     ) -> (AppState, octo_gate_ticket::ViolationGuard) {
+        #[cfg(test)]
+        crate::services::test_support::open_as_many_files_as_allowed();
         overrides.music_graph_bundled.get_or_insert(None);
         let mut settings = settings;
         settings.admin.sign_in = overrides.sign_in.clone().unwrap_or_else(|| "off".to_string());
@@ -5944,10 +5969,10 @@ impl AppState {
             &family_navidrome.2,
             None,
         );
-        library_actions
-            .executor
-            .use_version_checker(library_identity_sweep.clone()
-                as Arc<dyn crate::services::library::version_check::VersionChecker>);
+        library_actions.executor.use_version_checker(
+            &(library_identity_sweep.clone()
+                as Arc<dyn crate::services::library::version_check::VersionChecker>),
+        );
         // The download service joins a single to the library's own album, as the app's does.
         if let Some(base) = &acquisition.base_download {
             base.set_library_sources(
@@ -6060,21 +6085,7 @@ impl AppState {
         library_jobs
             .upgrade_worker
             .use_fix_observer(Arc::clone(&song_fix) as Arc<dyn FixJobObserver>);
-        let song_fix_for_requests = Arc::clone(&song_fix);
-        family_requests
-            .service
-            .use_fix_runner(Arc::new(move |song_id, spec, owner| {
-                let service = Arc::clone(&song_fix_for_requests);
-                Box::pin(async move {
-                    match service.start_approved_fix_request(&song_id, &spec, &owner).await {
-                        Ok(snapshot) if matches!(snapshot.state.as_str(), "failed" | "busy") => Err(snapshot
-                            .detail
-                            .unwrap_or_else(|| "Could not start fixing this song.".to_string())),
-                        Ok(_) => Ok(()),
-                        Err(err) => Err(err.message),
-                    }
-                })
-            }));
+        family_requests.service.use_fix_runner(fix_runner(&song_fix));
         // Synchronous tests build this state outside a runtime; they make no music writes.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let (journal, _run_journal) = edit_journal(
@@ -6938,6 +6949,55 @@ mod tests {
         assert_eq!(off.detail.as_deref(), Some("Library actions are off."));
         assert_eq!(state.library_action_rating_worker.pending(), 0);
         assert!(!state.upgrade_sources.ready());
+    }
+
+    /// A state that is dropped takes its services with it. One kept alive by a loop of strong holds
+    /// keeps its threads and the runtime it was built on, and so their open files, for good.
+    #[test]
+    fn a_dropped_state_leaves_no_service_behind() {
+        use octo_core::settings::ServerMode;
+
+        fn holders<T: ?Sized + Send + Sync + 'static>(service: &Arc<T>) -> Box<dyn Fn() -> usize> {
+            let service = Arc::downgrade(service);
+            Box::new(move || service.strong_count())
+        }
+
+        macro_rules! services_of {
+            ($state:expr, $($service:ident)+) => {
+                vec![$((stringify!($service), holders(&$state.$service))),+]
+            };
+        }
+
+        let mut left: Vec<String> = Vec::new();
+        for mode in [ServerMode::Navidrome, ServerMode::Octo] {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            let services = runtime.block_on(async {
+                let mut settings = AppSettings::default();
+                settings.server.mode = mode;
+                let state = AppState::for_tests(settings);
+                services_of!(
+                    state,
+                    settings own_library placement_gate accounts user_data action_drivers
+                    library_action_executor library_action_journal library_identity_sweep library_edits
+                    library_health local_library library_index family_pool_service family_request_service
+                    song_fix external_id_registry download_service lidarr_track_fetcher lidarr_hearts
+                    track_acquisition_queue heart_acquisition_coordinator upgrade_queue upgrade_worker
+                    song_finder imports prefetch music_metadata library_snapshot edit_written
+                    album_rule library_rescan attention
+                )
+            });
+            drop(runtime);
+            left.extend(
+                services
+                    .iter()
+                    .filter(|(_, holders)| holders() > 0)
+                    .map(|(name, holders)| format!("{mode:?} {name} ({})", holders())),
+            );
+        }
+        assert!(left.is_empty(), "still held: {left:?}");
     }
 
     /// The genre backfill and the cover upgrade: their stores flush and their workers run
