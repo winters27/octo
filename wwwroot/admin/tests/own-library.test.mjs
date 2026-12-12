@@ -257,7 +257,7 @@ test('Show files opens the newest report and a second click closes it', async ()
 });
 
 test('the page wires the card: its holder, files, refresh and settings form', () => {
-  assert.match(indexHtml, /<div class="own-library-holder" id="own-library-card" hidden><\/div>/);
+  assert.match(indexHtml, /<div class="own-library-holder" id="own-library-card" data-spot="own-library" hidden><\/div>/);
   assert.match(indexHtml, /href="\/admin\/own-library\.css"/);
   assert.match(indexHtml, /src="\/admin\/own-library\.js"/);
   assert.match(indexHtml, /data-section="own-library"/);
