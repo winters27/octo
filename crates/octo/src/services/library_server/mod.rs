@@ -7,6 +7,7 @@
 //! `relay_cover_art`, `open_audio_stream`, `relay_events`) routes here in-process with zero
 //! external Navidrome URL.
 
+pub mod artist_info;
 pub mod cover;
 mod idle_cutoff;
 pub mod in_process;
@@ -108,6 +109,7 @@ pub struct LibraryServer {
     external_ids: Option<Arc<ExternalIdRegistry>>,
     artist_images: std::sync::OnceLock<std::path::PathBuf>,
     zip_slots: zip_download::ZipSlots,
+    artist_info: std::sync::OnceLock<Arc<artist_info::ArtistInfoService>>,
 }
 
 impl LibraryServer {
@@ -125,6 +127,7 @@ impl LibraryServer {
             external_ids: None,
             artist_images: std::sync::OnceLock::new(),
             zip_slots: zip_download::ZipSlots::default(),
+            artist_info: std::sync::OnceLock::new(),
         })
     }
 
@@ -145,6 +148,7 @@ impl LibraryServer {
             external_ids: Some(external_ids),
             artist_images: std::sync::OnceLock::new(),
             zip_slots: zip_download::ZipSlots::default(),
+            artist_info: std::sync::OnceLock::new(),
         })
     }
 
@@ -212,44 +216,6 @@ impl LibraryServer {
             return cover::extract_cover(target, size).await;
         }
         None
-    }
-
-    /// `getArtistInfo` (`key` `artistInfo`) and `getArtistInfo2` (`artistInfo2`): the signed
-    /// links of the artist's uploaded picture, or an empty answer, also when the artist is in
-    /// no library `scope` sees.
-    async fn handle_artist_info(
-        &self,
-        scope: &LibraryScope,
-        params: &[(String, String)],
-        fmt: &WireFormat,
-        key: &str,
-    ) -> RenderedReply {
-        use crate::services::manage::artist_images;
-        let links = async {
-            let dir = self.artist_images.get()?;
-            let id = param_non_empty(params, "id")?;
-            let id = id.strip_prefix("ar-").unwrap_or(id);
-            if !artist_images::valid_id(id) {
-                return None;
-            }
-            // An alias a merge left links the picture of the artist it was merged into.
-            let live = self.artist_in_scope(id, scope).await?;
-            if !artist_images::valid_id(&live) {
-                return None;
-            }
-            let link_key = self.accounts.image_url_key()?;
-            let metadata = tokio::fs::metadata(dir.join(format!("{live}.jpg"))).await.ok()?;
-            let v = artist_images::version_of(&metadata);
-            Some(
-                artist_images::LINK_SIZES
-                    .iter()
-                    .map(|(name, size)| (*name, artist_images::signed_url(&link_key, &live, &v, *size)))
-                    .collect::<Vec<_>>(),
-            )
-        }
-        .await
-        .unwrap_or_default();
-        response::artist_info(fmt, key, &links)
     }
 
     fn external_track_to_song_item(
@@ -495,8 +461,14 @@ impl LibraryServer {
             "getvideoinfo" => response::error(&fmt, 70, "Video not found"),
 
             // External metadata endpoints: clean empty Subsonic envelopes.
-            "getartistinfo" => self.handle_artist_info(&scope, params, &fmt, "artistInfo").await,
-            "getartistinfo2" => self.handle_artist_info(&scope, params, &fmt, "artistInfo2").await,
+            "getartistinfo" => {
+                self.artist_info_reply(&principal, &scope, params, headers, &fmt, "artistInfo")
+                    .await
+            }
+            "getartistinfo2" => {
+                self.artist_info_reply(&principal, &scope, params, headers, &fmt, "artistInfo2")
+                    .await
+            }
             "getalbuminfo" => response::ok_empty_element(&fmt, "albumInfo"),
             "getalbuminfo2" => response::ok_empty_element(&fmt, "albumInfo"),
             "getsimilarsongs" => response::ok_empty_element(&fmt, "similarSongs"),
@@ -2764,7 +2736,7 @@ impl LibraryServer {
         };
         let scope = LibraryScope::for_principal(&principal, None);
         let uploaded_size = parse_i64(params, "size").and_then(|v| i32::try_from(v).ok());
-        if let Some(found) = self.uploaded_artist_image(id, uploaded_size, &scope).await {
+        if let Some(found) = self.artist_picture(id, uploaded_size, &scope).await {
             return Ok(Some(found));
         }
         let Some(query) = self.query_engine() else {

@@ -3802,6 +3802,8 @@ pub struct TestServices {
     pub apple_catalog_base_url: Option<String>,
     /// The clock the crash report store reads (the system's when `None`), so a test moves time.
     pub crash_clock: Option<Clock>,
+    /// Where library artist info is looked up (a test's mock server); None attaches no lookups.
+    pub artist_info_hosts: Option<crate::services::library_server::artist_info::ArtistInfoHosts>,
     /// The clock the browse session store reads (the system's when `None`), so a test moves time.
     pub browse_sessions_clock: Option<Clock>,
     /// The server's log file (a file beside the test's config folder when `None`).
@@ -5155,6 +5157,22 @@ impl AppState {
             Arc::clone(&stores.external_id_registry),
         );
         library_server.set_artist_images(crate::services::manage::artist_images::images_dir(&config_dir));
+        {
+            use crate::services::library_server::artist_info::{ArtistInfoParts, ArtistInfoService};
+            let artist_info = ArtistInfoService::new(ArtistInfoParts {
+                config_dir: config_dir.to_path_buf(),
+                settings: Arc::clone(&settings),
+                own_library: Arc::clone(&own_library),
+                last_fm: Arc::clone(&integrations.last_fm),
+                deezer: Arc::clone(&clients.deezer_metadata),
+                music_brainz: Arc::clone(&clients.music_brainz),
+                apple: Arc::clone(charts.top_songs.apple()),
+                music_graph: Arc::clone(radio.music_graph.store()),
+                hosts: Default::default(),
+            });
+            library_server.set_artist_info(Arc::clone(&artist_info));
+            workers.register("ArtistInfo", move |stopping| artist_info.clone().run(stopping));
+        }
         navidrome.subsonic_proxy.set_local_upstream(library_server);
         let backup_registry = Arc::new(BackupRegistry::with_defaults());
         backup_registry.register_dir("artist-images");
@@ -6046,6 +6064,20 @@ impl AppState {
             Arc::clone(&stores.external_id_registry),
         );
         library_server.set_artist_images(crate::services::manage::artist_images::images_dir(&config_dir));
+        if let Some(hosts) = overrides.artist_info_hosts.clone() {
+            use crate::services::library_server::artist_info::{ArtistInfoParts, ArtistInfoService};
+            library_server.set_artist_info(ArtistInfoService::new(ArtistInfoParts {
+                config_dir: config_dir.to_path_buf(),
+                settings: Arc::clone(&settings),
+                own_library: Arc::clone(&own_library),
+                last_fm: Arc::clone(&integrations.last_fm),
+                deezer: Arc::clone(&clients.deezer_metadata),
+                music_brainz: Arc::clone(&clients.music_brainz),
+                apple: Arc::clone(charts.top_songs.apple()),
+                music_graph: Arc::clone(radio.music_graph.store()),
+                hosts,
+            }));
+        }
         navidrome.subsonic_proxy.set_local_upstream(library_server);
         let backup_registry = Arc::new(BackupRegistry::with_defaults());
         backup_registry.register_dir("artist-images");

@@ -20,8 +20,8 @@ use crate::controllers::subsonic::accounts::authenticate_octo_call;
 use crate::controllers::subsonic::action_helpers::SubsonicCall;
 use crate::http::routes::RouteSet;
 use crate::services::family::family_caller;
+use crate::services::library_server::artist_info::pictures as artist_pictures;
 use crate::services::library_server::cover;
-use crate::services::library_server::query::CoverTarget;
 use crate::services::manage::art::{COVER_MAX_PX, COVER_QUALITY};
 use crate::services::manage::artist_images;
 use crate::services::manage::candidates::PREVIEW_PX;
@@ -274,26 +274,27 @@ pub async fn get_artist_image(
     let Some(service) = state.manage.clone() else {
         return missing();
     };
-    let target = CoverTarget {
-        audio_path: None,
-        folder_dir: Some(artist_images::images_dir(&service.parts().data_dir)),
-        folder_images: vec![format!("{id}.jpg")],
-        folder_indexed: true,
-        prefer_embedded: false,
+    let library = state.own_library.live_store();
+    let Some(picture) = artist_pictures::find(&service.parts().data_dir, library, id).await else {
+        return missing();
     };
+    let target = picture.target();
     let requested = i32::try_from(artist_images::clamp_size(size))
         .ok()
         .filter(|size| *size > 0);
     match cover::extract_cover(target, requested).await {
-        Some(found) => (
-            [
-                (CONTENT_TYPE, found.content_type),
-                (LAST_MODIFIED, found.last_modified),
-                (ETAG, found.etag),
-            ],
-            found.bytes,
-        )
-            .into_response(),
+        Some(found) => {
+            picture.mark_served().await;
+            (
+                [
+                    (CONTENT_TYPE, found.content_type),
+                    (LAST_MODIFIED, found.last_modified),
+                    (ETAG, found.etag),
+                ],
+                found.bytes,
+            )
+                .into_response()
+        }
         None => missing(),
     }
 }

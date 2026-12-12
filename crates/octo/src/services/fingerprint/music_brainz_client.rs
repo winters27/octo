@@ -875,6 +875,32 @@ impl MusicBrainzClient {
         Some(parse_artist_catalog_links(&doc))
     }
 
+    /// MusicBrainz's whole answer for an artist id with its links and release groups
+    /// (`inc=url-rels+release-groups`), asked on `lane` and kept a day beside the answer
+    /// [`Self::artist_catalog_links`] keeps. Not known for an id that is not a MusicBrainz id or
+    /// one MusicBrainz has no artist under; busy when it could not be asked.
+    pub async fn artist_links_document(&self, mbid: &str, lane: Lane) -> MusicBrainzFact<Value> {
+        let id = dotnet::to_lower_invariant(mbid.trim());
+        if !pure::is_mbid(&id) {
+            return MusicBrainzFact::NotKnown;
+        }
+        let key = format!("artist-catalog-links|{id}");
+        if let Some(Cached::Json(doc)) = self.cache.get(&key) {
+            return MusicBrainzFact::Known(doc);
+        }
+        let relative = format!("artist/{id}?inc=url-rels+release-groups&fmt=json");
+        match self.ask_on(&relative, "artist links", lane).await {
+            Ok(Asked::Answer(doc)) => {
+                self.cache
+                    .set(key, Cached::Json(doc.clone()), 1, Self::ARTIST_TTL);
+                MusicBrainzFact::Known(doc)
+            }
+            Ok(Asked::NotKnown | Asked::Refused) => MusicBrainzFact::NotKnown,
+            Ok(Asked::GaveUp) => MusicBrainzFact::GaveUp,
+            Ok(Asked::Busy { .. }) | Err(_) => MusicBrainzFact::Busy,
+        }
+    }
+
     /// Where the artist of this name is from, by a name search that takes only the same name
     /// (`pure::searched_artist_country`): a two-letter country, empty when no result is that
     /// artist or it names no country, None when MusicBrainz could not be asked. On the

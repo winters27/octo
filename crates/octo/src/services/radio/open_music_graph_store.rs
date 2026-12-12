@@ -852,6 +852,36 @@ impl MountedGraph {
             }
         }
     }
+
+    /// The artists the graph's artist edges link to one, strongest first, each name with its
+    /// weight from 0 to 1.
+    fn similar_artist_names(
+        &self,
+        artist_norm: &str,
+        artist_mbid: Option<[u8; 16]>,
+        limit: usize,
+    ) -> Vec<(String, f64)> {
+        let Some((_, artist_row)) = self.find_artist(artist_norm, artist_mbid) else {
+            return Vec::new();
+        };
+        let mut edges = self.read_edges(
+            self.header.artist_edges_off,
+            self.header.artist_edges_count,
+            artist_row.sim_off,
+            artist_row.sim_len,
+        );
+        edges.sort_by_key(|edge| std::cmp::Reverse(edge.1));
+        edges
+            .into_iter()
+            .filter_map(|(neighbor, weight)| {
+                let row = self.read_artist_row(neighbor)?;
+                let name = self.read_string(row.name_off, row.name_len)?;
+                let weight = (f64::from(weight) / 65535.0).clamp(0.0, 1.0);
+                (!name.trim().is_empty()).then_some((name, weight))
+            })
+            .take(limit)
+            .collect()
+    }
 }
 
 pub struct OpenMusicGraphStore {
@@ -1386,6 +1416,25 @@ impl OpenMusicGraphStore {
             },
         );
         hits
+    }
+
+    /// The artists the mounted graph links to `artist` (found by its MusicBrainz id, else by
+    /// name), strongest first, at most `limit`, each with its weight from 0 to 1. Empty when no
+    /// graph is mounted or the graph does not know the artist.
+    pub fn similar_artists(
+        &self,
+        artist: &str,
+        artist_mbid: Option<&str>,
+        limit: usize,
+    ) -> Vec<(String, f64)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mounted = self.mounted.load();
+        let Some(graph) = mounted.as_ref() else {
+            return Vec::new();
+        };
+        graph.similar_artist_names(&norm_text(artist), artist_mbid.and_then(parse_uuid), limit)
     }
 
     pub fn tag_songs(&self, tag: &str, limit: usize) -> Vec<GraphTrackHit> {

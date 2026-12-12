@@ -109,6 +109,9 @@ fn missing_from(document: &Value) -> Vec<String> {
         if section == "Backup" && document.get("Backup").is_none() {
             continue;
         }
+        if section == "ArtistInfo" && document.get("ArtistInfo").is_none() {
+            continue;
+        }
         for name in names {
             // Mornye's row is stored apart from the heart download sources and reaches the page
             // as a row of that list, never as a setting of its own.
@@ -1847,6 +1850,27 @@ async fn effective_document_keeps_backup() {
         );
         assert_eq!(document["Backup"]["SnapshotIntervalHours"], 12, "{path}");
         assert_eq!(document["Backup"]["KeepSnapshots"], 14, "{path}");
+        assert_eq!(missing_from(&document), Vec::<String>::new(), "{path}");
+    }
+}
+
+/// The artist pictures' disk budget is config only, like the Gate timings: at its default neither
+/// document lists it; once changed or saved both list it, so a save never drops it.
+#[tokio::test]
+async fn effective_document_keeps_artist_info() {
+    let (_, defaults) = factory();
+    for path in ["/api/admin/settings", "/api/admin/raw-config"] {
+        let document = get(&defaults, path).await.json();
+        assert!(document.get("ArtistInfo").is_none(), "{path}");
+    }
+
+    let mut settings = factory_settings();
+    settings.artist_info.picture_budget_mb = 40;
+    let guarded_state = AppState::for_tests(settings);
+    let on = app((*guarded_state).clone());
+    for path in ["/api/admin/settings", "/api/admin/raw-config"] {
+        let document = get(&on, path).await.json();
+        assert_eq!(document["ArtistInfo"]["PictureBudgetMB"], 40, "{path}");
         assert_eq!(missing_from(&document), Vec::<String>::new(), "{path}");
     }
 }

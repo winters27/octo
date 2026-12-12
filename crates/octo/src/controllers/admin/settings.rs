@@ -14,10 +14,10 @@ use octo_core::common::dotnet::{is_blank, ordinal_ignore_case_key, utf16_len};
 use octo_core::common::layout::Layout;
 use octo_core::json::dom::Node;
 use octo_core::settings::{
-    AnimatedArtMode, BackupSettings, FamilySettings, FolderStructure, GateSettings, GenreMatchMode,
-    JsonObject, LastFmUserSession, LibraryAction, LibraryActionSettings, ListeningSettings, LyricsSaveTo,
-    OutsideMusic, OwnLibrarySettings, PrefetchScope, PrefetchSettings, RadioSourceSettings, ServerMode,
-    SettingsWriteError, SpotiflacSettings, SubsonicSettings,
+    AnimatedArtMode, ArtistInfoSettings, BackupSettings, FamilySettings, FolderStructure, GateSettings,
+    GenreMatchMode, JsonObject, LastFmUserSession, LibraryAction, LibraryActionSettings, ListeningSettings,
+    LyricsSaveTo, OutsideMusic, OwnLibrarySettings, PrefetchScope, PrefetchSettings, RadioSourceSettings,
+    ServerMode, SettingsWriteError, SpotiflacSettings, SubsonicSettings,
 };
 use std::collections::HashSet;
 use tracing::{error, info, warn};
@@ -834,6 +834,15 @@ pub fn render(
                 ("SnapshotIntervalHours", n_num(backup.snapshot_interval_hours)),
                 ("KeepSnapshots", n_num(backup.keep_snapshots)),
             ]),
+        );
+    }
+    let artist_info = &current.artist_info;
+    if *artist_info != ArtistInfoSettings::default()
+        || file.keys().any(|key| key.eq_ignore_ascii_case("ArtistInfo"))
+    {
+        doc.insert(
+            "ArtistInfo".into(),
+            n_obj([("PictureBudgetMB", n_num(artist_info.picture_budget_mb))]),
         );
     }
     doc
