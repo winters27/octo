@@ -258,6 +258,18 @@ run
 grep -qx 'LIDARR_COMPLETION_MODE=Accepted' "$work/octo/.env" && grep -qx 'SLSKD_USERNAME=admin' "$work/octo/.env" \
   && pass "settings an older installer left empty get their defaults" || fail "empty settings stayed empty"
 
+# An install from before Octo had its own server keeps Navidrome mode on a re-run.
+fresh
+known_navidrome
+run
+grep -qx 'SERVER_MODE=Navidrome' "$work/octo/.env" && grep -qx 'SUBSONIC_URL=http://192.168.1.20:4533' "$work/octo/.env" \
+  && pass "an update of a Navidrome install stays in Navidrome mode" || fail "a Navidrome install changed mode: $(grep -E '^(SERVER_MODE|SUBSONIC_URL)=' "$work/octo/.env" | paste -sd ' ' -)"
+fresh
+printf 'DOWNLOAD_PATH=%s\n' "$work/music" > "$work/octo/.env"
+run
+grep -qx 'SERVER_MODE=Navidrome' "$work/octo/.env" && grep -q 'Keeping Navidrome mode' "$work/out.log" \
+  && pass "an older .env naming no music server keeps Navidrome mode and says so" || fail "an older .env with no music server became: $(grep '^SERVER_MODE=' "$work/octo/.env")"
+
 # Octo and the sidecars are pulled and nothing is built; one that will not pull is built instead.
 fresh
 run

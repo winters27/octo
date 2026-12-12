@@ -232,6 +232,10 @@ if [ "$EXISTING_URL" = "http://navidrome:4533" ] || [[ ",$EXISTING_PROFILES," ==
   else
     green "  ✓ Using Octo's built-in music server (you can migrate navidrome.db in the Admin Dashboard)"
   fi
+elif [ "$HAD_ENV" = true ] && [ -z "$EXISTING_MODE" ] && [ -z "$EXISTING_URL" ]; then
+  SERVER_MODE="Navidrome"
+  green "  ✓ Keeping Navidrome mode, as this install had it (its .env names no music server yet)"
+  echo "    Enter your Navidrome address on the dashboard's Music server page, or move to Octo's own server from it."
 else
   HAVE_NAVIDROME_DEFAULT="n"
   if [ "$EXISTING_MODE" = "Navidrome" ] || { [ -n "$EXISTING_URL" ] && [ "$EXISTING_URL" != "http://navidrome:4533" ]; }; then
