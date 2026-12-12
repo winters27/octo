@@ -71,6 +71,9 @@ use self::query::{
 use self::response::{PlayQueueView, PlaylistView, RenderedReply, ShareView, WireFormat};
 use self::transcode::{StreamPlan, TranscodeClientInfo};
 
+/// The deepest `songOffset` a search reads, so a walk of a whole library reaches its last page.
+pub const MAX_SONG_OFFSET: usize = 1_000_000;
+
 /// A smart playlist's rules for `octoRules`: the stored rules in the widened form, or the stored
 /// JSON as it is when it can't be read as rules. None for a manual playlist.
 fn smart_rules_of(pl: &PlaylistRecord) -> Option<serde_json::Value> {
@@ -929,7 +932,7 @@ impl LibraryServer {
             return response::error(fmt, 10, "Required parameter 'genre' is missing");
         };
         let count = parse_usize(params, "count", 10, 500);
-        let offset = parse_usize(params, "offset", 0, 100_000);
+        let offset = parse_usize(params, "offset", 0, MAX_SONG_OFFSET);
         let Some(query) = self.query_engine() else {
             return response::song_list(fmt, "songsByGenre", &[]);
         };
@@ -953,40 +956,7 @@ impl LibraryServer {
         version: u8,
         fmt: &WireFormat,
     ) -> RenderedReply {
-        let raw_query = if version == 1 {
-            param_non_empty(params, "query")
-                .or_else(|| param_non_empty(params, "any"))
-                .or_else(|| param_non_empty(params, "title"))
-                .or_else(|| param_non_empty(params, "artist"))
-                .or_else(|| param_non_empty(params, "album"))
-                .unwrap_or("")
-                .to_string()
-        } else {
-            param_raw(params, "query").unwrap_or("").to_string()
-        };
-
-        let req = if version == 1 {
-            SearchQuery {
-                query: raw_query,
-                artist_count: 0,
-                artist_offset: 0,
-                album_count: 0,
-                album_offset: 0,
-                song_count: parse_usize(params, "count", 20, 500),
-                song_offset: parse_usize(params, "offset", 0, 100_000),
-            }
-        } else {
-            SearchQuery {
-                query: raw_query,
-                artist_count: parse_usize(params, "artistCount", 20, 500),
-                artist_offset: parse_usize(params, "artistOffset", 0, 100_000),
-                album_count: parse_usize(params, "albumCount", 20, 500),
-                album_offset: parse_usize(params, "albumOffset", 0, 100_000),
-                song_count: parse_usize(params, "songCount", 20, 500),
-                song_offset: parse_usize(params, "songOffset", 0, 100_000),
-            }
-        };
-
+        let req = search_query(params, version);
         let Some(query) = self.query_engine() else {
             return response::search_results(fmt, version, &query::SearchResults::default());
         };
@@ -3322,6 +3292,37 @@ fn param_id_list(params: &[(String, String)], key: &str) -> Vec<String> {
 
 fn parse_i64(params: &[(String, String)], key: &str) -> Option<i64> {
     param_non_empty(params, key)?.parse::<i64>().ok()
+}
+
+/// What a `search` (version 1) or `search3` asks for.
+fn search_query(params: &[(String, String)], version: u8) -> SearchQuery {
+    if version == 1 {
+        SearchQuery {
+            query: param_non_empty(params, "query")
+                .or_else(|| param_non_empty(params, "any"))
+                .or_else(|| param_non_empty(params, "title"))
+                .or_else(|| param_non_empty(params, "artist"))
+                .or_else(|| param_non_empty(params, "album"))
+                .unwrap_or("")
+                .to_string(),
+            artist_count: 0,
+            artist_offset: 0,
+            album_count: 0,
+            album_offset: 0,
+            song_count: parse_usize(params, "count", 20, 500),
+            song_offset: parse_usize(params, "offset", 0, MAX_SONG_OFFSET),
+        }
+    } else {
+        SearchQuery {
+            query: param_raw(params, "query").unwrap_or("").to_string(),
+            artist_count: parse_usize(params, "artistCount", 20, 500),
+            artist_offset: parse_usize(params, "artistOffset", 0, 100_000),
+            album_count: parse_usize(params, "albumCount", 20, 500),
+            album_offset: parse_usize(params, "albumOffset", 0, 100_000),
+            song_count: parse_usize(params, "songCount", 20, 500),
+            song_offset: parse_usize(params, "songOffset", 0, MAX_SONG_OFFSET),
+        }
+    }
 }
 
 fn parse_usize(params: &[(String, String)], key: &str, default: usize, max: usize) -> usize {

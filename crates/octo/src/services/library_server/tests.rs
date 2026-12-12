@@ -2033,3 +2033,19 @@ async fn get_playlists_summarizes_manual_local_and_external_playlists_matching_d
 
     harness.shutdown().await;
 }
+
+#[test]
+fn a_search_reads_songs_past_the_first_hundred_thousand() {
+    let ask = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+    let deep = super::search_query(&ask(&[("query", "\"\""), ("songOffset", "199500")]), 3);
+    assert_eq!(deep.song_offset, 199_500);
+    let v1 = super::search_query(&ask(&[("query", "x"), ("offset", "150000")]), 1);
+    assert_eq!(v1.song_offset, 150_000);
+    let past = super::search_query(&ask(&[("songOffset", "5000000")]), 3);
+    assert_eq!(past.song_offset, super::MAX_SONG_OFFSET);
+}
