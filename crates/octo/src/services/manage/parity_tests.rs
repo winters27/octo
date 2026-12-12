@@ -54,6 +54,7 @@ fn song_item(song: &TestSong) -> SongItem {
         user_rating: 0,
         play_count: 0,
         played: None,
+        os: Default::default(),
     }
 }
 

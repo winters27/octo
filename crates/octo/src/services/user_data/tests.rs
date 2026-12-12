@@ -53,6 +53,7 @@ fn sample_song(id: &str, title: &str, artist: &str, genre: &str, year: i64, bit_
         user_rating: 0,
         play_count: 0,
         played: None,
+        os: Default::default(),
     }
 }
 

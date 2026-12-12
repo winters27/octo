@@ -21,6 +21,7 @@ use crate::services::accounts::UserSummary;
 use crate::services::subsonic::subsonic_proxy_service::{RawRelayResult, RelayResponse};
 use crate::services::user_data::{BookmarkRecord, InternetRadioRecord, NowPlayingSnapshot};
 
+use super::os_fields;
 use super::query::{
     AlbumDetail, AlbumItem, ArtistDetail, ArtistItem, ArtistsResult, DirectoryChildFolder, DirectoryListing,
     GenreItem, IGNORED_ARTICLES, IndexesResult, MusicFolderItem, SearchResults, SongItem,
@@ -1490,33 +1491,6 @@ fn album_to_map(album: &AlbumItem, legacy_child: bool) -> Map<String, Value> {
     if !album.genre.is_empty() {
         obj.insert("genre".into(), album.genre.clone().into());
     }
-    if !album.genres.is_empty() {
-        let genres: Vec<Value> = album.genres.iter().map(|g| json!({ "name": g })).collect();
-        obj.insert("genres".into(), Value::Array(genres));
-    }
-    obj.insert("isCompilation".into(), album.compilation.into());
-    obj.insert("displayArtist".into(), album.artist.clone().into());
-    if !album.explicit_status.is_empty() {
-        obj.insert("explicitStatus".into(), album.explicit_status.clone().into());
-    }
-    if !album.mbz_album_id.is_empty() {
-        obj.insert("musicBrainzId".into(), album.mbz_album_id.clone().into());
-    }
-    if !album.sort_name.is_empty() {
-        obj.insert("sortName".into(), album.sort_name.clone().into());
-    }
-    if !album.artist_id.is_empty() {
-        obj.insert(
-            "artists".into(),
-            json!([{ "id": album.artist_id, "name": album.artist }]),
-        );
-    }
-    if let Some(date) = parse_item_date(&album.release_date) {
-        obj.insert("releaseDate".into(), date);
-    }
-    if let Some(date) = parse_item_date(&album.original_date) {
-        obj.insert("originalReleaseDate".into(), date);
-    }
     if let Some(starred) = album.starred.as_deref() {
         obj.insert("starred".into(), starred.into());
     }
@@ -1526,8 +1500,8 @@ fn album_to_map(album: &AlbumItem, legacy_child: bool) -> Map<String, Value> {
     if album.play_count > 0 {
         obj.insert("playCount".into(), album.play_count.into());
     }
-    if let Some(played) = album.played.as_deref() {
-        obj.insert("played".into(), played.into());
+    if os_fields::album_fields_wanted() {
+        os_fields::album_json(&mut obj, album, legacy_child);
     }
     obj
 }
@@ -1559,17 +1533,6 @@ fn album_to_xml(tag: &str, album: &AlbumItem, legacy_child: bool) -> XElement {
     if !album.genre.is_empty() {
         el.set_attr("genre", album.genre.as_str());
     }
-    el.set_attr("isCompilation", if album.compilation { "true" } else { "false" });
-    el.set_attr("displayArtist", album.artist.as_str());
-    if !album.explicit_status.is_empty() {
-        el.set_attr("explicitStatus", album.explicit_status.as_str());
-    }
-    if !album.mbz_album_id.is_empty() {
-        el.set_attr("musicBrainzId", album.mbz_album_id.as_str());
-    }
-    if !album.sort_name.is_empty() {
-        el.set_attr("sortName", album.sort_name.as_str());
-    }
     if let Some(starred) = album.starred.as_deref() {
         el.set_attr("starred", starred);
     }
@@ -1579,24 +1542,8 @@ fn album_to_xml(tag: &str, album: &AlbumItem, legacy_child: bool) -> XElement {
     if album.play_count > 0 {
         el.set_attr("playCount", album.play_count);
     }
-    if let Some(played) = album.played.as_deref() {
-        el.set_attr("played", played);
-    }
-    for g in &album.genres {
-        el.push(ns_el("genres").attr("name", g.as_str()));
-    }
-    if !album.artist_id.is_empty() {
-        el.push(
-            ns_el("artists")
-                .attr("id", album.artist_id.as_str())
-                .attr("name", album.artist.as_str()),
-        );
-    }
-    if let Some(rel) = item_date_xml("releaseDate", &album.release_date) {
-        el.push(rel);
-    }
-    if let Some(orig) = item_date_xml("originalReleaseDate", &album.original_date) {
-        el.push(orig);
+    if os_fields::album_fields_wanted() {
+        os_fields::album_xml(&mut el, album, legacy_child);
     }
     el
 }
@@ -1638,62 +1585,7 @@ fn song_to_map(song: &SongItem) -> Map<String, Value> {
         obj.insert("artistId".into(), song.artist_id.clone().into());
     }
     obj.insert("type".into(), "music".into());
-    obj.insert("mediaType".into(), "song".into());
     obj.insert("isVideo".into(), false.into());
-    if let Some(bit_depth) = song.bit_depth.filter(|&d| d > 0) {
-        obj.insert("bitDepth".into(), bit_depth.into());
-    }
-    if song.sampling_rate > 0 {
-        obj.insert("samplingRate".into(), song.sampling_rate.into());
-    }
-    if song.channel_count > 0 {
-        obj.insert("channelCount".into(), song.channel_count.into());
-    }
-    obj.insert("displayArtist".into(), song.artist.clone().into());
-    obj.insert("displayAlbumArtist".into(), song.album_artist.clone().into());
-    if !song.genres.is_empty() {
-        let genres: Vec<Value> = song.genres.iter().map(|g| json!({ "name": g })).collect();
-        obj.insert("genres".into(), Value::Array(genres));
-    }
-    if !song.explicit_status.is_empty() {
-        obj.insert("explicitStatus".into(), song.explicit_status.clone().into());
-    }
-    if !song.mbz_recording_id.is_empty() {
-        obj.insert("musicBrainzId".into(), song.mbz_recording_id.clone().into());
-    }
-    if !song.replay_gain.is_empty() {
-        let mut rg = Map::new();
-        if let Some(v) = song.replay_gain.track_gain {
-            rg.insert("trackGain".into(), json!(v));
-        }
-        if let Some(v) = song.replay_gain.track_peak {
-            rg.insert("trackPeak".into(), json!(v));
-        }
-        if let Some(v) = song.replay_gain.album_gain {
-            rg.insert("albumGain".into(), json!(v));
-        }
-        if let Some(v) = song.replay_gain.album_peak {
-            rg.insert("albumPeak".into(), json!(v));
-        }
-        obj.insert("replayGain".into(), Value::Object(rg));
-    } else {
-        obj.insert("replayGain".into(), Value::Object(Map::new()));
-    }
-    if let Some(bpm) = song.bpm.filter(|&b| b > 0) {
-        obj.insert("bpm".into(), bpm.into());
-    }
-    if !song.comment.is_empty() {
-        obj.insert("comment".into(), song.comment.clone().into());
-    }
-    if !song.sort_name.is_empty() {
-        obj.insert("sortName".into(), song.sort_name.clone().into());
-    }
-    if !song.artist_id.is_empty() {
-        obj.insert(
-            "artists".into(),
-            json!([{ "id": song.artist_id, "name": song.artist }]),
-        );
-    }
     if let Some(starred) = song.starred.as_deref() {
         obj.insert("starred".into(), starred.into());
     }
@@ -1703,8 +1595,8 @@ fn song_to_map(song: &SongItem) -> Map<String, Value> {
     if song.play_count > 0 {
         obj.insert("playCount".into(), song.play_count.into());
     }
-    if let Some(played) = song.played.as_deref() {
-        obj.insert("played".into(), played.into());
+    if os_fields::song_fields_wanted() {
+        os_fields::song_json(&mut obj, song);
     }
     obj
 }
@@ -1749,34 +1641,7 @@ fn song_to_xml(tag: &str, song: &SongItem) -> XElement {
         el.set_attr("artistId", song.artist_id.as_str());
     }
     el.set_attr("type", "music");
-    el.set_attr("mediaType", "song");
     el.set_attr("isVideo", "false");
-    if let Some(bit_depth) = song.bit_depth.filter(|&d| d > 0) {
-        el.set_attr("bitDepth", bit_depth);
-    }
-    if song.sampling_rate > 0 {
-        el.set_attr("samplingRate", song.sampling_rate);
-    }
-    if song.channel_count > 0 {
-        el.set_attr("channelCount", song.channel_count);
-    }
-    el.set_attr("displayArtist", song.artist.as_str());
-    el.set_attr("displayAlbumArtist", song.album_artist.as_str());
-    if !song.explicit_status.is_empty() {
-        el.set_attr("explicitStatus", song.explicit_status.as_str());
-    }
-    if !song.mbz_recording_id.is_empty() {
-        el.set_attr("musicBrainzId", song.mbz_recording_id.as_str());
-    }
-    if let Some(bpm) = song.bpm.filter(|&b| b > 0) {
-        el.set_attr("bpm", bpm);
-    }
-    if !song.comment.is_empty() {
-        el.set_attr("comment", song.comment.as_str());
-    }
-    if !song.sort_name.is_empty() {
-        el.set_attr("sortName", song.sort_name.as_str());
-    }
     if let Some(starred) = song.starred.as_deref() {
         el.set_attr("starred", starred);
     }
@@ -1786,33 +1651,9 @@ fn song_to_xml(tag: &str, song: &SongItem) -> XElement {
     if song.play_count > 0 {
         el.set_attr("playCount", song.play_count);
     }
-    if let Some(played) = song.played.as_deref() {
-        el.set_attr("played", played);
+    if os_fields::song_fields_wanted() {
+        os_fields::song_xml(&mut el, song);
     }
-    for g in &song.genres {
-        el.push(ns_el("genres").attr("name", g.as_str()));
-    }
-    if !song.artist_id.is_empty() {
-        el.push(
-            ns_el("artists")
-                .attr("id", song.artist_id.as_str())
-                .attr("name", song.artist.as_str()),
-        );
-    }
-    let mut rg = ns_el("replayGain");
-    if let Some(v) = song.replay_gain.track_gain {
-        rg.set_attr("trackGain", v.to_string());
-    }
-    if let Some(v) = song.replay_gain.track_peak {
-        rg.set_attr("trackPeak", v.to_string());
-    }
-    if let Some(v) = song.replay_gain.album_gain {
-        rg.set_attr("albumGain", v.to_string());
-    }
-    if let Some(v) = song.replay_gain.album_peak {
-        rg.set_attr("albumPeak", v.to_string());
-    }
-    el.push(rg);
     el
 }
 
@@ -1870,47 +1711,4 @@ fn user_to_xml(user: &UserSummary) -> XElement {
 
 fn bool_str(b: bool) -> &'static str {
     if b { "true" } else { "false" }
-}
-
-fn parse_item_date(raw: &str) -> Option<Value> {
-    let (y, m, d) = split_date_parts(raw)?;
-    let mut obj = Map::new();
-    obj.insert("year".into(), y.into());
-    if let Some(m) = m {
-        obj.insert("month".into(), m.into());
-    }
-    if let Some(d) = d {
-        obj.insert("day".into(), d.into());
-    }
-    Some(Value::Object(obj))
-}
-
-fn item_date_xml(tag: &str, raw: &str) -> Option<XElement> {
-    let (y, m, d) = split_date_parts(raw)?;
-    let mut el = ns_el(tag).attr("year", y);
-    if let Some(m) = m {
-        el.set_attr("month", m);
-    }
-    if let Some(d) = d {
-        el.set_attr("day", d);
-    }
-    Some(el)
-}
-
-fn split_date_parts(raw: &str) -> Option<(i64, Option<i64>, Option<i64>)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut parts = trimmed.split('-');
-    let year: i64 = parts.next()?.parse().ok().filter(|&y| y > 0)?;
-    let month: Option<i64> = parts
-        .next()
-        .and_then(|p| p.parse().ok())
-        .filter(|&m| (1..=12).contains(&m));
-    let day: Option<i64> = parts
-        .next()
-        .and_then(|p| p.get(..2).unwrap_or(p).parse().ok())
-        .filter(|&d| (1..=31).contains(&d));
-    Some((year, month, day))
 }

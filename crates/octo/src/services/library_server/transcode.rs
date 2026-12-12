@@ -842,6 +842,7 @@ mod pack1_tests {
             user_rating: 0,
             play_count: 0,
             played: None,
+            os: Default::default(),
         }
     }
 

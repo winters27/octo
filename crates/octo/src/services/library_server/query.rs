@@ -19,6 +19,8 @@ use crate::services::own_library::cover_v;
 use crate::services::own_library::id_authority::{self, IdKind};
 use crate::services::user_data::{ItemType, UserAnnotation};
 
+use super::os_fields::{self, AlbumOs, Credit, SongOs};
+
 /// Articles ignored when grouping artists and folders into alphabetical index buckets.
 pub const IGNORED_ARTICLES: &str = "The El La Los Las Le Les";
 const IGNORED_ARTICLE_PREFIXES: &[&str] = &["the ", "el ", "la ", "los ", "las ", "le ", "les "];
@@ -193,6 +195,8 @@ pub struct AlbumItem {
     pub user_rating: i32,
     pub play_count: i64,
     pub played: Option<String>,
+    /// Album artists, album-level tags and disc subtitles for the OpenSubsonic fields.
+    pub os: AlbumOs,
 }
 
 impl AlbumItem {
@@ -271,6 +275,8 @@ pub struct SongItem {
     pub user_rating: i32,
     pub play_count: i64,
     pub played: Option<String>,
+    /// Every credit and the song tags for the OpenSubsonic fields.
+    pub os: SongOs,
 }
 
 impl SongItem {
@@ -1828,7 +1834,11 @@ const SONG_SELECT_COLS: &str = "\
     s.size, s.suffix, s.duration, s.bit_rate, s.bit_depth, s.sample_rate, s.channels, \
     s.rel_path, s.created_utc, s.explicit_status, s.mbz_recording_id, \
     s.rg_track_gain, s.rg_track_peak, s.rg_album_gain, s.rg_album_peak, \
-    s.bpm, s.comment, s.sort_title, s.compilation, s.cover_v";
+    s.bpm, s.comment, \
+    CASE WHEN (SELECT CASE WHEN json_valid(value) THEN json_extract(value, '$.prefer_sort_tags') END \
+               FROM meta WHERE key = 'navidrome_rules') AND s.sort_title != '' \
+         THEN s.sort_title ELSE s.order_title END, \
+    s.compilation, s.cover_v, s.tags";
 
 const SONG_FROM_SQL: &str = "\
     FROM song s \
@@ -1838,8 +1848,11 @@ const SONG_FROM_SQL: &str = "\
 const ALBUM_SELECT_COLS: &str = "\
     a.ak, a.id, a.name, a.album_artist, a.album_artist_id, \
     a.song_count, a.duration, a.created_utc, a.max_year, a.genre, \
-    a.compilation, a.explicit_status, a.mbz_album_id, a.sort_album_name, \
-    a.release_date, a.original_date, a.cover_v";
+    a.compilation, a.explicit_status, a.mbz_album_id, \
+    CASE WHEN (SELECT CASE WHEN json_valid(value) THEN json_extract(value, '$.prefer_sort_tags') END \
+               FROM meta WHERE key = 'navidrome_rules') AND a.sort_album_name != '' \
+         THEN a.sort_album_name ELSE a.order_album_name END, \
+    a.release_date, a.original_date, a.cover_v, a.tags, a.credits, a.discs";
 
 fn read_song_row(row: &Row<'_>) -> rusqlite::Result<(i64, SongItem)> {
     let sk: i64 = row.get(0)?;
@@ -1877,6 +1890,7 @@ fn read_song_row(row: &Row<'_>) -> rusqlite::Result<(i64, SongItem)> {
     let sort_name: String = row.get(30)?;
     let compilation: i64 = row.get(31)?;
     let cover_v: Option<String> = row.get(32)?;
+    let tags: String = row.get(33)?;
 
     let path = rel_bytes
         .map(|b| LibPath::from_bytes(b).display().into_owned())
@@ -1940,8 +1954,39 @@ fn read_song_row(row: &Row<'_>) -> rusqlite::Result<(i64, SongItem)> {
             user_rating: 0,
             play_count: 0,
             played: None,
+            os: SongOs {
+                credits: Vec::new(),
+                tags: os_fields::song_tags_of(&tags),
+            },
         },
     ))
+}
+
+/// Every credit of the songs with these keys, by song key, roles in byte order and each role in
+/// the file's order.
+fn credits_by_sk(conn: &Connection, sks: &[i64]) -> rusqlite::Result<HashMap<i64, Vec<Credit>>> {
+    let mut out: HashMap<i64, Vec<Credit>> = HashMap::with_capacity(sks.len());
+    for chunk in sks.chunks(500) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT sa.sk, sa.role, sa.sub_role, ar.id, ar.name
+             FROM song_artist sa JOIN artist ar ON ar.rk = sa.rk
+             WHERE sa.sk IN ({placeholders}) ORDER BY sa.sk ASC, sa.position ASC"
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+        while let Some(row) = rows.next()? {
+            out.entry(row.get(0)?).or_default().push(Credit {
+                role: row.get(1)?,
+                sub_role: row.get(2)?,
+                id: row.get(3)?,
+                name: row.get(4)?,
+            });
+        }
+    }
+    Ok(out)
 }
 
 fn query_songs<P: rusqlite::Params>(
@@ -1977,6 +2022,9 @@ fn query_songs<P: rusqlite::Params>(
         }
     }
 
+    let sks: Vec<i64> = rows.iter().map(|(sk, _)| *sk).collect();
+    let mut credits = credits_by_sk(conn, &sks)?;
+
     let mut out = Vec::with_capacity(rows.len());
     for (sk, mut song) in rows {
         let mut genres = genres_by_sk.remove(&sk).unwrap_or_default();
@@ -1984,6 +2032,7 @@ fn query_songs<P: rusqlite::Params>(
             genres.push(song.genre.clone());
         }
         song.genres = genres;
+        song.os.credits = credits.remove(&sk).unwrap_or_default();
         out.push(song);
     }
     Ok(out)
@@ -2009,6 +2058,9 @@ fn read_album_row(row: &Row<'_>) -> rusqlite::Result<(i64, AlbumItem)> {
     let release_date: String = row.get(14)?;
     let original_date: String = row.get(15)?;
     let cover_v: Option<String> = row.get(16)?;
+    let tags: String = row.get(17)?;
+    let credits: String = row.get(18)?;
+    let discs: String = row.get(19)?;
     Ok((
         ak,
         AlbumItem {
@@ -2033,6 +2085,11 @@ fn read_album_row(row: &Row<'_>) -> rusqlite::Result<(i64, AlbumItem)> {
             user_rating: 0,
             play_count: 0,
             played: None,
+            os: AlbumOs {
+                album_artists: os_fields::album_artists_of(&credits),
+                tags: os_fields::album_tags_of(&tags),
+                discs: os_fields::discs_of(&discs),
+            },
         },
     ))
 }

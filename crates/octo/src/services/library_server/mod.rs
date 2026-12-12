@@ -11,6 +11,7 @@ pub mod cover;
 pub mod in_process;
 pub mod lyrics;
 pub mod media;
+pub mod os_fields;
 pub mod query;
 pub mod response;
 pub mod transcode;
@@ -290,6 +291,7 @@ impl LibraryServer {
             user_rating: rating,
             play_count: 0,
             played: None,
+            os: Default::default(),
         }
     }
 
