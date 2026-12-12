@@ -1011,10 +1011,16 @@ impl OpenMusicGraphStore {
     /// damaged named graph before anything else, then a damaged or older config-folder graph, or
     /// an update address with an older catalog), or none.
     pub fn notice(&self) -> Option<&'static str> {
-        if self.named_unusable.load(AtomicOrdering::Acquire) {
+        if self.named_file_unusable() {
             return Some(NOTE_NAMED_UNUSABLE);
         }
         *self.notice.lock()
+    }
+
+    /// True while the graph `OCTO_MUSIC_GRAPH_FILE` picked is missing or damaged, as of the last
+    /// time the graphs on disk were read.
+    pub fn named_file_unusable(&self) -> bool {
+        self.named_unusable.load(AtomicOrdering::Acquire)
     }
 
     /// True when the graph in use was built at `built_unix_s`, whatever its source, so a

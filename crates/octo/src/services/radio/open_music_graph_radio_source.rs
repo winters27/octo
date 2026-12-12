@@ -340,7 +340,11 @@ impl UpdateWorker {
         let outcome = if url.is_empty() {
             self.reload_local_catalog().await
         } else {
-            self.download_and_apply(&url).await
+            let repaired =
+                self.store.named_file_unusable() && self.reload_local_catalog().await.unwrap_or(false);
+            self.download_and_apply(&url)
+                .await
+                .map(|updated| updated || repaired)
         };
 
         let result = match outcome {
@@ -1370,6 +1374,62 @@ mod tests {
             std::fs::read(&local).expect("config graph"),
             sample_graph_bytes(1_765_000_100)
         );
+    }
+
+    #[tokio::test]
+    async fn update_now_with_an_address_picks_up_a_repaired_named_file() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/older.octograph"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(sample_graph_bytes(1_765_000_050)))
+            .mount(&server)
+            .await;
+
+        let config = tempfile::tempdir().expect("config dir");
+        let image = tempfile::tempdir().expect("image dir");
+        let owner = tempfile::tempdir().expect("owner dir");
+        let built_in = image.path().join(GRAPH_FILENAME);
+        std::fs::write(&built_in, sample_graph_bytes(1_765_000_100)).expect("write built-in graph");
+        let named = owner.path().join("mine.octograph");
+        let store = Arc::new(OpenMusicGraphStore::with_bundled_as(
+            config.path(),
+            Some(named.clone()),
+            GraphSource::Named,
+            Some(built_in),
+        ));
+        assert!(store.named_file_unusable());
+        let mut app_settings = AppSettings::default();
+        app_settings.radio_sources.open_music_graph_url = format!("{}/older.octograph", server.uri());
+        let settings = Arc::new(SettingsStore::for_tests(app_settings));
+        let updater = OpenMusicGraphUpdater::new(Arc::clone(&store), settings, build_graph_http_client());
+        let seeded = updater.status().last_updated_utc;
+
+        let still_missing = updater
+            .update_now()
+            .await
+            .expect("a named file still missing does not stop the download");
+        assert_eq!(still_missing.source, Some(GraphSource::BuiltIn));
+        assert_eq!(still_missing.note.as_deref(), Some(NOTE_NAMED_UNUSABLE));
+        assert_eq!(still_missing.last_updated_utc, seeded);
+
+        std::fs::write(&named, sample_graph_bytes(1_765_000_200)).expect("repair the named graph");
+        let repaired = updater
+            .update_now()
+            .await
+            .expect("Update now reads the disk again");
+        assert_eq!(repaired.source, Some(GraphSource::Named));
+        assert_eq!(repaired.built_unix_s, Some(1_765_000_200));
+        assert_eq!(
+            repaired.note.as_deref(),
+            Some(NOTE_DOWNLOAD_NOT_NEWER_NAMED),
+            "the address still has an older catalog, and the note on the named file is gone"
+        );
+        assert!(!store.named_file_unusable());
+        assert_ne!(
+            repaired.last_updated_utc, seeded,
+            "a repaired named file counts as an update"
+        );
+        assert_eq!(server.received_requests().await.map_or(0, |seen| seen.len()), 2);
     }
 
     #[tokio::test]
