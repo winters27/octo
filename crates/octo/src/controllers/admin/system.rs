@@ -43,8 +43,9 @@ use crate::services::http_client_factory::{connect_failure_message, timeout_mess
 use crate::services::last_fm::last_fm_key::{self, KeyVerdict};
 use crate::services::lidarr::{CANNOT_SEE, NO_INDEXER_SEARCHES};
 use crate::services::metadata::Reach;
-use crate::services::own_library::kinds::PassPhase;
-use crate::services::own_library::state::PassNow;
+use crate::services::own_library::card::grouped;
+use crate::services::own_library::kinds::{PassKind, PassPhase};
+use crate::services::own_library::state::{Breaker, LibraryState, Mounted, PassNow, StoreState};
 use crate::services::soulseek::soulseek_client::SoulseekBuilt;
 use crate::services::soulseek::soulseek_link::{ISoulseekLink, SoulseekLinkState, SoulseekServerReading};
 use crate::services::subsonic::subsonic_response_builder::acquisition_json;
@@ -274,6 +275,8 @@ const SOUND_ANALYSIS_TAB: &str = "radio/sound-analysis";
 const LAST_FM_TAB: &str = "lastfm";
 const MORNYE_TAB: &str = "spotiflac";
 const LIBRARY_TAB: &str = "library";
+const OWN_LIBRARY_TAB: &str = "libscan";
+const OWN_LIBRARY_CARD_TAB: &str = "status/own-library";
 const SONG_CHECK_TAB: &str = "checks/acoustid-account";
 const CHECKS_TAB: &str = "checks";
 const RADIO_TAB: &str = "radio";
@@ -1796,6 +1799,21 @@ pub(super) const SONG_CHECKS_OFF: &str = "Song checks are off, so downloads aren
 /// The song check row's words for a build with no AcoustID application key.
 pub(super) const NO_APP_KEY: &str = "This build of Octo has no AcoustID application key. Set your own on the Download checks page, under Use your own AcoustID application.";
 
+/// The Octo mode music server row's words while its library database is damaged.
+pub(super) const OWN_LIBRARY_DAMAGED: &str = "Octo's library database is damaged, so your apps can't reach your music. Rebuild it from Octo's own library, further down this page.";
+/// The Octo mode music server row's words while another Octo took the library over.
+pub(super) const OWN_LIBRARY_TAKEN_OVER: &str = "Another Octo took over this library, so this server stopped serving it. Octo's own library, further down this page, says which one.";
+/// The Octo mode music server row's words while another Octo holds the library.
+pub(super) const OWN_LIBRARY_HELD: &str = "Another Octo is using this library, so this server waits for it to be free before serving it. Octo's own library, further down this page, says which one.";
+/// The Octo mode music server row's words while the library database is not open.
+pub(super) const OWN_LIBRARY_OPENING: &str = "Octo is opening its library database. If this doesn't clear, Octo's own library, further down this page, says why.";
+/// The Octo mode music server row's words while the music folder does not answer.
+pub(super) const OWN_LIBRARY_FOLDER_SILENT: &str = "Your music folder stopped answering, so Octo changes nothing in the library until it does. Octo's own library, further down this page, says more.";
+/// The Octo mode music server row's words while the music folder is not the one Octo knows.
+pub(super) const OWN_LIBRARY_FOLDER_CHANGED: &str = "Your music folder looks different from the library Octo knows, so Octo changes nothing until you choose. Octo's own library, further down this page, has the choices.";
+/// The Octo mode music server row's words before the library's first look at the music folder.
+pub(super) const OWN_LIBRARY_FIRST_LOOK: &str = "Waiting for Octo's first look at your music folder.";
+
 /// What the library folder row knows of the folder new songs are saved to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum FolderRow {
@@ -1809,17 +1827,22 @@ pub(super) enum FolderRow {
 
 /// Where new songs are saved, worked out as `library-status` does, and whether Octo can write
 /// there, from the kept answer (`AppState::library_folder_check`), which asks the folder at most
-/// once every ten minutes. Checking while Navidrome has not answered within the probe budget.
+/// once every ten minutes. In Octo mode that is Octo's own music folder, and no Navidrome is asked;
+/// otherwise Checking while Navidrome has not answered within the probe budget.
 async fn library_folder_row(state: &AppState, unlocked: &mut Unlocked) -> FolderRow {
-    let identity = &state.navidrome_identity;
-    if tokio::time::timeout(PROBE_TIMEOUT, identity.detect_music_folder(false))
-        .await
-        .is_err()
-    {
-        return FolderRow::Checking;
-    }
-    let configured = state.settings.raw("Library:DownloadPath").unwrap_or_default();
-    let path = identity.effective_download_path(&configured);
+    let path = if state.settings.startup_mode().is_octo() {
+        state.music_folder.current_string()
+    } else {
+        let identity = &state.navidrome_identity;
+        if tokio::time::timeout(PROBE_TIMEOUT, identity.detect_music_folder(false))
+            .await
+            .is_err()
+        {
+            return FolderRow::Checking;
+        }
+        let configured = state.settings.raw("Library:DownloadPath").unwrap_or_default();
+        identity.effective_download_path(&configured)
+    };
     if state
         .library_folder_check
         .check_gated(unlocked, &state.placement_gate, &path, false)
@@ -1841,6 +1864,72 @@ pub(super) fn music_server_row(services: &serde_json::Value) -> SetupRow {
     };
     let text = navidrome["detail"].as_str().unwrap_or_default();
     SetupRow::new("musicServer", "Music server", true, state, text, MUSIC_SERVER_TAB)
+}
+
+/// The Octo mode music server row: Octo's own library serves the apps, so the row reads the
+/// library's state instead of a Navidrome card. Its button opens Your Octo library while the
+/// library serves or scans, and Octo's own library card on the Status page while it needs a hand.
+pub(super) fn own_library_row(library: &LibraryState) -> SetupRow {
+    let row =
+        |state, text: String, tab| SetupRow::new("musicServer", "Your music library", true, state, text, tab);
+    let on_the_card = |state, text: &str| row(state, text.to_string(), OWN_LIBRARY_CARD_TAB);
+    match library.store {
+        StoreState::Corrupt => return on_the_card(SetupState::Bad, OWN_LIBRARY_DAMAGED),
+        StoreState::Fenced => return on_the_card(SetupState::Bad, OWN_LIBRARY_TAKEN_OVER),
+        StoreState::Held => return on_the_card(SetupState::Bad, OWN_LIBRARY_HELD),
+        StoreState::Closed => return on_the_card(SetupState::Pending, OWN_LIBRARY_OPENING),
+        StoreState::Open => {}
+    }
+    if let Breaker::Open { .. } = library.breaker {
+        return on_the_card(SetupState::Warn, OWN_LIBRARY_FOLDER_SILENT);
+    }
+    let serving = serving_words(library.live_present_count());
+    if let Some(pass) = &library.pass {
+        if library.last_pass.is_none() && pass.kind == PassKind::Whole {
+            let progress = if pass.to_read > 0 {
+                format!("{} of {} read", grouped(pass.read), files(pass.to_read))
+            } else {
+                format!("{} found so far", files(pass.listed))
+            };
+            return row(
+                SetupState::Ok,
+                format!("Octo is indexing your music folder for the first time: {progress}."),
+                OWN_LIBRARY_TAB,
+            );
+        }
+        return row(
+            SetupState::Ok,
+            format!("{serving} It's checking your music folder for changes now."),
+            OWN_LIBRARY_TAB,
+        );
+    }
+    match library.mounted {
+        Mounted::Unproven => on_the_card(SetupState::Warn, OWN_LIBRARY_FOLDER_CHANGED),
+        Mounted::Unknown => row(
+            SetupState::Pending,
+            OWN_LIBRARY_FIRST_LOOK.to_string(),
+            OWN_LIBRARY_TAB,
+        ),
+        Mounted::Proven => row(SetupState::Ok, serving, OWN_LIBRARY_TAB),
+    }
+}
+
+/// How Octo's own library serves the apps, with its song count.
+fn serving_words(songs: u64) -> String {
+    match songs {
+        0 => "Octo serves your library to your apps itself, over OpenSubsonic. Your music folder has no songs yet.".to_string(),
+        1 => "Octo serves your 1 song to your apps itself, over OpenSubsonic.".to_string(),
+        n => format!(
+            "Octo serves your {} songs to your apps itself, over OpenSubsonic.",
+            grouped(n)
+        ),
+    }
+}
+
+/// A count of files: "1 file", "1,200 files".
+fn files(count: u64) -> String {
+    let word = if count == 1 { "file" } else { "files" };
+    format!("{} {word}", grouped(count))
 }
 
 /// The library folder row.
@@ -2057,7 +2146,8 @@ pub(super) fn notifications_row(ntfy_url: &str, discord_webhook_url: &str) -> Se
     )
 }
 
-/// The setup checklist from the cards (`services`) and the library folder's facts.
+/// The setup checklist from the cards (`services`) and the library folder's facts. In Octo mode
+/// the music server row reads Octo's own library, never the Navidrome card.
 fn setup_json(state: &AppState, services: &serde_json::Value, folder: &FolderRow) -> serde_json::Value {
     let settings = state.settings.current();
     let coordinator = &state.heart_acquisition_coordinator;
@@ -2065,8 +2155,13 @@ fn setup_json(state: &AppState, services: &serde_json::Value, folder: &FolderRow
         &coordinator.enabled_steps(false),
         &coordinator.enabled_steps(true),
     );
+    let music_server = if state.settings.startup_mode().is_octo() {
+        own_library_row(&state.own_library.state().get())
+    } else {
+        music_server_row(services)
+    };
     setup_answer(vec![
-        music_server_row(services),
+        music_server,
         library_folder_setup_row(folder),
         download_source_row(&in_use, services),
         song_check_row(&state.acoust_id.link_view(), settings.soulseek.verify_downloads),
