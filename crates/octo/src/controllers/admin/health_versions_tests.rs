@@ -207,16 +207,16 @@ async fn replace_retries_after_folder_reopens_on_folder_unavailable() {
     .await;
     assert_eq!(reply.status, StatusCode::ACCEPTED);
 
-    // The spawned root task meets FolderUnavailable and parks on await_free without dropping.
+    // The spawned root task meets FolderUnavailable and parks on await_free without dropping. The
+    // action itself parks first, with its entry open, so the wait is over once the entry is gone
+    // too: a closed root before touch leaves zero journal entries.
     until(|| {
-        checker.checks_for(Target::MusicRoot) >= 1 && state.placement_gate.parked(Target::MusicRoot) >= 1
+        checker.checks_for(Target::MusicRoot) >= 1
+            && state.placement_gate.parked(Target::MusicRoot) >= 1
+            && state.library_action_journal.recent(10).is_empty()
     })
     .await;
     let checks_while_closed = checker.checks_for(Target::MusicRoot);
-    assert!(
-        state.library_action_journal.recent(10).is_empty(),
-        "closed root before touch leaves zero journal entries"
-    );
 
     // Reopen the music root: the parked version-check task wakes and retries apply_unlocked.
     checker.set_pass(Target::MusicRoot);

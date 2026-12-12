@@ -70,9 +70,10 @@ async fn rig(answer: &str, mapping: impl FnOnce(&str) -> LocalSongMapping) -> Ri
     rig_named(answer, mapping, "Help!.m4a").await
 }
 
-/// [`rig`] with the kept file named `file_name`, so its extension says how its tags are read.
+/// [`rig`] with the kept file named `file_name`, so its extension says how its tags are read. Its
+/// server is its own, never a pooled one, so every lookup counted is this test's.
 async fn rig_named(answer: &str, mapping: impl FnOnce(&str) -> LocalSongMapping, file_name: &str) -> Rig {
-    let acoust_id = MockServer::start().await;
+    let acoust_id = MockServer::builder().start().await;
     Mock::given(any())
         .respond_with(ResponseTemplate::new(200).set_body_raw(answer.to_string(), "application/json"))
         .mount(&acoust_id)
