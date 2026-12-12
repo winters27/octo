@@ -1660,10 +1660,13 @@ async fn the_uncommitted_undo_claims_and_re_checks() {
 
     drop(held);
     keep.after_sweep(Vec::new(), CancellationToken::new()).await;
-    until("the retry undid it", || {
-        genre(&f, B_FLAC).as_deref() == Some("marked copy")
-    })
-    .await;
+    assert!(keep.retry_running(), "the retry started");
+    until("the retry ended", || !keep.retry_running()).await;
+    assert_eq!(
+        genre(&f, B_FLAC).as_deref(),
+        Some("marked copy"),
+        "the retry undid it"
+    );
 }
 
 /// A finished move is confirmed once: neither the start pass nor the hourly retry asks again.

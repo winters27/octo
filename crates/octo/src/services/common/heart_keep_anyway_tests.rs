@@ -219,6 +219,25 @@ fn held_file(dir: &tempfile::TempDir, name: &str) -> String {
     path.to_string_lossy().to_string()
 }
 
+/// Runs `server` as an Octo that then stops: on a runtime of its own, shut down before this
+/// returns, so nothing it started (a keep it began carrying out, a stamp of a held file) writes
+/// its holds file after the restart.
+fn before_a_restart(server: impl FnOnce() + Send) {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a runtime");
+                runtime.block_on(async move { server() });
+                drop(runtime);
+            })
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    });
+}
+
 fn users(record: &HeldAcquisition) -> Vec<String> {
     record.holders.iter().map(|holder| holder.user.clone()).collect()
 }
@@ -536,7 +555,7 @@ async fn a_restart_between_the_call_and_the_keep_finishes_the_keep() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let file = dir.path().join("soulseek-holds.json");
     let night = held_file(&dir, "night");
-    {
+    before_a_restart(|| {
         let before = rig_over(
             Arc::new(SoulseekHoldStore::new(Some(&file))),
             Arc::new(AcquisitionTracker::new(None, Clock::system())),
@@ -545,7 +564,6 @@ async fn a_restart_between_the_call_and_the_keep_finishes_the_keep() {
             .holds
             .hold(song_hold("help", WaitingFor::AcoustIdOff, &["brandon"]));
         before.holds.hold(album_track("night", &night, &["brandon"]));
-        // Nothing carries a keep out before the restart.
         assert_eq!(
             before.coordinator.keep_anyway("soulseek:help", "brandon"),
             KeepAnyway::Keeping
@@ -554,7 +572,7 @@ async fn a_restart_between_the_call_and_the_keep_finishes_the_keep() {
             before.coordinator.keep_anyway("soulseek:help-album", "brandon"),
             KeepAnyway::Keeping
         );
-    }
+    });
     let saved = SoulseekHoldStore::new(Some(&file));
     let asked: Vec<Vec<String>> = saved
         .snapshot()
