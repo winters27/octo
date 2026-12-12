@@ -8,6 +8,11 @@
   const MIN_TRACK_SEC = 45;
   const MAX_TRACK_SEC = 45 * 60;
   const SHORT_FILLER_SEC = 120;
+  const RADIO_FIRST_PICKS = 10;
+
+  function firstRadioPicks(count) {
+    return Math.min(count, RADIO_FIRST_PICKS);
+  }
 
   const RADIO_DISCOVERY_MODES = Object.freeze([
     Object.freeze({ key: 'library', label: 'Library', percent: 0 }),
@@ -318,6 +323,8 @@
   root.OctoRadioMix = {
     DEFAULT_RADIO_DISCOVERY_PERCENT,
     RADIO_DISCOVERY_STEP,
+    RADIO_FIRST_PICKS,
+    firstRadioPicks,
     RARER_RUN,
     SHARE_SLACK,
     RADIO_DISCOVERY_MODES,

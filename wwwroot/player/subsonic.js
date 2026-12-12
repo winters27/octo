@@ -8,6 +8,32 @@
   const SESSION_KEY = 'octo.webplayer.session.v1';
   const QUALITY_KEY = 'octo.webplayer.quality.v1';
 
+  const RADIO_FOLLOW_UP_EXTENSION = 'octoRadioFollowUp';
+  const RADIO_PROGRESSIVE_PARAM = 'octoProgressive';
+  const RADIO_FOLLOW_UP_PARAM = 'octoFollowUp';
+  const RADIO_FOLLOW_UP_TIMEOUT_MS = 40000;
+  const RADIO_FOLLOW_UP_CLAIMS = 2;
+
+  function radioSongKey(song) {
+    const title = String(song?.title || '').trim().toLowerCase();
+    if (!title) return '';
+    return `${String(song?.artist || '').trim().toLowerCase()}\u0000${title}`;
+  }
+
+  function radioRestAfter(rest, sent, seedId) {
+    const ids = new Set([String(seedId), ...sent.map(s => String(s?.id))]);
+    const names = new Set(sent.map(radioSongKey).filter(Boolean));
+    const seen = new Set();
+    return (rest || []).filter(s => {
+      if (!s || !s.id) return false;
+      const id = String(s.id);
+      const key = radioSongKey(s);
+      if (ids.has(id) || (key && names.has(key)) || seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+  }
+
   const QUALITY_PRESETS = [
     { key: 'original', label: 'Original (Lossless / Direct)', shortLabel: 'Original', format: 'raw', maxBitRate: 0 },
     { key: 'opus-192', label: 'Opus 192 kbps (High)', shortLabel: 'Opus 192k', format: 'opus', maxBitRate: 192 },
@@ -583,6 +609,60 @@
       return buildRestUrl(baseOrigin, 'download', session, { id });
     }
 
+    function radioParams(id, count, discoveryPercent) {
+      const params = { id, count, octoMix: 'client' };
+      if (discoveryPercent !== undefined && discoveryPercent !== null && typeof discoveryPercent !== 'boolean') {
+        const raw = typeof discoveryPercent === 'string' ? discoveryPercent.trim() : discoveryPercent;
+        const n = raw === '' ? NaN : Number(raw);
+        if (Number.isFinite(n)) {
+          const pct = Math.max(0, Math.min(100, Math.round(n)));
+          params.octoDiscovery = pct;
+          if (pct === 100) params.octoOutsideOnly = 'true';
+        }
+      }
+      return params;
+    }
+
+    async function claimRadioRest(token, signal) {
+      for (let claim = 1; claim <= RADIO_FOLLOW_UP_CLAIMS; claim += 1) {
+        try {
+          const env = await call('getSimilarSongs2', { [RADIO_FOLLOW_UP_PARAM]: token }, null, { signal, timeoutMs: RADIO_FOLLOW_UP_TIMEOUT_MS });
+          const songs = env.similarSongs2?.song || [];
+          return songs.length ? songs : null;
+        } catch (err) {
+          if (err?.aborted) throw err;
+          if (typeof err?.code === 'number' || claim === RADIO_FOLLOW_UP_CLAIMS) return null;
+        }
+      }
+      return null;
+    }
+
+    async function radioInParts(id, count, { discoveryPercent, progressive = false, signal = null, first = () => {} } = {}) {
+      const params = radioParams(id, count, discoveryPercent);
+      if (!progressive) {
+        const env = await call('getSimilarSongs2', params, null, { signal });
+        await first(env.similarSongs2?.song || [], false);
+        return [];
+      }
+      const env = await call('getSimilarSongs2', { ...params, [RADIO_PROGRESSIVE_PARAM]: 'true' }, null, { signal });
+      const songs = env.similarSongs2?.song || [];
+      const token = String(env.similarSongs2?.[RADIO_FOLLOW_UP_PARAM] || '').trim();
+      if (!token) {
+        await first(songs, false);
+        return [];
+      }
+      const claimed = claimRadioRest(token, signal);
+      claimed.catch(() => {});
+      await first(songs, true);
+      const whole = (await claimed) || await call('getSimilarSongs2', params, null, { signal })
+        .then(e => e.similarSongs2?.song || [])
+        .catch(err => {
+          if (err?.aborted) throw err;
+          return [];
+        });
+      return radioRestAfter(whole, songs, id);
+    }
+
     return {
       getSession: () => session,
       isSignedIn: () => Boolean(session),
@@ -668,19 +748,9 @@
         call('getSongsByGenre', { genre, count, offset }, null, opts).then(e => e.songsByGenre?.song || []),
       getRandomSongs: (size = 50, opts = {}) =>
         call('getRandomSongs', { size }, null, opts).then(e => e.randomSongs?.song || []),
-      getSimilarSongs2: (id, count = 20, opts = {}) => {
-        const params = { id, count, octoMix: 'client' };
-        if (opts && opts.discoveryPercent !== undefined && opts.discoveryPercent !== null && typeof opts.discoveryPercent !== 'boolean') {
-          const raw = typeof opts.discoveryPercent === 'string' ? opts.discoveryPercent.trim() : opts.discoveryPercent;
-          const n = raw === '' ? NaN : Number(raw);
-          if (Number.isFinite(n)) {
-            const pct = Math.max(0, Math.min(100, Math.round(n)));
-            params.octoDiscovery = pct;
-            if (pct === 100) params.octoOutsideOnly = 'true';
-          }
-        }
-        return call('getSimilarSongs2', params, null, opts).then(e => e.similarSongs2?.song || []);
-      },
+      getSimilarSongs2: (id, count = 20, opts = {}) =>
+        call('getSimilarSongs2', radioParams(id, count, opts?.discoveryPercent), null, opts).then(e => e.similarSongs2?.song || []),
+      radioInParts,
       getLyricsBySongId: id =>
         call('getLyricsBySongId', { id, enhanced: 'true' }).then(e => e.lyricsList?.structuredLyrics || []),
       scrobble: (id, submission = true) =>
@@ -743,6 +813,8 @@
   root.OctoSubsonic = {
     API_VERSION,
     CLIENT_NAME,
+    RADIO_FOLLOW_UP_EXTENSION,
+    RADIO_FOLLOW_UP_TIMEOUT_MS,
     QUALITY_PRESETS,
     md5Hex,
     randomSalt,

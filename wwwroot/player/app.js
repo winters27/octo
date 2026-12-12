@@ -1447,6 +1447,7 @@
       supportsStreamVersions: false,
       supportsManage: false,
       supportsLyricsChoice: false,
+      supportsRadioFollowUp: false,
       searchTimer: null,
       searchQuery: '',
       lastArtId: '',
@@ -9702,6 +9703,7 @@
       ui.supportsStreamVersions = false;
       ui.supportsManage = false;
       ui.supportsLyricsChoice = false;
+      ui.supportsRadioFollowUp = false;
       ui.profilePromise = null;
       ui.playlists = [];
       ui.activePlaylistId = '';
@@ -9812,6 +9814,7 @@
       ui.supportsStreamVersions = hasExt('octoStreamVersions', 1);
       ui.supportsManage = hasExt('octoManage', 1);
       ui.supportsLyricsChoice = hasExt('octoLyrics', 1);
+      ui.supportsRadioFollowUp = hasExt('octoRadioFollowUp', 1);
       if (!prof) return null;
       ui.userProfile = prof;
       const adminLink = $('sidebar-admin-link');
@@ -10459,6 +10462,7 @@
         similarSeedId,
         sourceName: sourceName || `${seed.title || 'Song'} radio`,
         overridePercent: override,
+        progressive: Boolean(ui.supportsRadioFollowUp),
       }).then(res => {
         if (res?.notice) toast(res.notice);
         return res;

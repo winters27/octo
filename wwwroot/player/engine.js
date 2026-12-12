@@ -243,6 +243,7 @@
     let pendingAfterCrossfade = [];
     let nextRadioSessionId = 0;
     let radioGeneration = 0;
+    let radioFollowUpAbort = null;
     let autoRadioDoneForId = '';
     let lastObservedDiscoveryPercent = getUserPrefs().radioDiscoveryPercent ?? 50;
 
@@ -344,6 +345,10 @@
 
     function clearRadioSession() {
       radioGeneration += 1;
+      if (radioFollowUpAbort) {
+        radioFollowUpAbort.abort();
+        radioFollowUpAbort = null;
+      }
       state.radioSession = null;
       state.radioRetuning = false;
       autoRadioDoneForId = '';
@@ -964,27 +969,51 @@
         }));
         const head = state.queue.slice(0, state.index + 1);
         state.queue = [...head, ...part.leadingPinned, ...tagged, ...part.trailingPinned];
-        if (state.originalQueue.length > 0) {
-          state.originalQueue = state.queue.map(t => ({ ...t }));
-        }
-        const newNextIdx = nextQueueIndex();
-        const newNextId = newNextIdx >= 0 ? state.queue[newNextIdx]?.id : '';
-        if (!state.crossfading && prevNextId !== newNextId) {
-          if (state.stagedNextIndex >= 0) clearStagedDeck();
-          checkTransitionWindow();
-        }
-        scheduleQueueSave();
-        const curDur = state.duration || currentTrack()?.duration || 0;
-        if (wasAtEndPaused && tagged.length > 0 && curDur > 0 && state.currentTime >= curDur - 0.5) {
-          next(false);
-          return;
-        }
-        notify();
+        settleRadioSplice(prevNextId, wasAtEndPaused, tagged.length);
       };
       runWhenNotCrossfading(applySplice);
     }
 
-    async function startSongRadio({ seed, similarSeedId = '', sourceName = '', overridePercent = null, count = 30 } = {}) {
+    function appendRadio(more, { sessionId, gen }) {
+      runWhenNotCrossfading(() => {
+        if (gen !== radioGeneration || !state.radioSession || state.radioSession.id !== sessionId) return;
+        if (state.index < 0 || state.index >= state.queue.length) return;
+        const tagged = (more || []).map(t => ({ ...t, userQueued: false, radioSessionId: sessionId, autoRadio: false }));
+        let at = state.queue.length - 1;
+        for (let i = state.queue.length - 1; i > state.index; i -= 1) {
+          if (!state.queue[i]?.userQueued && state.queue[i]?.radioSessionId === sessionId) {
+            at = i;
+            break;
+          }
+        }
+        const prevNextIdx = nextQueueIndex();
+        const prevNextId = prevNextIdx >= 0 ? state.queue[prevNextIdx]?.id : '';
+        const wasAtEndPaused = !state.playing && state.index === state.queue.length - 1;
+        state.queue.splice(at + 1, 0, ...tagged);
+        settleRadioSplice(prevNextId, wasAtEndPaused, tagged.length);
+      });
+    }
+
+    function settleRadioSplice(prevNextId, wasAtEndPaused, added) {
+      if (state.originalQueue.length > 0) {
+        state.originalQueue = state.queue.map(t => ({ ...t }));
+      }
+      const newNextIdx = nextQueueIndex();
+      const newNextId = newNextIdx >= 0 ? state.queue[newNextIdx]?.id : '';
+      if (!state.crossfading && prevNextId !== newNextId) {
+        if (state.stagedNextIndex >= 0) clearStagedDeck();
+        checkTransitionWindow();
+      }
+      scheduleQueueSave();
+      const curDur = state.duration || currentTrack()?.duration || 0;
+      if (wasAtEndPaused && added > 0 && curDur > 0 && state.currentTime >= curDur - 0.5) {
+        next(false);
+        return;
+      }
+      notify();
+    }
+
+    async function startSongRadio({ seed, similarSeedId = '', sourceName = '', overridePercent = null, count = 30, progressive = false } = {}) {
       if (!seed || !seed.id) return null;
       const mix = root.OctoRadioMix;
       const u = getUserPrefs();
@@ -1020,28 +1049,54 @@
       state.radioRetuning = true;
       playTracks([{ ...seed, userQueued: false, radioSessionId: sessionId }], 0, { keepRadioSession: true });
 
-      try {
-        const requestCount = effective >= 50 ? 100 : 50;
-        const raw = typeof client?.getSimilarSongs2 === 'function'
-          ? await client.getSimilarSongs2(querySeedId, requestCount, { discoveryPercent: effective }).catch(() => [])
-          : [];
-        if (gen !== radioGeneration || state.radioSession?.id !== sessionId) return null;
-
+      const abort = typeof AbortController === 'function' ? new AbortController() : null;
+      radioFollowUpAbort = abort;
+      const sameRadio = () => gen === radioGeneration && state.radioSession?.id === sessionId;
+      const mixPart = (raw, want, sent) => {
         const buckets = mix
           ? mix.splitCandidateBuckets(raw)
           : { libraryPool: raw, outsidePool: [] };
-        const exclude = new Set([seed.id]);
+        const exclude = new Set([seed.id, ...sent.map(t => t.id)]);
+        const last = sent.length ? sent[sent.length - 1] : seed;
         const picked = mix
           ? mix.mixRadio({
             libraryPool: buckets.libraryPool,
             outsidePool: buckets.outsidePool,
             discoveryPercent: effective,
-            count,
+            count: want,
             excludeIds: exclude,
-            beforeOutside: [mix.isOutsideTrack(seed)],
-            lastArtist: seed.artist || '',
+            beforeOutside: [seed, ...sent].map(mix.isOutsideTrack),
+            lastArtist: last.artist || '',
           })
-          : raw.filter(t => t && t.id && t.id !== seed.id).slice(0, count);
+          : raw.filter(t => t && t.id && !exclude.has(t.id)).slice(0, want);
+        return { buckets, picked };
+      };
+
+      try {
+        const requestCount = effective >= 50 ? 100 : 50;
+        let firstRaw = [];
+        let sent = [];
+        let rest = [];
+        if (typeof client?.radioInParts === 'function') {
+          rest = await client.radioInParts(querySeedId, requestCount, {
+            discoveryPercent: effective,
+            progressive,
+            signal: abort?.signal || null,
+            first: (songs, partial) => {
+              firstRaw = songs;
+              if (!partial || !sameRadio()) return;
+              sent = mixPart(songs, mix ? mix.firstRadioPicks(count) : Math.min(count, 10), []).picked;
+              if (sent.length > 0) replaceUpcomingRadio(sent, { sessionId, kind: 'explicitRadio', gen });
+            },
+          }).catch(() => []);
+        } else if (typeof client?.getSimilarSongs2 === 'function') {
+          firstRaw = await client.getSimilarSongs2(querySeedId, requestCount, { discoveryPercent: effective }).catch(() => []);
+        }
+        if (radioFollowUpAbort === abort) radioFollowUpAbort = null;
+        if (!sameRadio()) return null;
+
+        const { buckets, picked: more } = mixPart([...firstRaw, ...rest], count - sent.length, sent);
+        const picked = [...sent, ...more];
 
         const outsideCount = mix ? picked.filter(mix.isOutsideTrack).length : 0;
         const notice = mix ? mix.radioShortfallNotice(effective, picked.length, count, outsideCount) : null;
@@ -1055,8 +1110,10 @@
         state.radioSession.notice = notice;
         state.radioRetuning = false;
 
-        if (picked.length > 0) {
-          replaceUpcomingRadio(picked, { sessionId, kind: 'explicitRadio', gen });
+        if (more.length > 0 && sent.length > 0) {
+          appendRadio(more, { sessionId, gen });
+        } else if (more.length > 0) {
+          replaceUpcomingRadio(more, { sessionId, kind: 'explicitRadio', gen });
         } else {
           notify();
         }
