@@ -111,3 +111,131 @@ fn the_update_helper_says_where_port_changes_go() {
     let helper = repo_file("scripts/updater/octo-updater.sh");
     assert!(helper.contains("Port changes go in OCTO_PORT in .env."));
 }
+
+/// The graph the image carries, pinned, with its license. Fails without the change because
+/// there is no music-graph.pin.
+#[test]
+fn the_music_graph_pin_names_a_public_release_asset_and_its_sha256() {
+    let pin = repo_file("music-graph.pin");
+    let value = |key: &str| {
+        pin.lines()
+            .find_map(|line| line.trim().strip_prefix(key))
+            .map(str::to_string)
+            .unwrap_or_else(|| panic!("music-graph.pin has no {key}"))
+    };
+    let url = value("URL=");
+    assert!(
+        url.starts_with("https://github.com/winters27/octo/releases/download/music-graph-"),
+        "{url}"
+    );
+    assert!(url.ends_with("/octo-music-graph-v1.octograph"), "{url}");
+    let sha = value("SHA256=");
+    assert_eq!(sha.len(), 64, "{sha}");
+    assert!(
+        sha.chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+        "{sha}"
+    );
+    assert_eq!(
+        sha,
+        "93fbc131ebc97642ca814ccf94d098f86059b8e2801df4b4401b68dfd710cc0a"
+    );
+    let built = value("BUILT=");
+    assert!(
+        chrono::NaiveDate::parse_from_str(&built, "%Y-%m-%d").is_ok(),
+        "{built}"
+    );
+    assert_eq!(value("LICENSE="), "CC-BY-NC-4.0");
+    let keys: Vec<&str> = pin
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| line.split_once('=').map(|(key, _)| key))
+        .collect();
+    assert_eq!(keys, ["URL", "SHA256", "BUILT", "LICENSE"], "the pin's lines");
+}
+
+/// The image puts the graph where the server looks, above the binary in a linked layer with
+/// fixed file times, with its license beside it, and both ends of the release requirement are
+/// in place. Fails without the change because the Dockerfile has no musicgraph stage.
+#[test]
+fn the_image_carries_the_music_graph_above_the_binary_where_the_server_looks() {
+    use crate::services::radio::open_music_graph_store::{BUNDLED_GRAPH_FILE, GRAPH_FILENAME};
+    let dockerfile = repo_file("Dockerfile");
+    assert!(dockerfile.contains("FROM debian:bookworm-slim AS musicgraph"));
+    assert!(dockerfile.contains("ARG MUSIC_GRAPH_REQUIRED=0"));
+    assert!(dockerfile.contains(r#"if [ "$MUSIC_GRAPH_REQUIRED" = 1 ]; then"#));
+    assert!(dockerfile.contains("COPY VERSION music-graph.pin music-graph-dat[a] /graph/"));
+    assert!(dockerfile.contains("sha256sum -c --status -"));
+    assert!(dockerfile.contains(r#"find /out -exec touch -h -d "$built 00:00:00 UTC" {} +"#));
+    assert!(dockerfile.contains(&format!("/out/{BUNDLED_GRAPH_FILE}")));
+    assert!(dockerfile.contains(&format!("file={GRAPH_FILENAME}")));
+    assert!(dockerfile.contains("/out/licenses/Octo-Music-Graph.txt"));
+    assert!(
+        dockerfile
+            .contains(r#""Licensed under CC BY-NC 4.0 (https://creativecommons.org/licenses/by-nc/4.0/):""#)
+    );
+    assert!(dockerfile.contains(r#""free for noncommercial use with credit to Octo.""#));
+
+    let last_stage: Vec<&str> = dockerfile
+        .rsplit("\nFROM ")
+        .next()
+        .expect("a stage")
+        .lines()
+        .map(str::trim)
+        .collect();
+    let at = |line: &str| {
+        last_stage
+            .iter()
+            .position(|l| *l == line)
+            .unwrap_or_else(|| panic!("the runtime stage has no `{line}`"))
+    };
+    let installs = last_stage
+        .iter()
+        .position(|l| l.starts_with("RUN apt-get update"))
+        .expect("the runtime install layer");
+    let graph = at("COPY --link --from=musicgraph /out/ /app/");
+    let binary = at("COPY --from=build /out/octo /app/octo");
+    assert!(
+        installs < graph && graph < binary,
+        "the graph layer sits after the install layer ({installs}) and before the binary ({binary}), not at {graph}"
+    );
+}
+
+/// Release builds fail without the graph, keyed on the octo image itself, with words that say
+/// what to do; compose passes the override through; the file never lands in git. Fails
+/// without the change because docker.yml has no music-graph job.
+#[test]
+fn ci_requires_the_pinned_music_graph_for_the_octo_image_and_compose_passes_the_override() {
+    let workflow = repo_file(".github/workflows/docker.yml");
+    assert!(workflow.contains("needs: [versions, checks, places, music-graph]"));
+    assert!(workflow.contains("music-graph.pin"));
+    assert!(workflow.contains("sha256sum -c -"));
+    assert!(
+        workflow.contains("::error::The Octo Music Graph release asset at $url could not be downloaded.")
+    );
+    let lines: Vec<&str> = workflow.lines().map(str::trim).collect();
+    assert!(
+        lines.contains(&"${{ matrix.image.name == 'octo' && 'MUSIC_GRAPH_REQUIRED=1' || '' }}"),
+        "the line that turns the requirement on for the octo image"
+    );
+    let fetch = lines
+        .iter()
+        .position(|l| *l == "- name: Fetch the music graph")
+        .expect("the fetch step");
+    assert_eq!(lines[fetch + 1], "if: matrix.image.name == 'octo'");
+    assert!(
+        !lines.iter().any(|l| l.starts_with("graph:")),
+        "no second matrix flag to drift"
+    );
+    for compose in ["docker-compose.yml", "deploy/cloud/docker-compose.yml"] {
+        assert!(
+            repo_file(compose)
+                .lines()
+                .any(|line| line.trim() == "OCTO_MUSIC_GRAPH_FILE: ${OCTO_MUSIC_GRAPH_FILE:-}"),
+            "{compose} passes OCTO_MUSIC_GRAPH_FILE through"
+        );
+    }
+    let ignore = repo_file(".gitignore");
+    assert!(ignore.lines().any(|line| line.trim() == "/music-graph-data/"));
+}

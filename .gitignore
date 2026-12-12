@@ -98,6 +98,9 @@ __pycache__/
 # GeoNames' files for the image build, when downloaded beforehand (docker.yml does).
 /places-data/
 
+# The Octo Music Graph for the image build, when downloaded beforehand (docker.yml does).
+/music-graph-data/
+
 # The parity harness and its runs stay local.
 parity/
 

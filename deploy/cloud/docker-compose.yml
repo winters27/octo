@@ -30,6 +30,9 @@ services:
     environment:
       ASPNETCORE_ENVIRONMENT: Production
       TZ: ${TZ:-}
+      # Only to use a music graph other than the image's: a path inside the container, such as
+      # /app/config/my-graph.octograph. Blank uses the image's.
+      OCTO_MUSIC_GRAPH_FILE: ${OCTO_MUSIC_GRAPH_FILE:-}
       # The Navidrome below, signed in as its admin for rescans and the dashboard sign-in.
       Subsonic__Url: http://navidrome:4533
       Subsonic__AdminUsername: admin

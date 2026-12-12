@@ -1,0 +1,7 @@
+# The Octo Music Graph the server image carries: the Dockerfile's musicgraph stage and docker.yml's
+# music-graph job read these lines. A rebuilt graph ships as a release asset on a new
+# music-graph-<date> tag and a change to all four lines; the graph itself is never in git.
+URL=https://github.com/winters27/octo/releases/download/music-graph-2026-12-11/octo-music-graph-v1.octograph
+SHA256=93fbc131ebc97642ca814ccf94d098f86059b8e2801df4b4401b68dfd710cc0a
+BUILT=2026-12-11
+LICENSE=CC-BY-NC-4.0

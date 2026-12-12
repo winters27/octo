@@ -3,8 +3,8 @@
 # the very binary Docker runs, byte for byte:
 #
 #   octo-<tag>-linux-amd64.tar.gz   octo-<tag>-linux-amd64/: the octo binary and what it reads
-#   octo-<tag>-linux-arm64.tar.gz   beside itself (wwwroot/, Assets/, data/places.bin), the
-#                                   native-install.txt marker, the licenses, and an example
+#   octo-<tag>-linux-arm64.tar.gz   beside itself (wwwroot/, Assets/, data/: places, music graph),
+#                                   the native-install.txt marker, the licenses, and an example
 #                                   systemd unit
 #   octo-yt-dlp-shim-<tag>.tar.gz   octo-yt-dlp-shim-<tag>/: the shim's Python source as its
 #                                   image runs it, its pinned requirements.txt and a unit

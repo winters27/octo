@@ -36,6 +36,9 @@ services:
       # The server's time zone (for example America/Los_Angeles): listening stats and their
       # week grid use it. Blank is UTC.
       TZ: ${TZ:-}
+      # Only to use a music graph other than the image's: a path inside the container, such as
+      # /app/config/my-graph.octograph. Blank uses the image's.
+      OCTO_MUSIC_GRAPH_FILE: ${OCTO_MUSIC_GRAPH_FILE:-}
 
       # ----- Music server mode -----
       # Octo runs as its own OpenSubsonic server and web player when set to Octo

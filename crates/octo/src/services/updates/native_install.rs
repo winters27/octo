@@ -110,6 +110,9 @@ impl NativeInstall {
             format!("mv {octo} {dir}"),
             format!("cp {shim}/*.py {shim_dir}/"),
             format!("cp {shim}/requirements.txt {shim_dir}/"),
+            format!("rm -f {octo}.tar.gz"),
+            format!("rm -f {shim}.tar.gz SHA256SUMS"),
+            format!("rm -rf {shim}"),
             format!("cd {shim_dir}"),
             "venv/bin/pip install -r requirements.txt".to_string(),
         ]);
