@@ -705,7 +705,7 @@ That queue, and every station, draws on five sources and blends their answers:
 
 | Source | What it gives |
 | --- | --- |
-| Octo Music Graph | songs and artists people play together, from Octo's own music catalog that powers smart radio and recommendations; built into Octo, works offline, and nothing is sent anywhere |
+| Octo Music Graph | songs and artists people play together, from Octo's own music catalog for smart radio and recommendations, built in; works offline, and nothing is sent anywhere |
 | Last.fm | songs like the seed, by its artist and title; similar artists; tag charts |
 | YouTube Music | YouTube Music's radio for the song, which knows uploads Last.fm never heard of (nightcore and phonk channels included); for an artist, the artist's radio |
 | ListenBrainz | recordings people play alongside it, from ListenBrainz's open listening data; with a ListenBrainz token, LB Radio for artist and genre stations |
