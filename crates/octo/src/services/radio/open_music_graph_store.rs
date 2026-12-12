@@ -310,6 +310,8 @@ struct RandomAccessFile {
     #[cfg(not(unix))]
     file: Mutex<File>,
     payload_len: u64,
+    #[cfg(test)]
+    reads: std::sync::atomic::AtomicUsize,
 }
 
 impl RandomAccessFile {
@@ -320,10 +322,14 @@ impl RandomAccessFile {
             #[cfg(not(unix))]
             file: Mutex::new(file),
             payload_len,
+            #[cfg(test)]
+            reads: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        #[cfg(test)]
+        self.reads.fetch_add(1, AtomicOrdering::Relaxed);
         let end = offset
             .checked_add(buf.len() as u64)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "offset overflow"))?;
@@ -2813,7 +2819,6 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;
-    use std::time::Instant;
 
     use super::test_support::*;
     use super::*;
@@ -3133,8 +3138,12 @@ mod tests {
         assert!(store.cache_len() <= CACHE_MAX_ENTRIES);
     }
 
+    const MOST_READS_PER_SONG: usize = 500;
+    const MOST_READS_PER_ARTIST: usize = 400;
+    const MOST_READS_PER_TAG: usize = 1_000;
+
     #[test]
-    fn real_snapshot_v1_benchmark_and_coverage() {
+    fn real_snapshot_v1_reads_and_coverage() {
         let real_path = Path::new("/srv/build/datasets/open-music-graph/octo-music-graph-v1.octograph");
         if !real_path.is_file() {
             return;
@@ -3188,35 +3197,34 @@ mod tests {
         drop(mounted);
         store.cache.lock().clear();
 
-        let started = Instant::now();
-        let mut total_queries = 0usize;
+        let reads = || {
+            let mounted = store.mounted.load();
+            let graph = mounted.as_ref().as_ref().expect("mounted graph");
+            graph.reader.reads.load(AtomicOrdering::Relaxed)
+        };
         let mut non_empty = 0usize;
+        let mut most_reads = [0usize; 3];
+        let mut counted = |kind: usize, query: &dyn Fn() -> Vec<GraphTrackHit>| {
+            let before = reads();
+            non_empty += usize::from(!query().is_empty());
+            most_reads[kind] = most_reads[kind].max(reads() - before);
+        };
         for (artist, title) in &song_queries {
-            let hits = store.songs_like(artist, title, None, None, 20);
-            if !hits.is_empty() {
-                non_empty += 1;
-            }
-            total_queries += 1;
+            counted(0, &|| store.songs_like(artist, title, None, None, 20));
         }
         for artist in &artist_queries {
-            let hits = store.artist_songs(artist, None, 20);
-            if !hits.is_empty() {
-                non_empty += 1;
-            }
-            total_queries += 1;
+            counted(1, &|| store.artist_songs(artist, None, 20));
         }
         for tag in &tag_queries {
-            let hits = store.tag_songs(tag, 20);
-            if !hits.is_empty() {
-                non_empty += 1;
-            }
-            total_queries += 1;
+            counted(2, &|| store.tag_songs(tag, 20));
         }
-        let elapsed = started.elapsed();
-        assert_eq!(total_queries, 200);
+        assert_eq!(song_queries.len() + artist_queries.len() + tag_queries.len(), 200);
         assert!(non_empty >= 150, "non_empty={non_empty}");
-        let mean_ms = (elapsed.as_secs_f64() * 1000.0) / (total_queries as f64);
-        assert!(mean_ms < 1.0, "mean query latency {mean_ms:.3} ms exceeded 1 ms");
+        let [song, artist, tag] = most_reads;
+        assert!(
+            song <= MOST_READS_PER_SONG && artist <= MOST_READS_PER_ARTIST && tag <= MOST_READS_PER_TAG,
+            "the dearest query read the graph file {song} times for a song, {artist} for an artist, {tag} for a tag"
+        );
         assert!(store.cache_len() <= CACHE_MAX_ENTRIES);
 
         for i in 0..(CACHE_MAX_ENTRIES + 100) {
