@@ -2474,6 +2474,40 @@ test('password outcomes name each person who needs a password and say everyone e
   assert.equal(M.renderPasswordOutcomesMarkup(undefined), '');
 });
 
+test('Navidrome review refuses to import while a username is one Octo cannot use, and names them', async () => {
+  const M = loadMigration();
+  const doc = makeFakeDoc();
+  const runs = [];
+  const api = async (url, init) => {
+    if (url === '/api/admin/migration/run') {
+      runs.push(JSON.parse(init.body));
+      return { ok: true, status: 200, json: async () => ({}) };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        dbPath: '/navidrome/navidrome.db',
+        schemaVersion: 20261127164354,
+        counts: { users: 2 },
+        passwordOutcomes: [PASSWORD_OUTCOMES[0]],
+        unusableUsernames: [
+          { username: 'sam@home.lan', reason: 'Username may only contain letters, numbers, periods, underscores, and hyphens.' },
+        ],
+        warnings: ['Octo can\'t make an account named "sam@home.lan": Username may only contain letters, numbers, periods, underscores, and hyphens.'],
+        rollbackNotes: [],
+      }),
+    };
+  };
+  const ctrl = M.mount({ document: doc, api, toast: () => {} });
+  doc.elements.get('mig-db-path').value = '/navidrome/navidrome.db';
+  await ctrl.runInspect();
+  assert.match(doc.elements.get('mig-review-warn-list').innerHTML, /sam@home\.lan/);
+  assert.equal(await ctrl.runImport(), null);
+  assert.equal(runs.length, 0);
+  assert.match(doc.elements.get('mig-error').textContent, /Octo can't make an account for "sam@home\.lan"\. Rename them on Navidrome's Users page/);
+});
+
 test('findPasswordGaps blocks a switch that would lock someone out and checks new password length', () => {
   const M = loadMigration();
   assert.deepEqual([...M.findPasswordGaps(PASSWORD_OUTCOMES, {}, true).missing], ['alex']);

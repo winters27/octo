@@ -47,6 +47,10 @@ const TOUCH_INTERVAL_SECS: i64 = 60;
 /// stand-in, so a later move treats it as no password at all.
 pub const MOVE_STAND_IN_PREFIX: &str = "octo-reset-";
 
+/// Start of the automatic password Navidrome gives an account it creates for a sign-in gateway's
+/// header (`consts.PasswordAutogenPrefix`, set in `server/auth.go`). Nobody ever typed it.
+pub const NAVIDROME_AUTOGEN_PREFIX: &str = "__NAVIDROME_AUTOGEN__";
+
 /// Where an Octo account stands before a move from Navidrome sets its password.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MovedPasswordState {
@@ -54,8 +58,9 @@ pub enum MovedPasswordState {
     NoAccount,
     /// The account's password already equals the Navidrome password being carried.
     Same,
-    /// The account has no password anyone knows: a stand-in from an earlier move, the raw
-    /// Navidrome ciphertext an older Octo copied in, or one `accounts.key` can no longer open.
+    /// The account has no password anyone knows: a stand-in from an earlier move, Navidrome's
+    /// automatic gateway password, the raw Navidrome ciphertext an older Octo copied in, or one
+    /// `accounts.key` can no longer open.
     NoKnownPassword,
     /// The account has a different password someone set in Octo.
     SetInOcto,
@@ -295,7 +300,10 @@ impl AccountService {
             return Ok(MovedPasswordState::NoKnownPassword);
         };
         let stored = navidrome_stored.trim();
-        if current.starts_with(MOVE_STAND_IN_PREFIX) || (!stored.is_empty() && current == stored) {
+        if current.starts_with(MOVE_STAND_IN_PREFIX)
+            || current.starts_with(NAVIDROME_AUTOGEN_PREFIX)
+            || (!stored.is_empty() && current == stored)
+        {
             return Ok(MovedPasswordState::NoKnownPassword);
         }
         if carried.is_some_and(|c| constant_time_eq(c.as_bytes(), current.as_bytes())) {

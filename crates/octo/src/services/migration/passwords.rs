@@ -14,8 +14,76 @@ use super::reader::{
     inspect_navidrome_snapshot,
 };
 use crate::services::accounts::{
-    AccountService, MIN_PASSWORD_LEN, MOVE_STAND_IN_PREFIX, MovedPasswordState, validate_password,
+    AccountService, MIN_PASSWORD_LEN, MOVE_STAND_IN_PREFIX, MovedPasswordState, NAVIDROME_AUTOGEN_PREFIX,
+    validate_password, validate_username,
 };
+
+/// A Navidrome username Octo can't make an account for, and why. The move names these people
+/// before anything is written and won't run until they are renamed in Navidrome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnusableUsername {
+    pub username: String,
+    pub reason: String,
+}
+
+/// Every Navidrome username Octo's account rules refuse, in the snapshot's order.
+pub(crate) fn unusable_usernames(snap: &NavidromeSnapshot) -> Vec<UnusableUsername> {
+    snap.users
+        .iter()
+        .enumerate()
+        .filter_map(|(i, user)| {
+            let name = user.username.as_str();
+            let reason = match validate_username(name) {
+                Err(e) => format!(
+                    "{e} Octo account names are 2 to 32 letters, numbers, periods, underscores or hyphens."
+                ),
+                Ok(trimmed) if trimmed != name => {
+                    "The name starts or ends with a space, which an Octo account name can't.".to_string()
+                }
+                Ok(_) => {
+                    let twin = snap.users[..i]
+                        .iter()
+                        .find(|other| other.username.eq_ignore_ascii_case(name))?;
+                    format!(
+                        "Octo account names ignore upper and lower case, and Navidrome also has {}.",
+                        twin.username
+                    )
+                }
+            };
+            Some(UnusableUsername {
+                username: user.username.clone(),
+                reason,
+            })
+        })
+        .collect()
+}
+
+/// The refusal every run gets while Navidrome has usernames Octo can't use.
+pub(crate) fn username_refusal(unusable: &[UnusableUsername]) -> MigrationError {
+    let named: Vec<String> = unusable
+        .iter()
+        .map(|u| format!("\"{}\" ({})", u.username, u.reason))
+        .collect();
+    MigrationError::InvalidInput(format!(
+        "Octo can't make an account for {}. Rename them on Navidrome's Users page, then check again. Nothing was changed, and Octo stays in Navidrome mode.",
+        named.join("; ")
+    ))
+}
+
+/// The Navidrome password a move can carry: the decrypted one, unless Navidrome made it itself
+/// for a sign-in gateway.
+fn carried_password(user: &NdMigUser) -> Option<&str> {
+    user.decrypted_password
+        .as_deref()
+        .filter(|p| !p.starts_with(NAVIDROME_AUTOGEN_PREFIX))
+}
+
+fn made_for_gateway(user: &NdMigUser) -> bool {
+    user.decrypted_password
+        .as_deref()
+        .is_some_and(|p| p.starts_with(NAVIDROME_AUTOGEN_PREFIX))
+}
 
 /// Per-person password choices sent with a move, beside [`MigrationOptions`] in the same JSON
 /// body. Deliberately not `Debug`: it holds passwords.
@@ -94,6 +162,11 @@ pub(crate) fn stand_in_password() -> String {
 }
 
 fn unreadable_reason(user: &NdMigUser, snap: &NavidromeSnapshot, password_key: Option<&str>) -> String {
+    if made_for_gateway(user) {
+        return format!(
+            "Navidrome made this account for sign-in through a gateway in front of it, such as Authelia or Authentik, so nobody ever chose its password (Navidrome stored an automatic {NAVIDROME_AUTOGEN_PREFIX} one). Octo signs people in with a password, not through the gateway's sign-in header."
+        );
+    }
     if user.raw_password.trim().is_empty() {
         return "Navidrome has no password saved for this account.".to_string();
     }
@@ -144,7 +217,7 @@ pub(crate) fn plan_password(
             action: PasswordAction::Set(set_here.to_string()),
         };
     }
-    match (user.decrypted_password.as_deref(), account) {
+    match (carried_password(user), account) {
         (Some(_), MovedPasswordState::SetInOcto) if choices.keeps_octo_password(&user.username) => {
             PlannedPassword {
                 outcome: outcome(PasswordStatus::KeepsOctoPassword, None, false, false),
@@ -200,8 +273,23 @@ pub(crate) fn plan_passwords_without_accounts(
         .collect()
 }
 
-/// Plans every person's password against Octo's accounts as they are now.
+/// What a run does first, before any write: refuses while Navidrome has usernames Octo can't
+/// use, then plans every person's password against Octo's accounts as they are now.
 pub(crate) async fn plan_passwords(
+    accounts: &AccountService,
+    snap: &NavidromeSnapshot,
+    password_key: Option<&str>,
+    choices: &PasswordChoices,
+) -> Result<Vec<PlannedPassword>, MigrationError> {
+    let unusable = unusable_usernames(snap);
+    if !unusable.is_empty() {
+        return Err(username_refusal(&unusable));
+    }
+    plan_account_passwords(accounts, snap, password_key, choices).await
+}
+
+/// Plans every person's password against Octo's accounts as they are now.
+async fn plan_account_passwords(
     accounts: &AccountService,
     snap: &NavidromeSnapshot,
     password_key: Option<&str>,
@@ -210,11 +298,7 @@ pub(crate) async fn plan_passwords(
     let mut planned = Vec::with_capacity(snap.users.len());
     for user in &snap.users {
         let state = accounts
-            .moved_password_state(
-                &user.username,
-                user.decrypted_password.as_deref(),
-                &user.raw_password,
-            )
+            .moved_password_state(&user.username, carried_password(user), &user.raw_password)
             .await
             .map_err(|e| {
                 MigrationError::Failed(format!(
@@ -255,7 +339,7 @@ pub(crate) fn not_carried(planned: &[PlannedPassword]) -> Vec<String> {
 /// The refusal a run that asked to switch to Octo mode gets while `names` have no known password.
 pub(crate) fn switch_refusal(names: &[String]) -> MigrationError {
     MigrationError::InvalidInput(format!(
-        "Octo can't carry the Navidrome password for {}. Set a password for each of them, or enter Navidrome's PasswordEncryptionKey, then move again. Nothing was changed, and Octo stays in Navidrome mode.",
+        "Octo can't carry the Navidrome password for {}. Set a password for each of them (or, where Navidrome uses its own PasswordEncryptionKey, enter it), then move again. Nothing was changed, and Octo stays in Navidrome mode.",
         names.join(", ")
     ))
 }
@@ -273,7 +357,7 @@ pub async fn inspect_navidrome_move(
     })
     .await
     .map_err(|e| MigrationError::Failed(format!("Inspection task failed: {e}")))??;
-    let planned = plan_passwords(
+    let planned = plan_account_passwords(
         &accounts,
         &snap,
         opts.password_key.as_deref(),

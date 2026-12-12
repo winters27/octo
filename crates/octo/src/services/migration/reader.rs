@@ -14,7 +14,9 @@ use super::aes_gcm::{
     DEFAULT_NAVIDROME_KEY, NAVIDROME_KEY_SUM_PROPERTY, decrypt_navidrome_password, navidrome_key_sum,
 };
 use super::model::SourceKind;
-use super::passwords::{UserPasswordOutcome, not_carried, plan_passwords_without_accounts};
+use super::passwords::{
+    UnusableUsername, UserPasswordOutcome, not_carried, plan_passwords_without_accounts, unusable_usernames,
+};
 use super::preflight::{
     MusicFilesPreflight, PreflightInput, PreflightLibraryRoot, PreflightSampleTrack,
     probe_music_files_preflight,
@@ -89,6 +91,9 @@ pub struct MigrationPreview {
     pub users_needing_password_reset: Vec<String>,
     /// What the move does with each person's password, by name.
     pub password_outcomes: Vec<UserPasswordOutcome>,
+    /// Navidrome usernames Octo can't make accounts for, with why: the move refuses until they
+    /// are renamed in Navidrome.
+    pub unusable_usernames: Vec<UnusableUsername>,
     pub needs_last_fm_keys: bool,
     pub last_fm_users: Vec<String>,
     pub listen_brainz_users: Vec<String>,
@@ -1491,6 +1496,13 @@ pub(crate) fn inspect_navidrome_snapshot(
             "{locked_passwords} Navidrome password(s) don't unlock with the key Octo has. Enter Navidrome's PasswordEncryptionKey (ND_PASSWORDENCRYPTIONKEY), or set a password for each of those people before switching to Octo."
         ));
     }
+    let unusable_usernames = unusable_usernames(&snap);
+    for unusable in &unusable_usernames {
+        warnings.push(format!(
+            "Octo can't make an account named \"{}\": {} Rename them on Navidrome's Users page and check again; the move won't run until then.",
+            unusable.username, unusable.reason
+        ));
+    }
 
     let last_fm_users: Vec<String> = snap.last_fm_sessions.iter().map(|(u, _)| u.clone()).collect();
     let listen_brainz_users: Vec<String> = snap.listen_brainz_tokens.iter().map(|(u, _)| u.clone()).collect();
@@ -1630,6 +1642,7 @@ pub(crate) fn inspect_navidrome_snapshot(
         password_key_verified,
         users_needing_password_reset,
         password_outcomes,
+        unusable_usernames,
         needs_last_fm_keys,
         last_fm_users,
         listen_brainz_users,

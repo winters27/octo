@@ -1521,6 +1521,13 @@
         setError('Database path is missing.');
         return null;
       }
+      const unusable = Array.isArray(state.preview?.unusableUsernames) ? state.preview.unusableUsernames : [];
+      if (unusable.length) {
+        setError(
+          `Octo can't make an account for ${joinNames(unusable.map((u) => `"${u.username}"`))}. Rename them on Navidrome's Users page, then check again. The reasons are listed above.`
+        );
+        return null;
+      }
       const choices = collectPasswordChoices();
       const gaps = findPasswordGaps(state.preview?.passwordOutcomes, choices.passwords, payload.switchToOctoMode);
       if (gaps.tooShort.length) {
