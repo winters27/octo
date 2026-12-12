@@ -415,10 +415,8 @@ fn clear_advisory_takes_it_out_of_every_frame() {
         write(dir.path(), "song.mp3", &mp3()),
         write(dir.path(), "song.flac", &flac()),
     ];
-    if crate::audio::test_support::ffmpeg_available() {
+    if crate::audio::test_support::tools_ready(&["ffmpeg"]) {
         paths.push(mp4(dir.path(), "song.m4a"));
-    } else {
-        eprintln!("the MP4 case is skipped: ffmpeg is not on the PATH");
     }
     for path in paths {
         {

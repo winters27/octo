@@ -96,15 +96,30 @@ impl Drop for TempWav {
 /// Numbers each resampled copy's temporary file, so two at once never share one.
 static SPEED_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AudioFingerprinter {
+    /// "fpcalc", or a program no machine has in the test of a missing one.
+    program: &'static str,
     /// Latched so a misbuilt image costs one log line, not a spawned process per download.
     binary_missing: AtomicBool,
 }
 
+impl Default for AudioFingerprinter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AudioFingerprinter {
     pub fn new() -> Self {
-        Self::default()
+        Self::running("fpcalc")
+    }
+
+    fn running(program: &'static str) -> Self {
+        Self {
+            program,
+            binary_missing: AtomicBool::new(false),
+        }
     }
 
     /// How much audio to fingerprint and how long fpcalc may take both come from settings:
@@ -183,7 +198,7 @@ impl AudioFingerprinter {
         let path_text = path.to_string_lossy();
         let mut arguments = extra.to_vec();
         arguments.extend(["-json", "-length", &length, &path_text]);
-        let mut child = match tool::spawn("fpcalc", &arguments) {
+        let mut child = match tool::spawn(self.program, &arguments) {
             Ok(child) => child,
             Err(error) => {
                 self.binary_missing.store(true, Ordering::Relaxed);
@@ -334,6 +349,7 @@ mod tests {
     //! rejection deletes a file and writes a deny-list entry.
 
     use super::*;
+    use crate::audio::test_support::tools_ready;
 
     #[test]
     fn parse_fpcalc_json_real_output_reads_fingerprint_and_duration() {
@@ -418,14 +434,12 @@ mod tests {
     }
 
     /// Real fpcalc gives about eight items a second, less the first two seconds or so its filters
-    /// need. Skips cleanly where fpcalc is not installed.
+    /// need.
     #[tokio::test]
     async fn fpcalc_gives_a_raw_fingerprint_of_a_tone() {
-        if !which("fpcalc") {
-            eprintln!("skipped: fpcalc is not on the PATH");
+        if !tools_ready(&["ffmpeg", "fpcalc"]) {
             return;
         }
-        crate::audio::test_support::require_ffmpeg!();
         let dir = tempfile::tempdir().expect("a temp dir");
         crate::audio::test_support::run_ffmpeg(
             dir.path(),
@@ -455,15 +469,10 @@ mod tests {
 
     // ---- The missing-tool latch and a real fpcalc ----------------------------------------
 
-    /// A missing fpcalc is latched: the second call does not try to start it again. Skips when
-    /// fpcalc is installed, since then nothing is latched.
+    /// A missing fpcalc is latched: the second call does not try to start it again.
     #[tokio::test]
     async fn a_missing_fpcalc_is_latched() {
-        if which("fpcalc") {
-            eprintln!("skipped: fpcalc is on the PATH, so there is nothing to latch");
-            return;
-        }
-        let fingerprinter = AudioFingerprinter::new();
+        let fingerprinter = AudioFingerprinter::running("octo-no-such-fpcalc");
         let path = std::env::temp_dir().join("octo-no-such-file.flac");
         assert_eq!(
             fingerprinter.fingerprint(&path, 120, 5).await.outcome,
@@ -476,14 +485,12 @@ mod tests {
         );
     }
 
-    /// Real fpcalc on a real tone. Skips cleanly where fpcalc is not installed.
+    /// Real fpcalc on a real tone.
     #[tokio::test]
     async fn fpcalc_fingerprints_a_tone() {
-        if !which("fpcalc") {
-            eprintln!("skipped: fpcalc is not on the PATH");
+        if !tools_ready(&["ffmpeg", "fpcalc"]) {
             return;
         }
-        crate::audio::test_support::require_ffmpeg!();
         let dir = tempfile::tempdir().expect("a temp dir");
         crate::audio::test_support::run_ffmpeg(
             dir.path(),
@@ -494,13 +501,6 @@ mod tests {
             .await;
         assert_eq!(result.outcome, FingerprintOutcome::Ok, "{result:?}");
         assert_eq!(result.decoded_seconds, 12);
-    }
-
-    /// Whether `program` is on the PATH, with the platform's executable suffix (`.exe` on Windows).
-    fn which(program: &str) -> bool {
-        let file = format!("{program}{}", std::env::consts::EXE_SUFFIX);
-        std::env::var_os("PATH")
-            .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(&file).is_file()))
     }
 
     #[tokio::test]
@@ -516,7 +516,7 @@ mod tests {
         assert!(!direct.exists(), "TempWav drop removed the file");
 
         // 2. Dropping an in-flight fingerprint_at_speed future cleans up its temp WAV.
-        if !which("ffmpeg") {
+        if !tools_ready(&["ffmpeg"]) {
             return;
         }
         let input = dir.path().join("tone.flac");

@@ -20,7 +20,7 @@ use super::file_lock::{
 };
 use crate::services::library_server::media::{open_guarded_stream, serve_library_file};
 use crate::services::library_server::transcode::{TranscodeFormat, stream_transcoded};
-use crate::services::test_support::ffmpeg_available;
+use crate::services::test_audio::make_audio;
 use octo_media::tags::Format;
 
 /// A FLAC whose one metadata block holds `tag` (64 bytes), then `audio` bytes of `Z`.
@@ -192,28 +192,11 @@ async fn a_head_request_counts_no_stream() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transcode_holds_the_lock_from_before_ffmpeg_until_its_stream_ends() {
-    if !ffmpeg_available() {
-        eprintln!("skipped: ffmpeg is not on the PATH");
-        return;
-    }
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("tone.flac");
-    let made = std::process::Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=f=440:d=3",
-            "-c:a",
-            "flac",
-        ])
-        .arg(&path)
-        .status()
-        .expect("ffmpeg runs");
-    assert!(made.success());
+    if !make_audio("sine=f=440:d=3", &["-c:a", "flac"], &path) {
+        return;
+    }
     let key = key_of(&path);
     let writer = file_locks()
         .try_exclusive(key)

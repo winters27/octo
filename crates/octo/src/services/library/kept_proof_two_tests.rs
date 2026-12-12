@@ -23,27 +23,14 @@ use crate::services::metadata::deezer_rate_limit_handler::DeezerRateLimitHandler
 use crate::services::metadata::deezer_rate_limiter::DeezerRateLimiter;
 use crate::services::prefetch::heard_samples::tests::{rig_in, song_bytes};
 use crate::services::soulseek::RejectedPeerRegistry;
+use crate::services::test_audio::{make_audio, tools_ready};
 use crate::services::you_tube::YouTubeResolver;
 
 const HELP_2009: &str = "4416d38e-0f68-4c75-93b9-c1a793fccb49";
 
-fn on_path(program: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| {
-            dir.join(format!("{program}{}", std::env::consts::EXE_SUFFIX))
-                .is_file()
-        })
-    })
-}
-
 /// 40 seconds of `source` (an ffmpeg `lavfi` source) as FLAC, or None where ffmpeg failed.
 fn made(path: &Path, source: &str) -> Option<PathBuf> {
-    let made = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i", source])
-        .arg(path)
-        .status()
-        .is_ok_and(|status| status.success());
-    made.then(|| path.to_path_buf())
+    make_audio(source, &[], path).then(|| path.to_path_buf())
 }
 
 /// The kept file's sound: pink noise.
@@ -200,8 +187,7 @@ async fn judged(gate: &Gate, kept: &Path, candidate: &Path) -> GateVerdict {
 /// that print reads back to exactly the items `fpcalc` gives the kept file.
 #[tokio::test]
 async fn a_copy_proof_two_refuses_against_the_kept_file_is_refused_with_the_store_emptied() {
-    if !on_path("ffmpeg") || !on_path("fpcalc") {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
+    if !tools_ready(&["ffmpeg", "fpcalc"]) {
         return;
     }
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -241,8 +227,7 @@ async fn a_copy_proof_two_refuses_against_the_kept_file_is_refused_with_the_stor
 /// it is refused against it, with nothing in the heard-sample store.
 #[tokio::test]
 async fn a_kept_file_with_no_print_is_printed_for_proof_two() {
-    if !on_path("ffmpeg") || !on_path("fpcalc") {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
+    if !tools_ready(&["ffmpeg", "fpcalc"]) {
         return;
     }
     let dir = tempfile::tempdir().expect("a temp dir");

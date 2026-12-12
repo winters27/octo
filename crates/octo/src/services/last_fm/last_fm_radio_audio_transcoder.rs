@@ -275,20 +275,11 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
-
-    fn ffmpeg_available() -> bool {
-        std::process::Command::new("ffmpeg")
-            .args(["-hide_banner", "-version"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    }
+    use crate::services::test_audio::tools_ready;
 
     macro_rules! require_ffmpeg {
         () => {
-            if !ffmpeg_available() {
-                eprintln!("skipped: ffmpeg is not on the PATH");
+            if !tools_ready(&["ffmpeg"]) {
                 return;
             }
         };

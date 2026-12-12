@@ -29,7 +29,7 @@ use super::converted_copies::{
 };
 use super::preview_copies::CopyFeed;
 use crate::services::gate::file_lock::{FileKey, file_locks, streams};
-use crate::services::test_audio::audio_or_skip;
+use crate::services::test_audio::{audio_or_skip, make_audio, tools_ready};
 
 const MP3_128: Plan = Plan::Convert(Target {
     codec: Codec::Mp3,
@@ -860,28 +860,11 @@ async fn a_file_source_reads_its_tags_under_the_lock() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ffprobe_starts_only_when_no_write_holds_the_file() {
-    if !crate::services::test_support::ffmpeg_available() {
-        eprintln!("skipped: ffmpeg is not on the PATH");
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tone.mp3");
-    let made = std::process::Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=f=440:d=2",
-            "-b:a",
-            "128k",
-        ])
-        .arg(&path)
-        .status()
-        .unwrap();
-    assert!(made.success());
+    if !tools_ready(&["ffprobe"]) || !make_audio("sine=f=440:d=2", &["-b:a", "128k"], &path) {
+        return;
+    }
     let file = FileKey::of_path(&path, &std::fs::metadata(&path).unwrap());
     let writer = file_locks()
         .try_exclusive(file)

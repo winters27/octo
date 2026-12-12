@@ -42,6 +42,7 @@ use crate::services::prefetch::converted_copies::{
     ConvertedCopies, FfmpegRunner, Runner, RunningJob, Timings,
 };
 use crate::services::prefetch::preview_copies::{PreviewSource, WholePreview};
+use crate::services::test_audio::make_audio;
 
 const VIDEO: &str = "AAAAAAAAAA1";
 const OTHER_VIDEO: &str = "BBBBBBBBBB2";
@@ -53,33 +54,18 @@ const PHONE: &str = "Octo/1.13.0 (Android)";
 
 // ---- Audio ------------------------------------------------------------------------------
 
-/// Audio ffmpeg makes from the lavfi `source` with `args`, or None without ffmpeg (with
-/// `OCTO_TESTS_NEED_FFMPEG=1` a missing ffmpeg fails instead).
+/// Audio ffmpeg makes from the lavfi `source` with `args`, or None where it cannot be made.
 fn made(source: &str, args: &[&str], extension: &str) -> Option<Vec<u8>> {
-    let dir = tempfile::tempdir().ok()?;
+    let dir = tempfile::tempdir().expect("a temp dir");
     let out = dir.path().join(format!("a.{extension}"));
-    let ran = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i", source])
-        .args(args)
-        .arg(&out)
-        .status();
-    match ran {
-        Ok(status) if status.success() => std::fs::read(&out).ok(),
-        _ if std::env::var("OCTO_TESTS_NEED_FFMPEG").is_ok_and(|v| v == "1") => {
-            panic!("ffmpeg is needed for this test")
-        }
-        _ => None,
-    }
+    make_audio(source, args, &out).then(|| std::fs::read(&out).expect("made"))
 }
 
 macro_rules! made_or_skip {
     ($source:expr, $args:expr, $extension:expr) => {
         match made($source, $args, $extension) {
             Some(bytes) => bytes,
-            None => {
-                eprintln!("skipped: ffmpeg is not on the PATH");
-                return;
-            }
+            None => return,
         }
     };
 }

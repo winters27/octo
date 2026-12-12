@@ -27,6 +27,7 @@ use crate::services::library::{
 };
 use crate::services::local::LocalSongMapping;
 use crate::services::subsonic::NavidromeIdentityService;
+use crate::services::test_audio::make_audio;
 
 const FILE_NAME: &str = "Massive Attack - Teardrop.mp3";
 
@@ -968,6 +969,9 @@ fn clear(id: &str, title: &str, artist: &str) -> String {
     answer_naming(&[(id, title, artist, 60, "GBAAA0000001")])
 }
 
+/// An MP3 at 128 kb/s, as ffmpeg's arguments ask for it.
+const MP3_128: &[&str] = &["-c:a", "libmp3lame", "-b:a", "128k"];
+
 /// Teardrop's Wrong song and Wrong version, its own sound read by an AcoustID that answers
 /// `answer`, its journal kept, and its file the silent frames of [`teardrop_mp3`] or, with
 /// `audio`, that ffmpeg `lavfi` source as an MP3 (None where ffmpeg cannot make it).
@@ -994,13 +998,7 @@ async fn wrong_rig(answer: &str, audio: Option<&str>) -> Option<WrongRig> {
     match audio {
         None => teardrop_mp3(&song, 20),
         Some(source) => {
-            let made = std::process::Command::new("ffmpeg")
-                .args(["-v", "error", "-y", "-f", "lavfi", "-i", source])
-                .args(["-c:a", "libmp3lame", "-b:a", "128k"])
-                .arg(&song)
-                .status()
-                .is_ok_and(|status| status.success());
-            if !made {
+            if !make_audio(source, MP3_128, &song) {
                 return None;
             }
             let mut file = TagFile::open(&song).expect("an MP3");
@@ -1454,7 +1452,6 @@ async fn a_pick_for_a_marked_song_replaces_it_unless_it_is_the_rejected_master()
     const SWEEP: &str =
         "aevalsrc=0.4*sin(2*PI*(220+40*t)*t)|0.4*sin(2*PI*(330+25*t)*t):sample_rate=44100:duration=40";
     let Some(rig) = wrong_rig(&clustered(), Some(NOISE)).await else {
-        eprintln!("skipped: ffmpeg could not make the audio");
         return;
     };
     let picked = || LibraryActionRequest {
@@ -1483,13 +1480,10 @@ async fn a_pick_for_a_marked_song_replaces_it_unless_it_is_the_rejected_master()
     // Another version.
     let (applied, download) = rig.until_download(picked()).await.expect("a download");
     let other = rig.incoming().join("other.mp3");
-    let made = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i", SWEEP])
-        .args(["-c:a", "libmp3lame", "-b:a", "128k"])
-        .arg(&other)
-        .status()
-        .is_ok_and(|status| status.success());
-    assert!(made, "ffmpeg made the other version");
+    assert!(
+        make_audio(SWEEP, MP3_128, &other),
+        "ffmpeg made the other version"
+    );
     let other_bytes = std::fs::read(&other).expect("the other version");
     assert_eq!(rig.reveal(&download, other).await, None);
     assert_eq!(ended(applied).await.state, LibraryActionState::Applied);

@@ -367,14 +367,12 @@ fn set_multi_value_writes_one_value_per_artist() {
 fn clearing_an_isrc_takes_it_off_the_file() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut paths = vec![new_mp3(dir.path()), new_flac(dir.path())];
-    if crate::audio::test_support::ffmpeg_available() {
+    if crate::audio::test_support::tools_ready(&["ffmpeg"]) {
         crate::audio::test_support::run_ffmpeg(
             dir.path(),
             "-f lavfi -i sine=frequency=440:duration=1 -c:a aac -b:a 128k song.m4a",
         );
         paths.push(dir.path().join("song.m4a"));
-    } else {
-        eprintln!("the MP4 case is skipped: ffmpeg is not on the PATH");
     }
     for path in paths {
         {

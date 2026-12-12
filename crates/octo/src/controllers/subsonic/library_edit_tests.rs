@@ -1994,11 +1994,7 @@ fn song_of_kind(f: &Factory, id: &str, relative: &str, kind: &str) -> PathBuf {
 
 #[tokio::test]
 async fn every_untouched_write_undoes_in_every_format_whatever_form_the_tag_library_keeps() {
-    if !crate::services::test_support::ffmpeg_available() {
-        assert!(
-            std::env::var_os("OCTO_TESTS_NEED_FFMPEG").is_none(),
-            "ffmpeg is needed"
-        );
+    if !crate::services::test_audio::tools_ready(&["ffmpeg"]) {
         return;
     }
     let f = Factory::new().await;

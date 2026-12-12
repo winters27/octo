@@ -29,6 +29,7 @@ use crate::services::local::test_support::FakeLocalLibrary;
 use crate::services::notifications::NotificationService;
 use crate::services::soulseek::soulseek_client::Timings;
 use crate::services::subsonic::NavidromeIdentityService;
+use crate::services::test_audio::{make_audio, tools_ready};
 use octo_media::audio::AudioFingerprinter;
 
 /// A folder under the temp directory, removed when the test ends.
@@ -2101,28 +2102,14 @@ async fn a_download_is_checked_against_the_catalogs_length_never_the_mint_length
 // ---- The preview check ------------------------------------------------------------------
 
 /// 180 s of audio ffmpeg makes from a lavfi source, encoded as `format`; None where ffmpeg or
-/// fpcalc is missing.
+/// fpcalc is missing, for the test to return early (see `test_audio::skip`).
 fn made_sound(source: &str, format: &[&str]) -> Option<Vec<u8>> {
-    let on_path = |program: &str| {
-        std::env::var_os("PATH").is_some_and(|paths| {
-            std::env::split_paths(&paths).any(|dir| {
-                dir.join(format!("{program}{}", std::env::consts::EXE_SUFFIX))
-                    .is_file()
-            })
-        })
-    };
-    if !on_path("ffmpeg") || !on_path("fpcalc") {
+    if !tools_ready(&["ffmpeg", "fpcalc"]) {
         return None;
     }
     let dir = tempfile::tempdir().expect("a temp dir");
     let out = dir.path().join("sound");
-    let made = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i", source])
-        .args(format)
-        .arg(&out)
-        .status()
-        .is_ok_and(|status| status.success());
-    made.then(|| std::fs::read(&out).expect("made"))
+    make_audio(source, format, &out).then(|| std::fs::read(&out).expect("made"))
 }
 
 /// The song "Started", a peer whose file is noise, and a peer whose file is the song; AcoustID
@@ -2192,7 +2179,6 @@ async fn verified_walk(root: &Root) -> Option<(Walk, Vec<u8>)> {
 async fn a_file_that_does_not_sound_like_the_preview_is_passed_over_for_the_next() {
     let root = Root::new("octo-preview-");
     let Some((walk, preview)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     walk.slskd.state.lock().preview = Some(preview);
@@ -2222,7 +2208,6 @@ async fn a_file_that_does_not_sound_like_the_preview_is_passed_over_for_the_next
 async fn without_a_preview_the_file_acoustid_never_heard_is_kept() {
     let root = Root::new("octo-preview-");
     let Some((walk, _)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
 
@@ -2289,7 +2274,6 @@ fn review_on(walk: &Walk) {
 async fn a_lone_link_is_confirmed_by_a_preview_that_agrees_and_refused_by_one_that_does_not() {
     let root = Root::new("octo-preview-");
     let Some((walk, preview)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     {
@@ -2326,7 +2310,6 @@ async fn a_lone_link_is_confirmed_by_a_preview_that_agrees_and_refused_by_one_th
 async fn a_lone_link_without_a_preview_is_kept_and_asked_about() {
     let root = Root::new("octo-preview-");
     let Some((walk, _)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     walk.slskd
@@ -2366,7 +2349,6 @@ fn native_lookup(seconds: i32) -> Value {
 async fn a_file_named_in_another_script_that_does_not_sound_like_the_stream_is_refused_for_the_song() {
     let root = Root::new("octo-preview-");
     let Some((walk, preview)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     {
@@ -2457,7 +2439,6 @@ async fn lidarr_walk(root: &Root, wanted: &str) -> Option<(Walk, Arc<FakeFetcher
 async fn a_lidarr_fetched_file_that_acoust_id_hears_as_another_song_is_removed_and_refused() {
     let root = Root::new("octo-lidarr-");
     let Some((walk, fetcher)) = lidarr_walk(&root, "B").await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     walk.slskd.state.lock().lookup_by_video.insert(
@@ -2492,7 +2473,6 @@ async fn a_lidarr_fetched_file_that_acoust_id_hears_as_another_song_is_removed_a
 async fn a_lidarr_fetched_file_the_preview_calls_another_song_is_removed_and_refused() {
     let root = Root::new("octo-lidarr-");
     let Some((walk, fetcher)) = lidarr_walk(&root, "A").await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     walk.slskd
@@ -2547,7 +2527,6 @@ async fn through_lidarr(
 async fn a_find_songs_pick_lidarr_fetched_that_meets_a_busy_acoustid_ends_busy() {
     let root = Root::new("octo-lidarr-pick-");
     let Some((walk, fetcher)) = lidarr_walk(&root, "B").await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     walk.slskd.state.lock().lookup_by_video.insert(
@@ -2581,7 +2560,6 @@ async fn a_find_songs_pick_lidarr_fetched_that_meets_a_busy_acoustid_ends_busy()
 async fn a_find_songs_pick_lidarr_fetched_another_recording_by_its_reading_is_refused() {
     let root = Root::new("octo-lidarr-pick-");
     let Some((walk, _)) = lidarr_walk(&root, "B").await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     walk.slskd
@@ -2614,7 +2592,6 @@ async fn a_find_songs_pick_lidarr_fetched_another_recording_by_its_reading_is_re
 async fn a_replacement_lidarr_fetched_refuses_its_originals_recording_again() {
     let root = Root::new("octo-lidarr-deny-");
     let Some((walk, _)) = lidarr_walk(&root, "B").await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     let replacing = || crate::services::common::AcquisitionPlace {
@@ -3378,7 +3355,6 @@ fn searches_of(requests: &[Request]) -> Vec<String> {
 async fn a_video_that_is_another_recording_is_refused_and_the_next_one_is_kept() {
     let root = Root::new("octo-attempts-");
     let Some(walk) = recording_walk(&root, &["bad", "good"]).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     {
@@ -3412,7 +3388,6 @@ async fn a_video_that_is_another_recording_is_refused_and_the_next_one_is_kept()
 async fn a_lone_link_through_a_row_that_names_the_song_is_confirmed() {
     let root = Root::new("octo-attempts-");
     let Some(walk) = recording_walk(&root, &["vid"]).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     {
@@ -3438,7 +3413,6 @@ async fn a_lone_link_through_a_row_that_names_the_song_is_confirmed() {
 async fn a_lone_link_through_a_video_nothing_names_is_asked_about() {
     let root = Root::new("octo-attempts-");
     let Some(walk) = recording_walk(&root, &["vid"]).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     walk.slskd
@@ -3460,7 +3434,6 @@ async fn a_lone_link_through_a_video_nothing_names_is_asked_about() {
 async fn three_videos_that_are_other_recordings_fail_the_download() {
     let root = Root::new("octo-attempts-");
     let Some(walk) = recording_walk(&root, &["a", "b", "c", "d"]).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     for video in ["a", "b", "c", "d"] {
@@ -3486,7 +3459,6 @@ async fn three_videos_that_are_other_recordings_fail_the_download() {
 async fn a_video_named_in_another_script_at_another_length_is_dropped_for_the_next() {
     let root = Root::new("octo-attempts-");
     let Some(walk) = recording_walk(&root, &["native", "good"]).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     {
@@ -3512,7 +3484,6 @@ async fn a_video_named_in_another_script_at_another_length_is_dropped_for_the_ne
 async fn a_video_named_in_another_script_that_fits_lands_unproven() {
     let root = Root::new("octo-attempts-");
     let Some(walk) = recording_walk(&root, &["native"]).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     walk.slskd
@@ -3540,7 +3511,6 @@ async fn a_video_named_in_another_script_that_fits_lands_unproven() {
 async fn a_pinned_video_that_is_refused_is_never_downloaded_twice() {
     let root = Root::new("octo-attempts-");
     let Some(walk) = recording_walk(&root, &["bad", "good"]).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     {
@@ -3691,7 +3661,6 @@ async fn acquire_for_heart(walk: &Walk, gate: HeartGate) -> anyhow::Result<Strin
 async fn a_hearts_refusal_never_denies_the_peer_for_an_import() {
     let root = Root::new("octo-gate-");
     let Some((walk, preview)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     walk.slskd.state.lock().preview = Some(preview);
@@ -3731,7 +3700,6 @@ async fn a_hearts_refusal_never_denies_the_peer_for_an_import() {
 async fn a_lone_submission_is_not_accepted_for_a_heart_and_lands_for_an_import() {
     let root = Root::new("octo-gate-");
     let Some((walk, preview)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     {
@@ -3818,7 +3786,6 @@ async fn import_with(walk: &Walk, gate: HeartGate) -> anyhow::Result<String> {
 async fn an_import_with_an_isrc_refuses_another_recording_and_one_without_still_lands() {
     let root = Root::new("octo-import-");
     let Some((walk, _)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     {
@@ -3876,7 +3843,6 @@ async fn started_with(
 async fn a_find_songs_pick_another_recording_by_its_reading_is_refused_with_the_reason() {
     let root = Root::new("octo-pick-");
     let Some((walk, _)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     {
@@ -3909,7 +3875,6 @@ async fn a_find_songs_pick_another_recording_by_its_reading_is_refused_with_the_
 async fn a_find_songs_picks_file_that_meets_a_busy_acoustid_is_thrown_away_and_ends_busy() {
     let root = Root::new("octo-pick-");
     let Some((walk, _)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     {
@@ -3950,7 +3915,6 @@ async fn a_find_songs_picks_file_that_meets_a_busy_acoustid_is_thrown_away_and_e
 async fn a_replacement_refuses_its_originals_recording_again_and_tries_the_next_peer() {
     let root = Root::new("octo-deny-");
     let Some((walk, _)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     let replacing = || crate::services::common::AcquisitionPlace {
@@ -3988,7 +3952,6 @@ async fn a_replacement_refuses_its_originals_recording_again_and_tries_the_next_
 async fn a_clustered_import_lands_as_version_not_proven_with_no_review_entry() {
     let root = Root::new("octo-import-");
     let Some((walk, _)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     {
@@ -4017,7 +3980,6 @@ async fn a_clustered_import_lands_as_version_not_proven_with_no_review_entry() {
 async fn an_imports_preview_check_goes_in_the_shims_background_lane() {
     let root = Root::new("octo-import-");
     let Some((walk, preview)) = verified_walk(&root).await else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     walk.slskd.state.lock().preview = Some(preview);

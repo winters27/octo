@@ -11,36 +11,16 @@ use tokio_util::sync::CancellationToken;
 use super::file_lock::{FileKey, HeldHook, HeldStop, file_locks, on_shared_held, streams};
 use crate::services::library_server::{cover, lyrics};
 use crate::services::prefetch::converted_copies::probe_rate;
-use crate::services::test_support::ffmpeg_available;
+use crate::services::test_audio::{make_audio, tools_ready};
 
 fn key_of(path: &Path) -> FileKey {
     FileKey::of_path(path, &std::fs::metadata(path).expect("the file"))
 }
 
-/// A short FLAC tone made by ffmpeg; `None` when ffmpeg is not on the PATH.
+/// A short FLAC tone made by ffmpeg; `None` where it cannot be made.
 fn tone(dir: &Path, name: &str) -> Option<PathBuf> {
-    if !ffmpeg_available() {
-        eprintln!("skipped: ffmpeg is not on the PATH");
-        return None;
-    }
     let path = dir.join(name);
-    let made = std::process::Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=f=440:d=1",
-            "-c:a",
-            "flac",
-        ])
-        .arg(&path)
-        .status()
-        .expect("ffmpeg runs");
-    assert!(made.success());
-    Some(path)
+    make_audio("sine=f=440:d=1", &["-c:a", "flac"], &path).then_some(path)
 }
 
 /// Stops the next reader of `key` while it holds the shared side, until `release` is called. An
@@ -140,8 +120,7 @@ async fn tag_lyrics_are_read_under_the_lock_and_a_tier_four_write_waits() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tier_four_write_waits_while_an_ffprobe_child_is_alive() {
-    if !ffmpeg_available() {
-        eprintln!("skipped: ffmpeg is not on the PATH");
+    if !tools_ready(&["ffprobe"]) {
         return;
     }
     let dir = tempfile::tempdir().expect("tempdir");

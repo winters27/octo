@@ -8,6 +8,7 @@ use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
+use crate::services::test_audio::{make_audio, tools_ready};
 
 /// A fingerprint of `seconds` of made-up sound: the same seed is the same sound.
 fn sound(seed: u64, seconds: f64) -> Vec<u32> {
@@ -443,7 +444,6 @@ async fn a_file_fpcalc_cannot_read_is_its_own_answer() {
 async fn a_shim_that_cannot_send_the_preview_leaves_the_file_alone() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let Some(path) = noise_flac(dir.path()) else {
-        eprintln!("skipped: ffmpeg or fpcalc is not on the PATH");
         return;
     };
     let shim = DownShim {
@@ -516,17 +516,10 @@ impl PreviewSource for JunkShim {
 /// Audio that arrives but cannot be read is a different failure from audio that never arrives.
 #[tokio::test]
 async fn a_preview_that_arrives_but_cannot_be_read_is_unavailable_not_retried() {
-    let fingerprinter = AudioFingerprinter::new();
-    let on_path = std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| {
-            dir.join(format!("fpcalc{}", std::env::consts::EXE_SUFFIX))
-                .is_file()
-        })
-    });
-    if !on_path {
-        eprintln!("skipped: fpcalc is not on the PATH");
+    if !tools_ready(&["fpcalc"]) {
         return;
     }
+    let fingerprinter = AudioFingerprinter::new();
     let failure = fingerprint_preview(&JunkShim, &fingerprinter, "vid", 30, false)
         .await
         .err();
@@ -573,27 +566,12 @@ async fn a_full_background_lane_is_busy_and_any_other_refusal_is_not_sent() {
     assert!(!dest.exists());
 }
 
-/// 40 seconds of pink noise as FLAC, or None where ffmpeg or fpcalc is missing.
+/// 40 seconds of pink noise as FLAC, or None where ffmpeg or fpcalc is missing, for the test to
+/// return early (see `test_audio::skip`).
 fn noise_flac(dir: &Path) -> Option<std::path::PathBuf> {
-    let on_path = |program: &str| {
-        std::env::var_os("PATH").is_some_and(|paths| {
-            std::env::split_paths(&paths).any(|dir| {
-                dir.join(format!("{program}{}", std::env::consts::EXE_SUFFIX))
-                    .is_file()
-            })
-        })
-    };
-    if !on_path("ffmpeg") || !on_path("fpcalc") {
-        return None;
-    }
+    const NOISE: &str = "anoisesrc=color=pink:duration=40:sample_rate=44100:amplitude=0.3";
     let path = dir.join("noise.flac");
-    let made = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-        .arg("anoisesrc=color=pink:duration=40:sample_rate=44100:amplitude=0.3")
-        .arg(&path)
-        .status()
-        .is_ok_and(|status| status.success());
-    made.then_some(path)
+    (tools_ready(&["ffmpeg", "fpcalc"]) && make_audio(NOISE, &[], &path)).then_some(path)
 }
 
 /// The real shim client against an address nothing answers on could not be asked, which is not

@@ -252,21 +252,6 @@ impl<S: Subscriber> Layer<S> for CaptureLayer {
     }
 }
 
-/// Whether ffmpeg is on the PATH, asked once, as `FfmpegFactAttribute` did. A test that needs it
-/// returns early with a printed reason when it is missing.
-pub fn ffmpeg_available() -> bool {
-    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        std::process::Command::new("ffmpeg")
-            .args(["-hide_banner", "-version"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
-    })
-}
-
 /// Runs `ffmpeg -y -nostdin -hide_banner -v error <arguments>` in `dir`, panicking with ffmpeg's
 /// own error when it fails.
 pub fn run_ffmpeg(dir: &std::path::Path, arguments: &str) {

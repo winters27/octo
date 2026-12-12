@@ -26,29 +26,51 @@ pub use vocal_detector::{
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use std::collections::HashMap;
     use std::path::Path;
     use std::process::{Command, Stdio};
     use std::sync::OnceLock;
 
-    /// Whether ffmpeg is on the PATH, asked once, as `FfmpegFactAttribute` did.
-    pub(crate) fn ffmpeg_available() -> bool {
-        static AVAILABLE: OnceLock<bool> = OnceLock::new();
-        *AVAILABLE.get_or_init(|| {
-            Command::new("ffmpeg")
-                .args(["-hide_banner", "-version"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|status| status.success())
-                .unwrap_or(false)
-        })
+    use parking_lot::Mutex;
+
+    /// Whether each of `programs` ("ffmpeg", "fpcalc") runs here. Where one does not, the test is
+    /// to leave out what needs it: the reason is printed, or fails the test when
+    /// `OCTO_TESTS_NEED_FFMPEG=1` (set on the gate).
+    pub(crate) fn tools_ready(programs: &[&str]) -> bool {
+        let Some(missing) = programs.iter().find(|program| !runs(program)) else {
+            return true;
+        };
+        let needed = std::env::var("OCTO_TESTS_NEED_FFMPEG").is_ok_and(|value| value.trim() == "1");
+        assert!(
+            !needed,
+            "{missing} is not on the PATH, and OCTO_TESTS_NEED_FFMPEG=1 needs it"
+        );
+        eprintln!("skipped: {missing} is not on the PATH");
+        false
     }
 
-    /// Returns early from a test, with the reason printed, when ffmpeg is missing.
+    /// Whether `program` starts and answers its version, asked once per test run.
+    fn runs(program: &str) -> bool {
+        static ASKED: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+        *ASKED
+            .get_or_init(Mutex::default)
+            .lock()
+            .entry(program.to_string())
+            .or_insert_with(|| {
+                Command::new(program)
+                    .arg("-version")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success())
+            })
+    }
+
+    /// Returns early from a test when ffmpeg is missing (see [`tools_ready`]).
     macro_rules! require_ffmpeg {
         () => {
-            if !$crate::audio::test_support::ffmpeg_available() {
-                eprintln!("skipped: ffmpeg is not on the PATH");
+            if !$crate::audio::test_support::tools_ready(&["ffmpeg"]) {
                 return;
             }
         };

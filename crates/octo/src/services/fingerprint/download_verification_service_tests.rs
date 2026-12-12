@@ -892,8 +892,7 @@ fn read_isrcs_a_file_that_is_not_there_is_empty() {
 /// ISRC atom (which ffmpeg does not write) written by the tag writer into a file ffmpeg made.
 #[test]
 fn read_isrcs_reads_every_containers_isrc_tag() {
-    if !crate::services::test_support::ffmpeg_available() {
-        eprintln!("skipped: ffmpeg is not on the PATH");
+    if !crate::services::test_audio::tools_ready(&["ffmpeg"]) {
         return;
     }
     let dir = tempfile::tempdir().expect("a temp dir");
