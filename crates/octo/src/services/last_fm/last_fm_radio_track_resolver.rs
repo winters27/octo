@@ -176,7 +176,7 @@ impl LastFmRadioTrackResolver {
         {
             return Some(local);
         }
-        self.resolve_external(artist, title, duration, catalog, you_tube)
+        self.resolve_external(artist, artists, title, duration, catalog, you_tube)
             .await
     }
 
@@ -197,6 +197,7 @@ impl LastFmRadioTrackResolver {
     pub async fn resolve_outside_only(
         &self,
         artist: &str,
+        artists: &[String],
         title: &str,
         duration: Option<i32>,
         catalog: Option<(i32, CatalogSource)>,
@@ -209,7 +210,7 @@ impl LastFmRadioTrackResolver {
         {
             LocalLookup::Owned(_) | LocalLookup::Failed => None,
             LocalLookup::NotOwned => {
-                self.resolve_external(artist, title, duration, catalog, you_tube)
+                self.resolve_external(artist, artists, title, duration, catalog, you_tube)
                     .await
             }
         }
@@ -218,6 +219,7 @@ impl LastFmRadioTrackResolver {
     async fn resolve_external(
         &self,
         artist: &str,
+        artists: &[String],
         title: &str,
         duration: Option<i32>,
         catalog: Option<(i32, CatalogSource)>,

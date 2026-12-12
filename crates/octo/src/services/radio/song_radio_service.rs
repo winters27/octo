@@ -613,6 +613,7 @@ async fn resolve(
             resolver
                 .resolve_outside_only(
                     &track.artist,
+                    &track.artists,
                     &track.title,
                     track.duration,
                     track.catalog_seconds.zip(track.catalog_from),
