@@ -1158,6 +1158,37 @@ async fn under_stream_only_getting_missing_songs_is_refused_and_streaming_still_
 }
 
 #[tokio::test]
+async fn a_migration_queues_no_missing_tracks_while_songs_found_online_are_not_saved() {
+    use crate::services::outside_music::{OUTSIDE_OFF, STREAM_ONLY_SAVES, set_outside_music};
+    use octo_core::settings::OutsideMusic;
+
+    let rig = rig().await;
+    let tracks = [ImportTrack {
+        key: "migration:teardrop".into(),
+        title: "Teardrop".into(),
+        artist: "Massive Attack".into(),
+        album: Some("Mezzanine".into()),
+        ..Default::default()
+    }];
+    for (mode, words) in [
+        (OutsideMusic::Off, OUTSIDE_OFF),
+        (OutsideMusic::StreamOnly, STREAM_ONLY_SAVES),
+    ] {
+        set_outside_music(&rig.service.settings, mode);
+        let refused = rig
+            .service
+            .enqueue_migration_tracks("alice", &tracks)
+            .expect_err("refused while songs found online are not saved");
+        assert_eq!(refused.words(), words, "{mode:?}");
+        assert!(rig.queue.snapshot(None).is_empty(), "{mode:?}");
+    }
+
+    set_outside_music(&rig.service.settings, OutsideMusic::StreamAndSave);
+    assert_eq!(rig.service.enqueue_migration_tracks("alice", &tracks), Ok(1));
+    assert_eq!(rig.queue.snapshot(Some("alice")).len(), 1);
+}
+
+#[tokio::test]
 async fn under_off_a_list_cannot_become_a_streaming_playlist() {
     use crate::services::outside_music::{OUTSIDE_OFF, set_outside_music};
     use octo_core::settings::OutsideMusic;

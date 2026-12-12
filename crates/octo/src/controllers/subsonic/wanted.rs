@@ -19,6 +19,7 @@ use crate::http::error::SUBSONIC_VERSION;
 use crate::http::routes::RouteSet;
 use crate::services::manage::wanted::{Wanted, WantedError};
 use crate::services::manage::wanted_live::{RelaySearch, octo_mode, wanted_for};
+use crate::services::outside_music::outside_saves;
 
 pub const ACTIONS: [&str; 8] = [
     "getWanted",
@@ -77,6 +78,15 @@ fn answer(state: &AppState, key: &str, value: Value) -> Response {
 
 fn missing(state: &AppState, name: &str) -> Response {
     error(state, 10, &format!("Required parameter is missing: {name}"))
+}
+
+/// Error 50 with the outside music words while this server does not save songs found online:
+/// asking for a release, Get it automatically and Retry would only wait for a save that never
+/// comes.
+fn saves_refused(state: &AppState) -> Option<Response> {
+    outside_saves(&state.settings.current())
+        .err()
+        .map(|refused| error(state, 50, refused.words()))
 }
 
 /// `true` only for the word true, any case.
@@ -230,6 +240,9 @@ pub async fn watch_artist(State(state): State<AppState>, req: Request) -> Respon
     }
     let name = call.param_opt("name").map(str::to_string);
     let auto_get = flag(call.param_opt("autoGet"));
+    if auto_get && let Some(refused) = saves_refused(&state) {
+        return refused;
+    }
     let (wanted, user) = (wanted_as_caller(&state, &call, &who), who.user.clone());
     let done = detached(async move { wanted.watch(&user, &mbid, name.as_deref(), auto_get).await }).await;
     respond(&state, &who, done).await
@@ -253,6 +266,9 @@ pub async fn request_release(State(state): State<AppState>, req: Request) -> Res
     let rg = call.param("rgMbid").trim().to_string();
     if rg.is_empty() {
         return missing(&state, "rgMbid");
+    }
+    if let Some(refused) = saves_refused(&state) {
+        return refused;
     }
     let (wanted, user) = (wanted_as_caller(&state, &call, &who), who.user.clone());
     let done = detached(async move { wanted.request_release(&user, &rg).await }).await;
@@ -288,6 +304,9 @@ pub async fn retry_wanted(State(state): State<AppState>, req: Request) -> Respon
         .to_string();
     if !owner.eq_ignore_ascii_case(&who.user) && !who.admin {
         return error(&state, 50, OTHERS_REFUSED);
+    }
+    if let Some(refused) = saves_refused(&state) {
+        return refused;
     }
     // The caller's sign-in only ever answers for the caller's own requests (`here_answer`).
     let wanted = wanted_as_caller(&state, &call, &who);

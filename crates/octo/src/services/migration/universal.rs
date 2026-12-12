@@ -951,16 +951,28 @@ pub async fn run_universal_migration(
             .collect();
         let imports = Arc::clone(&state.imports);
         let owner = target_user.clone();
-        let added =
+        let missing = import_tracks.len();
+        let queued =
             tokio::task::spawn_blocking(move || imports.enqueue_migration_tracks(&owner, &import_tracks))
                 .await
-                .unwrap_or(0);
-        if added > 0 {
-            notes.push(format!(
-                "Queued {added} missing tracks for gentle background acquisition; each playlist entry and favorite will upgrade in place to owned FLAC as files arrive."
-            ));
+                .unwrap_or(Ok(0));
+        match queued {
+            Ok(added) => {
+                if added > 0 {
+                    notes.push(format!(
+                        "Queued {added} missing tracks for gentle background acquisition; each playlist entry and favorite will upgrade in place to owned FLAC as files arrive."
+                    ));
+                }
+                added
+            }
+            Err(refused) => {
+                notes.push(format!(
+                    "{} The {missing} missing tracks were not queued to download.",
+                    refused.words()
+                ));
+                0
+            }
         }
-        added
     } else {
         0
     };

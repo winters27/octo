@@ -180,11 +180,21 @@ pub async fn get_open_subsonic_extensions(State(state): State<AppState>, req: Re
         );
     }
     reply = with_song_fix_extension(reply, &format);
-    // The library manager: octoWanted for everyone; in Octo mode octoLibrary for everyone and
-    // octoManage for an admin whose credentials were checked.
+    // The library manager: octoWanted for everyone while this server saves songs found online;
+    // in Octo mode octoLibrary for everyone and octoManage for an admin whose credentials were
+    // checked.
     let octo = state.settings.startup_mode().is_octo();
     let manage = octo && verified_admin(&state, &call).await;
     reply = octo_subsonic::subsonic_response_builder::with_library_extensions(reply, &format, octo, manage);
+    if !mode.saves_outside()
+        && let Some(body) = audio_gate::without_extension(
+            &reply.body,
+            format == "json",
+            octo_subsonic::subsonic_response_builder::WANTED_EXTENSION,
+        )
+    {
+        reply.body = body;
+    }
     reply = octo_subsonic::subsonic_response_builder::with_playback_report_extension(reply, &format);
     reply = octo_subsonic::subsonic_response_builder::with_outside_music_extension(
         reply,

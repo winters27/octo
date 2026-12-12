@@ -382,6 +382,61 @@ async fn a_persons_own_request_with_two_folders_settles_here_at_once() {
     );
 }
 
+#[tokio::test]
+async fn while_songs_found_online_are_not_saved_wanted_refuses_what_would_only_wait() {
+    use crate::services::outside_music::{OUTSIDE_OFF, STREAM_ONLY_SAVES, set_outside_music};
+    use octo_core::settings::OutsideMusic;
+
+    let (state, app, _navidrome) = navidrome_with(2).await;
+    sign_in_scan_account(&state);
+    let store = wanted_for(&state).world().store().await.expect("userdata opens");
+    store
+        .write(|tx| Ok(rows::put_source(tx, &renaissance(), true)?))
+        .await
+        .expect("writes");
+    for (mode, words) in [
+        (OutsideMusic::Off, OUTSIDE_OFF),
+        (OutsideMusic::StreamOnly, STREAM_ONLY_SAVES),
+    ] {
+        set_outside_music(&state.settings, mode);
+        for (action, extra) in [
+            ("requestRelease", format!("&rgMbid={RG}")),
+            (
+                "watchArtist",
+                "&mbid=22222222-2222-2222-2222-222222222222&autoGet=true".to_string(),
+            ),
+            ("retryWanted", format!("&key=rel:{RG}")),
+        ] {
+            let refused = ask(&app, "sam", "good", action, &extra).await;
+            assert_eq!(code_of(&refused), 50, "{action} {mode:?}: {refused}");
+            assert_eq!(refused["error"]["message"], words, "{action} {mode:?}");
+        }
+        assert!(
+            sams_request(&state).await.is_none(),
+            "nothing was asked for under {mode:?}"
+        );
+    }
+
+    set_outside_music(&state.settings, OutsideMusic::StreamAndSave);
+    let asked = ask(&app, "sam", "good", "requestRelease", &format!("&rgMbid={RG}")).await;
+    assert_eq!(asked["status"], "ok", "{asked}");
+    assert!(
+        sams_request(&state).await.is_some(),
+        "the same call asks while songs are saved"
+    );
+}
+
+async fn sams_request(state: &AppState) -> Option<rows::Request> {
+    wanted_for(state)
+        .world()
+        .store()
+        .await
+        .expect("userdata opens")
+        .read(|conn| rows::request(conn, "sam", RG))
+        .await
+        .expect("reads")
+}
+
 /// The held request, flagged by the worker: no scan account, so only sam's sign-in can say.
 async fn held_for_sam(state: &AppState) {
     assert!(

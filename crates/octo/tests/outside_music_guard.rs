@@ -272,7 +272,7 @@ fn rust_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
 
 static MOVE_CALL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?:\bfs::(?:rename|copy|hard_link)|\bgated_fs::(?:rename|copy|copy_atomic|copy_for_edit|hard_link|commit_rename|commit_hard_link|unrooted_rename|unrooted_copy)|\bsymlink(?:_file|_dir)?|\bmove_file|\bcopy_file|\bmove_new)\s*\(",
+        r"(?:\bfs::(?:rename|copy|hard_link)|\bgated_fs::(?:rename|copy|copy_atomic|copy_for_edit|hard_link|commit_rename|commit_hard_link|persist|write_atomic|undo_move|unrooted_rename(?:_async)?|unrooted_copy)|\bsymlink(?:_file|_dir)?|\bmove_file|\bcopy_file|\bmove_new)\s*\(",
     )
     .expect("a pattern")
 });
@@ -332,7 +332,7 @@ const FIRST: [(&str, &str, &str); 6] = [
     ),
 ];
 
-const MOVERS: [(&str, &str); 37] = [
+const MOVERS: [(&str, &str); 41] = [
     (
         "services/common/base_download_service/placement.rs",
         "copy_into_place_gated",
@@ -361,6 +361,10 @@ const MOVERS: [(&str, &str); 37] = [
     (
         "services/common/base_download_service/placement.rs",
         "replace_same_song_commit",
+    ),
+    (
+        "services/common/base_download_service/placement.rs",
+        "write_cover_sidecar_with_pass",
     ),
     (
         "services/common/base_download_service/placement.rs",
@@ -396,8 +400,11 @@ const MOVERS: [(&str, &str); 37] = [
         "services/lidarr/lidarr_hold_folder.rs",
         "move_new_into_hold_gated",
     ),
+    ("services/prefetch/converted_copies.rs", "run"),
     ("services/prefetch/heard_samples.rs", "persist"),
     ("services/prefetch/keep_ready.rs", "set"),
+    ("services/prefetch/preview_copies.rs", "fill"),
+    ("services/prefetch/preview_copies.rs", "flac_stand_in_with"),
     ("services/prefetch/preview_copies.rs", "heard_copy"),
     ("services/prefetch/preview_copies.rs", "persist"),
     ("services/prefetch/store.rs", "move_file_with_pass"),
@@ -633,7 +640,7 @@ fn the_guard_finds_a_gate_moved_or_gone_and_a_new_mover() {
         ),
         (
             "services/common/sneaky.rs",
-            "struct S {\n    #[cfg(test)]\n    waits: u8,\n}\nfn hidden_after_a_field() {\n    std::fs::rename(a, b);\n}\n#[cfg(test)]\nfn helper() {\n    std::fs::copy(a, b);\n}\nfn move_file(a: &Path) {\n    let _ = tokio::fs::hard_link(a, b);\n}\nfn gated_move(passes: &P) {\n    let _ = gated_fs::commit_rename(passes, a, b);\n}\nfn gated_copy() {\n    let _ = gated_fs::unrooted_copy(a, b);\n}\n",
+            "struct S {\n    #[cfg(test)]\n    waits: u8,\n}\nfn hidden_after_a_field() {\n    std::fs::rename(a, b);\n}\n#[cfg(test)]\nfn helper() {\n    std::fs::copy(a, b);\n}\nfn move_file(a: &Path) {\n    let _ = tokio::fs::hard_link(a, b);\n}\nfn gated_move(passes: &P) {\n    let _ = gated_fs::commit_rename(passes, a, b);\n}\nfn gated_copy() {\n    let _ = gated_fs::unrooted_copy(a, b);\n}\nasync fn renamed_off_thread() {\n    let _ = gated_fs::unrooted_rename_async(a, b).await;\n}\nfn persisted(passes: &P) {\n    let _ = gated_fs::persist(passes, a, b);\n}\nfn written_whole(passes: &P) {\n    let _ = gated_fs::write_atomic(passes, a, b);\n}\nfn moved_back(made: &M) {\n    let _ = gated_fs::undo_move(made);\n}\nfn persists_its_own_state(&self) {\n    self.persist();\n}\n",
         ),
         (
             "services/common/sneaky_checks.rs",
@@ -662,6 +669,10 @@ fn the_guard_finds_a_gate_moved_or_gone_and_a_new_mover() {
         ("services/common/sneaky.rs", "gated_move"),
         ("services/common/sneaky.rs", "hidden_after_a_field"),
         ("services/common/sneaky.rs", "move_file"),
+        ("services/common/sneaky.rs", "moved_back"),
+        ("services/common/sneaky.rs", "persisted"),
+        ("services/common/sneaky.rs", "renamed_off_thread"),
+        ("services/common/sneaky.rs", "written_whole"),
     ]
     .into_iter()
     .map(|(file, name)| (file.to_string(), name.to_string()))

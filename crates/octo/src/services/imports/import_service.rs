@@ -36,7 +36,7 @@ use crate::services::common::acquisition_tracker::{
 };
 use crate::services::family::request_service::{RequestFacts, RequestService};
 use crate::services::family::{LibraryWriteGate, WriteDecision};
-use crate::services::outside_music::{OUTSIDE_OFF, outside_saves};
+use crate::services::outside_music::{OUTSIDE_OFF, OutsideMusicRefused, outside_saves};
 
 /// What a list saved from a Spotify account says: it is kept and matched, never read again.
 pub const ACCOUNT_LIST_NOTE: &str = "Octo does not read Spotify accounts, so this list stays as it was. Export it with TuneMyMusic and import the file to bring it up to date, or remove it.";
@@ -218,12 +218,18 @@ impl ImportService {
     }
 
     /// Enqueues unmatched tracks from a migration into the background trickle queue for `owner`,
-    /// returning how many new acquisition jobs were added after deduplication.
-    pub fn enqueue_migration_tracks(&self, owner: &str, tracks: &[ImportTrack]) -> usize {
+    /// returning how many new acquisition jobs were added after deduplication. Refused, with
+    /// nothing queued, while this server does not save songs found online.
+    pub fn enqueue_migration_tracks(
+        &self,
+        owner: &str,
+        tracks: &[ImportTrack],
+    ) -> Result<usize, OutsideMusicRefused> {
         if owner.trim().is_empty() || tracks.is_empty() {
-            return 0;
+            return Ok(0);
         }
-        self.queue.add(owner, tracks.iter()).max(0) as usize
+        outside_saves(&self.settings.current())?;
+        Ok(self.queue.add(owner, tracks.iter()).max(0) as usize)
     }
 
     /// The trickle this service hands songs to (tests).

@@ -675,7 +675,11 @@ async fn save_outside_track(state: &AppState, video: &str) -> ExternalTrackRecor
 }
 
 async fn save_a_track_the_registry_forgot(state: &AppState) -> String {
-    let record = save_outside_track(state, "vid-forgot").await;
+    save_a_track_the_registry_forgot_as(state, "vid-forgot").await
+}
+
+async fn save_a_track_the_registry_forgot_as(state: &AppState, video: &str) -> String {
+    let record = save_outside_track(state, video).await;
     assert!(
         state.external_id_registry.lookup(&record.ext_id).is_none(),
         "the registry forgot the saved track"
@@ -747,46 +751,141 @@ async fn a_saved_outside_track_the_registry_forgot_is_not_found_under_off() {
     }
 }
 
+const OWNER: &str = "u=owner&p=OwnerPass123!&v=1.16.1&c=test";
+
+struct OctoOff {
+    state: octo_gate_ticket::Guarded<AppState>,
+    app: App,
+    _dir: tempfile::TempDir,
+}
+
+impl OctoOff {
+    async fn new() -> OctoOff {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let config = dir.path().join("config");
+        let music = dir.path().join("music");
+        std::fs::create_dir_all(&config).expect("a config folder");
+        std::fs::create_dir_all(&music).expect("a music folder");
+        let state = AppState::for_tests_with(
+            AppSettings {
+                server: ServerSettings {
+                    mode: ServerMode::Octo,
+                    ..Default::default()
+                },
+                subsonic: SubsonicSettings {
+                    url: Some(String::new()),
+                    auto_detect_download_path: false,
+                    enable_search_discovery: false,
+                    outside_music: OutsideMusic::Off,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            TestServices {
+                config_dir: Some(config),
+                deezer_base_url: Some("http://127.0.0.1:1".into()),
+                last_fm_base_url: Some("http://127.0.0.1:1".into()),
+                raw_settings: vec![(
+                    "Library:DownloadPath".into(),
+                    music.to_string_lossy().into_owned(),
+                )],
+                ..Default::default()
+            },
+        );
+        state
+            .accounts
+            .bootstrap_owner("owner", "OwnerPass123!", None, None)
+            .await
+            .expect("an owner");
+        OctoOff {
+            app: app(&state),
+            state,
+            _dir: dir,
+        }
+    }
+}
+
+async fn listed_playlist(app: &App, id: &str) -> Value {
+    let listed = get(app, &format!("/rest/getPlaylists.view?{OWNER}&f=json")).await;
+    listed.envelope()["playlists"]["playlist"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] == id).cloned())
+        .unwrap_or_else(|| panic!("{id} is listed: {}", listed.text()))
+}
+
+#[test]
+fn a_create_playlist_answer_loses_its_outside_rows_under_off() {
+    let state = AppState::for_tests(AppSettings::default());
+    set_mode(&state, OutsideMusic::Off);
+    let owner = FamilyCaller::unmanaged("winters", true);
+    let made = r#"{"subsonic-response":{"status":"ok","version":"1.16.1","playlist":{"id":"p","songCount":2,"duration":400,"entry":[{"id":"nd-1","duration":200},{"id":"ext-deezer-song-77","duration":200}]}}}"#;
+    let out = run_rules(&state, &owner, "createPlaylist", made);
+    let playlist = &out["subsonic-response"]["playlist"];
+    assert_eq!(song_ids(&playlist["entry"]), ["nd-1"]);
+    assert_eq!(playlist["songCount"], 1);
+    assert_eq!(playlist["duration"], 200);
+}
+
+#[tokio::test]
+async fn octo_mode_create_playlist_answers_no_saved_outside_track_under_off() {
+    let octo = OctoOff::new().await;
+    let id = save_a_track_the_registry_forgot(&octo.state).await;
+    let made = get(
+        &octo.app,
+        &format!("/rest/createPlaylist.view?{OWNER}&f=json&name=Off%20mix&songId={id}"),
+    )
+    .await;
+    let envelope = made.envelope();
+    assert_eq!(envelope["status"], "ok", "{}", made.text());
+    let playlist = &envelope["playlist"];
+    assert!(song_ids(&playlist["entry"]).is_empty(), "{}", made.text());
+    assert_eq!(playlist["songCount"], 0, "{}", made.text());
+    assert_eq!(playlist["duration"], 0, "{}", made.text());
+
+    set_mode(&octo.state, OutsideMusic::StreamAndSave);
+    let other = save_a_track_the_registry_forgot_as(&octo.state, "vid-shown").await;
+    let shown = get(
+        &octo.app,
+        &format!("/rest/createPlaylist.view?{OWNER}&f=json&name=Shown%20mix&songId={other}"),
+    )
+    .await;
+    let envelope = shown.envelope();
+    assert_eq!(
+        song_ids(&envelope["playlist"]["entry"]).len(),
+        1,
+        "the same call lists the saved track while outside music shows: {}",
+        shown.text()
+    );
+    assert_eq!(envelope["playlist"]["songCount"], 1, "{}", shown.text());
+}
+
+#[tokio::test]
+async fn octo_mode_playlist_summaries_leave_out_saved_outside_tracks_under_off() {
+    let octo = OctoOff::new().await;
+    let id = save_a_track_the_registry_forgot(&octo.state).await;
+    let made = octo
+        .state
+        .user_data
+        .create_manual_playlist("owner", "Summary", "", false, vec![id])
+        .await
+        .expect("a playlist");
+    let fallback = format!("pl-{}", made.id);
+
+    let row = listed_playlist(&octo.app, &made.id).await;
+    assert_eq!(row["songCount"], 0, "{row}");
+    assert_eq!(row["duration"], 0, "{row}");
+    assert_eq!(row["coverArt"], fallback.as_str(), "{row}");
+
+    set_mode(&octo.state, OutsideMusic::StreamAndSave);
+    let row = listed_playlist(&octo.app, &made.id).await;
+    assert_eq!(row["songCount"], 1, "{row}");
+    assert_eq!(row["duration"], 200, "{row}");
+    assert_ne!(row["coverArt"], fallback.as_str(), "{row}");
+}
+
 #[tokio::test]
 async fn octo_mode_saves_no_favorite_or_rating_for_a_saved_outside_track_the_registry_forgot_under_off() {
-    const OWNER: &str = "u=owner&p=OwnerPass123!&v=1.16.1&c=test";
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let config = dir.path().join("config");
-    let music = dir.path().join("music");
-    std::fs::create_dir_all(&config).expect("a config folder");
-    std::fs::create_dir_all(&music).expect("a music folder");
-    let state = AppState::for_tests_with(
-        AppSettings {
-            server: ServerSettings {
-                mode: ServerMode::Octo,
-                ..Default::default()
-            },
-            subsonic: SubsonicSettings {
-                url: Some(String::new()),
-                auto_detect_download_path: false,
-                enable_search_discovery: false,
-                outside_music: OutsideMusic::Off,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        TestServices {
-            config_dir: Some(config),
-            deezer_base_url: Some("http://127.0.0.1:1".into()),
-            last_fm_base_url: Some("http://127.0.0.1:1".into()),
-            raw_settings: vec![(
-                "Library:DownloadPath".into(),
-                music.to_string_lossy().into_owned(),
-            )],
-            ..Default::default()
-        },
-    );
-    state
-        .accounts
-        .bootstrap_owner("owner", "OwnerPass123!", None, None)
-        .await
-        .expect("an owner");
-    let app = app(&state);
+    let OctoOff { state, app, _dir } = OctoOff::new().await;
     let id = save_a_track_the_registry_forgot(&state).await;
     let known = save_outside_track(&state, "vid-known").await;
     let _ = state

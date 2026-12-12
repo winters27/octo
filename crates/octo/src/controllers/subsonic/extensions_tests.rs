@@ -1384,6 +1384,11 @@ async fn extensions_report_the_outside_music_mode_and_off_drops_the_outside_only
             for name in ["octoRadioDiscovery", "octoStreamVersionChanges"] {
                 assert_eq!(extension(&extensions, name).is_some(), shown, "{name} {at}");
             }
+            assert_eq!(
+                extension(&extensions, "octoWanted").is_some(),
+                mode == OutsideMusic::StreamAndSave,
+                "octoWanted {at}"
+            );
             assert!(extension(&extensions, "octoPlaylistSongs").is_some(), "{at}");
 
             let xml = get(&t.app, "/rest/getOpenSubsonicExtensions?v=1.16.1&c=test").await;
@@ -1394,6 +1399,11 @@ async fn extensions_report_the_outside_music_mode_and_off_drops_the_outside_only
                 .collect();
             assert_eq!(ours.len(), 1, "{at}");
             assert_eq!(first_version(ours[0]), Some(version.to_string()), "{at}");
+            assert_eq!(
+                elements.iter().any(|e| e.attribute("name") == Some("octoWanted")),
+                mode == OutsideMusic::StreamAndSave,
+                "octoWanted in XML {at}"
+            );
         }
     }
 }

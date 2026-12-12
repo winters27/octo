@@ -44,6 +44,7 @@ const ID_PARAMETERS: [&str; 2] = ["id", "mediaId"];
 /// Octo's own lists that can carry outside rows, filtered beside every endpoint the other answer
 /// rules name.
 pub const ALSO_FILTERED: &[&str] = &[
+    "createPlaylist",
     "getBookmarks",
     "getStarred",
     "getStarred2",

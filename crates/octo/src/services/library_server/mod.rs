@@ -1341,6 +1341,7 @@ impl LibraryServer {
         principal: &Principal,
         scope: &LibraryScope,
     ) -> Result<(PlaylistView, Vec<SongItem>), QueryError> {
+        let shows_outside = self.shows_outside();
         let songs = match self.query_engine() {
             Some(query) => {
                 if pl.is_smart() {
@@ -1385,6 +1386,9 @@ impl LibraryServer {
                                 ordered.push(local.clone());
                                 continue;
                             }
+                            if !shows_outside {
+                                continue;
+                            }
                             let (starred, rating) =
                                 pending_map.get(&ext.ext_id).cloned().unwrap_or((None, 0));
                             ordered.push(self.external_track_to_song_item(ext, starred, rating));
@@ -1416,7 +1420,7 @@ impl LibraryServer {
                     };
                     let mut ordered = Vec::new();
                     for raw_id in &pl.song_ids {
-                        if let Some(ext) = ext_map.get(raw_id) {
+                        if let Some(ext) = ext_map.get(raw_id).filter(|_| shows_outside) {
                             let (starred, rating) =
                                 pending_map.get(&ext.ext_id).cloned().unwrap_or((None, 0));
                             ordered.push(self.external_track_to_song_item(ext, starred, rating));
@@ -1561,6 +1565,7 @@ impl LibraryServer {
         scope: &LibraryScope,
     ) -> Result<PlaylistView, QueryError> {
         let fallback_cover = || format!("pl-{}", pl.id);
+        let shows_outside = self.shows_outside();
         let (song_count, duration, cover_art) = if pl.song_ids.is_empty() {
             (0, 0, fallback_cover())
         } else {
@@ -1611,6 +1616,9 @@ impl LibraryServer {
                             if first_cover.is_none() {
                                 first_cover = Some(local.cover_art.clone());
                             }
+                            continue;
+                        }
+                        if !shows_outside {
                             continue;
                         }
                         count += 1;
