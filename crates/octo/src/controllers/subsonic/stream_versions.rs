@@ -284,7 +284,7 @@ fn playing_version(
             !user.trim().is_empty() && eq_ignore_case(choice.by.trim(), user.trim()),
             Some(choice.at),
         ),
-        PickState::Earlier => (Picked::Earlier, None, false, None),
+        PickState::Earlier | PickState::Imported => (Picked::Earlier, None, false, None),
         PickState::Octo(_) | PickState::None => (Picked::Octo, None, false, None),
     };
     PlayingVersion {
@@ -455,6 +455,7 @@ pub async fn choose_version(
         by: user.trim().to_string(),
         at: Utc::now(),
         auto: false,
+        overrides_imported: false,
         seq: 0,
     };
     let ids = registry
@@ -524,7 +525,7 @@ async fn undo(
     let registry = &state.external_id_registry;
     if !matches!(
         registry.pick_for(&song.routing),
-        PickState::Person(_) | PickState::Earlier
+        PickState::Person(_) | PickState::Imported | PickState::Earlier
     ) {
         return Ok(answer_for(state, caller, user, song, PoolFrom::Offered).await);
     }
@@ -543,6 +544,7 @@ async fn undo(
         by: String::new(),
         at: Utc::now(),
         auto: true,
+        overrides_imported: false,
         seq: 0,
     };
     let ids = registry

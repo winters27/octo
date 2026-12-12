@@ -353,6 +353,178 @@ fn an_earlier_choice_plays_on_and_can_be_undone() {
 }
 
 #[test]
+fn an_imported_playlist_pin_survives_restore_resists_octo_auto_pick_and_yields_to_person() {
+    let registry = ExternalIdRegistry::in_memory();
+    let mut imported_routing = song("Overdue", 203);
+    imported_routing.you_tube_id = Some("dQw4w9WgXcQ".into());
+    imported_routing.video_pick = SoulseekRouting::VIDEO_IMPORTED;
+    let id = registry.register(imported_routing.clone());
+    assert_eq!(
+        registry.pick_for(&routing_of(&registry, &id)),
+        PickState::Imported
+    );
+    assert!(registry.pin_guarded(&routing_of(&registry, &id)));
+
+    // settle_restored keeps VIDEO_IMPORTED (unlike VIDEO_CHOSEN without a record).
+    let mut restored = routing_of(&registry, &id);
+    registry.settle_restored(&mut restored);
+    assert_eq!(restored.video_pick, SoulseekRouting::VIDEO_IMPORTED);
+    assert_eq!(registry.pick_for(&restored), PickState::Imported);
+
+    // Re-registering the same video with VIDEO_IMPORTED upgrades a plain pin back to VIDEO_IMPORTED.
+    registry.peek(&id).unwrap().lock().video_pick = SoulseekRouting::VIDEO_PICK;
+    registry.register(imported_routing);
+    assert_eq!(
+        routing_of(&registry, &id).video_pick,
+        SoulseekRouting::VIDEO_IMPORTED
+    );
+
+    // An Octo auto record on the same song key does NOT override an imported playlist pin.
+    let other = pinned(&registry, song("Overdue", 203), "other");
+    registry
+        .choose_stream_video(&other, choice("manual", 203))
+        .expect("stored");
+    registry
+        .undo_stream_choice(&other, octo("octo"))
+        .expect("octo stored");
+    assert_eq!(
+        registry.pick_for(&routing_of(&registry, &id)),
+        PickState::Imported
+    );
+    assert_eq!(
+        registry.song_video(&routing_of(&registry, &id)).as_deref(),
+        Some("dQw4w9WgXcQ")
+    );
+
+    // An explicit person choice ("Try another version") DOES override the imported pin, and a
+    // subsequent Play -> "Let Octo pick" -> playlist re-open keeps Octo's pick instead of snapping
+    // back to the imported video.
+    registry
+        .choose_stream_video(&id, choice("picked00001", 203))
+        .expect("person choice stored");
+    assert!(matches!(
+        registry.pick_for(&routing_of(&registry, &id)),
+        PickState::Person(_)
+    ));
+    start(&registry, &id);
+    assert_eq!(
+        routing_of(&registry, &id).you_tube_id.as_deref(),
+        Some("picked00001")
+    );
+    registry
+        .undo_stream_choice(&id, octo("octoAfterPerson"))
+        .expect("undo after person choice succeeds");
+    start(&registry, &id);
+    assert_eq!(
+        routing_of(&registry, &id).you_tube_id.as_deref(),
+        Some("octoAfterPerson")
+    );
+    let mut reopen_imported = song("Overdue", 203);
+    reopen_imported.you_tube_id = Some("dQw4w9WgXcQ".into());
+    reopen_imported.video_pick = SoulseekRouting::VIDEO_IMPORTED;
+    registry.register(reopen_imported);
+    assert_eq!(
+        routing_of(&registry, &id).you_tube_id.as_deref(),
+        Some("octoAfterPerson"),
+        "re-opening the playlist after Imported -> Person -> Let Octo pick must not revert"
+    );
+
+    // Undoing ("Let Octo pick") directly on an imported pin switches song_video, next_video, and
+    // apply_choice_at_start to Octo's pick, and stays undone even if the playlist re-registers
+    // VIDEO_IMPORTED later (including after LRU eviction).
+    let mut second = song("Holy", 185);
+    second.you_tube_id = Some("abcDEF12345".into());
+    second.video_pick = SoulseekRouting::VIDEO_IMPORTED;
+    let id2 = registry.register(second.clone());
+    assert_eq!(
+        registry.pick_for(&routing_of(&registry, &id2)),
+        PickState::Imported
+    );
+    registry
+        .undo_stream_choice(&id2, octo("octoVid0001"))
+        .expect("undo on imported pin succeeds");
+    assert!(matches!(
+        registry.pick_for(&routing_of(&registry, &id2)),
+        PickState::Octo(_)
+    ));
+    assert_eq!(
+        registry.song_video(&routing_of(&registry, &id2)).as_deref(),
+        Some("octoVid0001"),
+        "song_video must switch immediately to Octo's pick after undo on an imported pin"
+    );
+    assert_eq!(
+        registry.next_video(&routing_of(&registry, &id2)).map(|n| n.video),
+        Some("octoVid0001".into())
+    );
+    start(&registry, &id2);
+    assert_eq!(
+        routing_of(&registry, &id2).you_tube_id.as_deref(),
+        Some("octoVid0001"),
+        "apply_choice_at_start must move you_tube_id off the undone imported pin"
+    );
+    assert_eq!(
+        routing_of(&registry, &id2).video_pick,
+        SoulseekRouting::VIDEO_PICK
+    );
+
+    // Re-registering the playlist while still in cache keeps Octo's pick.
+    registry.register(second.clone());
+    assert!(
+        matches!(
+            registry.pick_for(&routing_of(&registry, &id2)),
+            PickState::Octo(_)
+        ),
+        "re-registering VIDEO_IMPORTED must not revert an explicit Let Octo pick undo"
+    );
+    assert_eq!(
+        routing_of(&registry, &id2).you_tube_id.as_deref(),
+        Some("octoVid0001")
+    );
+
+    // Re-registering after LRU eviction (no previous routing in cache) still switches to Octo's pick.
+    registry.lru.lock().by_id.remove(&id2);
+    let id2_again = registry.register(second);
+    assert_eq!(id2_again, id2);
+    assert_eq!(
+        registry.song_video(&routing_of(&registry, &id2)).as_deref(),
+        Some("octoVid0001")
+    );
+    start(&registry, &id2);
+    assert_eq!(
+        routing_of(&registry, &id2).you_tube_id.as_deref(),
+        Some("octoVid0001")
+    );
+
+    // Re-registering the same video with VIDEO_IMPORTED must never downgrade an explicit
+    // person VIDEO_CHOSEN mark.
+    let mut chosen_same = song("ChosenSame", 210);
+    chosen_same.you_tube_id = Some("sameVid0001".into());
+    chosen_same.video_pick = SoulseekRouting::VIDEO_CHOSEN;
+    let id3 = registry.register(chosen_same.clone());
+    let mut imported_same = chosen_same;
+    imported_same.video_pick = SoulseekRouting::VIDEO_IMPORTED;
+    registry.register(imported_same);
+    assert_eq!(
+        routing_of(&registry, &id3).video_pick,
+        SoulseekRouting::VIDEO_CHOSEN,
+        "re-registering the same video with VIDEO_IMPORTED must preserve VIDEO_CHOSEN"
+    );
+
+    // Dead/removed YouTube playlist videos can be unpinned via forget_pick_video so after_dead
+    // can replace them with a live video.
+    let mut dead_imported = song("DeadTrack", 190);
+    dead_imported.you_tube_id = Some("deadVid0001".into());
+    dead_imported.video_pick = SoulseekRouting::VIDEO_IMPORTED;
+    let id4 = registry.register(dead_imported);
+    assert!(
+        registry.forget_pick_video(&id4, "deadVid0001"),
+        "forget_pick_video must unpin a dead VIDEO_IMPORTED pin"
+    );
+    assert_eq!(routing_of(&registry, &id4).you_tube_id, None);
+    assert_eq!(routing_of(&registry, &id4).video_pick, 0);
+}
+
+#[test]
 fn octos_pick_put_out_of_a_full_store_switches_its_routings_at_once() {
     let registry = ExternalIdRegistry::in_memory();
     registry.choices().set_caps(ChoiceCaps {
@@ -624,5 +796,36 @@ fn a_re_registration_between_a_lookup_and_its_bind_keeps_the_binding() {
         video_of(registry.bound_play(&id, &p)).as_deref(),
         Some("v"),
         "carried over"
+    );
+}
+
+#[test]
+fn overrides_imported_survives_save_and_reload_on_disk() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let reg_path = dir.path().join("external-ids.json");
+    let mut imported = song("RestartTrack", 205);
+    imported.you_tube_id = Some("playlistVid1".into());
+    imported.video_pick = SoulseekRouting::VIDEO_IMPORTED;
+
+    {
+        let registry = ExternalIdRegistry::new(Some(&reg_path));
+        let id = registry.register(imported.clone());
+        registry
+            .undo_stream_choice(&id, octo("octoPicked01"))
+            .expect("undo saved to disk");
+    }
+
+    // Reopen from disk as a fresh process and re-register the playlist's imported pin.
+    let reloaded = ExternalIdRegistry::new(Some(&reg_path));
+    let id = reloaded.register(imported);
+    assert_eq!(
+        reloaded.song_video(&routing_of(&reloaded, &id)).as_deref(),
+        Some("octoPicked01"),
+        "persisted overrides_imported must survive restart and keep Octo's pick over VIDEO_IMPORTED"
+    );
+    start(&reloaded, &id);
+    assert_eq!(
+        routing_of(&reloaded, &id).you_tube_id.as_deref(),
+        Some("octoPicked01")
     );
 }

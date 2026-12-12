@@ -29,6 +29,7 @@ use super::text_list::{self, TextLine, TextList};
 use super::trickle_queue::TrickleQueue;
 use super::trickle_worker::TrickleWorker;
 use super::tunemymusic::ImportServices;
+use super::youtube_link_reader::{YouTubeLinkException, YouTubeLinkReader};
 use super::{ImportList, ImportTrack, TrickleJob};
 use crate::services::common::acquisition_tracker::{
     AcquisitionSnapshot, AcquisitionState, AcquisitionTracker, key_of,
@@ -54,6 +55,7 @@ pub struct ImportService {
     matcher: Arc<ImportMatcher>,
     playlists: ImportPlaylists,
     links: Arc<SpotifyLinkReader>,
+    youtube_links: Option<Arc<YouTubeLinkReader>>,
     settings: Arc<SettingsStore>,
     tracker: Option<Arc<AcquisitionTracker>>,
 
@@ -112,6 +114,7 @@ pub struct ImportParts {
     pub matcher: Arc<ImportMatcher>,
     pub playlists: ImportPlaylists,
     pub links: Arc<SpotifyLinkReader>,
+    pub youtube_links: Option<Arc<YouTubeLinkReader>>,
     pub settings: Arc<SettingsStore>,
     pub tracker: Option<Arc<AcquisitionTracker>>,
 }
@@ -138,6 +141,7 @@ impl ImportService {
             matcher: parts.matcher,
             playlists: parts.playlists,
             links: parts.links,
+            youtube_links: parts.youtube_links,
             settings: parts.settings,
             tracker: parts.tracker,
             gates: Mutex::new(HashMap::new()),
@@ -228,6 +232,12 @@ impl ImportService {
         self.trickle.clone()
     }
 
+    /// The persistent list store (tests).
+    #[cfg(test)]
+    pub(crate) fn store(&self) -> &Arc<ImportStore> {
+        &self.store
+    }
+
     fn now(&self) -> DateTime<Utc> {
         self.clock.lock().now()
     }
@@ -306,6 +316,43 @@ impl ImportService {
         })
     }
 
+    /// Re-read a public link list on the schedule even while neither keeping a Navidrome playlist
+    /// nor downloading missing songs.
+    pub fn set_auto_refresh(&self, user: &str, id: &str, on: bool) -> ImportActionResult {
+        let Some(list) = self.store.get(user, id) else {
+            return ImportActionResult::failed("There is no such list.");
+        };
+        if on && (!import_sources::can_refresh(&list.source) || list.source_ref.is_none()) {
+            return ImportActionResult::failed(
+                "Only lists imported from a public link can check for updates automatically.",
+            );
+        }
+        self.store.update(user, id, |l| l.auto_refresh = on);
+        let hours = self.settings.current().imports.refresh_hours;
+        if on {
+            if hours <= 0 {
+                return ImportActionResult::ok(
+                    "Automatic updates are on for this list, though scheduled checks are currently turned off in Import settings.",
+                );
+            }
+            return ImportActionResult::ok(format!(
+                "Octo will check this link for updates every {hours} {}.",
+                if hours == 1 { "hour" } else { "hours" }
+            ));
+        }
+        if list.keep_playlist || list.get_missing {
+            if hours <= 0 {
+                return ImportActionResult::ok(
+                    "This list no longer updates by itself, and scheduled checks are currently turned off in Import settings.",
+                );
+            }
+            return ImportActionResult::ok(
+                "This list no longer updates by itself. It still updates on the schedule while Keep as playlist or Get missing songs stays on.",
+            );
+        }
+        ImportActionResult::ok("Stopped checking this link automatically.")
+    }
+
     pub fn streaming_lists(&self, user: &str) -> Vec<ImportList> {
         if user.trim().is_empty() {
             return Vec::new();
@@ -367,6 +414,7 @@ impl ImportService {
             trickle: self.trickle_view(user, &jobs),
             library_problem: self.matcher.problem(),
             approval: self.approval_for(user),
+            refresh_hours: self.settings.current().imports.refresh_hours,
         }
     }
 
@@ -471,55 +519,133 @@ impl ImportService {
     // Adding lists
     // =========================================================================================
 
-    /// A public playlist or album, by its link. No sign-in needed. `Err` when the link could not
-    /// be read for a reason other than Spotify's own refusal.
+    /// A public Spotify or YouTube / YouTube Music playlist (or Spotify album), by its link. No
+    /// sign-in needed. `Err` when the link could not be read for a reason other than a clear
+    /// refusal from the source.
     pub async fn add_link(&self, user: &str, link: &str) -> anyhow::Result<ImportActionResult> {
-        let Some((kind, id)) = SpotifyLinkReader::parse(Some(link)) else {
-            return Ok(ImportActionResult::failed(
-                "That is not a link to a Spotify playlist or album.",
-            ));
-        };
-        let gate = self.gate(user);
-        let _held = gate.lock().await;
-        let read = match self.links.read(link).await {
-            Ok(read) => read,
-            Err(e) => {
-                return match e.downcast_ref::<SpotifyException>() {
-                    Some(refused) => Ok(ImportActionResult::failed(refused.message.clone())),
-                    None => Err(e),
-                };
+        self.add_link_with_lane(user, link, false).await
+    }
+
+    async fn add_link_with_lane(
+        &self,
+        user: &str,
+        link: &str,
+        background: bool,
+    ) -> anyhow::Result<ImportActionResult> {
+        if let Some((kind, id)) = SpotifyLinkReader::parse(Some(link)) {
+            // Read the remote page before locking the per-user gate so a slow network read never
+            // blocks other actions for this user.
+            let read = match self.links.read(link).await {
+                Ok(read) => read,
+                Err(e) => {
+                    return match e.downcast_ref::<SpotifyException>() {
+                        Some(refused) => Ok(ImportActionResult::failed(refused.message.clone())),
+                        None => Err(e),
+                    };
+                }
+            };
+            let gate = self.gate(user);
+            let _held = gate.lock().await;
+            let list_id = format!("link-{kind}-{id}");
+            if let Some(full) = self.room_for(user, &[(list_id.clone(), read.tracks.len())]) {
+                return Ok(ImportActionResult::failed(full));
             }
-        };
-        let list_id = format!("link-{kind}-{id}");
-        if let Some(full) = self.room_for(user, &[(list_id.clone(), read.tracks.len())]) {
-            return Ok(ImportActionResult::failed(full));
+            let count = read.tracks.len();
+            self.store.save(ImportList {
+                id: list_id.clone(),
+                owner: user.to_string(),
+                name: read.name.clone(),
+                source: import_sources::LINK.to_string(),
+                source_ref: Some(format!("https://open.spotify.com/{kind}/{id}")),
+                image_url: read.image_url.clone(),
+                total: count as i32,
+                tracks: read.tracks,
+                read_utc: self.now(),
+                partial: read.capped.then(|| {
+                    format!(
+                        "A link shows only the first {} songs. Export the list with TuneMyMusic and import the file for the whole list.",
+                        SpotifyLinkReader::EMBED_CAP
+                    )
+                }),
+                ..Default::default()
+            });
+            self.forget_unheld_answers();
+            self.match_and_follow(user).await;
+            return Ok(
+                ImportActionResult::ok(format!("Added {}, {count} songs.", read.name))
+                    .with_list(Some(list_id))
+                    .with_count(count as i32),
+            );
         }
-        let count = read.tracks.len();
-        self.store.save(ImportList {
-            id: list_id.clone(),
-            owner: user.to_string(),
-            name: read.name.clone(),
-            source: import_sources::LINK.to_string(),
-            source_ref: Some(format!("https://open.spotify.com/{kind}/{id}")),
-            image_url: read.image_url.clone(),
-            total: count as i32,
-            tracks: read.tracks,
-            read_utc: self.now(),
-            partial: read.capped.then(|| {
-                format!(
-                    "A link shows only the first {} songs. Export the list with TuneMyMusic and import the file for the whole list.",
-                    SpotifyLinkReader::EMBED_CAP
-                )
-            }),
-            ..Default::default()
-        });
-        self.forget_unheld_answers();
-        self.match_and_follow(user).await;
-        Ok(
-            ImportActionResult::ok(format!("Added {}, {count} songs.", read.name))
-                .with_list(Some(list_id))
-                .with_count(count as i32),
-        )
+
+        if let Some(parsed) = YouTubeLinkReader::parse(Some(link)) {
+            let Some(youtube) = &self.youtube_links else {
+                return Ok(ImportActionResult::failed(
+                    "The YouTube shim is not configured, so Octo cannot read YouTube playlists by link.",
+                ));
+            };
+            // Read from yt-dlp-shim before taking the per-user gate.
+            let read = match youtube.read_with_lane(link, background).await {
+                Ok(read) => read,
+                Err(e) => {
+                    return match e.downcast_ref::<YouTubeLinkException>() {
+                        Some(refused) => Ok(ImportActionResult::failed(refused.message.clone())),
+                        None => Err(e),
+                    };
+                }
+            };
+            let gate = self.gate(user);
+            let _held = gate.lock().await;
+            let list_id = format!("link-youtube-{}", parsed.id);
+            if let Some(full) = self.room_for(user, &[(list_id.clone(), read.tracks.len())]) {
+                return Ok(ImportActionResult::failed(full));
+            }
+            let count = read.tracks.len();
+            let mut notes = Vec::new();
+            if read.capped {
+                if read.total > count {
+                    notes.push(format!(
+                        "Read the first {count} of {} songs before reaching the limit.",
+                        read.total
+                    ));
+                } else {
+                    notes.push(format!("Read the first {count} songs before reaching the limit."));
+                }
+            }
+            if read.skipped > 0 {
+                notes.push(format!(
+                    "{} unavailable {} could not be read.",
+                    read.skipped,
+                    if read.skipped == 1 { "video" } else { "videos" }
+                ));
+            }
+            let partial = (!notes.is_empty()).then(|| notes.join(" "));
+            self.store.save(ImportList {
+                id: list_id.clone(),
+                owner: user.to_string(),
+                name: read.name.clone(),
+                source: import_sources::LINK.to_string(),
+                source_ref: Some(read.canonical_url),
+                by: read.by,
+                image_url: read.image_url,
+                total: count as i32,
+                tracks: read.tracks,
+                read_utc: self.now(),
+                partial,
+                ..Default::default()
+            });
+            self.forget_unheld_answers();
+            self.match_and_follow(user).await;
+            return Ok(
+                ImportActionResult::ok(format!("Added {}, {count} songs.", read.name))
+                    .with_list(Some(list_id))
+                    .with_count(count as i32),
+            );
+        }
+
+        Ok(ImportActionResult::failed(
+            "That is not a link to a Spotify or YouTube playlist.",
+        ))
     }
 
     /// The lists in an exported file: CSV, Spotify's data export (JSON), its zip, or a plain list
@@ -1239,7 +1365,7 @@ impl ImportService {
             .all()
             .into_iter()
             .filter(|list| {
-                (list.keep_playlist || list.get_missing)
+                (list.keep_playlist || list.get_missing || list.auto_refresh)
                     && !list.gone
                     && list.read_utc < stale
                     && list.source == import_sources::LINK
@@ -1248,12 +1374,31 @@ impl ImportService {
             .collect();
         for list in &followed {
             let link = list.source_ref.clone().unwrap_or_default();
-            let read = self.add_link(&list.owner, &link).await?;
-            // A link that no longer reads is tried again next time round, not every pass.
-            if !read.ok {
-                debug!("Could not read {link} again: {}", read.message);
-                let now = self.now();
-                self.store.update(&list.owner, &list.id, |l| l.read_utc = now);
+            match self.add_link_with_lane(&list.owner, &link, true).await {
+                Ok(read) if read.ok => {}
+                Ok(read) => {
+                    // A link that no longer reads is tried again next time round, not every pass.
+                    // Surface a clear note when a playlist became private or disappeared.
+                    debug!("Could not read {link} again: {}", read.message);
+                    let now = self.now();
+                    let note = (read.message.contains("private")
+                        || read.message.contains("no public")
+                        || read.message.contains("not configured")
+                        || read.message.contains("no playable")
+                        || read.message.contains("does not support"))
+                    .then(|| read.message.clone());
+                    self.store.update(&list.owner, &list.id, |l| {
+                        l.read_utc = now;
+                        if let Some(note) = note {
+                            l.partial = Some(note);
+                        }
+                    });
+                }
+                Err(e) => {
+                    warn!("Could not refresh link {link}: {e}");
+                    let now = self.now();
+                    self.store.update(&list.owner, &list.id, |l| l.read_utc = now);
+                }
             }
         }
         Ok(())
@@ -1325,6 +1470,7 @@ fn summary(list: &ImportList, jobs: &IndexMap<String, TrickleJob>) -> ListSummar
         },
         gone: list.gone,
         can_refresh: import_sources::can_refresh(&list.source),
+        auto_refresh: list.auto_refresh,
         read_utc: list.read_utc,
         matched_utc: list.matched_utc,
     }

@@ -5,6 +5,8 @@
 
 use std::fmt;
 
+use unicode_script::{Script, UnicodeScript};
+
 use crate::common::song_identity::SongIdentity;
 use crate::fingerprint::acoust_id_client::{
     AcoustIdAnswer, AcoustIdLookup, AcoustIdRecording, AcoustIdResult, AnswerArtist,
@@ -728,11 +730,14 @@ pub const MIN_SHARE: f64 = 0.01;
 /// ("Help! (Remastered 2009)" and "Help! - 2009 Mix" are both "Help!"), folded by
 /// [`SongIdentity::key`] (case, accents and punctuation aside, "&" read as "and").
 pub fn core_title(title: &str) -> String {
+    let is_non_latin_letter = |ch: char| !ch.is_ascii() && ch.is_alphabetic() && ch.script() != Script::Latin;
     let bracket = title
-        .char_indices()
-        .zip(title.chars().skip(1))
-        .find(|((_, ch), next)| ch.is_whitespace() && matches!(next, '(' | '['))
-        .map(|((at, _), _)| at);
+        .chars()
+        .zip(title.char_indices().skip(1))
+        .find(|(prev, (_, next))| {
+            matches!(next, '(' | '[') && (prev.is_whitespace() || is_non_latin_letter(*prev))
+        })
+        .map(|(_, (at, _))| at);
     let end = [bracket, title.find(" - ")]
         .into_iter()
         .flatten()

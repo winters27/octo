@@ -12,6 +12,7 @@ use regex::Regex;
 use super::last_fm_service::SimilarTrack;
 use crate::common::song_versions::{has_variant_word, strip_versions};
 use crate::common::{SearchMatch, SongIdentity};
+use crate::fingerprint::name_check::fold_every_form;
 
 /// One letter of any script.
 static LETTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\p{L}").expect("a valid pattern"));
@@ -112,7 +113,7 @@ impl LastFmSearchRanking {
     /// yit's song. A guest credit or a version marker after the title does not count either. A
     /// query without letters or digits matches nothing.
     pub fn match_of(query: &str, artist: &str, title: &str) -> MatchTier {
-        match_of_key(&SongIdentity::key(query), artist, title)
+        match_of_key(&SongIdentity::key(&fold_every_form(query)), artist, title)
     }
 
     /// `rows` with the best match for `query` first, for a catalog's own answer (Deezer's, or
@@ -147,6 +148,15 @@ impl LastFmSearchRanking {
         }
         letters > 0 && foreign as f64 > letters as f64 * NON_LATIN_SHARE
     }
+
+    /// Whether `text` contains any letter in a script other than Latin. Mixed-script queries like
+    /// "Mayday 派對動物" or "BTS 봄날" carry non-Latin words on purpose, so native-script results
+    /// must not be demoted behind Latin noise.
+    pub fn has_non_latin_letter(text: &str) -> bool {
+        LETTER
+            .find_iter(text)
+            .any(|letter| !letter.as_str().chars().all(is_latin_letter))
+    }
 }
 
 /// [`LastFmSearchRanking::match_of`] with the query already keyed.
@@ -155,13 +165,14 @@ fn match_of_key(query_key: &str, artist: &str, title: &str) -> MatchTier {
         return MatchTier::Other;
     }
     let title = title.trim();
+    let fold_key = |text: &str| SongIdentity::key(&fold_every_form(text));
     let titles = [
-        SongIdentity::key(title),
-        SongIdentity::key(&strip_versions(title)),
-        SongIdentity::key(&strip_versions(&SongIdentity::strip_features(title))),
+        fold_key(title),
+        fold_key(&strip_versions(title)),
+        fold_key(&strip_versions(&SongIdentity::strip_features(title))),
     ];
     let primary = SongIdentity::primary_artist(artist);
-    let artists = [SongIdentity::key(artist), SongIdentity::key(&primary)];
+    let artists = [fold_key(artist), fold_key(&primary)];
     let is_query = |key: &str| !key.is_empty() && key == query_key;
 
     let exact = titles.iter().any(|title| is_query(title))
@@ -193,8 +204,8 @@ struct Asked {
 impl Asked {
     fn new(query: &str) -> Self {
         Self {
-            demote_foreign: !LastFmSearchRanking::is_mostly_non_latin(query),
-            key: SongIdentity::key(query),
+            demote_foreign: !LastFmSearchRanking::has_non_latin_letter(query),
+            key: SongIdentity::key(&fold_every_form(query)),
             words: SearchMatch::words(query),
         }
     }
@@ -271,14 +282,15 @@ fn version_key(track: &SimilarTrack, query_words: &HashSet<String>) -> Option<St
     }
     Some(format!(
         "{}|{}",
-        SongIdentity::key(&SongIdentity::primary_artist(&track.artist)),
-        SongIdentity::key(&stripped)
+        SongIdentity::key(&fold_every_form(&SongIdentity::primary_artist(&track.artist))),
+        SongIdentity::key(&fold_every_form(&stripped))
     ))
 }
 
 /// The words of `text`, lower case, apostrophes dropped ("Taylor's" is "taylors").
 fn words(text: &str) -> HashSet<String> {
-    text.to_lowercase()
+    fold_every_form(text)
+        .to_lowercase()
         .replace(['\'', '\u{2019}'], "")
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())

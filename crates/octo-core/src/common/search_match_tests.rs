@@ -109,3 +109,14 @@ fn an_ampersand_is_the_word_and() {
         3
     );
 }
+
+#[test]
+fn traditional_and_simplified_chinese_forms_match_each_other() {
+    let m = of("五月天 派对动物", "五月天", "派對動物");
+    assert_eq!(m.named, 2);
+    assert!(m.title_named);
+
+    let mixed = of("Mayday 派对动物", "Mayday", "派對動物");
+    assert_eq!(mixed.named, 2);
+    assert!(mixed.title_named);
+}

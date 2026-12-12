@@ -50,7 +50,7 @@ use regex::Regex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use super::external_id_registry::{ExternalIdRegistry, LiveGuard, SharedRouting};
+use super::external_id_registry::{ExternalIdRegistry, LiveGuard, PickState, SharedRouting};
 use super::other_takes::Takes as TakeMarks;
 use super::rejected_peer_registry::{RejectedPeerRegistry, SongScope};
 use super::song_video_pick::{Lane, Pin, VideoPick, VideoPicker};
@@ -234,6 +234,7 @@ struct PendingYouTubeAttempt {
 /// Preserved YouTube candidate walk across outer-loop `Judge`, `Stale`, and `NeedsGate` exits.
 struct YouTubeResume {
     chosen: Option<Vec<String>>,
+    chosen_imported: bool,
     tried: Vec<String>,
     last_refusal: Option<String>,
     next_pass: usize,
@@ -308,8 +309,8 @@ pub struct SoulseekDownloadService {
     slskd: SoulseekClient,
     rejected_peers: Arc<RejectedPeerRegistry>,
     verification: Arc<DownloadVerificationService>,
-    /// Deliberately captured at construction: the search ceilings, the preferred extension, the
-    /// minimum size and the per-peer timeout are restart-only settings.
+    /// Deliberately captured at construction: the search ceilings, the preferred extension,
+    /// prefer_higher_resolution, the minimum size and the per-peer timeout are restart-only settings.
     settings: SoulseekSettings,
     youtube: Arc<YouTubeResolver>,
     id_registry: Arc<ExternalIdRegistry>,
@@ -1064,9 +1065,10 @@ impl SoulseekDownloadService {
             // While a person's choice of the song's version stands, the download takes the video
             // its own gates heard (another person's heart keeps what that person heard), then the
             // chosen video, and never a searched or another pinned video.
-            let chosen: Option<Vec<String>> = {
+            let (chosen, chosen_imported): (Option<Vec<String>>, bool) = {
                 let snapshot = routing.snapshot();
-                self.id_registry.pin_guarded(&snapshot).then(|| {
+                let imported = matches!(self.id_registry.pick_for(&snapshot), PickState::Imported);
+                let chosen = self.id_registry.pin_guarded(&snapshot).then(|| {
                     let heard = download
                         .gates
                         .iter()
@@ -1080,10 +1082,12 @@ impl SoulseekDownloadService {
                         }
                     }
                     order
-                })
+                });
+                (chosen, imported)
             };
             YouTubeResume {
                 chosen,
+                chosen_imported,
                 tried: Vec::new(),
                 last_refusal: None,
                 next_pass: 0,
@@ -1518,7 +1522,9 @@ impl SoulseekDownloadService {
                     ))
                     .into());
                 }
-                if names_another_recording(&verdict, &artist, &title, r.duration, &takes) {
+                if yt.chosen.is_none()
+                    && names_another_recording(&verdict, &artist, &title, r.duration, &takes)
+                {
                     warn!(
                         "AcoustID says YouTube's video {video_id} for '{artist} - {title}' is {}; discarding it",
                         verdict.describe()
@@ -1569,6 +1575,7 @@ impl SoulseekDownloadService {
                     title: &title,
                     seconds: r.duration.filter(|s| *s > 0),
                     video_id: Some(video_id.as_str()),
+                    trusted_video: false,
                     marked: &[],
                     background: false,
                 };
@@ -1598,9 +1605,12 @@ impl SoulseekDownloadService {
         }
         store_source_state(download, source_state);
         if yt.chosen.is_some() {
-            return Err(file_not_found(
-                "The version chosen for this song could not be fetched from YouTube".to_string(),
-            ));
+            let msg = if yt.chosen_imported {
+                "The video from this playlist could not be fetched from YouTube, so no other copy was tried"
+            } else {
+                "The version chosen for this song could not be fetched from YouTube"
+            };
+            return Err(file_not_found(msg.to_string()));
         }
         Err(file_not_found(yt.last_refusal.unwrap_or_else(|| {
             format!("No YouTube match for '{artist} - {title}'")
@@ -1634,6 +1644,9 @@ impl SoulseekDownloadService {
         // The video the song plays for new work: a person's choice when one stands. A video the
         // song's takes mark is never the reference (none for a song a choice guards).
         let video = self.id_registry.song_video(routing);
+        // Only trust playlist-imported pins as preview references (existing manual version picks
+        // keep their previous behavior).
+        let trusted_video = matches!(self.id_registry.pick_for(routing), PickState::Imported);
         let marked = self.id_registry.unguarded_marks(routing);
         let request = PreviewRequest {
             artist: &artist,
@@ -1642,6 +1655,7 @@ impl SoulseekDownloadService {
             // shown length nothing vouches for this track.
             seconds: routing.duration.filter(|s| *s > 0),
             video_id: video.as_deref(),
+            trusted_video,
             marked: &marked,
             background,
         };
@@ -2003,7 +2017,8 @@ impl SoulseekDownloadService {
             &CandidateWant::new(title, expected_duration)
                 .strict(strict)
                 .album(album)
-                .artist(artist),
+                .artist(artist)
+                .prefer_higher_resolution(self.settings.prefer_higher_resolution),
             &self.settings.preferred_extension,
             self.settings.min_file_size_bytes,
             |h| candidate_allowed(h, Some(&self.rejected_peers), remembers, scope),
@@ -4400,6 +4415,14 @@ impl DownloadBackend for SoulseekDownloadService {
         let lossless = self.slskd.is_on() || self.spotiflac_on().is_some();
         let source = match source {
             DownloadSource::SoulseekThenYouTube if !lossless => DownloadSource::YouTube,
+            DownloadSource::SoulseekThenYouTube
+                if matches!(
+                    self.id_registry.pick_for(&checked_snapshot(&routing, download)),
+                    PickState::Imported
+                ) && is_fan_edit_title(&download.song.title) =>
+            {
+                DownloadSource::YouTube
+            }
             DownloadSource::YouTube => DownloadSource::YouTube,
             _ if !lossless => {
                 return Err(
@@ -4554,14 +4577,21 @@ impl DownloadBackend for SoulseekDownloadService {
                 .map_err(client_error)?;
             let wanted_ext = normalize_extension(Some(&self.settings.preferred_extension), "");
             let remembers = self.verification.remembers_rejections();
-            let choice =
-                choose_album_folder(&hits, &wanted, tracks, &self.rejected_peers, remembers, |hit| {
+            let choice = choose_album_folder_with_quality(
+                &hits,
+                &wanted,
+                tracks,
+                &self.rejected_peers,
+                remembers,
+                self.settings.prefer_higher_resolution,
+                |hit| {
                     dotnet::eq_ignore_case(&hit.extension, &wanted_ext)
                     && hit.size >= self.settings.min_file_size_bytes
                     // A studio album is never taken from a live album's folder, nor from a remix or
                     // radio edit compilation's.
                     && !from_version_folder(&hit.filename, "", Some(&album.title), Some(&album.artist))
-                });
+                },
+            );
             let Some(choice) = choice else {
                 info!(
                     "Album '{}': no one folder covers enough of it; searching song by song",
@@ -4756,6 +4786,7 @@ pub fn candidate_allowed(
 /// The album folder to take. `usable` and a refusal for every song pass a file over for every
 /// track; a file refused for a track's own song never counts toward its folder for that track, so
 /// a folder is counted only by the files it can give.
+#[cfg(test)]
 pub(crate) fn choose_album_folder(
     hits: &[SoulseekFileHit],
     wanted: &[AlbumTrack],
@@ -4764,10 +4795,23 @@ pub(crate) fn choose_album_folder(
     remembers: bool,
     usable: impl Fn(&SoulseekFileHit) -> bool,
 ) -> Option<octo_core::soulseek::AlbumFolderChoice> {
+    choose_album_folder_with_quality(hits, wanted, tracks, rejected, remembers, false, usable)
+}
+
+pub(crate) fn choose_album_folder_with_quality(
+    hits: &[SoulseekFileHit],
+    wanted: &[AlbumTrack],
+    tracks: &[Song],
+    rejected: &RejectedPeerRegistry,
+    remembers: bool,
+    prefer_higher_resolution: bool,
+    usable: impl Fn(&SoulseekFileHit) -> bool,
+) -> Option<octo_core::soulseek::AlbumFolderChoice> {
     let scopes = track_scopes(tracks);
-    AlbumFolderPicker::choose_pairs(
+    AlbumFolderPicker::choose_pairs_with_quality(
         hits,
         wanted,
+        prefer_higher_resolution,
         |hit| candidate_allowed(hit, Some(rejected), remembers, None) && usable(hit),
         |track, hit| file_allowed(&scopes, rejected, remembers, track, hit),
     )
@@ -5938,6 +5982,19 @@ fn find_directory_with_pass(
         }
     }
     Ok(None)
+}
+
+/// Whether a YouTube playlist title names a fan edit (slowed, sped up, nightcore, reverb, bass
+/// boosted, 8D audio, chopped and screwed) inside parentheses, brackets, or after a separator so
+/// regular titles like "Reverberation" or "Slowed Down" are not misclassified.
+pub(crate) fn is_fan_edit_title(title: &str) -> bool {
+    static FAN_EDIT: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(?:[\(\[]\s*[^\)\]]*|(?:\s+[-–—|]\s+).*?)\b(?:slowed|sped\s+up|speed\s+up|nightcore|reverb|bass\s+boosted|8d\s+audio|chopped\s+and\s+screwed)\b",
+        )
+        .expect("fan edit regex compiles")
+    });
+    FAN_EDIT.is_match(title)
 }
 
 #[path = "spotiflac_download.rs"]

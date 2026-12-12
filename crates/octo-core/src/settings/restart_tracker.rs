@@ -19,7 +19,7 @@ pub struct RestartTracker {
 impl RestartTracker {
     /// Keys whose consumers capture the value when they are constructed. Keep in step with the
     /// dashboard's data-restart markers, which name the same settings as "Section.Key".
-    pub const KEYS: [&'static str; 17] = [
+    pub const KEYS: [&'static str; 18] = [
         "Server:Mode",                    // Operating mode (Navidrome vs Octo) is decided at startup
         "Library:DownloadPath",           // BaseDownloadService, LocalLibraryService, PlaylistSyncService
         "YouTube:ShimUrl",                // YouTubeResolver
@@ -34,6 +34,7 @@ impl RestartTracker {
         "Soulseek:DownloadTimeoutSeconds",
         "Soulseek:MinFileSizeBytes",
         "Soulseek:PreferredExtension",
+        "Soulseek:PreferHigherResolution",
         "LibraryActions:Enabled", // the playlist worker decides once, at start
         "LibraryActions:PlaylistsEnabled",
         "LibraryActions:PollIntervalSeconds",

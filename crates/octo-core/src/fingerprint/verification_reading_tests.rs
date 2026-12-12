@@ -901,6 +901,12 @@ fn a_core_title_drops_bracketed_and_dash_tails() {
     assert_eq!(core_title("Me & You"), core_title("Me and You"));
     assert_eq!(core_title("Re-Make"), "remake");
     assert_eq!(core_title("(Untitled)"), "untitled");
+    assert_eq!(core_title("夜に駆ける(Live)"), core_title("夜に駆ける"));
+    assert_eq!(
+        folded_core("夜に駆ける（Live）"),
+        folded_core("夜に駆ける (Live)")
+    );
+    assert_ne!(core_title("Foo(Bar)"), core_title("Foo"));
     assert_ne!(core_title("Yesterday"), core_title("Yesterday Once More"));
 }
 

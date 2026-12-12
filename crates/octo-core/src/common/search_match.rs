@@ -22,6 +22,7 @@ use std::collections::HashSet;
 
 use super::SongIdentity;
 use super::song_versions::strip_versions;
+use crate::fingerprint::name_check::fold_every_form;
 
 /// How well one row answers a query. Greater is better.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -56,7 +57,7 @@ impl SearchMatch {
     /// dropped, "&" read as "and" (as `SongIdentity::key` reads it), split at anything that is not
     /// a letter or a digit.
     pub fn words(text: &str) -> HashSet<String> {
-        SongIdentity::fold(text)
+        fold_every_form(text)
             .to_lowercase()
             .replace('\'', "")
             .replace('&', " and ")

@@ -241,6 +241,11 @@ pub struct SoulseekSettings {
     /// Config-sources tab masks it.
     /// Environment variable: ACOUSTID_USER_KEY
     pub acoust_id_user_api_key: String,
+
+    /// Prefer higher-resolution files (24-bit and >48 kHz, then larger lossless files) instead of
+    /// 16-bit / 44.1 kHz CD rips when downloading lossless audio from Soulseek. Off by default.
+    /// Restart-only (`SoulseekDownloadService` captures SoulseekSettings at construction).
+    pub prefer_higher_resolution: bool,
 }
 
 impl Default for SoulseekSettings {
@@ -276,6 +281,7 @@ impl Default for SoulseekSettings {
             album_folders: true,
             submit_confirmed_fingerprints: false,
             acoust_id_user_api_key: String::new(),
+            prefer_higher_resolution: false,
         }
     }
 }

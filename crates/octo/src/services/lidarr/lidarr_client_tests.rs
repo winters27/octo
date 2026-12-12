@@ -508,6 +508,26 @@ async fn a_failed_lookup_by_artist_and_title_is_asked_again_by_the_title() {
     );
 }
 
+#[tokio::test]
+async fn an_unauthorized_album_lookup_does_not_retry_by_title() {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(401).set_body_string("Unauthorized"))
+        .mount(&server)
+        .await;
+    let client = build(&server);
+
+    let failed = client
+        .resolve_album("David Holmes", "Bow Down To The Exit Sign", None)
+        .await
+        .expect_err("401 should fail immediately");
+    assert_eq!(
+        failed.kind(),
+        octo_core::lidarr::lidarr_client::LidarrErrorKind::KeyRefused
+    );
+    assert_eq!(requests(&server).await.len(), 1);
+}
+
 // ---- Releases: the Lidarr half of Find songs picks ------------------------------------------
 
 #[tokio::test]

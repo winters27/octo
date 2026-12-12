@@ -268,6 +268,9 @@ impl SoulseekRouting {
     /// The mark of a video a person chose for the song.
     pub const VIDEO_CHOSEN: u8 = 254;
 
+    /// The mark of a video a person imported from a YouTube / YouTube Music playlist link.
+    pub const VIDEO_IMPORTED: u8 = 253;
+
     /// How many plays a song keeps bound to their videos; the least recently bound goes first.
     pub const MAX_PLAYS: usize = 16;
 

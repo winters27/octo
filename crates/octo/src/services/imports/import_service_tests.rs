@@ -186,6 +186,10 @@ async fn rig_with_file(
             SpotifyLinkReader::client(),
             &server.uri(),
         )),
+        youtube_links: Some(Arc::new(crate::services::imports::YouTubeLinkReader::with_base(
+            crate::services::imports::YouTubeLinkReader::client(),
+            &server.uri(),
+        ))),
         settings,
         tracker: None,
     });
@@ -1169,5 +1173,273 @@ async fn under_off_a_list_cannot_become_a_streaming_playlist() {
     assert!(
         rig.service.set_streaming("alice", &road, false).ok,
         "turning it off is fine"
+    );
+}
+
+#[tokio::test]
+async fn a_streaming_snapshot_with_auto_refresh_updates_without_downloading_and_refuses_non_links() {
+    let rig = rig().await;
+    let added = rig
+        .service
+        .add_link("alice", &format!("https://open.spotify.com/playlist/{THEIRS}"))
+        .await
+        .unwrap();
+    let id = added.list_id.unwrap();
+    assert!(rig.service.set_streaming("alice", &id, true).ok);
+    let enabled = rig.service.set_auto_refresh("alice", &id, true);
+    assert!(enabled.ok, "{}", enabled.message);
+    assert!(rig.store.get("alice", &id).unwrap().auto_refresh);
+
+    let file = rig
+        .service
+        .add_text("alice", Some("Manual"), "Massive Attack - Teardrop")
+        .await;
+    let file_id = file.list_id.unwrap();
+    assert!(!rig.service.set_auto_refresh("alice", &file_id, true).ok);
+
+    let calls = rig.calls().await;
+    *rig.now.lock() += TimeDelta::days(7);
+    rig.service.loop_once().await.unwrap();
+    assert!(
+        rig.calls().await.len() > calls.len(),
+        "an opted-in streaming snapshot reads its link again on schedule"
+    );
+    let updated = rig.store.get("alice", &id).unwrap();
+    assert!(updated.auto_refresh, "re-reading keeps the auto-refresh choice");
+    assert!(updated.stream_without_downloading);
+    assert!(!updated.keep_playlist);
+    assert!(!updated.get_missing);
+    assert!(rig.queue.snapshot(None).is_empty());
+}
+
+#[tokio::test]
+async fn youtube_playlist_link_imports_pins_videos_and_refreshes_on_schedule() {
+    let rig = rig().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/playlist"))
+        .and(wiremock::matchers::query_param("id", "PLytdemo12345"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "PLytdemo12345",
+                "title": "Trap Mix",
+                "by": "Fan Channel",
+                "skipped": 0,
+                "total": 2,
+                "capped": false,
+                "entries": [
+                    {
+                        "video_id": "dQw4w9WgXcQ",
+                        "title": "JAEGER \u{2013} Overdue",
+                        "channel": "Trap Nation",
+                        "duration": 203
+                    },
+                    {
+                        "video_id": "abcDEF12345",
+                        "title": "Yesterday - Remastered 2009",
+                        "channel": "The Beatles - Topic",
+                        "duration": 125
+                    }
+                ]
+            })),
+        )
+        .mount(&rig.server)
+        .await;
+
+    let added = rig
+        .service
+        .add_link("alice", "https://music.youtube.com/playlist?list=PLytdemo12345")
+        .await
+        .unwrap();
+    assert!(added.ok, "{}", added.message);
+    let id = added.list_id.unwrap();
+    assert_eq!(id, "link-youtube-PLytdemo12345");
+    assert_eq!(added.count, 2);
+
+    let saved = rig.store.get("alice", &id).unwrap();
+    assert_eq!(saved.source, import_sources::LINK);
+    assert_eq!(
+        saved.source_ref.as_deref(),
+        Some("https://music.youtube.com/playlist?list=PLytdemo12345")
+    );
+    assert_eq!(saved.tracks[0].video_id.as_deref(), Some("dQw4w9WgXcQ"));
+    assert_eq!(saved.tracks[0].seconds, Some(203));
+    assert!(saved.tracks[0].video_length_only);
+    assert_eq!(saved.tracks[0].artist, "JAEGER");
+    assert_eq!(saved.tracks[0].title, "Overdue");
+    assert_eq!(saved.tracks[1].artist, "The Beatles");
+    assert_eq!(saved.tracks[1].title, "Yesterday - Remastered 2009");
+    assert!(!saved.tracks[1].video_length_only);
+
+    // Non-Topic upload keeps duration as listed stream_seconds only; Topic track keeps catalog duration.
+    assert!(rig.service.set_streaming("alice", &id, true).ok);
+    assert!(rig.service.set_auto_refresh("alice", &id, true).ok);
+    let fan_routing = crate::services::imports::import_streaming::preview_routing(&saved.tracks[0]);
+    assert_eq!(fan_routing.you_tube_id.as_deref(), Some("dQw4w9WgXcQ"));
+    assert_eq!(
+        fan_routing.video_pick,
+        octo_core::soulseek::SoulseekRouting::VIDEO_IMPORTED
+    );
+    assert_eq!(fan_routing.duration, None);
+    assert_eq!(fan_routing.stream_seconds, Some(203));
+    let topic_routing = crate::services::imports::import_streaming::preview_routing(&saved.tracks[1]);
+    assert_eq!(topic_routing.duration, Some(125));
+    let short_id = crate::services::soulseek::ExternalIdRegistry::make_short_id(&fan_routing);
+    assert_eq!(rig.service.preview_routing(&short_id), Some(fan_routing));
+
+    let read_before = saved.read_utc;
+    *rig.now.lock() += TimeDelta::days(7);
+    rig.service.loop_once().await.unwrap();
+    let refreshed = rig.store.get("alice", &id).unwrap();
+    assert!(
+        refreshed.read_utc > read_before,
+        "scheduled refresh moves read_utc forward"
+    );
+    let bg_hits = rig
+        .server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|req| req.url.path() == "/playlist" && req.url.query().is_some_and(|q| q.contains("bg=1")))
+        .count();
+    assert_eq!(bg_hits, 1, "scheduled refresh hits /playlist with bg=1");
+}
+
+#[tokio::test]
+async fn unreachable_shim_during_refresh_advances_read_utc_without_blocking_other_lists() {
+    let rig = rig().await;
+    let closed = format!("http://{}", crate::services::test_support::refused_address());
+    let (now, clock) = moving_clock();
+    let down_service = ImportService::new(ImportParts {
+        store: rig.store.clone(),
+        queue: rig.queue.clone(),
+        trickle: rig.trickle.clone(),
+        matcher: rig.service.matcher().clone(),
+        playlists: ImportPlaylists::new(rig.navidrome.clone() as Arc<dyn PlaylistNavidrome>),
+        links: Arc::new(SpotifyLinkReader::with_base(
+            SpotifyLinkReader::client(),
+            &rig.server.uri(),
+        )),
+        youtube_links: Some(Arc::new(crate::services::imports::YouTubeLinkReader::with_base(
+            crate::services::imports::YouTubeLinkReader::client(),
+            &closed,
+        ))),
+        settings: Arc::new(SettingsStore::for_tests(AppSettings::default())),
+        tracker: None,
+    });
+    down_service.set_clock(clock);
+
+    let stale = *now.lock() - TimeDelta::days(2);
+    rig.store.save(ImportList {
+        id: "link-youtube-PLdown123".into(),
+        owner: "alice".into(),
+        name: "YT Down".into(),
+        source: import_sources::LINK.into(),
+        source_ref: Some("https://www.youtube.com/playlist?list=PLdown123".into()),
+        read_utc: stale,
+        auto_refresh: true,
+        ..Default::default()
+    });
+    let sp = down_service
+        .add_link("alice", &format!("https://open.spotify.com/playlist/{THEIRS}"))
+        .await
+        .unwrap();
+    let sp_id = sp.list_id.unwrap();
+    assert!(down_service.set_auto_refresh("alice", &sp_id, true).ok);
+    rig.store.update("alice", &sp_id, |l| l.read_utc = stale);
+
+    // Refresh pass succeeds despite the unreachable shim, moves the YouTube list's read_utc
+    // forward, and still refreshes the Spotify list behind it.
+    down_service.loop_once().await.unwrap();
+    assert!(rig.store.get("alice", "link-youtube-PLdown123").unwrap().read_utc > stale);
+    assert!(rig.store.get("alice", &sp_id).unwrap().read_utc > stale);
+}
+
+#[tokio::test]
+async fn refresh_failure_surfaces_no_playable_and_unsupported_notes_in_partial() {
+    use wiremock::matchers::{method, query_param};
+    let rig = rig().await;
+    let (now, clock) = moving_clock();
+    let yt_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/playlist"))
+        .and(query_param("id", "PLempty123456"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "PLempty123456",
+            "title": "Empty List",
+            "entries": [],
+            "skipped": 2,
+            "total": 2,
+            "capped": false
+        })))
+        .mount(&yt_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/playlist"))
+        .and(query_param("id", "PLunsup123456"))
+        .respond_with(ResponseTemplate::new(404).set_body_string("Not Found"))
+        .mount(&yt_server)
+        .await;
+
+    let service = ImportService::new(ImportParts {
+        store: rig.store.clone(),
+        queue: rig.queue.clone(),
+        trickle: rig.trickle.clone(),
+        matcher: rig.service.matcher().clone(),
+        playlists: ImportPlaylists::new(rig.navidrome.clone() as Arc<dyn PlaylistNavidrome>),
+        links: Arc::new(SpotifyLinkReader::with_base(
+            SpotifyLinkReader::client(),
+            &rig.server.uri(),
+        )),
+        youtube_links: Some(Arc::new(crate::services::imports::YouTubeLinkReader::with_base(
+            crate::services::imports::YouTubeLinkReader::client(),
+            &yt_server.uri(),
+        ))),
+        settings: Arc::new(SettingsStore::for_tests(AppSettings::default())),
+        tracker: None,
+    });
+    service.set_clock(clock);
+
+    let stale = *now.lock() - TimeDelta::days(2);
+    rig.store.save(ImportList {
+        id: "link-youtube-PLempty123456".into(),
+        owner: "alice".into(),
+        name: "Empty List".into(),
+        source: import_sources::LINK.into(),
+        source_ref: Some("https://www.youtube.com/playlist?list=PLempty123456".into()),
+        read_utc: stale,
+        auto_refresh: true,
+        ..Default::default()
+    });
+    rig.store.save(ImportList {
+        id: "link-youtube-PLunsup123456".into(),
+        owner: "alice".into(),
+        name: "Mix List".into(),
+        source: import_sources::LINK.into(),
+        source_ref: Some("https://www.youtube.com/playlist?list=PLunsup123456".into()),
+        read_utc: stale,
+        auto_refresh: true,
+        ..Default::default()
+    });
+
+    service.loop_once().await.unwrap();
+
+    let empty = rig.store.get("alice", "link-youtube-PLempty123456").unwrap();
+    assert!(
+        empty
+            .partial
+            .as_deref()
+            .is_some_and(|n| n.contains("no playable")),
+        "expected 'no playable' refresh note in partial, got {:?}",
+        empty.partial
+    );
+    let unsup = rig.store.get("alice", "link-youtube-PLunsup123456").unwrap();
+    assert!(
+        unsup
+            .partial
+            .as_deref()
+            .is_some_and(|n| n.contains("does not support")),
+        "expected 'does not support' refresh note in partial, got {:?}",
+        unsup.partial
     );
 }

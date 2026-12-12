@@ -234,6 +234,7 @@ pub struct CandidateWant {
     pub strict: bool,
     pub album: Option<String>,
     pub artist: Option<String>,
+    pub prefer_higher_resolution: bool,
 }
 
 impl CandidateWant {
@@ -257,6 +258,11 @@ impl CandidateWant {
 
     pub fn artist(mut self, artist: Option<&str>) -> Self {
         self.artist = artist.map(str::to_string);
+        self
+    }
+
+    pub fn prefer_higher_resolution(mut self, prefer: bool) -> Self {
+        self.prefer_higher_resolution = prefer;
         self
     }
 }
@@ -305,11 +311,11 @@ pub fn rank(
         (
             version_variant::missing(&h.filename, Some(title), artist).len(),
             variant_penalty(&h.filename, title),
-            quality_penalty(h),
+            quality_penalty_for(h, want.prefer_higher_resolution),
             artist_missing(&h.filename, artist),
             h.queue_length.unwrap_or(i32::MAX),
             std::cmp::Reverse(h.upload_speed.unwrap_or(0)),
-            size_sort_key(h.size, Some(&wanted)),
+            size_sort_key_for(h.size, Some(&wanted), want.prefer_higher_resolution),
         )
     });
     found.into_iter().take(MAX_PEER_ATTEMPTS).cloned().collect()
@@ -339,7 +345,19 @@ const LOSSLESS_EXTENSIONS: [&str; 7] = ["flac", "wav", "alac", "ape", "aiff", "a
 /// bigger file is simply the higher bitrate, and preferring the smaller one would
 /// walk an mp3 library down to its worst copy of every track.
 pub fn size_sort_key(size: i64, preferred_extension: Option<&str>) -> i64 {
-    if LOSSLESS_EXTENSIONS.contains(&normalize_extension(preferred_extension, "").as_str()) {
+    size_sort_key_for(size, preferred_extension, false)
+}
+
+/// [`size_sort_key`] with an explicit hi-res preference: when `prefer_higher_resolution` is true
+/// and a lossless format is targeted, larger files win ties (hi-res transfers over CD rips).
+pub fn size_sort_key_for(
+    size: i64,
+    preferred_extension: Option<&str>,
+    prefer_higher_resolution: bool,
+) -> i64 {
+    if LOSSLESS_EXTENSIONS.contains(&normalize_extension(preferred_extension, "").as_str())
+        && !prefer_higher_resolution
+    {
         size
     } else {
         -size
@@ -358,6 +376,34 @@ pub fn size_sort_key(size: i64, preferred_extension: Option<&str>) -> i64 {
 /// unknown as hi-res would bury the majority of a normal search, and treating it as CD would let
 /// an unlabeled 24/96 outrank a labeled 16/44.1.
 pub fn quality_penalty(h: &SoulseekFileHit) -> i32 {
+    quality_penalty_for(h, false)
+}
+
+/// Quality penalty with an explicit resolution preference: when `prefer_higher_resolution` is
+/// true, 24-bit+ and >48 kHz files rank ahead of unknown metadata, which ranks ahead of 16/44.1.
+pub fn quality_penalty_for(h: &SoulseekFileHit, prefer_higher_resolution: bool) -> i32 {
+    if prefer_higher_resolution {
+        let bit_depth_penalty = match h.bit_depth {
+            Some(d) if d >= 24 => 0,
+            None => 8,
+            Some(16) => 13,
+            Some(_) => 20,
+        };
+        let sample_rate_penalty = match h.sample_rate {
+            Some(r) if r >= 192_000 => 0,
+            Some(176_400) => 1,
+            Some(r) if r > 96_000 => 2,
+            Some(96_000) => 3,
+            Some(88_200) => 4,
+            Some(r) if r > 48_000 => 5,
+            None => 7,
+            Some(48_000) => 9,
+            Some(44_100) => 10,
+            Some(_) => 12,
+        };
+        return bit_depth_penalty + sample_rate_penalty;
+    }
+
     let bit_depth_penalty = match h.bit_depth {
         Some(16) => 0,
         None => 3,

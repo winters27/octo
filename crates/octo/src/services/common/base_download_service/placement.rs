@@ -784,6 +784,7 @@ impl BaseDownloadService {
         }
         self.local_library.trigger_library_scan(false).await;
         if let Some(values) = &held.values {
+            // In the pool it is for the members it still waits for; elsewhere, for everyone.
             let scope = PlacedScope::of(is_pool.then_some(still_for.as_slice()));
             self.note_placed(values, &target, scope, album_id.as_deref());
         }

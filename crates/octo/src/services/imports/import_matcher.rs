@@ -902,7 +902,7 @@ impl LibraryIndex {
                 .iter()
                 .all(|length| (length - first).abs() <= LibraryOwnership::DURATION_TOLERANCE_SECONDS)
         });
-        let seconds = track.seconds.filter(|s| *s > 0).or(agreed);
+        let seconds = track.catalog_seconds().or(agreed);
         let mut by_recording: Vec<usize> = Vec::new();
         for recording in recordings {
             if let Some(found) = self.by_recording.get(&recording.id.trim().to_ascii_lowercase()) {
@@ -924,7 +924,7 @@ impl LibraryIndex {
                                 .is_some_and(|id| id.trim().eq_ignore_ascii_case(recording.id.trim()))
                         })
                         .and_then(|recording| recording.seconds);
-                    length_fits(track.seconds.filter(|s| *s > 0).or(named), row.duration)
+                    length_fits(track.catalog_seconds().or(named), row.duration)
                 }),
             track,
             None,
@@ -1128,10 +1128,8 @@ fn best<'a>(
         .collect();
     // Stable, as OrderBy and its ThenBys are.
     rows.sort_by(|(a, fit_a), (b, fit_b)| {
-        let distance = |row: &LibrarySongRow| match (
-            track.seconds.filter(|s| *s > 0),
-            row.duration.filter(|d| *d > 0),
-        ) {
+        let distance = |row: &LibrarySongRow| match (track.catalog_seconds(), row.duration.filter(|d| *d > 0))
+        {
             (Some(wanted), Some(found)) => (wanted - found).abs(),
             _ => 0,
         };

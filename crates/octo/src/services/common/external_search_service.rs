@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use octo_core::common::dotnet::{self, ordinal_ignore_case_key};
 use octo_core::common::{SongIdentity, SupersedableBuildCoordinator, skipped_takes};
+use octo_core::fingerprint::name_check::fold_every_form;
 use octo_core::last_fm::SimilarTrack;
 use octo_core::last_fm::last_fm_search_cleanup::LastFmSearchCleanup;
 use octo_core::last_fm::last_fm_search_ranking::LastFmSearchRanking;
@@ -655,7 +656,7 @@ fn deduped(rows: impl Iterator<Item = (String, String, Option<i32>)>) -> Vec<(St
         if collected.len() >= BUILD_SIZE as usize {
             break;
         }
-        let key = SongIdentity::match_key(&artist, &title);
+        let key = SongIdentity::match_key(&fold_every_form(&artist), &fold_every_form(&title));
         if seen.insert(ordinal_ignore_case_key(&key)) {
             collected.push((artist, title, seconds));
         }

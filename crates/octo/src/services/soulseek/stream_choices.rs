@@ -65,6 +65,10 @@ pub struct StreamChoice {
     pub at: DateTime<Utc>,
     /// Octo's own pick, written when a person's choice was undone.
     pub auto: bool,
+    /// True when this Octo undo explicitly cleared a YouTube playlist's `VIDEO_IMPORTED` pin,
+    /// so re-opening or re-registering the playlist does not resurrect the undone imported video.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overrides_imported: bool,
     /// The change number this record was written with.
     pub seq: u64,
 }

@@ -140,6 +140,7 @@ impl YoutubeChecker for AppYoutubeChecker {
             title: &song.title,
             seconds,
             video_id: None,
+            trusted_video: false,
             marked: &marked,
             background: true,
         };

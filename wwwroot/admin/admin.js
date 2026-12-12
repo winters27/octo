@@ -13206,6 +13206,27 @@ const IMP_OTHER = [
   { id: 'file', name: 'Another file', glyph: 'i-file-arrow-up' },
   { id: 'paste', name: 'Paste a list', glyph: 'i-clipboard-text' },
 ];
+// The services whose public lists can also come in by a link, and the words of the link box.
+const IMP_LINK_WAYS = {
+  spotify: {
+    title: 'Or a public playlist or album',
+    desc: 'Share, then Copy link, on Spotify. No sign-in needed, though a link shows Octo only the first 100 songs.',
+    placeholder: 'https://open.spotify.com/playlist/…',
+    label: 'Spotify playlist or album link',
+  },
+  'youtube-music': {
+    title: 'Or a public or unlisted playlist link',
+    desc: 'Paste a YouTube Music playlist link. No sign-in needed. Octo uses each entry\'s exact video as its preview, and can follow the playlist as it changes.',
+    placeholder: 'https://music.youtube.com/playlist?list=…',
+    label: 'YouTube Music playlist link',
+  },
+  youtube: {
+    title: 'Or a public or unlisted playlist link',
+    desc: 'Paste a YouTube playlist link. No sign-in needed. Octo uses each entry\'s exact video as its preview, and can follow the playlist as it changes.',
+    placeholder: 'https://www.youtube.com/playlist?list=…',
+    label: 'YouTube playlist link',
+  },
+};
 const IMP_CHOICE_KEY = 'octo.import.choice';
 // Whom the page imports for, kept for this tab only.
 const IMP_FOR_KEY = 'octo.import.for';
@@ -13313,15 +13334,54 @@ async function impFailure(response, fallback) {
   return refused;
 }
 
-// The three switches on each list row, by the name in their `data-imp-<kind>` attribute and in
-// the address they post to.
-const IMP_SWITCH_KINDS = ['stream', 'playlist', 'fetch'];
+// The switches on each list row, by the name in their `data-imp-<kind>` attribute and in the
+// address they post to. `auto-refresh` is drawn only on lists from a link.
+const IMP_SWITCH_KINDS = ['stream', 'playlist', 'fetch', 'auto-refresh'];
 
 // The cell of one list's switch as the lists are drawn now, or null.
 function impSwitchCell(id, kind) {
   const input = [...(impEl('imp-lists')?.querySelectorAll(`[data-imp-${kind}]`) ?? [])]
     .find(found => found.getAttribute(`data-imp-${kind}`) === id);
   return input?.closest('.imp-switch-cell') ?? null;
+}
+
+// The line under a list's Update automatically switch, or '' when the switch says it all. With
+// "Read lists again every" at 0 hours nothing is read on a schedule, so a list set to update (or
+// kept, which would update anyway) says so; otherwise a kept list says why it updates while off.
+// Written out, not only in a hover title, so touch screens see it too.
+function impAutoRefreshNote(list, on = Boolean(list.autoRefresh)) {
+  const kept = list.keepPlaylist || list.getMissing;
+  const hours = imp.view?.refreshHours;
+  if ((on || kept) && typeof hours === 'number' && hours <= 0) return 'Scheduled checks are off in Import settings';
+  if (on || !kept) return '';
+  return list.keepPlaylist ? 'Updates anyway while kept as a playlist' : 'Updates anyway while getting missing songs';
+}
+
+// Puts the note line of an Update automatically cell in step with `words`, after the switch.
+function impSetAutoRefreshNote(cell, words) {
+  let line = cell?.querySelector('.imp-switch-note');
+  if (!cell || (!line && !words)) return;
+  if (!words) { line.remove(); return; }
+  if (!line) {
+    line = document.createElement('span');
+    line.className = 'imp-switch-note';
+    cell.appendChild(line);
+  }
+  line.textContent = words;
+}
+
+// The Update automatically cell of one list row. Only a list from a link can be read again, so
+// a file, pasted or account list gets an empty cell instead of a switch that could only refuse.
+// A list kept as a playlist or getting its missing songs is read again anyway; its note says so.
+function impAutoRefreshCell(list) {
+  if (!list.canRefresh) return '<span class="imp-switch-cell imp-switch-none"></span>';
+  const on = Boolean(list.autoRefresh);
+  const anyway = !on && (list.keepPlaylist || list.getMissing);
+  const title = anyway ? 'Updates anyway while it is kept as a playlist or getting missing songs' : 'Update automatically';
+  const words = impAutoRefreshNote(list, on);
+  const note = words ? `<span class="imp-switch-note">${words}</span>` : '';
+  return `<span class="imp-switch-cell"><span class="imp-cell-label">Update automatically</span><label class="switch" title="${title}"><input type="checkbox" data-imp-auto-refresh="${esc(list.id)}" ${on ? 'checked' : ''}
+              aria-label="Read ${esc(list.name)} again on the schedule" /><span class="sw-track"></span><span class="sw-thumb"></span></label>${note}</span>`;
 }
 
 // Only TuneMyMusic's own https pages are opened from the guide.
@@ -13393,11 +13453,19 @@ function renderImportPanel() {
   impEl('imp-panel-title').textContent = service ? `From ${service.name}` : isPaste ? 'Paste a list' : 'From a file';
   impEl('imp-panel-sub').textContent = isSpotify
     ? 'TuneMyMusic exports your Spotify playlists and liked songs to a file for free, private playlists too. Three steps, then the file comes here. One public playlist or album can also come in by its link.'
-    : guided ? `TuneMyMusic exports your ${service.name} playlists and liked songs to a file for free. Three steps, then the file comes here.`
+    : guided ? `TuneMyMusic exports your ${service.name} playlists and liked songs to a file for free. Three steps, then the file comes here.${IMP_LINK_WAYS[choice] ? ' One public or unlisted playlist can also come in by its link.' : ''}`
       : isPaste ? 'One song a line, written Artist - Title. Octo reads Title - Artist too when that names more of your library.'
         : 'A CSV from Exportify, Soundiiz or any other tool with a title and an artist column, or a plain list with one Artist - Title a line.';
 
-  impEl('imp-spotify').hidden = !isSpotify;
+  const linkWay = IMP_LINK_WAYS[choice];
+  impEl('imp-spotify').hidden = !linkWay;
+  if (linkWay) {
+    impEl('imp-link-title').textContent = linkWay.title;
+    impEl('imp-link-desc').textContent = linkWay.desc;
+    const input = impEl('imp-link');
+    input.placeholder = linkWay.placeholder;
+    input.setAttribute('aria-label', linkWay.label);
+  }
   impEl('imp-paste-box').hidden = !isPaste;
   impEl('imp-drop').hidden = isPaste;
 
@@ -13687,14 +13755,16 @@ function renderImportLists() {
   holder.innerHTML = `
     <div class="config-table">
       <div class="config-row config-row-head imp-row">
-        <span>List</span><span>In your library</span><span>Stream without downloading</span><span>Keep as playlist</span><span>Get missing songs</span><span></span>
+        <span>List</span><span>In your library</span><span>Stream without downloading</span><span>Keep as playlist</span><span>Get missing songs</span><span>Update automatically</span><span></span>
       </div>
       ${lists.map(list => {
         const total = list.total || list.have + list.missing + list.queued + list.downloading + list.done + list.notFound + list.skipped;
         const pct = total ? Math.round(list.have / total * 100) : 0;
         const coming = list.queued + list.downloading;
+        // A list read from a YouTube or YouTube Music link.
+        const fromYouTube = String(list.id ?? '').startsWith('link-youtube-');
         const sub = [
-          impSourceWords[list.source] ?? list.source,
+          fromYouTube ? 'YouTube link' : impSourceWords[list.source] ?? list.source,
           list.by ? `by ${list.by}` : null,
           list.gone ? 'no longer on your Spotify' : null,
           `read ${impWhen(list.readUtc)}`,
@@ -13703,7 +13773,7 @@ function renderImportLists() {
           coming ? `${coming} coming` : null, list.notFound ? `${list.notFound} not found` : null].filter(Boolean).join(' · ');
         return `
           <div class="config-row imp-row${imp.open === list.id ? ' picked' : ''}" data-imp-row="${esc(list.id)}">
-            <span class="key imp-list-name">${impLogo(list.source === 'file' ? 'file' : 'spotify', 'imp-logo-s')}<span class="imp-list-words">
+            <span class="key imp-list-name">${impLogo(fromYouTube ? 'youtube' : list.source === 'file' ? 'file' : 'spotify', 'imp-logo-s')}<span class="imp-list-words">
               <button type="button" class="link-btn imp-name" data-imp-open="${esc(list.id)}">${esc(list.name)}</button>
               <span class="lossy-sub">${esc(sub)}</span>
               ${list.partial ? `<span class="lossy-detail">${esc(list.partial)}</span>` : ''}
@@ -13715,6 +13785,7 @@ function renderImportLists() {
               aria-label="Keep ${esc(list.name)} as a Navidrome playlist" /><span class="sw-track"></span><span class="sw-thumb"></span></label></span>
             <span class="imp-switch-cell"><span class="imp-cell-label">Get missing songs</span><label class="switch" title="Get missing songs"><input type="checkbox" data-imp-fetch="${esc(list.id)}" ${list.getMissing ? 'checked' : ''}
               aria-label="Get the songs ${esc(list.name)} is missing" /><span class="sw-track"></span><span class="sw-thumb"></span></label></span>
+            ${impAutoRefreshCell(list)}
             <span class="imp-row-actions">
               ${list.canRefresh ? `<button type="button" class="btn btn-ghost" data-imp-refresh="${esc(list.id)}">Read again</button>` : ''}
               <button type="button" class="btn btn-ghost" data-imp-remove="${esc(list.id)}" aria-label="Remove ${esc(list.name)}">${icon('i-trash')}</button>
@@ -13908,7 +13979,7 @@ impEl('imp-link-add')?.addEventListener('click', async event => {
   const url = impEl('imp-link').value.trim();
   if (!url) { note(button, 'Paste a link first.', 'error'); return; }
   button.disabled = true;
-  note(button, 'Reading the link…', 'busy');
+  note(button, 'Reading the link… Large playlists can take a few minutes.', 'busy');
   const { ok, answer } = await impPost('/api/admin/imports/link', { url }, null);
   button.disabled = false;
   note(button, ok ? '' : impRefusal(answer, 'Octo could not read that link.'), 'error');
@@ -13968,17 +14039,18 @@ impEl('imp-lists')?.addEventListener('click', async event => {
   }
 });
 
-// A list's three switches each save on their own: the change is sent after a moment, the tick
-// or the reason shows beside that switch, and the lists are read again once it saved.
+// A list's switches each save on their own: the change is sent after a moment, the tick or the
+// reason shows beside that switch, and the lists are read again once it saved.
 impEl('imp-lists')?.addEventListener('change', event => {
-  const playlist = event.target.closest('[data-imp-playlist]');
-  const fetchSwitch = event.target.closest('[data-imp-fetch]');
-  const streamSwitch = event.target.closest('[data-imp-stream]');
-  const input = playlist ?? fetchSwitch ?? streamSwitch;
-  if (!input) return;
-  const id = input.dataset.impPlaylist ?? input.dataset.impFetch ?? input.dataset.impStream;
-  const kind = playlist ? 'playlist' : streamSwitch ? 'stream' : 'fetch';
+  const kind = IMP_SWITCH_KINDS.find(name => event.target.closest(`[data-imp-${name}]`));
+  if (!kind) return;
+  const input = event.target.closest(`[data-imp-${kind}]`);
+  const id = input.getAttribute(`data-imp-${kind}`);
   const cell = input.closest('.imp-switch-cell');
+  // Update automatically says at once when the schedule will not act on it, not only after saving.
+  const list = imp.view?.lists?.find(found => found.id === id) ?? {};
+  const noteFor = on => { if (kind === 'auto-refresh') impSetAutoRefreshNote(cell, impAutoRefreshNote(list, on)); };
+  noteFor(input.checked);
   saveInline(`import:${id}:${kind}`, {
     was: !input.checked,
     want: input.checked,
@@ -13990,13 +14062,13 @@ impEl('imp-lists')?.addEventListener('change', event => {
       });
       if (!response.ok) throw await impFailure(response, "Couldn't change that list. Try again in a moment.");
     },
-    restore: on => { input.checked = on; },
+    restore: on => { input.checked = on; noteFor(on); },
     row: cell,
     after: async () => {
       const mark = cell?.querySelector('.set-saved');
       await loadImports();
       const now = impSwitchCell(id, kind);
-      if (mark && now && now !== cell) now.insertBefore(mark, now.lastElementChild);
+      if (mark && now && now !== cell) now.insertBefore(mark, now.querySelector('.switch') ?? now.lastElementChild);
     },
   });
 });

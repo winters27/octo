@@ -1724,6 +1724,7 @@ impl LibraryReviewSweepWorker {
                 title: &song.title,
                 seconds: song.duration,
                 video_id: None,
+                trusted_video: false,
                 marked: &marked,
                 background: true,
             };

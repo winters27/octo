@@ -823,3 +823,29 @@ fn catalog_rows_whose_keys_all_differ_come_out_in_one_order_however_they_arrive(
         );
     }
 }
+
+#[test]
+fn mixed_script_query_does_not_demote_native_script_and_folds_chinese_forms() {
+    let rows = rank(
+        "Mayday 派对动物",
+        vec![
+            t("Mayday", "Party Rock", Some(9_000_000)),
+            t("Mayday", "派對動物", Some(500_000)),
+            t("五月天", "派對動物", Some(800_000)),
+        ],
+    );
+    assert_eq!(
+        rows,
+        pairs(&[
+            ("Mayday", "派對動物"),
+            ("五月天", "派對動物"),
+            ("Mayday", "Party Rock"),
+        ])
+    );
+
+    let catalog = catalog_order(
+        "Mayday 派对动物",
+        vec![("Mayday", "Party Rock", None), ("Mayday", "派對動物", None)],
+    );
+    assert_eq!(catalog, [("Mayday", "派對動物"), ("Mayday", "Party Rock")]);
+}

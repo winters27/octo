@@ -191,6 +191,13 @@ fn a_title_with_an_en_dash_fits_the_catalogs_hyphen() {
     assert!(!fits(&drexler, Some("Sick City"), Some(52)));
 }
 
+#[test]
+fn a_cjk_title_with_a_full_width_bracket_fits_the_catalogs_plain_bracket() {
+    let yoru = track("yoru", "夜に駆ける (Live)", 260, "rec-yoru");
+    assert!(fits(&yoru, Some("夜に駆ける（Live）"), Some(260)));
+    assert!(fits(&yoru, Some("夜に駆ける"), Some(260)));
+}
+
 /// A clear reading against a track's recording lands the file as that track, whatever position
 /// it came at; a rightly tagged track's label refuses it for every other track, never for its
 /// own.

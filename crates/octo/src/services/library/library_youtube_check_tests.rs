@@ -1190,6 +1190,7 @@ fn request() -> PreviewRequest<'static> {
         title: "Teardrop",
         seconds: Some(40),
         video_id: None,
+        trusted_video: false,
         marked: &[],
         background: false,
     }

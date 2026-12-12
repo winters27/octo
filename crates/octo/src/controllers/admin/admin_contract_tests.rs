@@ -1426,8 +1426,9 @@ async fn config_sources_masks_secrets_and_shows_lists() {
     // then Metadata:LyricsBesideDownloads beside Metadata:FetchLyrics, and
     // ListenBrainz:SubmitLibraryPlays beside ListenBrainz:SubmitExternalPlays, and
     // Subsonic:OutsideMusic beside Subsonic:ExplicitFilter, and the own server's keys
-    // (Server:Mode, OwnLibrary, Gate, Backup and the Open Music Graph's RadioSources keys).
-    assert_eq!(rows.len(), 240);
+    // (Server:Mode, OwnLibrary, Gate, Backup and the Open Music Graph's RadioSources keys),
+    // then Soulseek:PreferHigherResolution, listed last.
+    assert_eq!(rows.len(), 241);
     assert!(!rows.iter().any(|r| {
         r["Key"]
             .as_str()
@@ -1499,6 +1500,8 @@ async fn config_sources_masks_secrets_and_shows_lists() {
         at("Subsonic:ExplicitFilter").map(|i| i + 1)
     );
     assert_eq!(row("Notifications:NotifyMornyeCheck")["IsSecret"], false);
+    assert_eq!(rows[240]["Key"], "Soulseek:PreferHigherResolution");
+    assert_eq!(row("Soulseek:PreferHigherResolution")["IsSecret"], false);
     assert_eq!(row("Subsonic:FolderTemplate")["IsSecret"], false);
     assert_eq!(row("Subsonic:FolderTemplateSingles")["IsSecret"], false);
     assert_eq!(row("Subsonic:FolderTemplateCompilations")["IsSecret"], false);

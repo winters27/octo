@@ -1359,3 +1359,16 @@ async fn learning_reads_an_unreadable_library_again_only_after_an_answer() {
     matcher.learn_isrcs(std::slice::from_ref(&b)).await;
     assert_eq!(reads.load(Ordering::SeqCst), 2, "nothing learned, no read");
 }
+
+#[test]
+fn video_length_only_youtube_entry_still_matches_owned_studio_track() {
+    let index = LibraryIndex::new([r("lib-1", "JAEGER", "Overdue", 203)]);
+    let mut yt_video = track("JAEGER", "Overdue", Some(255), None);
+    yt_video.video_id = Some("dQw4w9WgXcQ".into());
+    yt_video.video_length_only = true;
+    assert_eq!(
+        found(&index, &yt_video),
+        Some("lib-1"),
+        "an official video with a 52s intro must still match the owned studio copy"
+    );
+}

@@ -375,6 +375,28 @@ async fn an_earlier_download_record_at_the_offered_imports_path_is_not_the_song(
     assert_eq!(owned.harness.backend.transfers(), 1);
 }
 
+/// An owned copy on another album still surfaces when Navidrome has already scanned the higher-
+/// quality Lidarr import at the offered path: excluding the import inside the ownership lookup lets
+/// the next-best genuine copy win instead of returning nothing.
+#[tokio::test]
+async fn an_owned_copy_elsewhere_still_counts_when_the_scanned_import_ranks_first() {
+    let owned = build_owned(
+        vec![
+            flac("nd-import", "Drake", "Hold On", 200),
+            mp3("nd-compilation", "Drake", "Hold On", 200, 320),
+        ],
+        DownloadSource::Soulseek,
+        false,
+    );
+    let import = owned.root_file("nd-import.file");
+    *owned.harness.backend.offered.lock() = Some((owned.ids["t2"].clone(), import));
+
+    let path = owned.get("t2", false).await;
+
+    assert_eq!(path, owned.root_file("nd-compilation.file"));
+    assert_eq!(owned.harness.backend.transfers(), 0);
+}
+
 #[tokio::test]
 async fn a_song_you_do_not_have_downloads() {
     let owned = build_owned(

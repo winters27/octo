@@ -190,7 +190,7 @@ impl LocalSongMapping {
         }
     }
 
-    fn is_song(&self, provider: &str, external_id: &str) -> bool {
+    pub(super) fn is_song(&self, provider: &str, external_id: &str) -> bool {
         self.external_provider == provider && self.external_id == external_id
     }
 }
@@ -1312,6 +1312,7 @@ impl LocalLibraryService {
         artist: Option<&str>,
         title: Option<&str>,
         album: Option<&str>,
+        exclude_path: Option<&str>,
         passes: Option<&PassSet>,
     ) -> anyhow::Result<Option<LocalSongMapping>> {
         let Some(artist) = artist.filter(|a| !dotnet::is_blank(a)) else {
@@ -1321,6 +1322,7 @@ impl LocalLibraryService {
             return Ok(None);
         };
         let album = album.filter(|a| !dotnet::is_blank(a));
+        let excluded = exclude_path.filter(|p| !dotnet::is_blank(p));
         self.ensure_loaded_if_unstarted().await;
 
         // One song in one version, however its tags write the artist and title.
@@ -1338,6 +1340,12 @@ impl LocalLibraryService {
                             || dotnet::is_blank(&mapping.album)
                             || album_key.as_deref() == Some(SongIdentity::key(&mapping.album).as_str()))
                         && !mapping.local_path.is_empty()
+                        && excluded.is_none_or(|ex| {
+                            !crate::services::lidarr::lidarr_heart_acquisition_service::same_path(
+                                &mapping.local_path,
+                                ex,
+                            )
+                        })
                 })
                 .cloned()
                 .collect()
@@ -2099,13 +2107,68 @@ impl ILocalLibraryService for LocalLibraryService {
             .unwrap_or_default()
     }
 
+    async fn get_local_path_for_external_song_excluding(
+        &self,
+        external_provider: &str,
+        external_id: &str,
+        exclude_path: Option<&str>,
+    ) -> Option<String> {
+        let Some(exclude_path) = exclude_path.filter(|p| !dotnet::is_blank(p)) else {
+            return self
+                .get_local_path_for_external_song(external_provider, external_id)
+                .await;
+        };
+        self.ensure_loaded_if_unstarted().await;
+        let mut candidates: Vec<LocalSongMapping> = self.read_loaded(|mapped| {
+            mapped
+                .all
+                .values()
+                .filter(|mapping| {
+                    mapping.is_song(external_provider, external_id)
+                        && !mapping.local_path.is_empty()
+                        && !crate::services::lidarr::lidarr_heart_acquisition_service::same_path(
+                            &mapping.local_path,
+                            exclude_path,
+                        )
+                })
+                .cloned()
+                .collect()
+        })?;
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_by_key(|mapping| std::cmp::Reverse(mapping.downloaded_at));
+        tokio::task::spawn_blocking(move || {
+            candidates
+                .into_iter()
+                .find(|mapping| file_exists(&mapping.local_path))
+                .map(|mapping| mapping.local_path)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     async fn find_mapping_by_tags(
         &self,
         artist: Option<&str>,
         title: Option<&str>,
         album: Option<&str>,
     ) -> Option<LocalSongMapping> {
-        self.find_mapping_by_tags_inner(artist, title, album, None)
+        self.find_mapping_by_tags_inner(artist, title, album, None, None)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn find_mapping_by_tags_excluding(
+        &self,
+        artist: Option<&str>,
+        title: Option<&str>,
+        album: Option<&str>,
+        exclude_path: Option<&str>,
+    ) -> Option<LocalSongMapping> {
+        self.find_mapping_by_tags_inner(artist, title, album, exclude_path, None)
             .await
             .ok()
             .flatten()
@@ -2118,7 +2181,7 @@ impl ILocalLibraryService for LocalLibraryService {
         album: Option<&str>,
         passes: &PassSet,
     ) -> anyhow::Result<Option<LocalSongMapping>> {
-        self.find_mapping_by_tags_inner(artist, title, album, Some(passes))
+        self.find_mapping_by_tags_inner(artist, title, album, None, Some(passes))
             .await
     }
 

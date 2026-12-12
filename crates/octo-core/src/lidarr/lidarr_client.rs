@@ -66,6 +66,11 @@ impl LidarrError {
             _ => LidarrErrorKind::NotLidarr,
         }
     }
+
+    /// True when Lidarr (or a gateway in front of it) answered with an HTTP 5xx error status.
+    pub fn is_server_error(&self) -> bool {
+        self.kind() == LidarrErrorKind::ServerError
+    }
 }
 
 /// What a failed Lidarr call means to the person testing it.

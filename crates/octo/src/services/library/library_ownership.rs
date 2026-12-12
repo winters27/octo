@@ -15,6 +15,7 @@ use tracing::debug;
 
 use super::duplicate_scan_worker::is_lossless_file;
 use super::library_api::LibraryApi;
+use super::navidrome_song_path_resolver::get_full_path;
 use crate::services::family::{LibraryScope, ScopeResolver, ScopeView};
 use crate::services::library_server::in_process::InProcessLibrary;
 use crate::services::library_server::query::SongItem;
@@ -174,6 +175,28 @@ impl LibraryOwnership {
             .await
     }
 
+    /// [`Self::find`], ignoring any copy at `exclude` (such as a Lidarr import offered for
+    /// this download that Navidrome has already scanned). A genuine copy elsewhere is still found.
+    pub async fn find_excluding(
+        &self,
+        artist: Option<&str>,
+        title: Option<&str>,
+        duration_seconds: Option<i32>,
+        album: Option<&str>,
+        exclude: Option<&str>,
+    ) -> Option<OwnedCopy> {
+        self.find_coded_in(
+            &LibraryScope::Shared,
+            artist,
+            title,
+            duration_seconds,
+            album,
+            &[],
+            exclude,
+        )
+        .await
+    }
+
     /// [`Self::find`] in one scope: the shared library, or the shared library and one member's
     /// own (never another member's). The shared library leaves members' own songs out for as
     /// long as members have libraries of their own; a member's view only while Family is on.
@@ -186,7 +209,7 @@ impl LibraryOwnership {
         duration_seconds: Option<i32>,
         album: Option<&str>,
     ) -> Option<OwnedCopy> {
-        self.find_coded_in(scope, artist, title, duration_seconds, album, &[])
+        self.find_coded_in(scope, artist, title, duration_seconds, album, &[], None)
             .await
     }
 
@@ -202,6 +225,7 @@ impl LibraryOwnership {
             song.duration,
             Some(&song.album),
             &isrcs,
+            None,
         )
         .await
     }
@@ -214,6 +238,7 @@ impl LibraryOwnership {
         duration_seconds: Option<i32>,
         album: Option<&str>,
         isrcs: &[String],
+        exclude: Option<&str>,
     ) -> Option<OwnedCopy> {
         let artist = artist.filter(|a| !dotnet::is_blank(a))?;
         let title = title.filter(|t| !dotnet::is_blank(t))?;
@@ -229,9 +254,17 @@ impl LibraryOwnership {
             (Some(_), LibraryScope::Shared) => "|shared".to_string(),
             (Some(_), LibraryScope::Viewer(user)) => format!("|viewer:{}", to_lower_invariant(user)),
         };
+        let exclude = exclude
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(get_full_path);
+        let exclude_key = exclude
+            .as_deref()
+            .map(|path| format!("|ex:{path}"))
+            .unwrap_or_default();
         let isrcs: Vec<String> = SongIdentity::isrcs(isrcs).into_iter().collect();
         let key = format!(
-            "{}|{}|{}{scope_key}|{}",
+            "{}|{}|{}{scope_key}|{}{exclude_key}",
             SongIdentity::match_key(artist, title),
             duration_seconds.map(|d| d.to_string()).unwrap_or_default(),
             SongIdentity::key(album.unwrap_or_default()),
@@ -241,6 +274,7 @@ impl LibraryOwnership {
             resolver
                 .as_ref()
                 .is_none_or(|resolver| resolver.allows(scope, id, Some(path)))
+                && exclude.as_deref().is_none_or(|ex| get_full_path(path) != ex)
         };
         if let Some((at, copy)) = self.cache.lock().get(&key).cloned()
             && self.now() - at < Self::CACHE_FOR
@@ -274,9 +308,8 @@ impl LibraryOwnership {
                 }
             }
             Ok(self
-                .in_own_downloads(artist, title, album)
-                .await
-                .filter(|copy| in_scope(None, &copy.absolute_path)))
+                .in_own_downloads(artist, title, album, &in_scope, exclude.as_deref())
+                .await)
         }
         .await;
         let copy = found.unwrap_or_else(|e| {
@@ -561,11 +594,21 @@ impl LibraryOwnership {
 
     /// Non-waiting lookup: returns `None` while mappings are still loading or failed, letting a
     /// subsequent download await the load at point 1 and find any existing file there.
-    async fn in_own_downloads(&self, artist: &str, title: &str, album: Option<&str>) -> Option<OwnedCopy> {
+    async fn in_own_downloads(
+        &self,
+        artist: &str,
+        title: &str,
+        album: Option<&str>,
+        in_scope: &(dyn Fn(Option<&str>, &str) -> bool + Send + Sync),
+        exclude: Option<&str>,
+    ) -> Option<OwnedCopy> {
         let mapping = self
             .library
-            .find_mapping_by_tags(Some(artist), Some(title), album)
+            .find_mapping_by_tags_excluding(Some(artist), Some(title), album, exclude)
             .await?;
+        if !in_scope(None, &mapping.local_path) {
+            return None;
+        }
         let suffix = to_lower_invariant(get_extension(&mapping.local_path).trim_start_matches('.'));
         Some(OwnedCopy {
             navidrome_id: None,

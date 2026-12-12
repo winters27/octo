@@ -277,6 +277,7 @@ const CONFIG_SOURCE_KEYS: &[&str] = &[
     "RadioSources:OpenMusicGraphQuietStart",
     "RadioSources:OpenMusicGraphQuietEnd",
     "RadioSources:OpenMusicGraphUrl",
+    "Soulseek:PreferHigherResolution",
 ];
 
 /// What a set secret reads as on the config-sources page: always the same eight bullets, so the

@@ -52,12 +52,26 @@ pub fn preview_song(registry: &ExternalIdRegistry, track: &ImportTrack) -> Song 
 }
 
 pub fn preview_routing(track: &ImportTrack) -> SoulseekRouting {
+    let video_pick = if track.video_id.is_some() {
+        SoulseekRouting::VIDEO_IMPORTED
+    } else {
+        0
+    };
+    let listed = track
+        .video_length_only
+        .then_some(track.seconds)
+        .flatten()
+        .filter(|s| *s > 0);
     SoulseekRouting {
         kind: RoutingKind::Song,
+        you_tube_id: track.video_id.clone(),
+        video_pick,
         artist: Some(track.artist.clone()),
         title: Some(track.title.clone()),
         album: track.album.clone(),
-        duration: track.seconds,
+        duration: track.catalog_seconds(),
+        stream_seconds: listed,
+        stream_seconds_from: listed.map(|_| octo_core::soulseek::SecondsFrom::Listed),
         isrc: track.isrc.clone(),
         ..Default::default()
     }

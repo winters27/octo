@@ -10,7 +10,7 @@ use crate::common::song_identity::SongIdentity;
 use crate::common::version_variant;
 use crate::soulseek::soulseek_client::SoulseekFileHit;
 use crate::soulseek::soulseek_download_service::{
-    adds_version, duration_plausible, filename_plausibly_matches_title, quality_penalty,
+    adds_version, duration_plausible, filename_plausibly_matches_title, quality_penalty_for,
 };
 
 /// One track of an album, as the picker matches files to it.
@@ -87,11 +87,30 @@ impl AlbumFolderPicker {
         Self::choose_pairs(hits, tracks, usable, |_, _| true)
     }
 
+    pub fn choose_with_quality(
+        hits: &[SoulseekFileHit],
+        tracks: &[AlbumTrack],
+        prefer_higher_resolution: bool,
+        usable: impl Fn(&SoulseekFileHit) -> bool,
+    ) -> Option<AlbumFolderChoice> {
+        Self::choose_pairs_with_quality(hits, tracks, prefer_higher_resolution, usable, |_, _| true)
+    }
+
     /// `choose`, with each track and file pair also held to `pair_usable` before a folder's files
     /// are counted, so a file that may not stand for its track never counts toward its folder.
     pub fn choose_pairs(
         hits: &[SoulseekFileHit],
         tracks: &[AlbumTrack],
+        usable: impl Fn(&SoulseekFileHit) -> bool,
+        pair_usable: impl Fn(&AlbumTrack, &SoulseekFileHit) -> bool,
+    ) -> Option<AlbumFolderChoice> {
+        Self::choose_pairs_with_quality(hits, tracks, false, usable, pair_usable)
+    }
+
+    pub fn choose_pairs_with_quality(
+        hits: &[SoulseekFileHit],
+        tracks: &[AlbumTrack],
+        prefer_higher_resolution: bool,
         usable: impl Fn(&SoulseekFileHit) -> bool,
         pair_usable: impl Fn(&AlbumTrack, &SoulseekFileHit) -> bool,
     ) -> Option<AlbumFolderChoice> {
@@ -136,7 +155,7 @@ impl AlbumFolderPicker {
         let average_quality = |f: &Candidate| -> f64 {
             f.files
                 .iter()
-                .map(|(_, file)| quality_penalty(file) as f64)
+                .map(|(_, file)| quality_penalty_for(file, prefer_higher_resolution) as f64)
                 .sum::<f64>()
                 / f.files.len() as f64
         };
@@ -643,5 +662,33 @@ mod tests {
         assert_eq!(AlbumFolderPicker::folder_of(r"A\Album\CD 2\01.flac"), "A/Album");
         assert_eq!(AlbumFolderPicker::folder_of(r"CD1\01.flac"), "CD1");
         assert_eq!(AlbumFolderPicker::folder_of("01.flac"), "");
+    }
+
+    #[test]
+    fn prefer_higher_resolution_picks_the_hi_res_album_folder() {
+        let mut cd = folder("cdpeer", r"a\Album", "flac", Some(true), &[]);
+        for hit in &mut cd {
+            hit.bit_depth = Some(16);
+            hit.sample_rate = Some(44_100);
+        }
+        let mut hires = folder("hirespeer", r"b\Album", "flac", Some(true), &[]);
+        for hit in &mut hires {
+            hit.bit_depth = Some(24);
+            hit.sample_rate = Some(96_000);
+        }
+        let mut hits = cd;
+        hits.extend(hires);
+        assert_eq!(
+            AlbumFolderPicker::choose_with_quality(&hits, &album(), false, flac_only)
+                .expect("default prefers CD")
+                .username,
+            "cdpeer"
+        );
+        assert_eq!(
+            AlbumFolderPicker::choose_with_quality(&hits, &album(), true, flac_only)
+                .expect("hi-res preference picks 24/96")
+                .username,
+            "hirespeer"
+        );
     }
 }

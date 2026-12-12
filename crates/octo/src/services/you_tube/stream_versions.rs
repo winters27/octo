@@ -738,6 +738,7 @@ mod tests {
                     by: "alice".into(),
                     at: Utc::now(),
                     auto: false,
+                    overrides_imported: false,
                     seq: 0,
                 },
             )

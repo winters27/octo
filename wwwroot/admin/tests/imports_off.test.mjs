@@ -280,6 +280,133 @@ test('a row whose switch is saving is kept as it is when the lists are drawn aga
   assert.ok(!/snapshot/i.test(p.holder.innerHTML));
 });
 
+test('only lists from a link get an Update automatically switch, checked from autoRefresh', () => {
+  const p = page();
+  const list = (id, fields) => ({ id, name: id, source: 'link', total: 1, have: 1, missing: 0, queued: 0, downloading: 0, done: 0, notFound: 0, skipped: 0, readUtc: null, ...fields });
+  p.context.imp.view = { lists: [
+    list('link-on', { canRefresh: true, autoRefresh: true }),
+    list('link-off', { canRefresh: true, keepPlaylist: true }),
+    list('file', { source: 'file', canRefresh: false }),
+    list('pasted', { source: 'pasted' }),
+  ] };
+  p.run('renderImportLists()');
+  const html = p.holder.innerHTML;
+  const switches = [...html.matchAll(/<input type="checkbox" data-imp-auto-refresh="([^"]*)" ([^\n]*)/g)].map(([, id, rest]) => [id, rest.startsWith('checked')]);
+  assert.deepEqual(switches, [['link-on', true], ['link-off', false]], 'a switch only on canRefresh lists, checked only when autoRefresh is on');
+  assert.equal((html.match(/imp-switch-none/g) ?? []).length, 2, 'the other lists keep the column with an empty cell');
+  assert.ok(html.includes('<span>Update automatically</span>'), 'the column has a heading');
+  assert.ok(html.includes('title="Updates anyway while it is kept as a playlist or getting missing songs"'), 'a kept list says it updates anyway');
+  const rows = html.split('data-imp-row=').slice(1);
+  for (const row of rows) assert.equal((row.match(/class="imp-switch-cell/g) ?? []).length, 4, 'every row fills four switch columns');
+});
+
+// The Update automatically cell of one row as drawn, from the lists' markup.
+const autoCellOf = (html, id) => {
+  const row = html.split('data-imp-row=').find(part => part.startsWith(`"${id}"`)) ?? '';
+  const start = row.indexOf('<span class="imp-cell-label">Update automatically</span>');
+  return start < 0 ? '' : row.slice(start, row.indexOf('</label>', start) + 200);
+};
+const noteIn = cell => /<span class="imp-switch-note">([^<]*)<\/span>/.exec(cell)?.[1] ?? null;
+
+test('a kept list says in words, not only in a hover title, that it updates anyway', () => {
+  const p = page();
+  const list = (id, fields) => ({ id, name: id, source: 'link', canRefresh: true, total: 1, have: 1, missing: 0, queued: 0, downloading: 0, done: 0, notFound: 0, skipped: 0, readUtc: null, ...fields });
+  p.context.imp.view = { refreshHours: 6, lists: [
+    list('kept', { keepPlaylist: true }),
+    list('fetching', { getMissing: true }),
+    list('kept-on', { keepPlaylist: true, autoRefresh: true }),
+    list('plain', {}),
+  ] };
+  p.run('renderImportLists()');
+  const html = p.holder.innerHTML;
+  assert.equal(noteIn(autoCellOf(html, 'kept')), 'Updates anyway while kept as a playlist');
+  assert.equal(noteIn(autoCellOf(html, 'fetching')), 'Updates anyway while getting missing songs');
+  assert.equal(noteIn(autoCellOf(html, 'kept-on')), null, 'a list set to update needs no note');
+  assert.equal(noteIn(autoCellOf(html, 'plain')), null, 'a plain list needs no note');
+  assert.ok(!/data-imp-auto-refresh="kept" checked/.test(html), 'the switch still shows its own setting, off');
+  assert.ok(css.includes('.imp-switch-cell > .imp-switch-note {'), 'the note has its own line in the cell');
+});
+
+test('with scheduled checks off, a list set to update says so where its switch is', () => {
+  const p = page();
+  const list = (id, fields) => ({ id, name: id, source: 'link', canRefresh: true, total: 1, have: 1, missing: 0, queued: 0, downloading: 0, done: 0, notFound: 0, skipped: 0, readUtc: null, ...fields });
+  p.context.imp.view = { refreshHours: 0, lists: [
+    list('on', { autoRefresh: true }),
+    list('kept', { keepPlaylist: true }),
+    list('off', {}),
+  ] };
+  p.run('renderImportLists()');
+  const html = p.holder.innerHTML;
+  assert.equal(noteIn(autoCellOf(html, 'on')), 'Scheduled checks are off in Import settings');
+  assert.equal(noteIn(autoCellOf(html, 'kept')), 'Scheduled checks are off in Import settings', 'a kept list does not claim it updates anyway');
+  assert.equal(noteIn(autoCellOf(html, 'off')), null, 'a list not set to update needs no note');
+  p.context.imp.view.refreshHours = 6;
+  p.run('renderImportLists()');
+  assert.equal(noteIn(autoCellOf(p.holder.innerHTML, 'on')), null, 'with checks on, no note');
+});
+
+test('turning Update automatically on with scheduled checks off shows the note at once and after the save', async () => {
+  let fresh = null;
+  const p = page({ reload: holder => {
+    holder.replaceChildren();
+    fresh = switchRow(holder, 'L 1', 'auto-refresh', true);
+    p.run('impSetAutoRefreshNote')(fresh.cell, p.run('impAutoRefreshNote')(p.context.imp.view.lists[0], true));
+  } });
+  p.context.imp.view = { refreshHours: 0, lists: [{ id: 'L 1', name: 'Road trip', canRefresh: true, autoRefresh: false }] };
+  const { cell, input } = switchRow(p.holder, 'L 1', 'auto-refresh', true);
+  input.fire('change');
+  assert.equal(cell.querySelector('.imp-switch-note')?.textContent, 'Scheduled checks are off in Import settings', 'shown as soon as it is turned on');
+  await runOf(p, 'import:L 1:auto-refresh').done;
+  assert.equal(fresh.cell.querySelector('.imp-switch-note')?.textContent, 'Scheduled checks are off in Import settings', 'still there after the lists are drawn again');
+  const mark = fresh.cell.querySelector('.set-saved');
+  assert.ok(mark, 'the tick moved too');
+  assert.equal(fresh.cell.children.indexOf(mark), fresh.cell.children.indexOf(fresh.sw) - 1, 'the tick sits by the switch, not in place of the note');
+});
+
+test('a refused Update automatically takes its note back with the switch', async () => {
+  const p = page({ answer: () => reply({ ok: false, message: 'That list is gone.' }, 400) });
+  p.context.imp.view = { refreshHours: 0, lists: [{ id: 'L 1', name: 'Road trip', canRefresh: true, autoRefresh: false }] };
+  const { cell, input } = switchRow(p.holder, 'L 1', 'auto-refresh', true);
+  input.fire('change');
+  assert.ok(cell.querySelector('.imp-switch-note'), 'the note shows while it saves');
+  await runOf(p, 'import:L 1:auto-refresh').done;
+  assert.equal(input.checked, false);
+  assert.equal(cell.querySelector('.imp-switch-note'), null, 'no note once the switch is back off');
+  assert.equal(cell.querySelector('.set-save-error')?.textContent, 'That list is gone.');
+});
+
+test('Update automatically saves under import:<id>:auto-refresh and keeps the tick', async () => {
+  let fresh = null;
+  const p = page({ reload: holder => { holder.replaceChildren(); fresh = switchRow(holder, 'L 1', 'auto-refresh', true); } });
+  const { cell, input } = switchRow(p.holder, 'L 1', 'auto-refresh', true);
+  input.fire('change');
+  const run = runOf(p, 'import:L 1:auto-refresh');
+  assert.ok(run, 'a run under import:L 1:auto-refresh');
+  await run.done;
+  assert.equal(p.calls.fetch.length, 1);
+  assert.equal(p.calls.fetch[0].path, '/api/admin/imports/lists/L%201/auto-refresh');
+  assert.equal(p.calls.fetch[0].options.method, 'POST');
+  assert.deepEqual(JSON.parse(p.calls.fetch[0].options.body), { on: true });
+  assert.equal(p.calls.load, 1);
+  assert.deepEqual(p.calls.toast, []);
+  const mark = fresh.cell.querySelector('.set-saved');
+  assert.ok(mark, 'the tick moved to the redrawn switch');
+  assert.equal(fresh.cell.children.indexOf(mark), fresh.cell.children.indexOf(fresh.sw) - 1);
+  assert.equal(cell.querySelector('.set-saved'), null);
+});
+
+test('a refused Update automatically puts the switch back and says why beside it', async () => {
+  const p = page({ answer: () => reply({ ok: false, message: 'Only a list from a link can update by itself.' }, 400) });
+  const { cell, input } = switchRow(p.holder, 'L 1', 'auto-refresh', true);
+  input.fire('change');
+  await runOf(p, 'import:L 1:auto-refresh').done;
+  assert.equal(input.checked, false, 'the switch is back off');
+  assert.equal(cell.querySelector('.set-save-error')?.textContent, 'Only a list from a link can update by itself.');
+  assert.equal(p.calls.fetch[0].path, '/api/admin/imports/lists/L%201/auto-refresh');
+  assert.equal(p.calls.load, 0);
+  assert.deepEqual(p.calls.toast, []);
+});
+
 test('impPost keeps the server\'s words on success and shows words for people on a refusal', async () => {
   const cases = [
     [reply({ ok: true, message: 'Reading the list again.' }), true, 'Reading the list again.'],
@@ -372,11 +499,12 @@ test('the Import playlists page reads as planned', () => {
     '<strong>Stream without downloading:</strong> a playlist in Octo, missing songs played from YouTube.',
     '<strong>Keep as playlist:</strong> a Navidrome playlist of the songs you have.',
     '<strong>Get missing songs:</strong> downloads the rest, a few an hour.',
+    '<strong>Update automatically:</strong> lists from a link pick up songs added to them later.',
   ]);
   assert.ok(pane.includes('<details class="set-section set-fold" id="imp-settings">'));
   assert.ok(/<summary>\s*<span class="set-fold-t">Import settings<\/span>\s*<span class="set-fold-d">How fast missing songs are fetched<\/span>\s*<\/summary>/.test(pane));
   assert.ok(pane.includes('Read lists again every <span class="set-opt">hours</span>'));
-  assert.ok(pane.includes('<div class="set-info-d">Only lists from a link that are kept as a playlist or getting their missing songs, so new songs reach them. Streamed lists are not read again by themselves. 0 reads them only when you ask.</div>'));
+  assert.ok(pane.includes('<div class="set-info-d">Only lists from a link that update automatically, are kept as a playlist or are getting their missing songs, so new songs reach them. 0 reads them only when you ask.</div>'));
   assert.ok(!/imp-settings-(?:summary|sub)|class="[^"]*\bimp-settings\b/.test(indexHtml), 'the old fold classes are gone from the page');
   assert.ok(!/\.imp-settings/.test(css), 'and from the CSS');
   assert.ok(css.includes('.imp-switch-key {'));

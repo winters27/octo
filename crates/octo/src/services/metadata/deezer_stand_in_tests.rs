@@ -1243,5 +1243,38 @@ async fn songs_and_albums_handed_out_leave_their_apple_covers_as_hints() {
     );
 }
 
+#[tokio::test]
+async fn an_open_deezer_empty_mixed_script_search_supplements_from_apple_without_closing_reach() {
+    let world = World::new().await;
+    Mock::given(path("/infos"))
+        .respond_with(ok(US_INFOS))
+        .mount(&world.deezer)
+        .await;
+    world.reach.read_infos().await;
+    assert!(matches!(world.reach.reach(), Reach::Open { .. }));
+
+    Mock::given(path("/search"))
+        .respond_with(ok(r#"{"data":[],"total":0}"#))
+        .mount(&world.deezer)
+        .await;
+    Mock::given(path("/search"))
+        .and(query_param("entity", "song"))
+        .respond_with(ok(
+            r#"{"resultCount":1,"results":[{"wrapperType":"track","kind":"song","trackId":123456,"artistId":999,"collectionId":888,"artistName":"Mayday","trackName":"派對動物","collectionName":"自傳","trackTimeMillis":284000,"artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg"}]}"#,
+        ))
+        .mount(&world.apple)
+        .await;
+
+    let (status, doc) = world
+        .get("search?q=Mayday%20%E6%B4%BE%E5%B0%8D%E5%8B%95%E7%89%A9&limit=10")
+        .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(doc["data"].as_array().map_or(0, Vec::len), 1);
+    assert_eq!(doc["data"][0]["title"], "派對動物");
+    assert_eq!(doc["data"][0]["artist"]["name"], "Mayday");
+    assert!(matches!(world.reach.reach(), Reach::Open { .. }));
+}
+
 #[path = "deezer_stand_in_flows_tests.rs"]
 mod flows;

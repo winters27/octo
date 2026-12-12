@@ -1963,7 +1963,7 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   .imp-trickle-head { flex-direction: column; align-items: stretch; gap: var(--s-l); }
   .imp-trickle-head > .imp-actions { margin-top: 0; justify-content: flex-start; }
 }
-.imp-row { grid-template-columns: minmax(0, 2.2fr) minmax(0, 1.6fr) 112px 92px 104px 136px; gap: var(--s-l); align-items: center; }
+.imp-row { grid-template-columns: minmax(0, 2.2fr) minmax(0, 1.4fr) 112px 92px 104px 104px 136px; gap: var(--s-l); align-items: center; }
 .imp-row.picked, .imp-track.picked { background: var(--accent-selected); }
 .imp-row .key, .imp-track .key, .imp-trickle-row .key { font-family: inherit; color: var(--ink); overflow-wrap: anywhere; }
 .imp-name { color: var(--ink); font-weight: 500; text-align: left; }
@@ -1980,9 +1980,10 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .imp-num { width: 96px; flex: none; }
 .imp-switch-cell { display: flex; align-items: center; gap: var(--s-m); }
 .imp-cell-label { display: none; color: var(--ink-2); font-size: 12px; }
-@container (max-width: 900px) {
+@container (max-width: 1000px) {
   .imp-row { grid-template-columns: 1fr 1fr; }
-  .imp-row > span:nth-child(1), .imp-row > span:nth-child(2), .imp-row > span:nth-child(6) { grid-column: 1 / -1; }
+  .imp-row > span:nth-child(1), .imp-row > span:nth-child(2), .imp-row > .imp-row-actions { grid-column: 1 / -1; }
+  .imp-row > .imp-switch-none { display: none; }
   .imp-row.config-row-head { display: none; }
   .imp-cell-label { display: inline; }
 }
@@ -5655,7 +5656,7 @@ textarea.set-input.layout-template {
 .imp-switch-key strong { color: var(--ink-1); font-weight: 600; }
 /* A list switch saves on its own: the "Saved" tick shows as a check right after the switch (its
  * word is read out, not shown), and the line saying why a change did not save wraps under it. */
-.imp-switch-cell { flex-wrap: wrap; }
+.imp-switch-cell { flex-wrap: wrap; row-gap: var(--s-2xs); }
 .imp-switch-cell > .set-saved { position: static; order: 1; min-width: 0; pointer-events: none; }
 .imp-switch-cell > .set-saved > span {
   position: absolute;
@@ -5664,6 +5665,17 @@ textarea.set-input.layout-template {
   white-space: nowrap;
 }
 .imp-switch-cell > .set-save-error { order: 2; flex: 1 0 100%; margin-top: 0; font-size: 12px; }
+/* Why Update automatically will or will not act (scheduled checks off, or updating anyway while
+ * kept): its own quiet line under the switch and tick, inside the cell's column. */
+.imp-switch-cell > .imp-switch-note {
+  order: 3;
+  flex: 1 0 100%;
+  min-width: 0;
+  font-size: var(--t-label);
+  line-height: 1.35;
+  color: var(--text-muted);
+  overflow-wrap: break-word;
+}
 
 /* Radio discovery slider, value badge, preset pills, and reserved 2-line ratio copy. */
 .discovery-value {

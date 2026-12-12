@@ -707,3 +707,138 @@ async fn answers_past_their_time_go_once_the_cache_is_large() {
         "only the new answer is still within its time"
     );
 }
+
+#[tokio::test]
+async fn find_excluding_skips_the_excluded_copy_and_keeps_cache_entries_apart() {
+    let root = Root::new();
+    let scanned_import = Candidate {
+        id: "nd-import".into(),
+        artist: "Drake".into(),
+        title: "Hold On".into(),
+        album: Some("NWTS".into()),
+        duration: Some(200),
+        suffix: "flac".into(),
+        bit_rate: 1411,
+        isrcs: Vec::new(),
+        musicbrainz_id: None,
+    };
+    let compilation_copy = Candidate {
+        id: "nd-owned".into(),
+        artist: "Drake".into(),
+        title: "Hold On".into(),
+        album: Some("Greatest Hits".into()),
+        duration: Some(200),
+        suffix: "mp3".into(),
+        bit_rate: 320,
+        isrcs: Vec::new(),
+        musicbrainz_id: None,
+    };
+    let ownership = ownership(&root, Some(vec![scanned_import, compilation_copy]), None);
+
+    let first = ownership
+        .find(Some("Drake"), Some("Hold On"), Some(200), Some("NWTS"))
+        .await
+        .expect("finds best copy");
+    assert_eq!(first.navidrome_id.as_deref(), Some("nd-import"));
+
+    let fallback = ownership
+        .find_excluding(
+            Some("Drake"),
+            Some("Hold On"),
+            Some(200),
+            Some("NWTS"),
+            Some(&first.absolute_path),
+        )
+        .await
+        .expect("finds genuine copy elsewhere");
+    assert_eq!(fallback.navidrome_id.as_deref(), Some("nd-owned"));
+
+    let cached_unexcluded = ownership
+        .find(Some("Drake"), Some("Hold On"), Some(200), Some("NWTS"))
+        .await
+        .expect("unexcluded lookup stays isolated");
+    assert_eq!(cached_unexcluded.navidrome_id.as_deref(), Some("nd-import"));
+}
+
+#[tokio::test]
+async fn find_excluding_skips_excluded_own_download_and_finds_another_mapping() {
+    let root = Root::new();
+    let offered_import = root.path("import.flac");
+    let genuine_copy = root.path("owned.flac");
+    std::fs::write(&offered_import, [1]).expect("written");
+    std::fs::write(&genuine_copy, [1]).expect("written");
+
+    let local = Arc::new(FakeLocalLibrary::default());
+    let import_map = LocalSongMapping {
+        external_provider: "soulseek".into(),
+        external_id: "id-1".into(),
+        artist: "Drake".into(),
+        title: "Hold On".into(),
+        local_path: offered_import.clone(),
+        ..Default::default()
+    };
+    let genuine_map = LocalSongMapping {
+        external_id: "id-2".into(),
+        local_path: genuine_copy.clone(),
+        ..import_map.clone()
+    };
+    local
+        .by_tags
+        .lock()
+        .push(("Drake".into(), "Hold On".into(), None, import_map));
+    local
+        .by_tags
+        .lock()
+        .push(("Drake".into(), "Hold On".into(), None, genuine_map));
+
+    let ownership = LibraryOwnership::new(
+        Arc::new(SettingsStore::for_tests(AppSettings::default())),
+        None,
+        local.clone(),
+    );
+    ownership.set_search(search_from(None));
+
+    let found = ownership
+        .find_excluding(
+            Some("Drake"),
+            Some("Hold On"),
+            Some(200),
+            None,
+            Some(&offered_import),
+        )
+        .await
+        .expect("genuine download mapping should still surface");
+    assert_eq!(found.absolute_path, genuine_copy);
+
+    // Ambiguous remaining download mappings (two non-excluded files) return None so Octo never
+    // deletes an import based on an ambiguous local-download guess.
+    let second_copy = root.path("owned-2.flac");
+    std::fs::write(&second_copy, [2]).expect("written");
+    local.by_tags.lock().push((
+        "Drake".into(),
+        "Hold On".into(),
+        None,
+        LocalSongMapping {
+            external_provider: "soulseek".into(),
+            external_id: "id-3".into(),
+            artist: "Drake".into(),
+            title: "Hold On".into(),
+            local_path: second_copy,
+            ..Default::default()
+        },
+    ));
+    ownership.forget();
+    let ambiguous = ownership
+        .find_excluding(
+            Some("Drake"),
+            Some("Hold On"),
+            Some(200),
+            None,
+            Some(&offered_import),
+        )
+        .await;
+    assert!(
+        ambiguous.is_none(),
+        "two non-excluded download mappings must remain ambiguous"
+    );
+}

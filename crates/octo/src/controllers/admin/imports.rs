@@ -41,6 +41,7 @@ pub fn routes() -> RouteSet {
         .route("/api/admin/imports/services", get(services))
         .route("/api/admin/imports/lists/{id}/playlist", post(playlist))
         .route("/api/admin/imports/lists/{id}/stream", post(stream))
+        .route("/api/admin/imports/lists/{id}/auto-refresh", post(auto_refresh))
         .route("/api/admin/imports/lists/{id}/fetch", post(fetch))
         .route("/api/admin/imports/lists/{id}/songs", post(songs))
         .route("/api/admin/imports/lists/{id}/refresh", post(refresh))
@@ -473,6 +474,19 @@ async fn stream(State(state): State<AppState>, Path(id): Path<String>, request: 
         Err(refused) => return refused,
     };
     answer(&state.imports.set_streaming(&user, &id, request.on))
+}
+
+async fn auto_refresh(State(state): State<AppState>, Path(id): Path<String>, request: Request) -> Response {
+    let (parts, body) = split(request).await;
+    let request: OnRequest = match bind_body::<OnRequest>(&parts.headers, &body, "request") {
+        Ok(request) => request,
+        Err(refused) => return refused,
+    };
+    let (_, user) = match whose(&state, &parts.headers, &parts.uri).await {
+        Ok(people) => people,
+        Err(refused) => return refused,
+    };
+    answer(&state.imports.set_auto_refresh(&user, &id, request.on))
 }
 
 async fn fetch(State(state): State<AppState>, Path(id): Path<String>, request: Request) -> Response {
