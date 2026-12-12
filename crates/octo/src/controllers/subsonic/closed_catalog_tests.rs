@@ -12,6 +12,8 @@ use wiremock::{Mock, MockServer, Request as MockRequest, Respond, ResponseTempla
 
 use super::test_app::*;
 use crate::app::{AppState, TestServices};
+use crate::services::common::test_fakes::until;
+use crate::services::metadata::AlbumFillIns;
 
 const AUTH: &str = "u=alice&t=good&s=salt&v=1.16.1&c=test";
 const SOUNDTRACK: &str = "Interstellar (Original Motion Picture Soundtrack) [Expanded Edition]";
@@ -621,6 +623,30 @@ fn only_the_servers_own_build_wires_the_stand_in() {
     );
 }
 
+/// Every request `server` has received so far: its path and query.
+async fn asked(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|request| format!("{}?{}", request.url.path(), request.url.query().unwrap_or("")))
+        .collect()
+}
+
+/// Waits until the catalog's lookup for a library album's missing songs has ended: the page starts
+/// it and may answer before it, and once its answer is remembered it asks nothing more.
+async fn fill_in_ended(state: &AppState, album_id: &str) {
+    let key = AlbumFillIns::key(Some(album_id), "", "");
+    until(|| {
+        state
+            .album_fill_ins
+            .known(&key, std::time::Instant::now())
+            .is_some()
+    })
+    .await;
+}
+
 /// Deezer serving this server: every request a flow makes, with the stand-in wired and without.
 #[tokio::test]
 async fn on_a_server_deezer_serves_the_wired_stand_in_changes_no_request() {
@@ -650,22 +676,22 @@ async fn on_a_server_deezer_serves_the_wired_stand_in_changes_no_request() {
         the_twin_on(&deezer).await;
         let apple = MockServer::builder().start().await;
         let state = state_over(&library, &deezer, wired.then_some(&apple));
+        state.deezer_client.be_patient(Duration::from_secs(60));
         let app = app(&state);
-        for uri in [
-            format!(
-                "/rest/search3.view?{AUTH}&f=json&query=interstellar&artistCount=0&albumCount=20&songCount=0"
-            ),
-            format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-stay"),
-        ] {
-            assert_eq!(get(&app, &uri).await.status, StatusCode::OK);
+        let search = format!(
+            "/rest/search3.view?{AUTH}&f=json&query=interstellar&artistCount=0&albumCount=20&songCount=0"
+        );
+        assert_eq!(get(&app, &search).await.status, StatusCode::OK);
+        let mut waited = 0;
+        while asked(&deezer).await.is_empty() {
+            assert!(waited < 6000, "the search never asked Deezer");
+            waited += 1;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let mut paths: Vec<String> = deezer
-            .received_requests()
-            .await
-            .unwrap_or_default()
-            .iter()
-            .map(|request| format!("{}?{}", request.url.path(), request.url.query().unwrap_or("")))
-            .collect();
+        let page = format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-stay");
+        assert_eq!(get(&app, &page).await.status, StatusCode::OK);
+        fill_in_ended(&state, "al-stay").await;
+        let mut paths = asked(&deezer).await;
         paths.sort();
         (paths, apple.received_requests().await.unwrap_or_default().len())
     }

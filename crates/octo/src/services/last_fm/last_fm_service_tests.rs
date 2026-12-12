@@ -3,6 +3,7 @@
 //! bar of discovery results: a setting doing something its name does not say.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use octo_core::settings::{AppSettings, LastFmSettings, MetadataSettings, SettingsStore};
@@ -11,6 +12,7 @@ use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::*;
+use crate::services::common::test_fakes::until;
 use crate::services::test_support::received;
 
 fn store(api_key: &str, enable_radio: bool, language: &str) -> Arc<SettingsStore> {
@@ -577,45 +579,66 @@ async fn an_artists_top_tracks_are_kept_and_not_asked_for_twice() {
     assert_eq!(received(&server).await.len(), 1);
 }
 
-/// Notes when each call arrived, and answers it slowly.
-struct SlowArrivals {
-    arrived: Arc<Mutex<Vec<std::time::Instant>>>,
+/// The calls a Last.fm that answers only when told has received, and those it has answered.
+#[derive(Default)]
+struct HeldCalls {
+    arrived: AtomicUsize,
+    answered: AtomicUsize,
 }
 
-impl Respond for SlowArrivals {
-    fn respond(&self, _: &Request) -> ResponseTemplate {
-        self.arrived.lock().push(std::time::Instant::now());
-        ResponseTemplate::new(200)
-            .set_body_string(r#"{"toptracks":{"track":[]}}"#)
-            .set_delay(Duration::from_millis(400))
+impl HeldCalls {
+    fn arrived(&self) -> usize {
+        self.arrived.load(Ordering::SeqCst)
+    }
+
+    /// The calls waiting for their answer now.
+    fn held(&self) -> usize {
+        self.arrived() - self.answered.load(Ordering::SeqCst)
     }
 }
 
+/// Each call is held at Last.fm until the test lets one be answered: four arrive while the gate
+/// has no turn left, and each answer lets in one more.
 #[tokio::test]
 async fn top_track_calls_take_turns_at_the_provider_gate() {
-    let arrived = Arc::new(Mutex::new(Vec::new()));
-    let server = MockServer::start().await;
-    Mock::given(any())
-        .respond_with(SlowArrivals {
-            arrived: Arc::clone(&arrived),
-        })
-        .mount(&server)
-        .await;
-    let last_fm = service(&server);
-    let start = std::time::Instant::now();
+    let calls = Arc::new(HeldCalls::default());
+    let answers = Arc::new(Semaphore::new(0));
+    let app = axum::Router::new().fallback({
+        let (calls, answers) = (Arc::clone(&calls), Arc::clone(&answers));
+        move || async move {
+            calls.arrived.fetch_add(1, Ordering::SeqCst);
+            answers.acquire().await.expect("never closed").forget();
+            calls.answered.fetch_add(1, Ordering::SeqCst);
+            r#"{"toptracks":{"track":[]}}"#
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let address = listener.local_addr().expect("its address");
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let last_fm = LastFmService::with_base_url(store("key", false, "en"), &format!("http://{address}/2.0/"));
 
-    futures::future::join_all((0..8).map(|i| {
+    let asking = futures::future::join_all((0..8).map(|i| {
         let last_fm = &last_fm;
         async move { last_fm.get_artist_top_tracks(&format!("Artist {i}"), 5).await }
-    }))
-    .await;
+    }));
+    tokio::join!(asking, async {
+        for answered in 0..=4 {
+            until(|| calls.arrived() == 4 + answered).await;
+            assert_eq!(calls.held(), 4, "four at once, the rest after");
+            assert_eq!(
+                last_fm.provider_gate.available_permits(),
+                0,
+                "no turn is left for a fifth"
+            );
+            answers.add_permits(1);
+        }
+        answers.add_permits(3);
+    });
 
-    let early = arrived
-        .lock()
-        .iter()
-        .filter(|at| at.duration_since(start) < Duration::from_millis(200))
-        .count();
-    assert_eq!(early, 4, "four at once, the rest after");
+    assert_eq!(calls.arrived(), 8);
+    server.abort();
 }
 
 /// Two artists like the seed, the second one's top songs rate limited while `limited` is set.
@@ -672,7 +695,6 @@ async fn similar_artist_songs_skip_an_unanswered_artist_and_are_kept_only_when_w
 async fn similar_artist_tracks_scales_to_150_with_bounded_concurrency() {
     use axum::{Router, extract::Query, routing::get};
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let active = Arc::new(AtomicUsize::new(0));
     let max_active = Arc::new(AtomicUsize::new(0));

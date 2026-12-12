@@ -138,6 +138,21 @@ async fn over(f: &Fixture) {
     until(|| f.pending.get(ALBUM_ID).is_none() && !f.claims.heart_busy(ALBUM_ID)).await;
 }
 
+/// Waits until the follow has read Lidarr twice more from start to end, and acted on what it read.
+/// Each read begins by asking Lidarr's status, so the third one from here begins after two whole
+/// reads.
+async fn two_whole_follow_reads(f: &Fixture) {
+    let begun = || {
+        f.lidarr
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/api/v1/system/status")
+            .count()
+    };
+    let before = begun();
+    until(|| begun() >= before + 3).await;
+}
+
 fn asked_as_heart(f: &Fixture) -> Vec<(String, Vec<String>)> {
     f.asked
         .lock()
@@ -182,7 +197,7 @@ async fn album_tracks_wait_in_the_hold_folder_until_the_hearted_song_passes() {
         7,
         Grab::of("dl-1", &[(1, "Angel", "FLAC"), (3, "Teardrop", "FLAC")]),
     );
-    let service = f.service(None, 30);
+    let service = f.service(None, 600);
     let heart = gated_heart(&f, &service, "alice", false);
     watching(&f, "dl-1").await;
 
@@ -202,7 +217,8 @@ async fn album_tracks_wait_in_the_hold_folder_until_the_hearted_song_passes() {
         "{:?}",
         raw_held_names(&f)
     );
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    until(|| f.lidarr.deleted() == [100]).await;
+    two_whole_follow_reads(&f).await;
     assert!(
         f.taken().is_empty(),
         "nothing lands before the hearted song passes"

@@ -114,6 +114,10 @@ pub struct DeezerRateLimitHandler {
     /// How long a search whose request left waits before Apple's catalog is asked too:
     /// [`Self::HEAD_START`], shorter in tests.
     head_start: Duration,
+    /// The timeout and head start of a test that waits for Deezer however long it takes, set on a
+    /// handler already built into the app.
+    #[cfg(test)]
+    patience: OnceLock<Duration>,
     stand_in: OnceLock<Arc<DeezerStandIn>>,
     /// The requests on their way to the API (with a stand-in wired), by address and lane: what a
     /// search watches to know Deezer has gone quiet. An entry exists while a request is on its
@@ -152,6 +156,8 @@ impl DeezerRateLimitHandler {
             api_host: api_host.into(),
             timeout: Self::TIMEOUT,
             head_start: Self::HEAD_START,
+            #[cfg(test)]
+            patience: OnceLock::new(),
             stand_in: OnceLock::new(),
             sent: Mutex::new(HashMap::new()),
         }
@@ -169,6 +175,12 @@ impl DeezerRateLimitHandler {
     pub(crate) fn with_head_start(mut self, head_start: Duration) -> Self {
         self.head_start = head_start;
         self
+    }
+
+    /// Waits `patience` from now on, both for Deezer's answers and before Apple is asked too.
+    #[cfg(test)]
+    pub(crate) fn be_patient(&self, patience: Duration) {
+        self.patience.set(patience).expect("set once");
     }
 
     pub fn limiter(&self) -> &Arc<DeezerRateLimiter> {
@@ -197,19 +209,31 @@ impl DeezerRateLimitHandler {
 
     /// How long a call may take.
     pub(crate) fn timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(patience) = self.patience.get() {
+            return *patience;
+        }
         self.timeout
+    }
+
+    fn head_start(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(patience) = self.patience.get() {
+            return *patience;
+        }
+        self.head_start
     }
 
     /// The part of a call's time held back for Apple when Deezer has gone quiet: an eighth of it,
     /// 1 second of [`Self::TIMEOUT`].
     pub(crate) fn reserve(&self) -> Duration {
-        self.timeout / 8
+        self.timeout() / 8
     }
 
     /// How long a search waits, from the moment its request to Deezer left, before Apple's
     /// catalog is asked too: [`Self::HEAD_START`], less when the request's time is nearly spent.
     pub(crate) fn head_start_for(&self, sent: Instant, deadline: Instant) -> Duration {
-        self.head_start.min(
+        self.head_start().min(
             deadline
                 .saturating_duration_since(sent)
                 .saturating_sub(self.reserve()),
@@ -308,7 +332,7 @@ impl DeezerRateLimitHandler {
         purpose: AskFor,
         accept_language: Option<&str>,
     ) -> anyhow::Result<HttpAnswer> {
-        let deadline = Instant::now() + self.timeout;
+        let deadline = Instant::now() + self.timeout();
         let request = self.request(url, accept_language)?;
         let Some((stand_in, origin)) = self.stand_in_for(&request) else {
             return self.call(request, purpose, Some(deadline)).await.0;
@@ -320,7 +344,7 @@ impl DeezerRateLimitHandler {
                     .await
                 {
                     Ok(answer) => Ok(answer),
-                    Err(_) => Err(anyhow!(timeout_message(self.timeout))),
+                    Err(_) => Err(anyhow!(timeout_message(self.timeout()))),
                 }
             }
             Route::Refuse => Ok(HttpAnswer::empty(StatusCode::SERVICE_UNAVAILABLE)),
@@ -336,7 +360,7 @@ impl DeezerRateLimitHandler {
                     .await
                 {
                     Ok(answer) => answer,
-                    Err(_) => Err(anyhow!(timeout_message(self.timeout))),
+                    Err(_) => Err(anyhow!(timeout_message(self.timeout()))),
                 }
             }
         }
@@ -380,7 +404,7 @@ impl DeezerRateLimitHandler {
         url: &str,
         purpose: AskFor,
     ) -> (anyhow::Result<HttpAnswer>, Outcome) {
-        let deadline = Instant::now() + self.timeout;
+        let deadline = Instant::now() + self.timeout();
         let request = match self.request(url, None) {
             Ok(request) => request,
             Err(e) => return (Err(e.into()), Outcome::NotSent),
@@ -423,7 +447,7 @@ impl DeezerRateLimitHandler {
             let allowed = match deadline {
                 Some(deadline) => match tokio::time::timeout_at(deadline, permit).await {
                     Ok(allowed) => allowed,
-                    Err(_) => return (Err(anyhow!(timeout_message(self.timeout))), Outcome::NotSent),
+                    Err(_) => return (Err(anyhow!(timeout_message(self.timeout()))), Outcome::NotSent),
                 },
                 None => permit.await,
             };
@@ -441,10 +465,10 @@ impl DeezerRateLimitHandler {
         };
         let left = match deadline {
             Some(deadline) => deadline.saturating_duration_since(Instant::now()),
-            None => self.timeout,
+            None => self.timeout(),
         };
         if left.is_zero() {
-            return (Err(anyhow!(timeout_message(self.timeout))), Outcome::NotSent);
+            return (Err(anyhow!(timeout_message(self.timeout()))), Outcome::NotSent);
         }
         *request.timeout_mut() = Some(left);
         let response = match self.client.execute(request).await {
@@ -566,7 +590,7 @@ impl DeezerRateLimitHandler {
     ) -> Sending<'_> {
         let key = (request.url().as_str().to_string(), background);
         let sent = Instant::now();
-        let deadline = deadline.unwrap_or(sent + self.timeout);
+        let deadline = deadline.unwrap_or(sent + self.timeout());
         {
             let mut board = self.sent.lock();
             let entry = board.entry(key.clone()).or_insert_with(Sent::new);

@@ -851,8 +851,9 @@ const AGAINST_ALL_ODDS_AT_LIVE_AID: Row = Row {
 /// The Live Aid release group.
 const LIVE_AID: &str = "cff2dbad-704e-38b6-afd3-0e6868312e70";
 
+/// What `work` answers; given up only where it hangs.
 async fn within(work: impl Future<Output = anyhow::Result<bool>>) -> bool {
-    tokio::time::timeout(Duration::from_secs(20), work)
+    tokio::time::timeout(Duration::from_secs(120), work)
         .await
         .expect("the heart is answered")
         .expect("a heart never throws")

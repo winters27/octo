@@ -22,7 +22,8 @@ use crate::services::prefetch::preview_copies::{PreviewSource, WholePreview};
 use crate::services::you_tube::you_tube_resolver::Failure;
 use octo_core::common::Clock;
 
-const STALL: Duration = Duration::from_secs(5);
+/// The stall limit of a fetch that never stalls: only a hang reaches it.
+const STALL: Duration = Duration::from_secs(60);
 
 /// A shim's fresh `/stream` by format: each served format's bytes and content type, or the
 /// failure it answers with. A format not listed is gone.

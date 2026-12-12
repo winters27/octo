@@ -1360,9 +1360,9 @@ async fn two_such_members_share_one_pool_copy() {
     );
 }
 
-/// [`eventually`] with room for the pool to wait its whole time twice.
+/// [`eventually`], giving up only where it would never hold: after a minute.
 async fn eventually_long(mut check: impl FnMut() -> bool) -> bool {
-    for _ in 0..200 {
+    for _ in 0..3000 {
         if check() {
             return true;
         }
@@ -1548,6 +1548,12 @@ async fn remove_as_the_family_page_does(setup: &Setup, user: &str, navidrome: Du
     setup.service.close_member(user).await;
 }
 
+/// Waits until no request is being fetched: each one holds the service from its start until it has
+/// let go of what it landed, so after this nothing more can land.
+async fn every_request_ended(setup: &Setup) -> bool {
+    eventually_long(|| Arc::strong_count(&setup.service) == 1).await
+}
+
 #[tokio::test]
 async fn a_download_that_lands_while_its_member_is_being_removed_is_let_go_of() {
     let world = World::new(None);
@@ -1577,7 +1583,7 @@ async fn a_download_that_lands_while_its_member_is_being_removed_is_let_go_of() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removed_members_late_downloads_are_let_go_of_whenever_they_land() {
     for round in 0..16u64 {
-        let world = World::new(None);
+        let world = World::waiting(Duration::from_secs(600));
         let navidrome = navidrome_knowing(&world, &[]).await;
         world.point_at(&navidrome.uri());
         let setup = setup(world);
@@ -1598,13 +1604,11 @@ async fn a_removed_members_late_downloads_are_let_go_of_whenever_they_land() {
         }
         tokio::time::sleep(Duration::from_millis(round * 13 % 50)).await;
         remove_as_the_family_page_does(&setup, "alex", Duration::from_millis(round * 11 % 80)).await;
-        let world = &setup.world;
         assert!(
-            eventually_long(|| left_of(world, "alex").is_empty()).await,
-            "round {round}: {:#?}",
-            left_of(world, "alex")
+            every_request_ended(&setup).await,
+            "round {round}: a request still runs"
         );
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        let world = &setup.world;
         assert!(
             left_of(world, "alex").is_empty(),
             "round {round}: {:#?}",

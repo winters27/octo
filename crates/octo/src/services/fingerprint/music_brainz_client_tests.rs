@@ -836,6 +836,9 @@ async fn a_big_code_answer_keeps_25_releases_a_recording_and_drops_its_dj_mix_se
 /// The gap the lane tests keep between calls, and their background step-back.
 const QUICK: Duration = Duration::from_millis(50);
 
+/// The request timeout of a test that waits for its answers: only a hang reaches it.
+const PATIENT: Duration = Duration::from_secs(60);
+
 const YESTERDAY_CODE: &str = "GBAYE0601477";
 const YESTERDAY_CODE_LOOKUP: &str = "isrc/GBAYE0601477?inc=artist-credits&fmt=json";
 const YESTERDAY_1987: &str = "c05194a3-f6f0-4f52-b78a-13fb5580bc0f";
@@ -886,13 +889,21 @@ async fn asked(server: &MockServer) -> Vec<String> {
 
 /// Waits until the server has received `count` requests.
 async fn until_received(server: &MockServer, count: usize) {
-    for _ in 0..1000 {
+    for _ in 0..12_000 {
         if calls(server).await.len() >= count {
             return;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     panic!("the server never received {count} requests");
+}
+
+/// Moves this test's clock past `timeout`, so every request now on its way times out at once, as
+/// it would had the server stayed silent that long.
+async fn run_out(timeout: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(timeout + Duration::from_secs(1)).await;
+    tokio::time::resume();
 }
 
 /// Serves recorded answers by their exact question: a 404 for one recorded as answered 404, a
@@ -997,11 +1008,7 @@ async fn yesterday_from_help_through_the_whole_sequence_gives_help() {
         .answer(&release::deezer_album_tracks_url("12047944"))
         .map(|doc| release::read_catalog_tracks(&doc))
         .unwrap_or_default();
-    let questions = HeartQuestions::new(
-        Arc::new(quick(&server, Duration::from_secs(5))),
-        catalog.clone(),
-        Lane::Heart,
-    );
+    let questions = HeartQuestions::new(Arc::new(quick(&server, PATIENT)), catalog.clone(), Lane::Heart);
     let song = HeartSong {
         artist: "The Beatles".into(),
         title: "Yesterday (Remastered 2009)".into(),
@@ -1073,7 +1080,7 @@ async fn a_song_with_no_album_takes_the_walks_first_pick_once_its_carriers_are_k
             .respond_with(Recorded(recorded_folder(folder)))
             .mount(&server)
             .await;
-        let client = Arc::new(quick(&server, Duration::from_secs(5)));
+        let client = Arc::new(quick(&server, PATIENT));
         let background = HeartQuestions::new(Arc::clone(&client), RecordedCatalog::open(), Lane::Background);
         let song = HeartSong {
             artist: artist.into(),
@@ -1124,7 +1131,7 @@ async fn a_heart_question_answered_503_is_asked_again_and_answered() {
         .respond_with(json_answer(yesterday_code()))
         .mount(&server)
         .await;
-    let client = quick(&server, Duration::from_secs(5));
+    let client = quick(&server, PATIENT);
 
     let IsrcLookup::Found(doc) = client
         .isrc_recordings_for_heart(YESTERDAY_CODE)
@@ -1149,7 +1156,7 @@ async fn four_503s_are_busy_name_the_question_and_leave_nothing_kept() {
         .respond_with(json_answer(yesterday_code()))
         .mount(&server)
         .await;
-    let client = Arc::new(quick(&server, Duration::from_secs(5)));
+    let client = Arc::new(quick(&server, PATIENT));
     let questions = HeartQuestions::new(Arc::clone(&client), RecordedCatalog::open(), Lane::Heart);
 
     assert_eq!(
@@ -1176,7 +1183,7 @@ async fn a_retry_after_of_30_seconds_is_busy_at_once_and_the_re_asker_waits_for_
         .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "30"))
         .mount(&server)
         .await;
-    let client = Arc::new(quick(&server, Duration::from_secs(5)));
+    let client = Arc::new(quick(&server, PATIENT));
 
     let started = std::time::Instant::now();
     assert_eq!(
@@ -1221,7 +1228,7 @@ async fn the_re_asker_waits_out_a_short_retry_after_and_hands_its_answer_on() {
         .respond_with(Recorded(Arc::clone(&probe)))
         .mount(&server)
         .await;
-    let client = Arc::new(quick(&server, Duration::from_secs(5)));
+    let client = Arc::new(quick(&server, PATIENT));
 
     let (woke, mut ended) = mpsc::unbounded_channel();
     let started = std::time::Instant::now();
@@ -1255,7 +1262,7 @@ async fn a_code_musicbrainz_does_not_know_gives_no_identity_and_no_retry() {
         .mount(&server)
         .await;
     let questions = HeartQuestions::new(
-        Arc::new(quick(&server, Duration::from_secs(5))),
+        Arc::new(quick(&server, PATIENT)),
         RecordedCatalog::open(),
         Lane::Heart,
     );
@@ -1295,7 +1302,7 @@ async fn a_refused_code_question_is_refused_once_and_never_held() {
         )
         .mount(&server)
         .await;
-    let client = Arc::new(quick(&server, Duration::from_secs(5)));
+    let client = Arc::new(quick(&server, PATIENT));
 
     assert_eq!(
         client
@@ -1325,7 +1332,7 @@ async fn a_heart_and_an_import_asking_one_code_share_one_question() {
         .respond_with(json_answer(yesterday_code()).set_delay(Duration::from_millis(300)))
         .mount(&server)
         .await;
-    let client = Arc::new(quick(&server, Duration::from_secs(5)));
+    let client = Arc::new(quick(&server, PATIENT));
     let import = crate::services::imports::import_matcher::isrc_recordings_from(Arc::clone(&client));
 
     let heart = {
@@ -1357,7 +1364,7 @@ async fn the_tagger_and_the_matcher_keep_their_lanes_and_only_a_heart_asks_again
             .respond_with(ResponseTemplate::new(503))
             .mount(&server)
             .await;
-        let client = quick(&server, Duration::from_secs(5));
+        let client = quick(&server, PATIENT);
         let lookup = match asker {
             "tagger" => client.lookup_isrc("GBA077700130").await,
             "matcher" => client.isrc_recordings_in_background("GBA077700130").await,
@@ -1376,7 +1383,7 @@ async fn a_carriers_page_that_timed_out_is_asked_again_in_pages_of_25() {
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_string("{}")
-                .set_delay(Duration::from_secs(3)),
+                .set_delay(PATIENT * 10),
         )
         .mount(&server)
         .await;
@@ -1385,12 +1392,16 @@ async fn a_carriers_page_that_timed_out_is_asked_again_in_pages_of_25() {
         .mount(&server)
         .await;
     let questions = HeartQuestions::new(
-        Arc::new(quick(&server, Duration::from_millis(300))),
+        Arc::new(quick(&server, PATIENT)),
         RecordedCatalog::open(),
         Lane::Heart,
     );
 
-    let carriers = questions.carriers(YESTERDAY_1987).await.expect("answered");
+    let (carriers, ()) = tokio::join!(questions.carriers(YESTERDAY_1987), async {
+        until_received(&server, 1).await;
+        run_out(PATIENT).await;
+    });
+    let carriers = carriers.expect("answered");
 
     let whole_page = release::carriers_url(YESTERDAY_1987, 0, release::CARRIERS_PAGE).expect("an id");
     let mut expected = vec![whole_page.clone()];
@@ -1429,7 +1440,7 @@ async fn an_always_failing_page_and_code_lookup_on_an_idle_client_end_after_thre
         .respond_with(ResponseTemplate::new(503))
         .mount(&server)
         .await;
-    let client = Arc::new(quick(&server, Duration::from_secs(5)));
+    let client = Arc::new(quick(&server, PATIENT));
     let page = release::carriers_url(YESTERDAY_1987, 0, release::CARRIERS_PAGE).expect("an id");
 
     let (page_woke, mut page_ended) = mpsc::unbounded_channel();
@@ -1471,7 +1482,7 @@ async fn a_label_question_given_up_on_is_never_read_as_known_nothing_by() {
         .respond_with(ResponseTemplate::new(503))
         .mount(&server)
         .await;
-    let client = Arc::new(quick(&server, Duration::from_secs(5)));
+    let client = Arc::new(quick(&server, PATIENT));
     let recording = recording_question(YESTERDAY_1987).expect("an id");
 
     let (recording_woke, mut recording_ended) = mpsc::unbounded_channel();
@@ -1506,7 +1517,7 @@ async fn the_probe_asks_musicbrainz_past_its_kept_rows_and_a_failed_probe_keeps_
         .respond_with(ResponseTemplate::new(503))
         .mount(&server)
         .await;
-    let client = Arc::new(quick(&server, Duration::from_secs(5)));
+    let client = Arc::new(quick(&server, PATIENT));
     // The probe's artist is kept both ways: the day-long artist entry and a heart's rows.
     assert_eq!(
         client
@@ -1580,7 +1591,7 @@ async fn the_gate_is_free_while_a_heart_question_is_out() {
         .respond_with(json_answer(r#"{"isrcs": []}"#.to_string()))
         .mount(&server)
         .await;
-    let client = Arc::new(quick(&server, Duration::from_secs(5)));
+    let client = Arc::new(quick(&server, PATIENT));
 
     let heart = {
         let client = Arc::clone(&client);
@@ -1654,7 +1665,7 @@ async fn the_background_lane_steps_aside_while_a_heart_question_waits() {
         .respond_with(ResponseTemplate::new(200).set_body_string(ROSALIA))
         .mount(&server)
         .await;
-    let client = Arc::new(quick(&server, Duration::from_secs(5)));
+    let client = Arc::new(quick(&server, PATIENT));
 
     let heart = {
         let client = Arc::clone(&client);
@@ -1698,7 +1709,7 @@ async fn a_merged_recording_answers_with_the_one_it_became_and_is_kept() {
         .respond_with(ResponseTemplate::new(503))
         .mount(&server)
         .await;
-    let client = quick(&server, Duration::from_secs(5));
+    let client = quick(&server, PATIENT);
 
     assert_eq!(
         client.current_recording(&MERGED.to_uppercase()).await,
@@ -1735,7 +1746,7 @@ async fn a_codes_recordings_read_as_answer_recordings() {
         .respond_with(json_answer(yesterday_code()))
         .mount(&server)
         .await;
-    let client = quick(&server, Duration::from_secs(5));
+    let client = quick(&server, PATIENT);
 
     assert_eq!(
         client.isrc_songs_for_heart("gb-aye-06-01477").await,
@@ -1849,7 +1860,7 @@ async fn until(what: &str, done: impl Fn() -> bool) {
 #[tokio::test]
 async fn the_warm_up_keeps_the_newest_8_songs_and_asks_the_newest_first() {
     let server = MockServer::builder().start().await;
-    let client = Arc::new(quick(&server, Duration::from_secs(5)));
+    let client = Arc::new(quick(&server, PATIENT));
     let catalog = WatchedCatalog::holding("a0");
     let held = catalog.hold.lock().await;
 
@@ -1882,7 +1893,7 @@ async fn the_warm_up_keeps_the_newest_8_songs_and_asks_the_newest_first() {
 #[tokio::test]
 async fn a_song_waiting_or_being_warmed_is_queued_once() {
     let server = MockServer::builder().start().await;
-    let client = Arc::new(quick(&server, Duration::from_secs(5)));
+    let client = Arc::new(quick(&server, PATIENT));
     let catalog = WatchedCatalog::holding("x");
     let held = catalog.hold.lock().await;
 
@@ -1913,7 +1924,7 @@ async fn a_warmed_up_song_leaves_a_heart_only_its_carriers_to_ask() {
         .mount(&server)
         .await;
     let catalog = RecordedCatalog::open();
-    let client = Arc::new(quick(&server, Duration::from_secs(5)));
+    let client = Arc::new(quick(&server, PATIENT));
     let song = HeartSong {
         artist: "The Beatles".into(),
         title: "Yesterday (Remastered 2009)".into(),
@@ -1979,7 +1990,7 @@ async fn a_warm_up_asks_on_the_background_lane_and_a_busy_answer_ends_its_turn()
         .respond_with(ResponseTemplate::new(503))
         .mount(&server)
         .await;
-    let client = Arc::new(quick(&server, Duration::from_secs(5)));
+    let client = Arc::new(quick(&server, PATIENT));
     let catalog = WatchedCatalog::holding("");
     let song = HeartSong {
         isrc: YESTERDAY_CODE.into(),
@@ -2408,7 +2419,7 @@ async fn a_dropped_code_lookup_does_not_hold_up_the_next_caller() {
         .respond_with(json_answer(lookup.to_string()))
         .mount(&server)
         .await;
-    let client = quick(&server, Duration::from_secs(5));
+    let client = quick(&server, PATIENT);
 
     let mut owner = Box::pin(client.isrc_recordings_in_background("GBA077700130"));
     assert!(futures::poll!(owner.as_mut()).is_pending());
@@ -2433,7 +2444,7 @@ async fn a_held_question_that_panics_ends_for_its_waiters_and_the_re_asker_goes_
         .respond_with(json_answer(yesterday_code()))
         .mount(&server)
         .await;
-    let client = Arc::new(quick(&server, Duration::from_secs(5)));
+    let client = Arc::new(quick(&server, PATIENT));
     client.panic_on_question(PANICS);
 
     let (a_woke, mut a_ended) = mpsc::unbounded_channel();
@@ -2473,7 +2484,7 @@ impl CatalogQuestions for PanickingCatalog {
 #[tokio::test]
 async fn a_warm_up_that_panics_does_not_stop_the_warm_ups() {
     let server = MockServer::builder().start().await;
-    let client = Arc::new(quick(&server, Duration::from_secs(5)));
+    let client = Arc::new(quick(&server, PATIENT));
     let catalog = Arc::new(PanickingCatalog::default());
 
     client.warm_up("bug", plain_song("bug"), Some("bug".into()), catalog.clone());
@@ -2496,7 +2507,7 @@ async fn isrc_songs_are_asked_on_the_lane_they_are_given() {
             .respond_with(ResponseTemplate::new(503))
             .mount(&server)
             .await;
-        let client = quick(&server, Duration::from_secs(5));
+        let client = quick(&server, PATIENT);
         let songs = match lane {
             Some(lane) => client.isrc_songs_on("GBA077700130", lane).await,
             None => client.isrc_songs_for_heart("GBA077700130").await,

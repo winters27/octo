@@ -263,7 +263,17 @@ impl World {
         Self::with_family(navidrome, true)
     }
 
+    /// A world whose pool waits `max_wait` for Navidrome to show a member's link before it puts a
+    /// real file in the link's place.
+    pub fn waiting(max_wait: Duration) -> World {
+        Self::build(None, true, max_wait)
+    }
+
     pub fn with_family(navidrome: Option<&str>, family_on: bool) -> World {
+        Self::build(navidrome, family_on, Duration::from_millis(600))
+    }
+
+    fn build(navidrome: Option<&str>, family_on: bool, max_wait: Duration) -> World {
         let dir = tempfile::tempdir().expect("a temp dir");
         let members = dir.path().join("members");
         let music = dir.path().join("music");
@@ -311,7 +321,7 @@ impl World {
             },
             PoolTiming {
                 poll: Duration::from_millis(20),
-                max_wait: Duration::from_millis(600),
+                max_wait,
             },
         );
         pool.mark_pool_root().expect("the pool's marker file");

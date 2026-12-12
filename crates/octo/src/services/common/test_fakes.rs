@@ -30,9 +30,9 @@ use crate::services::lidarr::ILidarrHeartAcquisitionService;
 use crate::services::soulseek::ISoulseekLink;
 use crate::services::soulseek::soulseek_link::{SoulseekLinkState, SoulseekServerReading};
 
-/// Waits up to ten seconds for a condition.
+/// Waits for a condition, and gives up only where it would never hold: after a minute.
 pub(crate) async fn until(condition: impl Fn() -> bool) {
-    for _ in 0..1000 {
+    for _ in 0..6000 {
         if condition() {
             return;
         }
