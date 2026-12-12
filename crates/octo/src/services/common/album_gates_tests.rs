@@ -172,6 +172,25 @@ fn a_file_fits_a_track_by_its_core_title_and_length() {
     assert!(fits(&unknown_length, Some("Help!"), Some(500)));
 }
 
+/// MusicBrainz writes a tail after an en dash and a typographic apostrophe where the catalog has a
+/// hyphen: the title Lidarr tags still fits the catalog's track.
+#[test]
+fn a_title_with_an_en_dash_fits_the_catalogs_hyphen() {
+    let drexler = track(
+        "drexler",
+        "Drexler's Apt. - Aftermath, Afternoon",
+        52,
+        "rec-drexler",
+    );
+    assert!(fits(
+        &drexler,
+        Some("Drexler\u{2019}s Apt \u{2013} Aftermath, Afternoon"),
+        Some(52)
+    ));
+    assert!(fits(&drexler, Some("Drexler\u{2019}s Apt"), Some(53)));
+    assert!(!fits(&drexler, Some("Sick City"), Some(52)));
+}
+
 /// A clear reading against a track's recording lands the file as that track, whatever position
 /// it came at; a rightly tagged track's label refuses it for every other track, never for its
 /// own.
