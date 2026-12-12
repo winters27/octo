@@ -3,6 +3,7 @@
   "startupMode": "navidrome",
   "pendingMode": null,
   "playerUrl": "<any>",
+  "musicBackend": "<any object>",
   "octo": {"ok": true, "detail": "Octo is responding", "warning": false, "configured": true},
   "services": {
     "navidrome": {"ok": false, "detail": "<any>", "warning": false, "configured": true, "state": "bad",
