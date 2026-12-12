@@ -246,6 +246,33 @@ test('the engine queues the first part at once, appends the rest after it in ord
   assert.equal(result.pickedCount, 30);
 });
 
+test('a first part longer than ten songs joins Up next as at most ten picks, then the rest follows without repeats', { timeout: 10000 }, async () => {
+  const library = lib(60);
+  const answer = deferred();
+  const asked = deferred();
+  const { fetchImpl } = radioServer({
+    start: () => okResponse({ similarSongs2: { octoFollowUp: 'tok-1', song: library.slice(0, 16) } }),
+    followUp: () => {
+      asked.resolve();
+      return answer.promise;
+    },
+    whole: () => okResponse({ similarSongs2: { song: [] } }),
+  });
+  const eng = engineWith(signedClient(fetchImpl));
+  const started = eng.startSongRadio({ seed: song('seed'), overridePercent: 0, progressive: true, count: 50 });
+  await asked.promise;
+  await until('the first picks are queued', () => eng.getSnapshot().queue.length > 1);
+  const firstPart = eng.getSnapshot().queue.map(t => t.id);
+  assert.ok(firstPart.length - 1 <= 10, `first picks ${firstPart.length - 1}`);
+  answer.resolve(okResponse({ similarSongs2: { song: library.slice(16) } }));
+  const result = await started;
+  const after = eng.getSnapshot().queue.map(t => t.id);
+  assert.deepEqual([...after.slice(0, firstPart.length)], [...firstPart]);
+  assert.equal(after.length, 51);
+  assert.equal(new Set(after).size, 51);
+  assert.equal(result.pickedCount, 50);
+});
+
 test('a new radio aborts the first radio\'s follow-up and nothing of it joins the queue', { timeout: 10000 }, async () => {
   const asked = deferred();
   const answer = deferred();
