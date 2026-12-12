@@ -8,7 +8,7 @@ use std::io::{Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Timelike, Utc};
@@ -28,13 +28,13 @@ pub const NOTE_DOWNLOAD_NOT_NEWER: &str = "The catalog at your update address is
 pub const NOTE_CONFIG_DAMAGED: &str =
     "The catalog file in your config folder is damaged, so the built-in one is in use.";
 pub const NOTE_CONFIG_OLDER: &str = "The catalog file in your config folder is older than the built-in one and is not used, so you can delete it.";
-pub const NOTE_DOWNLOAD_NOT_NEWER_NAMED: &str = "The catalog at your update address is not newer than the one OCTO_MUSIC_GRAPH_FILE names, so that one stays in use.";
+pub const NOTE_DOWNLOAD_NOT_NEWER_NAMED: &str = "The catalog at your update address is not newer than the one set in OCTO_MUSIC_GRAPH_FILE, so that one stays in use.";
 pub const NOTE_DOWNLOAD_OLDER: &str =
     "The catalog at your update address is older than the one in use, so it is not kept.";
 pub const NOTE_CONFIG_DAMAGED_NAMED: &str =
-    "The catalog file in your config folder is damaged, so the one OCTO_MUSIC_GRAPH_FILE names is in use.";
-pub const NOTE_CONFIG_OLDER_NAMED: &str = "The catalog file in your config folder is older than the one OCTO_MUSIC_GRAPH_FILE names and is not used, so you can delete it.";
-pub const NOTE_NAMED_UNUSABLE: &str = "The catalog file OCTO_MUSIC_GRAPH_FILE names is missing or damaged, so it is not used. Fix the path or clear the variable to use the built-in one.";
+    "The catalog file in your config folder is damaged, so the one set in OCTO_MUSIC_GRAPH_FILE is in use.";
+pub const NOTE_CONFIG_OLDER_NAMED: &str = "The catalog file in your config folder is older than the one set in OCTO_MUSIC_GRAPH_FILE and is not used, so you can delete it.";
+pub const NOTE_NAMED_UNUSABLE: &str = "The catalog file set in OCTO_MUSIC_GRAPH_FILE is missing or damaged, so it is not used. Fix the path or clear the variable.";
 pub const OVERLAY_FILENAME: &str = "open-music-graph-overlay.json";
 pub const OVERLAY_MAX_ENTRIES: usize = 5_000;
 pub const CACHE_MAX_ENTRIES: usize = 512;
@@ -917,6 +917,7 @@ pub struct OpenMusicGraphStore {
     bundled_path: Option<PathBuf>,
     bundled_source: GraphSource,
     built_in_fallback: Option<PathBuf>,
+    named_unusable: AtomicBool,
     notice: Mutex<Option<&'static str>>,
     _unrooted: UnrootedGuard<'static>,
     mounted: ArcSwap<Option<Arc<MountedGraph>>>,
@@ -960,6 +961,7 @@ impl OpenMusicGraphStore {
             built_in_fallback.as_deref(),
         );
         let notice = pick.notice();
+        let named_unusable = pick.named_unusable;
         let mounted_graph = pick
             .opened
             .unwrap_or_else(|err| {
@@ -973,6 +975,7 @@ impl OpenMusicGraphStore {
             bundled_path,
             bundled_source,
             built_in_fallback,
+            named_unusable: AtomicBool::new(named_unusable),
             notice: Mutex::new(notice),
             overlay_path,
             _unrooted: unrooted,
@@ -1004,9 +1007,13 @@ impl OpenMusicGraphStore {
         self.is_mounted() || self.overlay_len() > 0
     }
 
-    /// A plain note on why the graph in use is not the one an owner might expect (a damaged or
-    /// older config-folder graph, or an update address with an older catalog), or none.
+    /// A plain note on why the graph in use is not the one an owner might expect (a missing or
+    /// damaged named graph before anything else, then a damaged or older config-folder graph, or
+    /// an update address with an older catalog), or none.
     pub fn notice(&self) -> Option<&'static str> {
+        if self.named_unusable.load(AtomicOrdering::Acquire) {
+            return Some(NOTE_NAMED_UNUSABLE);
+        }
         *self.notice.lock()
     }
 
@@ -1065,6 +1072,8 @@ impl OpenMusicGraphStore {
     pub fn reload_from_disk(&self) -> Result<bool, String> {
         let _install_guard = self.install_lock.lock();
         let pick = self.open_newest_graph();
+        self.named_unusable
+            .store(pick.named_unusable, AtomicOrdering::Release);
         *self.notice.lock() = pick.notice();
         let Some(opened) = pick.opened? else {
             return Ok(false);
@@ -1220,11 +1229,11 @@ impl OpenMusicGraphStore {
         sync_dir_best_effort(&self.config_dir);
 
         let pick = self.open_newest_graph();
-        let named_note = pick.named_unusable.then_some(NOTE_NAMED_UNUSABLE);
+        self.named_unusable
+            .store(pick.named_unusable, AtomicOrdering::Release);
         let opened = pick.opened?.ok_or_else(|| ERR_READ_CATALOG.to_string())?;
         let source = opened.graph.meta.source;
-        *self.notice.lock() = named_note
-            .or_else(|| (source != GraphSource::ConfigFolder).then(|| download_not_newer_note(source)));
+        *self.notice.lock() = (source != GraphSource::ConfigFolder).then(|| download_not_newer_note(source));
         let graph = opened.graph;
         let meta = graph.meta.clone();
         self.mounted.store(Arc::new(Some(Arc::new(graph))));
@@ -3716,6 +3725,15 @@ mod tests {
             assert_eq!(fell_back.notice(), Some(NOTE_NAMED_UNUSABLE), "{label}");
             assert_eq!(fell_back.reload_from_disk(), Ok(false), "{label}");
             assert_eq!(fell_back.notice(), Some(NOTE_NAMED_UNUSABLE), "{label}");
+            assert!(
+                fell_back.decline_download_not_newer(1_765_000_050),
+                "{label}: an older download is declined"
+            );
+            assert_eq!(
+                fell_back.notice(),
+                Some(NOTE_NAMED_UNUSABLE),
+                "{label}: a declined download keeps the note on the named file"
+            );
 
             write_graph(&local, 1_765_000_300);
             assert_eq!(fell_back.reload_from_disk(), Ok(true), "{label}");

@@ -2037,6 +2037,10 @@ mod tests {
         ] {
             assert_clean(label, words);
         }
+        assert!(
+            !NOTE_NAMED_UNUSABLE.contains("built-in"),
+            "the unusable named file note promises no built-in graph, which may not be there"
+        );
 
         let store = Arc::new(OpenMusicGraphStore::new(dir.path()));
         let settings = Arc::new(SettingsStore::for_tests(AppSettings::default()));
