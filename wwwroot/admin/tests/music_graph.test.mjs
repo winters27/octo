@@ -685,12 +685,12 @@ test('a message beside Update now wraps under it and never squeezes the status c
   assert.match(block, /\.music-graph-status-row \.set-info \{[^}]*flex: 1 1 auto;[^}]*min-width: 34ch;/);
   assert.match(block, /\.music-graph-actions \{[^}]*flex-direction: column;[^}]*align-items: flex-end;[^}]*flex-shrink: 1;/);
   assert.match(block, /\.music-graph-actions > \.inline-note \{[^}]*max-width: 32ch;/);
+  assert.doesNotMatch(block, /text-align: right/);
   const narrow = [...block.matchAll(/@(?:container|media) \(max-width: (?:480|760)px\) \{([\s\S]*?)\n\}/g)].map((m) => m[1]);
   assert.equal(narrow.length, 2);
   for (const rules of narrow) {
     assert.match(rules, /\.music-graph-status-row \.set-info \{\s*min-width: 0;/);
     assert.match(rules, /\.music-graph-actions \{[^}]*align-items: flex-start;/);
-    assert.match(rules, /\.music-graph-actions > \.inline-note \{\s*text-align: left;/);
   }
 });
 
