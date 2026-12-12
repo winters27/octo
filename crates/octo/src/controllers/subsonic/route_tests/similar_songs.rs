@@ -369,6 +369,11 @@ impl Respond for Upstream {
             ]}}))
         } else if path.ends_with("/rest/ping") || path.ends_with("/rest/scrobble") {
             Some(json!({}))
+        } else if path.ends_with("/rest/tokenInfo") {
+            query
+                .get("apiKey")
+                .and_then(|key| key.strip_suffix("-key"))
+                .map(|owner| json!({"tokenInfo": {"username": owner}}))
         } else if path.ends_with("/rest/getOpenSubsonicExtensions") {
             Some(json!({"openSubsonic": true, "openSubsonicExtensions": []}))
         } else {
@@ -417,16 +422,86 @@ async fn fixture(change: impl FnOnce(&mut AppSettings)) -> Fixture {
             ..Default::default()
         }]
     }));
-    fixture_over(change, Some(metadata)).await
+    fixture_over(change, Some(metadata), None).await
 }
 
 /// [`fixture`] with the real metadata service, which mints and keeps the outside songs' routings
 /// as the app does.
 async fn fixture_minting(change: impl FnOnce(&mut AppSettings)) -> Fixture {
-    fixture_over(change, None).await
+    fixture_over(change, None, None).await
 }
 
-async fn fixture_over(change: impl FnOnce(&mut AppSettings), metadata: Option<Arc<TestMetadata>>) -> Fixture {
+/// [`fixture`] with a built-in music graph that knows Teardrop well: thirty songs like it, by
+/// Band 1 to Band 30, every third of them in the library (`blend_library_song`).
+async fn fixture_with_graph(change: impl FnOnce(&mut AppSettings)) -> Fixture {
+    use crate::services::radio::open_music_graph_store::test_support::{
+        TestArtistSpec, TestRecordingSpec, TestTagSpec, build_test_octograph_v1,
+    };
+    let bands: Vec<(String, String)> = (1..=30)
+        .map(|i| (format!("Band {i}"), format!("Tune {i}")))
+        .collect();
+    let mut artists = vec![TestArtistSpec {
+        name: "Massive Attack",
+        mbid: None,
+        era_year: 1998,
+        users: 500,
+        similar: &[],
+    }];
+    artists.extend(bands.iter().map(|(band, _)| TestArtistSpec {
+        name: band,
+        mbid: None,
+        era_year: 2000,
+        users: 100,
+        similar: &[],
+    }));
+    let like_teardrop: Vec<(&str, &str, u16)> = bands
+        .iter()
+        .enumerate()
+        .map(|(rank, (band, tune))| (band.as_str(), tune.as_str(), 60_000 - rank as u16 * 1_000))
+        .collect();
+    let mut recordings = vec![TestRecordingSpec {
+        artist: "Massive Attack",
+        title: "Teardrop",
+        release: "Mezzanine",
+        mbid: None,
+        users: 400,
+        similar: &like_teardrop,
+    }];
+    recordings.extend(bands.iter().map(|(band, tune)| TestRecordingSpec {
+        artist: band,
+        title: tune,
+        release: "Blends",
+        mbid: None,
+        users: 50,
+        similar: &[],
+    }));
+    let graph = build_test_octograph_v1(
+        1_765_000_000,
+        &artists,
+        &recordings,
+        &[TestTagSpec {
+            name: "Trip-Hop",
+            artists: &["Massive Attack"],
+            total_masters: 10,
+        }],
+    );
+    let metadata = Arc::new(TestMetadata::answering(|artist, title, _| {
+        vec![Song {
+            id: format!("ext-{artist}-{title}"),
+            artist: artist.into(),
+            title: title.into(),
+            is_local: false,
+            ..Default::default()
+        }]
+    }));
+    fixture_over(change, Some(metadata), Some(graph)).await
+}
+
+async fn fixture_over(
+    change: impl FnOnce(&mut AppSettings),
+    metadata: Option<Arc<TestMetadata>>,
+    graph: Option<Vec<u8>>,
+) -> Fixture {
     let server = MockServer::builder().start().await;
     let upstream = Upstream::default();
     Mock::given(wiremock::matchers::any())
@@ -455,6 +530,13 @@ async fn fixture_over(change: impl FnOnce(&mut AppSettings), metadata: Option<Ar
         ..Default::default()
     };
     change(&mut settings);
+    let music_graph_bundled = graph.map(|bytes| {
+        let image = dir.path().join("image");
+        std::fs::create_dir_all(&image).expect("an image folder");
+        let file = image.join(crate::services::radio::open_music_graph_store::GRAPH_FILENAME);
+        std::fs::write(&file, bytes).expect("the built-in graph");
+        file
+    });
     let state = AppState::for_tests_with(
         settings,
         TestServices {
@@ -470,6 +552,7 @@ async fn fixture_over(change: impl FnOnce(&mut AppSettings), metadata: Option<Ar
                     dir.path().to_string_lossy().into_owned(),
                 ),
             ],
+            music_graph_bundled: Some(music_graph_bundled),
             ..Default::default()
         },
     );
@@ -1052,6 +1135,94 @@ async fn octos_apps_may_ask_for_100_songs_and_other_apps_get_the_configured_coun
     }
     assert_eq!(wide(&f, "&octoMix=client").await, 100);
     assert_eq!(wide(&f, "").await, 50);
+}
+
+#[tokio::test]
+async fn a_progressive_radio_with_no_own_data_to_lead_is_the_whole_radio_and_no_follow_up() {
+    let f = fixture(|_| {}).await;
+    f.state.song_radio.set_randomizer(seeded_randomizer(7));
+    let one_part = get_string(
+        &f.app,
+        "/rest/getSimilarSongs2?id=teardrop&u=alice&t=token&s=salt&f=json&count=20&octoMix=client",
+    )
+    .await;
+    let two_part = get_string(
+        &f.app,
+        "/rest/getSimilarSongs2?id=teardrop&u=alice&t=token&s=salt&f=json&count=20&octoMix=client&octoProgressive=true",
+    )
+    .await;
+    let doc: Value = serde_json::from_str(&two_part).expect("JSON");
+    assert!(
+        doc["subsonic-response"]["similarSongs2"]
+            .get("octoFollowUp")
+            .is_none()
+    );
+    assert_eq!(songs(&two_part), songs(&one_part));
+}
+
+fn error_code(body: &str) -> Option<i64> {
+    let doc: Value = serde_json::from_str(body).expect("JSON");
+    doc["subsonic-response"]["error"]["code"].as_i64()
+}
+
+fn follow_up_token(body: &str) -> Option<String> {
+    let doc: Value = serde_json::from_str(body).expect("JSON");
+    doc["subsonic-response"]["similarSongs2"]["octoFollowUp"]
+        .as_str()
+        .map(str::to_string)
+}
+
+#[tokio::test]
+async fn a_follow_up_nobody_started_is_not_found() {
+    let f = fixture(|_| {}).await;
+    let body = get_string(
+        &f.app,
+        "/rest/getSimilarSongs2?octoFollowUp=nothing-here&u=alice&t=token&s=salt&f=json",
+    )
+    .await;
+    assert_eq!(error_code(&body), Some(70), "{body}");
+}
+
+#[tokio::test]
+async fn octos_apps_get_a_radio_in_two_parts_and_only_its_listener_gets_the_rest() {
+    let f = fixture_with_graph(|_| {}).await;
+    f.state.song_radio.set_randomizer(seeded_randomizer(7));
+    let start = |auth: &str| {
+        format!("/rest/getSimilarSongs2?id=teardrop&{auth}&count=30&octoMix=client&octoProgressive=true")
+    };
+    let follow =
+        |auth: &str, token: &str| format!("/rest/getSimilarSongs2?octoFollowUp={token}&{auth}&f=json");
+    let alice = "u=alice&t=token&s=salt";
+
+    let first = get_string(&f.app, &format!("{}&f=json", start(alice))).await;
+    let token = follow_up_token(&first).expect("a follow-up token");
+    let head = songs(&first);
+    assert_eq!(head.len(), 10, "{first}");
+    let xml = get_string(&f.app, &start(alice)).await;
+    assert!(xml.contains("octoFollowUp=\""), "{xml}");
+
+    let rest_body = get_string(&f.app, &follow(alice, &token)).await;
+    let rest = songs(&rest_body);
+    assert!(!rest.is_empty() && head.len() + rest.len() <= 30, "{rest_body}");
+    let sent: std::collections::HashSet<&String> = head.iter().map(|(id, _)| id).collect();
+    assert!(rest.iter().all(|(id, _)| !sent.contains(id)), "{rest:?}");
+    assert_eq!(
+        songs(&get_string(&f.app, &follow(alice, &token)).await),
+        rest,
+        "asked again, the same rest"
+    );
+
+    let bob = get_string(&f.app, &follow("u=bob&t=token&s=salt", &token)).await;
+    assert_eq!(error_code(&bob), Some(70), "{bob}");
+    let refused = get_string(&f.app, &follow("u=mallory&t=token&s=salt", &token)).await;
+    assert_eq!(error_code(&refused), Some(40), "{refused}");
+
+    let keyed = get_string(&f.app, &format!("{}&f=json", start("apiKey=alice-key"))).await;
+    let token = follow_up_token(&keyed).expect("a follow-up token for an API key");
+    let rest_body = get_string(&f.app, &follow("apiKey=alice-key", &token)).await;
+    assert!(!songs(&rest_body).is_empty(), "{rest_body}");
+    let other_key = get_string(&f.app, &follow("apiKey=bob-key", &token)).await;
+    assert_eq!(error_code(&other_key), Some(70), "{other_key}");
 }
 
 #[tokio::test]

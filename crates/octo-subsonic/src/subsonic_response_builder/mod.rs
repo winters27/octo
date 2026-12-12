@@ -113,6 +113,7 @@ pub const OWN_EXTENSIONS: &[(&str, &[i32])] = &[
     (IMPORTS_EXTENSION, &[1, IMPORTS_EXTENSION_VERSION]),
     (RADIO_SOURCES_EXTENSION, &[RADIO_SOURCES_EXTENSION_VERSION]),
     (RADIO_DISCOVERY_EXTENSION, &[RADIO_DISCOVERY_EXTENSION_VERSION]),
+    (RADIO_FOLLOW_UP_EXTENSION, &[RADIO_FOLLOW_UP_EXTENSION_VERSION]),
     (LISTS_EXTENSION, &[1, LISTS_EXTENSION_VERSION]),
     (TRANSITIONS_EXTENSION, &[TRANSITIONS_EXTENSION_VERSION]),
     (STATIONS_EXTENSION, &[STATIONS_EXTENSION_VERSION]),
@@ -134,6 +135,15 @@ pub const RADIO_SOURCES_EXTENSION_VERSION: i32 = 1;
 /// `getSimilarSongs` and `getSimilarSongs2`.
 pub const RADIO_DISCOVERY_EXTENSION: &str = "octoRadioDiscovery";
 pub const RADIO_DISCOVERY_EXTENSION_VERSION: i32 = 1;
+
+/// Octo's song radio in two parts: on `getSimilarSongs` and `getSimilarSongs2` with
+/// `octoMix=client`, `octoProgressive=true` may answer with the radio's first songs and an
+/// `octoFollowUp` token on the song list; the same call with `octoFollowUp=<token>` in place of
+/// `id`, signed in as the same listener, answers the rest once every source has answered, as
+/// often as asked for two minutes. Error 70 for a token that is unknown, older or another
+/// listener's. Listed whenever radio can answer, whatever the outside music setting.
+pub const RADIO_FOLLOW_UP_EXTENSION: &str = "octoRadioFollowUp";
+pub const RADIO_FOLLOW_UP_EXTENSION_VERSION: i32 = 1;
 
 /// octoLists v1: Made for you (New Releases, Rediscover, Deep Cuts) are read-only playlists whose
 /// entry in getPlaylists and getPlaylist carries `octoList`, the list's kind (and Liked Songs
@@ -1245,7 +1255,10 @@ impl SubsonicResponseBuilder {
             .filter(|(name, _)| library_actions || *name != LIBRARY_ACTIONS_EXTENSION)
             .filter(|(name, _)| top_songs || *name != TOP_SONGS_EXTENSION)
             .filter(|(name, _)| {
-                radio_sources || (*name != RADIO_SOURCES_EXTENSION && *name != RADIO_DISCOVERY_EXTENSION)
+                radio_sources
+                    || (*name != RADIO_SOURCES_EXTENSION
+                        && *name != RADIO_DISCOVERY_EXTENSION
+                        && *name != RADIO_FOLLOW_UP_EXTENSION)
             })
             .filter(|(name, _)| transitions || *name != TRANSITIONS_EXTENSION)
             .filter(|(name, _)| stations || *name != STATIONS_EXTENSION)

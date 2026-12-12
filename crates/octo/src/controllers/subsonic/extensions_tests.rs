@@ -1312,6 +1312,11 @@ async fn extensions_list_octo_radio_discovery_only_while_radio_is_enabled() {
                 Some(&vec![1]),
                 "JSON should advertise octoRadioDiscovery v1 when enabled"
             );
+            assert_eq!(
+                extension(&json_exts, "octoRadioFollowUp"),
+                Some(&vec![1]),
+                "JSON should advertise octoRadioFollowUp v1 when enabled"
+            );
             let sources_pos = json_exts
                 .iter()
                 .position(|(n, _)| n == "octoRadioSources")
@@ -1328,6 +1333,10 @@ async fn extensions_list_octo_radio_discovery_only_while_radio_is_enabled() {
             assert!(
                 extension(&json_exts, "octoRadioDiscovery").is_none(),
                 "JSON must omit octoRadioDiscovery when radio is off"
+            );
+            assert!(
+                extension(&json_exts, "octoRadioFollowUp").is_none(),
+                "JSON must omit octoRadioFollowUp when radio is off"
             );
         }
 
@@ -1384,6 +1393,11 @@ async fn extensions_report_the_outside_music_mode_and_off_drops_the_outside_only
             for name in ["octoRadioDiscovery", "octoStreamVersionChanges"] {
                 assert_eq!(extension(&extensions, name).is_some(), shown, "{name} {at}");
             }
+            assert_eq!(
+                extension(&extensions, "octoRadioFollowUp"),
+                Some(&vec![1]),
+                "a two-part radio is offered whatever the outside music setting: {at}"
+            );
             assert_eq!(
                 extension(&extensions, "octoWanted").is_some(),
                 mode == OutsideMusic::StreamAndSave,
