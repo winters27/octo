@@ -199,3 +199,21 @@ test('the page shows who is signed in and a form password managers understand', 
   assert.doesNotMatch(keyOnly.innerHTML, /data-acct-form/);
   assert.match(keyOnly.innerHTML, /Sign in with your password/);
 });
+
+test('too many wrong tries says how long to wait, in the words of a person already signed in', async () => {
+  const win = load();
+  const A = win.OctoAccountPage;
+  const asked = { username: 'listener', current: 'nope', next: 'New pass 99' };
+  const octo = await A.changePassword(
+    { client: { postForm: async () => { throw failure('Too many sign-in attempts. Try again later.', { code: 0 }); } }, subsonic: win.OctoSubsonic, fetchImpl: null },
+    asked,
+  );
+  assert.equal(octo.words, A.WORDS.tooMany);
+  assert.match(octo.words, /password attempts.*15 minutes/);
+  const { fetchImpl } = fakeFetch({ 'POST /auth/login': jsonReply(429, {}) });
+  const navidrome = await A.changePassword(
+    { client: { postForm: async () => { throw failure('Server returned HTTP 501 for changePassword.'); } }, subsonic: win.OctoSubsonic, fetchImpl },
+    asked,
+  );
+  assert.equal(navidrome.words, A.WORDS.tooManyNavidrome);
+});

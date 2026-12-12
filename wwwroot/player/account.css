@@ -30,7 +30,7 @@
   box-shadow: inset 0 1px 0 var(--hairline);
 }
 .acct-foot .pp-note { flex: 1 1 auto; }
-.acct-foot .btn { flex-shrink: 0; }
+.acct-foot .btn { flex-shrink: 0; min-width: 164px; }
 
 @media (max-width: 640px) {
   .acct-card { padding: 16px; }

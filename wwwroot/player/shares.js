@@ -22,6 +22,8 @@
     noneOfYours: "You haven't made any links yet. Links other people made are under Everyone's.",
     sharingOff: 'Sharing is off on this server',
     sharingOffBody: 'The person who runs this server can turn sharing on.',
+    sharingOffOwner: 'Navidrome decides this one. Set ND_ENABLESHARING to true where Navidrome runs, then restart it.',
+    copyBlocked: "Your browser didn't let Octo copy it. Select the link and copy it.",
     copied: 'Link copied.',
     deleted: 'Share link deleted.',
     saved: 'Share link saved.',
@@ -99,7 +101,7 @@
     const expired = isExpired(share);
     const meta = [];
     if (String(share.description || '').trim()) meta.push(contentsWords(share));
-    meta.push(expiryWords(share));
+    meta.push(expired ? `Ended ${pagesKit().formatDate(expiresMs(share))}` : expiryWords(share));
     meta.push(visitWords(share));
     if (share.downloadable === true) meta.push('Downloads on');
     const owner = showOwner && !isMine(share, username) ? share.username : '';
@@ -133,13 +135,15 @@
 
   function editFormHtml(ctx, share, { canDownload }) {
     const { esc } = ctx;
-    const keepWords = expiresMs(share) ? `As it is: ${expiryWords(share).toLowerCase()}` : 'As it is: never expires';
+    const words = expiryWords(share);
+    const keepWords = `As it is: ${words[0].toLowerCase()}${words.slice(1)}`;
     const showDownloads = typeof share.downloadable === 'boolean';
     return `
       <form class="pp-form" data-share-form novalidate>
+        <p class="pp-note pp-note-lead">A link to <strong>${esc(contentsWords(share))}</strong></p>
         <label class="field">
           <span>Name</span>
-          <input type="text" name="description" value="${esc(share.description || '')}" placeholder="${esc(contentsWords(share))}" maxlength="200" />
+          <input type="text" name="description" value="${esc(share.description || '')}" placeholder="Add a name" maxlength="200" />
         </label>
         <div class="settings-card">
           <div class="settings-row">
@@ -176,18 +180,17 @@
   async function copyLink(ctx, share) {
     const url = String(share?.url || '');
     if (!url) return;
-    try {
-      await root.navigator.clipboard.writeText(url);
+    if (await pagesKit().copyText(url)) {
       ctx.toast(WORDS.copied);
-    } catch {
-      ctx.openModal('Copy this link', `
-        <p class="pp-note">Your browser didn't let Octo copy it. Select the link and copy it.</p>
-        <div class="share-url-box"><input type="text" readonly value="${ctx.esc(url)}" aria-label="Share link" /></div>`, body => {
-        const input = body.querySelector('input');
-        input?.focus();
-        input?.select();
-      });
+      return;
     }
+    ctx.openModal('Copy this link', `
+      <p class="pp-note">${ctx.esc(WORDS.copyBlocked)}</p>
+      <div class="share-url-box"><input type="text" readonly value="${ctx.esc(url)}" aria-label="Share link" /></div>`, body => {
+      const input = body.querySelector('input');
+      input?.focus();
+      input?.select();
+    });
   }
 
   function render(ctx) {
@@ -206,7 +209,7 @@
       const tabs = others
         ? `<div class="pill-bar" role="group" aria-label="Whose links">${pill('mine', 'Yours', mineCount)}${pill('all', "Everyone's", state.shares.length)}</div>`
         : '';
-      const countWords = list.length ? `<span class="page-count">${esc(kit.plural(list.length, 'link', 'links'))}</span>` : '';
+      const countWords = list.length && !tabs ? `<span class="page-count">${esc(kit.plural(list.length, 'link', 'links'))}</span>` : '';
       const controls = tabs || countWords
         ? `<div class="page-controls">${tabs}<span class="spacer"></span>${countWords}</div>`
         : '';
@@ -333,9 +336,10 @@
       } catch (err) {
         if (!ctx.live() || err?.aborted) return;
         if (kit.httpStatus(err) === 501) {
+          const words = state.profile?.adminRole === true ? WORDS.sharingOffOwner : WORDS.sharingOffBody;
           stage.innerHTML = `<div class="pp-page shares-page">
             <header class="page-head pp-head"><h1>${ctx.esc(WORDS.title)}</h1></header>
-            ${ctx.stateCard(WORDS.sharingOff, WORDS.sharingOffBody, { icon: 'pi-share' })}
+            ${ctx.stateCard(WORDS.sharingOff, words, { icon: 'pi-share' })}
           </div>`;
           return;
         }

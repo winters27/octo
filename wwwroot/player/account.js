@@ -6,6 +6,7 @@
   'use strict';
 
   const MIN_LENGTH = 8;
+  const TOO_MANY = /^Too many (sign-in|password) attempts/i;
 
   const WORDS = Object.freeze({
     title: 'Your account',
@@ -18,6 +19,8 @@
     noUsername: 'This browser is signed in with an API key and no username. Sign in with your username and password to change your password here.',
     changed: 'Password changed. You are still signed in here.',
     signInAgain: 'Password changed. Sign out and sign in again with the new one.',
+    tooMany: 'Too many password attempts. Wait 15 minutes, then try again. Your password has not changed.',
+    tooManyNavidrome: 'Too many password attempts. Wait a minute, then try again. Your password has not changed.',
     elsewhere: 'Apps and devices signed in with your old password will ask for the new one.',
   });
 
@@ -58,6 +61,7 @@
       body: JSON.stringify({ username, password: current }),
     });
     if (login.status === 401) return { ok: false, field: 'current', words: WORDS.currentWrong };
+    if (login.status === 429) return { ok: false, words: WORDS.tooManyNavidrome };
     if (!login.ok) return { ok: false, words: kit.WORDS.noAnswer };
     const signedIn = await readJson(login);
     if (!signedIn?.id || !signedIn?.token) return { ok: false, words: kit.WORDS.noAnswer };
@@ -92,6 +96,7 @@
       return { ok: true, via: 'octo' };
     } catch (err) {
       if (err?.code === 40) return { ok: false, field: 'current', words: WORDS.currentWrong };
+      if (TOO_MANY.test(String(err?.message || ''))) return { ok: false, words: WORDS.tooMany };
       if (kit.httpStatus(err) !== 501) return { ok: false, words: kit.errorWords(err) || kit.WORDS.noAnswer };
     }
     try {
@@ -195,7 +200,7 @@
       busy = true;
       if (submit) {
         submit.disabled = true;
-        submit.textContent = 'Changing password…';
+        submit.textContent = 'Changing…';
       }
       const result = await changePassword(
         { client: ctx.client, subsonic: root.OctoSubsonic, fetchImpl: ctx.fetch },

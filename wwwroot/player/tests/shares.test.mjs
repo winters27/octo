@@ -114,7 +114,8 @@ test('the list shows your links, and an admin can switch to everyone\'s', async 
   assert.match(html, /data-share-row="a"/);
   assert.doesNotMatch(html, /data-share-row="b"/, "other people's links wait under Everyone's");
   assert.match(html, /data-shares-scope="all"/);
-  assert.match(html, /1 link</);
+  assert.match(html, /Yours <span class="pill-count">1<\/span>/);
+  assert.doesNotMatch(html, /page-count/, 'the tab already says how many');
   assert.match(html, /Copy link/);
   assert.match(html, /href="\/share\/a" target="_blank" rel="noopener noreferrer"/);
   assert.match(html, /Sunset by The Midnight/, 'a named link still says what is in it');
@@ -125,6 +126,8 @@ test('the list shows your links, and an admin can switch to everyone\'s', async 
   assert.match(stage.innerHTML, /data-share-row="b"/);
   assert.match(stage.innerHTML, /<span class="pp-chip">kid<\/span>/);
   assert.match(stage.innerHTML, /pp-chip is-warn">Expired/);
+  assert.match(stage.innerHTML, /Ended Jan 1, 2026|Ended Dec 31, 2025/);
+  assert.equal(stage.innerHTML.match(/Expired/g).length, 1, 'said once');
 });
 
 test('with no links of their own a listener reads how to make one', async () => {
@@ -146,4 +149,32 @@ test('a server with sharing off says so instead of failing', async () => {
   await S.render(pageCtx(down, { error: new Error('Server returned HTTP 502 for getShares.') }).ctx);
   assert.match(down.innerHTML, /Couldn't load your links/);
   assert.match(down.innerHTML, /Try again/);
+});
+
+test('with sharing off the owner reads how to turn it on, and everyone else who to ask', async () => {
+  const { OctoSharesPage: S } = load();
+  const error = new Error('Server returned HTTP 501 for getShares.');
+  const owner = fakeStage();
+  await S.render(pageCtx(owner, { error }).ctx);
+  assert.match(owner.innerHTML, /ND_ENABLESHARING/);
+  assert.doesNotMatch(owner.innerHTML, /The person who runs this server/);
+  const listener = fakeStage();
+  await S.render(pageCtx(listener, { error, profile: { adminRole: false } }).ctx);
+  assert.match(listener.innerHTML, /The person who runs this server/);
+  assert.doesNotMatch(listener.innerHTML, /ND_ENABLESHARING/);
+});
+
+test('the edit form says the end date as written, and what is in a link with no name', () => {
+  const win = load();
+  const S = win.OctoSharesPage;
+  const stage = fakeStage();
+  const { ctx } = pageCtx(stage, { shares: [{ id: 'a', url: '/share/a', username: 'brandon', expires: '2027-01-11T12:00:00Z', entry: [song('Sunset', 'Endless Summer', 1)] }] });
+  let html = '';
+  ctx.openModal = (_title, body) => { html = body; };
+  return S.render(ctx).then(() => {
+    stage.listeners[0][1]({ target: { closest: sel => (sel === '[data-share-edit]' ? { dataset: { shareEdit: 'a' } } : null) } });
+    assert.match(html, /As it is: expires Jan 11, 2027/);
+    assert.match(html, /A link to <strong>Sunset by The Midnight<\/strong>/);
+    assert.match(html, /placeholder="Add a name"/);
+  });
 });

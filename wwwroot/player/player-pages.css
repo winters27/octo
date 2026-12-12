@@ -10,6 +10,7 @@
   max-width: 62ch;
   font-size: 14px;
   line-height: 1.5;
+  text-wrap: pretty;
   color: var(--ink-2);
 }
 .pp-sub strong { color: var(--ink); font-weight: 650; }
@@ -36,8 +37,8 @@
   padding: 12px 14px 12px 16px;
 }
 .pp-row + .pp-row { box-shadow: inset 0 1px 0 var(--hairline); }
-.pp-row.is-expired .pp-art,
-.pp-row.is-expired .pp-title { opacity: 0.72; }
+.pp-row.is-expired .pp-art { opacity: 0.6; }
+.pp-row.is-expired .pp-title { color: var(--ink-2); }
 
 .pp-art {
   position: relative;
@@ -98,12 +99,13 @@
 .pp-chip {
   display: inline-block;
   margin-left: 6px;
-  padding: 1px 8px;
+  padding: 0 8px;
   border-radius: 6px;
   font-size: 11.5px;
   font-weight: 600;
-  line-height: 1.6;
+  line-height: 17px;
   vertical-align: 1px;
+  white-space: nowrap;
   background: var(--accent-wash);
   color: var(--accent-bright);
 }
@@ -111,9 +113,10 @@ html[data-theme="daylight"] .pp-chip { color: var(--accent); }
 .pp-chip.is-warn { background: rgba(248, 113, 113, 0.12); color: var(--bad-ink); }
 .pp-sub .pp-chip { margin-left: 8px; }
 
-.pp-note { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--ink-2); }
+.pp-note { margin: 0; font-size: 12.5px; line-height: 1.5; text-wrap: pretty; color: var(--ink-2); }
 .pp-note-lead { font-size: 14px; color: var(--ink-1); }
-.pp-note strong { color: var(--ink); }
+.pp-note strong { color: var(--ink); overflow-wrap: anywhere; }
+.copy-box { position: fixed; top: 0; left: 0; opacity: 0; font-size: 16px; }
 
 .pp-alert {
   padding: 10px 14px;
@@ -129,7 +132,8 @@ html[data-theme="daylight"] .pp-chip { color: var(--accent); }
 .pp-form { display: flex; flex-direction: column; gap: 14px; }
 .pp-form .settings-row { padding: 12px 14px; }
 .pp-form-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2px; }
-.pp-select { min-width: 0; width: auto; }
+.pp-form .settings-row:has(.pp-select) { flex-direction: column; align-items: stretch; gap: 10px; }
+.pp-select { width: 100%; }
 
 .pp-hint {
   min-height: 17px;
@@ -138,14 +142,16 @@ html[data-theme="daylight"] .pp-chip { color: var(--accent); }
   line-height: 1.4;
   color: var(--ink-2);
 }
-.pp-hint.is-empty { min-height: 0; }
 .pp-hint.is-error { color: var(--bad-ink); font-weight: 600; }
 .field input[aria-invalid="true"] { box-shadow: var(--field-depth), 0 0 0 1.5px var(--bad); }
 
 @media (pointer: coarse) {
   .pp-page .btn,
   .pp-form .btn,
+  .pp-form-foot .btn,
   .pp-form .settings-select,
+  .pp-page .field input,
+  .pp-form .field input,
   .pp-actions .icon-btn {
     min-height: 44px;
     min-width: 44px;

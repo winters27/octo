@@ -79,6 +79,37 @@
     return `${n} ${n === 1 ? one : many}`;
   }
 
+  async function copyText(text) {
+    try {
+      await root.navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      return copyByCommand(text);
+    }
+  }
+
+  function copyByCommand(text) {
+    const doc = root.document;
+    if (!doc?.body || typeof doc.execCommand !== 'function') return false;
+    const before = doc.activeElement;
+    const box = doc.createElement('textarea');
+    box.value = text;
+    box.setAttribute('readonly', '');
+    box.className = 'copy-box';
+    doc.body.appendChild(box);
+    box.select();
+    box.setSelectionRange?.(0, text.length);
+    let done = false;
+    try {
+      done = doc.execCommand('copy') === true;
+    } catch {
+      done = false;
+    }
+    box.remove();
+    before?.focus?.({ preventScroll: true });
+    return done;
+  }
+
   // Opens a page in the stage: a fresh view (the previous one's requests are dropped), the
   // address, the nav, then the page draws itself with the shell and the view's live() check.
   function host(shell) {
@@ -106,5 +137,6 @@
     webAddress,
     hostOf,
     plural,
+    copyText,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

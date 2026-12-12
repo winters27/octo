@@ -2,4 +2,3 @@
  * was opened; Copy link is the row's one labeled action, the rest are quiet icons. */
 
 .shares-row .pp-actions .btn .ic { width: 15px; height: 15px; }
-.shares-row.is-expired .pp-meta > :nth-child(2) { color: var(--bad-ink); }
