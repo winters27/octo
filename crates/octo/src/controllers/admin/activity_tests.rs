@@ -931,6 +931,8 @@ async fn parked_25h_keeps_tracker_row_waiting_holds_trickle_and_prefetch_and_cle
             seconds: Some(200),
             isrc: None,
             library_id: None,
+            video_id: None,
+            video_length_only: false,
         }],
     );
     let started_import = Arc::new(AtomicBool::new(false));
