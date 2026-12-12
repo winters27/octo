@@ -8,6 +8,7 @@
 //! external Navidrome URL.
 
 pub mod cover;
+mod idle_cutoff;
 pub mod in_process;
 pub mod lyrics;
 pub mod media;
@@ -15,11 +16,14 @@ pub mod os_fields;
 pub mod query;
 pub mod response;
 pub mod transcode;
+mod zip_download;
 
 #[cfg(test)]
 mod in_process_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod zip_download_tests;
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -102,6 +106,7 @@ pub struct LibraryServer {
     settings: Arc<SettingsStore>,
     external_ids: Option<Arc<ExternalIdRegistry>>,
     artist_images: std::sync::OnceLock<std::path::PathBuf>,
+    zip_slots: zip_download::ZipSlots,
 }
 
 impl LibraryServer {
@@ -118,6 +123,7 @@ impl LibraryServer {
             settings,
             external_ids: None,
             artist_images: std::sync::OnceLock::new(),
+            zip_slots: zip_download::ZipSlots::default(),
         })
     }
 
@@ -137,6 +143,7 @@ impl LibraryServer {
             settings,
             external_ids: Some(external_ids),
             artist_images: std::sync::OnceLock::new(),
+            zip_slots: zip_download::ZipSlots::default(),
         })
     }
 
@@ -2798,6 +2805,11 @@ impl LibraryServer {
         };
         let resolved = match query.resolve_song_file(id.to_string(), scope.clone()).await {
             Ok(Some(r)) => r,
+            Ok(None) if is_download => {
+                return self
+                    .serve_zip_download(&principal, &scope, params, id, is_head, &fmt)
+                    .await;
+            }
             Ok(None) => return response::error(&fmt, 70, "Song not found").into_response(),
             Err(e) => return map_query_error(&fmt, e).into_response(),
         };
