@@ -517,12 +517,12 @@ test('merge target defaults to the artist with an MBID, else the most songs; hid
 });
 
 test('smart builder words and limits', () => {
-  assert.equal(Core.smartCountLine(312), '312 songs match.');
-  assert.equal(Core.smartCountLine(312, 312), '312 songs match.');
-  assert.equal(Core.smartCountLine(1, 1), '1 song matches.');
-  assert.equal(Core.smartCountLine(2450, 2000), '2,450 songs match. It plays the first 2,000.');
-  assert.equal(Core.smartCountLine(312, 50), '312 songs match. It plays the first 50.');
-  assert.equal(Core.smartCountLine(312, null), '312 songs match.');
+  assert.equal(Core.smartLimitLine(312), '', 'the count itself is said once, above the songs');
+  assert.equal(Core.smartLimitLine(312, 312), '');
+  assert.equal(Core.smartLimitLine(2450, 2000), 'It plays the first 2,000.');
+  assert.equal(Core.smartLimitLine(312, 50), 'It plays the first 50.');
+  assert.equal(Core.smartLimitLine(312, null), '');
+  assert.equal(Core.smartCountShort(1), '1 song matches');
   assert.equal(Core.smartCountShort(312), '312 songs match');
   // The top group is depth 0: four nested groups below it are allowed (a migrated Navidrome
   // playlist can carry them), a fifth is not
@@ -652,7 +652,7 @@ test('the builder sends no limit once Limit to is off, the payload the server te
   const builder = read('../manage-smart.js');
   assert.match(builder, /const params = \{ name, rules: s\.rules \};/, 'save sends the rules as they are');
   assert.match(builder, /api\.previewSmart\(\{ rules: s\.rules \}/, 'the preview sends the same rules');
-  assert.match(builder, /core\.smartCountLine\(s\.total, s\.plays\)/);
+  assert.match(builder, /core\.smartLimitLine\(s\.total, s\.plays\)/);
 });
 
 test('smart builder clears name error on input, focuses Cancel while loading, and tracks preview aria-busy', async () => {
@@ -720,7 +720,60 @@ test('smart builder clears name error on input, focuses Cancel while loading, an
   on.submit({ preventDefault() {} });
   assert.match(sheet.innerHTML, /Give this playlist a name\./);
   statusEl.textContent = 'Give this playlist a name.';
-  on.input({ target: { dataset: { mSmartName: '' }, value: 'Chill Mix' } });
+  const marks = [];
+  assert.match(sheet.innerHTML, /data-m-smart-name[^>]*aria-invalid="true"/, 'the field itself is marked');
+  on.input({ target: { dataset: { mSmartName: '' }, value: 'Chill Mix', removeAttribute: name => marks.push(name) } });
+  assert.deepEqual(marks, ['aria-invalid']);
   assert.equal(statusEl.textContent, '');
   await builder.close({ ask: false });
+});
+
+test('a rule without its value is half typed: the builder asks for it instead of counting every song', () => {
+  const rule = (field, op, value) => ({ matchMode: 'all', rules: [{ field, op, value }] });
+  for (const half of [rule('rating', 'is', ''), rule('rating', 'between', [3, '']), rule('title', 'contains', '  '), rule('playlist', 'inplaylist', ''), rule('date', 'before', '')]) {
+    deepEqual(Core.unfinishedRule(half), [0], JSON.stringify(half));
+  }
+  for (const whole of [rule('rating', 'is', 0), rule('genre', 'is', ''), rule('rating', 'ismissing'), rule('loved', 'is', true), { matchMode: 'all', rules: [] }]) {
+    assert.equal(Core.unfinishedRule(whole), null, JSON.stringify(whole));
+  }
+  deepEqual(Core.unfinishedRule({ rules: [{ field: 'loved', op: 'is', value: true }, rule('title', 'contains', '')] }), [1, 0]);
+  assert.equal(Core.defaultValueFor('number', 'is'), '');
+  deepEqual(plain(Core.defaultValueFor('number', 'between')), ['', '']);
+});
+
+test('saving a half-typed rule stops and points at the empty value', async () => {
+  if (!sandbox.window.OctoManageSmart) vm.runInContext(read('../manage-smart.js'), sandbox);
+  const focused = [];
+  const saved = [];
+  const controls = { '[data-m-rule-value="0"]': { focus: () => focused.push('value') } };
+  const on = {};
+  const sheet = {
+    className: '',
+    innerHTML: '',
+    addEventListener: (type, fn) => { on[type] = fn; },
+    querySelector: sel => controls[sel] || null,
+    querySelectorAll: () => [],
+    remove() {},
+    contains: () => false,
+  };
+  const builder = sandbox.window.OctoManageSmart.createSmartBuilder({
+    doc: { activeElement: null, createElement: () => sheet, contains: () => false },
+    win: {},
+    api: { previewSmart: async () => ({ total: 7, songs: [] }), saveSmart: async (...args) => { saved.push(args); return {}; } },
+    host: { appendChild() {} },
+    esc: v => String(v ?? ''),
+    toast() {},
+    isAdmin: () => true,
+    playlists: () => [],
+    confirmAsk: async () => 'discard',
+    timers: { setTimeout: () => 1, clearTimeout() {} },
+  });
+  builder.open();
+  await new Promise(r => setImmediate(r));
+  on.input({ target: { dataset: { mSmartName: '' }, value: 'Rainy', removeAttribute() {} } });
+  on.submit({ preventDefault() {} });
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(saved, []);
+  assert.match(sheet.innerHTML, /One rule has no value yet\. Fill it in or remove it\./);
+  assert.deepEqual(focused.slice(-1), ['value']);
 });

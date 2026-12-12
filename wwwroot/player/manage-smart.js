@@ -41,6 +41,8 @@
         plays: null,
         items: [],
         previewError: '',
+        unfinished: null,
+        nameMissing: false,
         previewBusy: false,
         seeing: false,
       };
@@ -242,19 +244,32 @@
             <input type="number" min="1" class="m-rule-input m-limit-amount" data-m-limit-amount value="${esc(limitOn ? amount : '')}"${limitOn ? '' : ' disabled'} aria-label="Limit" />
             <select class="settings-select m-rule-input" data-m-limit-unit${limitOn ? '' : ' disabled'} aria-label="Limit unit"><option value="songs"${unit === 'songs' ? ' selected' : ''}>songs</option><option value="percent"${unit === 'percent' ? ' selected' : ''}>percent</option></select>
           </div>
-          <p class="m-field-note" data-m-limit-line>${s.total === null ? '' : esc(core.smartCountLine(s.total, s.plays))}</p>
+          <p class="m-field-note" data-m-limit-line>${s.total === null ? '' : esc(core.smartLimitLine(s.total, s.plays))}</p>
         </section>`;
     }
 
     function previewHtml() {
+      if (s.unfinished) return `<p class="m-insp-note">${esc(typeWords(s.unfinished))}</p>`;
       if (s.previewError) return `<p class="m-insp-error" role="alert">${esc(s.previewError)}</p>`;
       if (s.total === null) return '<div class="m-preview-loading" role="status"><span class="sk-line"></span><span class="sk-line short"></span><span class="sk-line"></span><span class="sr-only">Loading</span></div>';
       if (!s.items.length) return '<p class="m-insp-note">No songs match these rules yet.</p>';
       return `<ol class="m-preview-list">${s.items.map(item => `<li><span class="m-preview-title">${esc(item.title || item.name || '')}</span><span class="m-quiet">${esc(item.artist || '')}</span></li>`).join('')}</ol>`;
     }
 
+    function typeWords(path) {
+      const info = core.fieldInfo(nodeAt(path)?.field, isAdmin());
+      return info?.type === 'playlist' ? 'Choose a playlist to see its songs.' : 'Type a value to see the songs.';
+    }
+
+    function phoneCountHtml() {
+      if (s.unfinished) return `<span>${esc(typeWords(s.unfinished))}</span>`;
+      if (s.total === null) return '<span></span>';
+      return `<span>${esc(core.smartCountShort(s.total))}</span><button type="button" class="m-link" data-m-smart-see>See them</button>`;
+    }
+
     function render() {
       if (!el || !s) return;
+      if (s.unfinished) s.unfinished = core.unfinishedRule(s.rules);
       const editing = Boolean(s.id);
       const title = editing ? 'Edit smart playlist' : 'New smart playlist';
       const countShort = s.total === null ? '' : core.smartCountShort(s.total);
@@ -267,13 +282,10 @@
           ${s.loading ? '<div class="m-sheet-body"><div class="m-preview-loading" role="status"><span class="sk-line"></span><span class="sk-line short"></span><span class="sr-only">Loading</span></div></div>' : s.error ? `<div class="m-sheet-body"><p class="m-insp-error" role="alert">${esc(s.error)}</p></div>` : `
           <div class="m-sheet-body">
             <div class="m-smart-rules" data-m-smart-rules>
-              <label class="field m-smart-name"><span>Name</span><input type="text" data-m-smart-name value="${esc(s.name)}" maxlength="200" autocomplete="off" /></label>
+              <label class="field m-smart-name"><span>Name</span><input type="text" data-m-smart-name value="${esc(s.name)}" maxlength="200" autocomplete="off"${s.nameMissing ? ' aria-invalid="true" aria-describedby="m-smart-status"' : ''} /></label>
               ${groupHtml(s.rules, [], 0)}
               ${sortHtml()}
-              <div class="m-phone-count">
-                <span>${esc(countShort)}</span>
-                ${countShort ? '<button type="button" class="m-link" data-m-smart-see>See them</button>' : ''}
-              </div>
+              <div class="m-phone-count">${phoneCountHtml()}</div>
             </div>
             <aside class="m-smart-preview" aria-label="Songs that match" aria-live="polite"${s.previewBusy ? ' aria-busy="true"' : ''}>
               <div class="m-smart-preview-head">
@@ -286,7 +298,7 @@
           <div class="m-more-cue" aria-hidden="true">More below</div>`}
           <footer class="m-sheet-foot">
             ${editing && !s.loading && !s.error ? '<button type="button" class="btn btn-danger btn-sm" data-m-smart-delete>Delete</button>' : ''}
-            <span class="m-sheet-status" role="status">${esc(s.saveError)}</span>
+            <span class="m-sheet-status" id="m-smart-status" role="status">${esc(s.saveError)}</span>
             <button type="button" class="btn btn-ghost" data-m-smart-cancel>Cancel</button>
             <button type="submit" class="btn btn-primary"${s.saving || s.loading || s.error ? ' disabled' : ''}>Save</button>
           </footer>
@@ -317,6 +329,13 @@
       if (sel) el.querySelector(sel)?.focus();
     }
 
+    function seeSongs(on) {
+      s.seeing = on;
+      rerender();
+      el.querySelector(on ? '[data-m-smart-back]' : '[data-m-smart-see]')?.focus();
+      if (onOpenChange) onOpenChange();
+    }
+
     // ── Preview ─────────────────────────────────────────────────────
     function setPreviewBusy(busy) {
       if (!s) return;
@@ -344,8 +363,9 @@
         setPreviewBusy(false);
         return;
       }
-      const problem = core.validateRules(s.rules);
-      if (problem) {
+      s.unfinished = core.unfinishedRule(s.rules);
+      const problem = s.unfinished ? '' : core.validateRules(s.rules);
+      if (problem || s.unfinished) {
         s.previewError = problem;
         s.total = null;
         setPreviewBusy(false);
@@ -384,9 +404,9 @@
         box.innerHTML = `<div class="m-smart-preview-head">${back}<span class="m-smart-count">${esc(countShort)}</span></div>${previewHtml()}`;
       }
       const line = el.querySelector('[data-m-limit-line]');
-      if (line) line.textContent = s.total === null ? '' : core.smartCountLine(s.total, s.plays);
+      if (line) line.textContent = s.total === null ? '' : core.smartLimitLine(s.total, s.plays);
       const phone = el.querySelector('.m-phone-count');
-      if (phone) phone.innerHTML = `<span>${esc(countShort)}</span>${countShort ? '<button type="button" class="m-link" data-m-smart-see>See them</button>' : ''}`;
+      if (phone) phone.innerHTML = phoneCountHtml();
     }
 
     function changed(structural) {
@@ -420,6 +440,8 @@
         s.dirty = true;
         if (s.saveError && s.name.trim()) {
           s.saveError = '';
+          s.nameMissing = false;
+          t.removeAttribute('aria-invalid');
           const status = el.querySelector('.m-sheet-status');
           if (status) status.textContent = '';
         }
@@ -507,8 +529,8 @@
       const t = ev.target;
       if (t === el) { close(); return; }
       if (t.closest('[data-m-smart-cancel]')) { close(); return; }
-      if (t.closest('[data-m-smart-see]')) { s.seeing = true; rerender(); return; }
-      if (t.closest('[data-m-smart-back]')) { s.seeing = false; rerender(); return; }
+      if (t.closest('[data-m-smart-see]')) { seeSongs(true); return; }
+      if (t.closest('[data-m-smart-back]')) { seeSongs(false); return; }
       if (t.closest('[data-m-smart-delete]')) { remove(); return; }
       const addRule = t.closest('[data-m-add-rule]');
       if (addRule) {
@@ -566,8 +588,16 @@
       const name = String(s.name || '').trim();
       if (!name) {
         s.saveError = 'Give this playlist a name.';
+        s.nameMissing = true;
         rerender();
         el.querySelector('[data-m-smart-name]')?.focus();
+        return false;
+      }
+      const unfinished = core.unfinishedRule(s.rules);
+      if (unfinished) {
+        s.saveError = 'One rule has no value yet. Fill it in or remove it.';
+        rerender();
+        el.querySelector(`[data-m-rule-value="${unfinished.join('.')}"]`)?.focus();
         return false;
       }
       const problem = core.validateRules(s.rules);
@@ -624,13 +654,13 @@
       handleEscape: () => {
         if (!el) return false;
         if (s?.seeing) {
-          s.seeing = false;
-          rerender();
+          seeSongs(false);
           return true;
         }
         close();
         return true;
       },
+      isSeeing: () => Boolean(el && s?.seeing),
       contains: node => Boolean(el && node && el.contains(node)),
       destroy: () => teardown(),
     };

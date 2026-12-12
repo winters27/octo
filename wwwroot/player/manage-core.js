@@ -1207,10 +1207,27 @@
   function defaultValueFor(type, op) {
     if (NO_VALUE_OPS.has(op)) return undefined;
     if (type === 'bool') return true;
-    if (op === 'between') return type === 'date' ? ['', ''] : [0, 0];
+    if (op === 'between') return ['', ''];
     if (op === 'inthelast' || op === 'notinthelast') return 30;
-    if (type === 'number') return 0;
     return '';
+  }
+
+  function needsValue(rule) {
+    const info = fieldInfo(rule?.field, true);
+    if (!info || info.type === 'bool' || NO_VALUE_OPS.has(rule.op)) return false;
+    if (info.type === 'text' && (rule.op === 'is' || rule.op === 'isnot')) return false;
+    const values = Array.isArray(rule.value) ? rule.value : [rule.value];
+    return values.some(v => v === undefined || v === null || String(v).trim() === '');
+  }
+
+  function unfinishedRule(node, path = []) {
+    const children = asArray(node?.rules);
+    for (let i = 0; i < children.length; i += 1) {
+      const at = path.concat(i);
+      const found = isGroup(children[i]) ? unfinishedRule(children[i], at) : (needsValue(children[i]) ? at : null);
+      if (found) return found;
+    }
+    return null;
   }
 
   function treeStats(node, depth = 0) {
@@ -1244,11 +1261,10 @@
     return '';
   }
 
-  function smartCountLine(total, plays = total) {
+  function smartLimitLine(total, plays = total) {
     const n = num(total);
     const p = plays === null || plays === undefined ? n : num(plays, n);
-    const match = `${plural(n, 'song', 'songs')} ${n === 1 ? 'matches' : 'match'}.`;
-    return p < n ? `${match} It plays the first ${fmtCount(p)}.` : match;
+    return p < n ? `It plays the first ${fmtCount(p)}.` : '';
   }
 
   function setSmartLimit(rules, on, unit, amount) {
@@ -1341,7 +1357,8 @@
     defaultValueFor,
     treeStats,
     validateRules,
-    smartCountLine,
+    unfinishedRule,
+    smartLimitLine,
     smartCountShort,
     setSmartLimit,
   };
