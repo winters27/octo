@@ -14,6 +14,12 @@ pub trait IRadioSource: Send + Sync {
     /// Switched on and set up. A source that is unreachable still says true and answers nothing.
     fn available(&self) -> bool;
 
+    /// Answers from this server's own data, with no network call, so a radio can start on its
+    /// answer while the others are still on their way.
+    fn local(&self) -> bool {
+        false
+    }
+
     /// Songs like the seed. `Err` when the source fails: the set counts it as a failure.
     async fn songs_like(
         &self,

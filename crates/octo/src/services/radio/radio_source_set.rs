@@ -15,6 +15,7 @@ use octo_core::radio::radio_provider::{
 use octo_core::radio::{RadioAnswer, RadioSeed};
 use octo_core::settings::{RadioSourceSettings, SettingsStore};
 use parking_lot::Mutex;
+use tokio::task::{self, JoinSet};
 use tracing::{info, warn};
 
 use super::radio_outcome_store::RadioOutcomeStore;
@@ -58,6 +59,11 @@ impl RadioSourceSet {
     /// `SourceTimeout = ...`, for tests.
     pub fn set_source_timeout(&self, timeout: Duration) {
         *self.source_timeout.lock() = timeout;
+    }
+
+    /// The longest one source is waited for.
+    pub fn source_timeout(&self) -> Duration {
+        *self.source_timeout.lock()
     }
 
     /// `Rest = ...`, for tests.
@@ -163,6 +169,56 @@ impl RadioSourceSet {
         answers.into_iter().map(|(answer, _)| answer).collect()
     }
 
+    /// [`Self::ask_all`], started: every source is asked at once on its own task, and the answers
+    /// are read as they arrive. Each one is still bounded by the source timeout and counted toward
+    /// the source's rest exactly as in [`Self::ask_all`]; dropping the [`RadioAsk`] stops the asks
+    /// still running, which then count for nothing.
+    pub fn start_asking(
+        self: &Arc<Self>,
+        seed: &RadioSeed,
+        count: i32,
+        auth: &IndexMap<String, String>,
+        only: Option<&(dyn Fn(&dyn IRadioSource) -> bool + Sync)>,
+    ) -> RadioAsk {
+        let asked: Vec<Arc<dyn IRadioSource>> = self
+            .available()
+            .into_iter()
+            .filter(|source| only.is_none_or(|only| only(source.as_ref())))
+            .collect();
+        let resting = self.resting(only);
+        let mut pending = JoinSet::new();
+        let mut sources = HashMap::new();
+        for (index, source) in asked.iter().enumerate() {
+            let set = Arc::clone(self);
+            let source = Arc::clone(source);
+            let seed = seed.clone();
+            let auth = auth.clone();
+            let local = source.local();
+            let provider = source.provider();
+            let running = pending.spawn(async move {
+                let ((answer, clean), trouble) =
+                    lookup_trouble::watch(set.ask(source.as_ref(), source.songs_like(&seed, count, &auth)))
+                        .await;
+                Arrival {
+                    index,
+                    local,
+                    answer,
+                    clean,
+                    core: trouble.core,
+                }
+            });
+            sources.insert(running.id(), (index, local, provider));
+        }
+        RadioAsk {
+            local_left: asked.iter().filter(|source| source.local()).count(),
+            asked: asked.len(),
+            pending,
+            sources,
+            arrived: Vec::new(),
+            resting,
+        }
+    }
+
     pub async fn tag_all(&self, tag: &str, count: i32) -> Vec<RadioAnswer> {
         let asked = self.available();
         let resting = self.resting(None);
@@ -251,6 +307,96 @@ impl RadioSourceSet {
             "Radio source {provider} failed {FAILURES_BEFORE_REST} times in a row; resting it for {} minutes",
             rest.num_seconds() as f64 / 60.0
         );
+    }
+}
+
+/// One source's answer as it arrived: the source's place in the list of sources asked, whether
+/// it answers from this server's own data, whether it answered cleanly, and whether its lookup
+/// met trouble in Octo's own core (noted for the radio once the answer is read).
+pub struct Arrival {
+    pub index: usize,
+    pub local: bool,
+    pub answer: RadioAnswer,
+    pub clean: bool,
+    core: bool,
+}
+
+/// The sources [`RadioSourceSet::start_asking`] asked, each on its own task, answering as they
+/// arrive. Dropping it stops the asks still running.
+pub struct RadioAsk {
+    pending: JoinSet<Arrival>,
+    sources: HashMap<task::Id, (usize, bool, &'static str)>,
+    arrived: Vec<Arrival>,
+    asked: usize,
+    local_left: usize,
+    resting: bool,
+}
+
+impl RadioAsk {
+    /// The next answer to arrive, kept with the ones before it; None once every source asked has
+    /// answered. An ask that panicked is an answer of nothing that did not answer cleanly.
+    pub async fn next(&mut self) -> Option<&Arrival> {
+        let arrival = match self.pending.join_next_with_id().await? {
+            Ok((_, arrival)) => arrival,
+            Err(failed) => {
+                let (index, local, provider) =
+                    self.sources
+                        .get(&failed.id())
+                        .copied()
+                        .unwrap_or((usize::MAX, false, LIBRARY));
+                warn!("Radio source {provider} stopped before it answered; left out");
+                Arrival {
+                    index,
+                    local,
+                    answer: RadioAnswer::nothing(provider),
+                    clean: false,
+                    core: false,
+                }
+            }
+        };
+        if arrival.core {
+            lookup_trouble::note_core();
+        }
+        if arrival.local {
+            self.local_left = self.local_left.saturating_sub(1);
+        }
+        self.arrived.push(arrival);
+        self.arrived.last()
+    }
+
+    /// Whether every source that answers from this server's own data has answered.
+    pub fn local_done(&self) -> bool {
+        self.local_left == 0
+    }
+
+    /// Whether a source asked over the network has not answered yet.
+    pub fn network_pending(&self) -> bool {
+        self.arrived.len() < self.asked && self.local_done()
+    }
+
+    /// The answers so far, in the order the sources are listed, as [`RadioSourceSet::ask_all`]
+    /// gives them.
+    pub fn answers(&self) -> Vec<RadioAnswer> {
+        let mut arrived: Vec<&Arrival> = self.arrived.iter().collect();
+        arrived.sort_by_key(|arrival| arrival.index);
+        arrived
+            .into_iter()
+            .map(|arrival| arrival.answer.clone())
+            .collect()
+    }
+
+    /// Every answer, once every source has answered or timed out, in the order the sources are
+    /// listed, with the lookup marked as [`RadioSourceSet::ask_all`] marks it.
+    pub async fn all(mut self) -> Vec<RadioAnswer> {
+        while self.next().await.is_some() {}
+        self.arrived.sort_by_key(|arrival| arrival.index);
+        let answers: Vec<(RadioAnswer, bool)> = self
+            .arrived
+            .into_iter()
+            .map(|arrival| (arrival.answer, arrival.clean))
+            .collect();
+        note_unanswered(&answers, self.resting);
+        answers.into_iter().map(|(answer, _)| answer).collect()
     }
 }
 
@@ -508,6 +654,171 @@ mod tests {
         let providers: Vec<&str> = answers.iter().map(|a| a.provider.as_str()).collect();
         assert_eq!(providers, [YOU_TUBE_MUSIC]);
         assert_eq!(last_fm.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A source held at a gate the test opens, or one answering from this server's own data.
+    struct Gated {
+        provider: &'static str,
+        local: bool,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait]
+    impl IRadioSource for Gated {
+        fn provider(&self) -> &'static str {
+            self.provider
+        }
+
+        fn available(&self) -> bool {
+            true
+        }
+
+        fn local(&self) -> bool {
+            self.local
+        }
+
+        async fn songs_like(
+            &self,
+            _seed: &RadioSeed,
+            _count: i32,
+            _auth: &IndexMap<String, String>,
+        ) -> anyhow::Result<RadioAnswer> {
+            if !self.local {
+                self.gate.acquire().await?.forget();
+            }
+            Ok(RadioAnswer::new(
+                self.provider,
+                RadioMatch::Song,
+                vec![octo_core::last_fm::SimilarTrack::new("Portishead", "Roads", 1.0)],
+                Vec::new(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn answers_are_read_as_they_arrive_and_all_keeps_the_order_of_the_sources() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let sources: Vec<Arc<dyn IRadioSource>> = vec![
+            Arc::new(Gated {
+                provider: LAST_FM,
+                local: false,
+                gate: Arc::clone(&gate),
+            }),
+            Arc::new(Gated {
+                provider: OPEN_MUSIC_GRAPH,
+                local: true,
+                gate: Arc::clone(&gate),
+            }),
+        ];
+        let set = Arc::new(set(RadioSourceSettings::default(), sources));
+        let mut ask = set.start_asking(&seed(), 10, &IndexMap::new(), None);
+
+        let first = ask.next().await.expect("the local source answers");
+        assert_eq!(first.answer.provider, OPEN_MUSIC_GRAPH);
+        assert!(first.local && first.clean);
+        assert!(ask.local_done() && ask.network_pending());
+        assert_eq!(ask.answers().len(), 1);
+
+        gate.add_permits(1);
+        let providers: Vec<String> = ask
+            .all()
+            .await
+            .into_iter()
+            .map(|answer| answer.provider)
+            .collect();
+        assert_eq!(providers, [LAST_FM, OPEN_MUSIC_GRAPH]);
+    }
+
+    #[tokio::test]
+    async fn an_ask_runs_to_its_answer_while_nobody_reads_it() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let source: Arc<dyn IRadioSource> = Arc::new(Gated {
+            provider: LAST_FM,
+            local: false,
+            gate: Arc::clone(&gate),
+        });
+        let set = Arc::new(set(RadioSourceSettings::default(), vec![source]));
+        let unread = set.start_asking(&seed(), 10, &IndexMap::new(), None);
+
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while gate.available_permits() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the ask passes its gate though nobody reads its answer");
+        assert_eq!(unread.all().await.len(), 1);
+    }
+
+    struct CoreTrouble;
+
+    #[async_trait]
+    impl IRadioSource for CoreTrouble {
+        fn provider(&self) -> &'static str {
+            LAST_FM
+        }
+
+        fn available(&self) -> bool {
+            true
+        }
+
+        async fn songs_like(
+            &self,
+            _seed: &RadioSeed,
+            _count: i32,
+            _auth: &IndexMap<String, String>,
+        ) -> anyhow::Result<RadioAnswer> {
+            lookup_trouble::note_core();
+            Ok(RadioAnswer::nothing(LAST_FM))
+        }
+    }
+
+    #[tokio::test]
+    async fn core_trouble_met_by_an_ask_reaches_the_radio_that_reads_it() {
+        let set = Arc::new(set(
+            RadioSourceSettings::default(),
+            vec![Arc::new(CoreTrouble) as Arc<dyn IRadioSource>],
+        ));
+        let (_, trouble) = lookup_trouble::watch(async {
+            set.start_asking(&seed(), 10, &IndexMap::new(), None).all().await
+        })
+        .await;
+        assert!(trouble.core);
+    }
+
+    struct Panics;
+
+    #[async_trait]
+    impl IRadioSource for Panics {
+        fn provider(&self) -> &'static str {
+            YOU_TUBE_MUSIC
+        }
+
+        fn available(&self) -> bool {
+            true
+        }
+
+        async fn songs_like(
+            &self,
+            _seed: &RadioSeed,
+            _count: i32,
+            _auth: &IndexMap<String, String>,
+        ) -> anyhow::Result<RadioAnswer> {
+            panic!("a broken source")
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ask_that_panics_is_an_answer_of_nothing_and_the_others_still_count() {
+        let sources: Vec<Arc<dyn IRadioSource>> =
+            vec![Arc::new(Panics), FakeSource::new(LAST_FM, Behavior::Roads)];
+        let set = Arc::new(set(RadioSourceSettings::default(), sources));
+        let answers = set.start_asking(&seed(), 10, &IndexMap::new(), None).all().await;
+        let counts: Vec<(&str, usize)> = answers
+            .iter()
+            .map(|answer| (answer.provider.as_str(), answer.count()))
+            .collect();
+        assert_eq!(counts, [(YOU_TUBE_MUSIC, 0), (LAST_FM, 1)]);
     }
 
     /// A station build's lookup is not answered when no source answered cleanly, a resting one

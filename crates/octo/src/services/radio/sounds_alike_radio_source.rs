@@ -35,6 +35,10 @@ impl IRadioSource for SoundsAlikeRadioSource {
         self.settings.current().radio_sources.sounds_alike
     }
 
+    fn local(&self) -> bool {
+        true
+    }
+
     async fn songs_like(
         &self,
         seed: &RadioSeed,

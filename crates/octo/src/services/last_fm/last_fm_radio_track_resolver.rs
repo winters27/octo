@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use indexmap::IndexMap;
 use octo_core::common::dotnet;
@@ -13,7 +13,9 @@ use octo_core::models::domain::Song;
 use octo_core::soulseek::StreamFacts;
 use octo_core::soulseek::catalog_length::CatalogSource;
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
+use parking_lot::Mutex;
 use serde_json::Value;
+use tokio::sync::OnceCell;
 use tracing::debug;
 
 pub use octo_core::last_fm::last_fm_radio_track_resolver::is_same_recording;
@@ -33,18 +35,24 @@ pub struct ScrobbleDetails {
 }
 
 /// Outcome of checking whether the listener already owns a recording in Navidrome.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum LocalLookup {
     Owned(Song),
     NotOwned,
     Failed,
 }
 
+/// Library lookups one radio already made or started, by the exact artist and title asked, so
+/// a lookup begun while the radio waits for its slower sources is not made twice. Only answers
+/// are kept: a lookup that failed is made again when asked again.
+type LocalLookups = Mutex<HashMap<(String, String), Arc<OnceCell<LocalLookup>>>>;
+
 #[derive(Clone)]
 pub struct LastFmRadioTrackResolver {
     proxy: SubsonicProxyService,
     metadata: Arc<dyn IMusicMetadataService>,
     registry: Arc<ExternalIdRegistry>,
+    lookups: Option<Arc<LocalLookups>>,
 }
 
 impl LastFmRadioTrackResolver {
@@ -57,6 +65,17 @@ impl LastFmRadioTrackResolver {
             proxy,
             metadata,
             registry,
+            lookups: None,
+        }
+    }
+
+    /// This resolver, keeping each library lookup it makes from now on for the copies made from
+    /// it: one radio's lookups, made once each. The same credentials must be passed to every
+    /// lookup of the copies.
+    pub fn remembering(&self) -> Self {
+        LastFmRadioTrackResolver {
+            lookups: Some(Arc::new(Mutex::new(HashMap::new()))),
+            ..self.clone()
         }
     }
 
@@ -261,6 +280,35 @@ impl LastFmRadioTrackResolver {
     /// Three-state local ownership lookup against Navidrome: distinguishes a confirmed miss
     /// (`NotOwned`) from a network/HTTP/parse failure or unreadable matching row (`Failed`).
     pub async fn try_find_local_match_checked(
+        &self,
+        artist: &str,
+        title: &str,
+        authenticated_parameters: &IndexMap<String, String>,
+    ) -> LocalLookup {
+        let Some(lookups) = &self.lookups else {
+            return self.look_up_local(artist, title, authenticated_parameters).await;
+        };
+        let cell = Arc::clone(
+            lookups
+                .lock()
+                .entry((artist.to_string(), title.to_string()))
+                .or_default(),
+        );
+        let looked_up = cell
+            .get_or_try_init(|| async {
+                match self.look_up_local(artist, title, authenticated_parameters).await {
+                    LocalLookup::Failed => Err(LocalLookup::Failed),
+                    answered => Ok(answered),
+                }
+            })
+            .await;
+        match looked_up {
+            Ok(answered) => answered.clone(),
+            Err(failed) => failed,
+        }
+    }
+
+    async fn look_up_local(
         &self,
         artist: &str,
         title: &str,

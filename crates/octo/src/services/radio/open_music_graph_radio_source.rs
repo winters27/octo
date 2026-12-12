@@ -155,6 +155,10 @@ impl IRadioSource for OpenMusicGraphRadioSource {
         self.settings.current().radio_sources.open_music_graph && self.store.has_data()
     }
 
+    fn local(&self) -> bool {
+        true
+    }
+
     async fn songs_like(
         &self,
         seed: &RadioSeed,

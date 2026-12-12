@@ -1,10 +1,13 @@
 //! Radio from one song, album or artist (getSimilarSongs): every source asked at once, their
 //! answers blended, resolved local first, and each song marked with the source it came from.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
 use indexmap::IndexMap;
 use octo_core::common::skipped_takes;
 use octo_core::last_fm::last_fm_radio_placement::{self, Spacing};
@@ -19,12 +22,14 @@ use octo_core::radio::radio_provider::{self, LIBRARY, SOUNDS_ALIKE};
 use octo_core::radio::{RadioAnswer, RadioMatch, RadioSeed};
 use octo_core::settings::{ExplicitFilter, SettingsStore};
 use parking_lot::Mutex;
+use serde_json::Value;
 use tokio::sync::Semaphore;
+use tokio::task::{AbortHandle, JoinSet};
 use tracing::{debug, info};
 
 use super::radio_outcome_store::RadioOutcomeStore;
 use super::radio_source::IRadioSource;
-use super::radio_source_set::RadioSourceSet;
+use super::radio_source_set::{RadioAsk, RadioSourceSet};
 use crate::services::family::{FamilyStore, kid_filter};
 use crate::services::last_fm::LastFmRadioTrackResolver;
 use crate::services::sonic::SonicStore;
@@ -38,6 +43,212 @@ pub const DISCOVERY_RESOLVE_BUDGET: Duration = Duration::from_millis(4_500);
 
 /// Number of picks resolved concurrently in each discovery batch.
 const DISCOVERY_BATCH_SIZE: usize = 12;
+
+/// A two-part radio ([`SongRadioService::start`]) hands over up to 10 songs first: enough to play
+/// on while the sources over the network answer, few enough to resolve at once.
+pub const HEAD_SONGS: i32 = 10;
+
+/// How long the rest of a two-part radio is kept for its follow-up. Its listener may ask for it
+/// again until then (an app retrying after a dropped connection); past it, or pushed out by
+/// [`FOLLOW_UPS_KEPT_AT_MOST`] newer ones, it is dropped and its work stopped.
+pub const FOLLOW_UP_KEPT: Duration = Duration::from_secs(120);
+
+/// Added to the longest a rest can take ([`SongRadioService::follow_up_wait`]) before a
+/// follow-up stops waiting for it.
+pub const FOLLOW_UP_MARGIN: Duration = Duration::from_secs(5);
+
+/// The two-part radios kept at once; past it the oldest is dropped and its work stopped.
+pub const FOLLOW_UPS_KEPT_AT_MOST: usize = 64;
+
+/// The memory the kept rests may hold together ([`rest_bytes`]); past it the oldest are dropped.
+pub const FOLLOW_UP_BYTES_AT_MOST: usize = 32 * 1024 * 1024;
+
+/// Library lookups started at once while the slower sources answer, as many as the resolution
+/// itself runs.
+const LOOK_AHEAD_AT_ONCE: usize = 10;
+
+/// What a follow-up finds: the rest of the radio; no radio under that token for this listener
+/// (never started, past [`FOLLOW_UP_KEPT`], pushed out, or another listener's); or a rest not
+/// ready within [`SongRadioService::follow_up_wait`].
+#[derive(Debug)]
+pub enum FollowUpAnswer {
+    Rest(Vec<Song>),
+    Gone,
+    Late,
+}
+
+/// One radio asked for, owned, so its second part can be made after the first went out.
+#[derive(Clone)]
+pub struct SourceAsk {
+    pub seed: RadioSeed,
+    pub count: i32,
+    pub listener: Option<String>,
+    pub auth: IndexMap<String, String>,
+    pub bans: IgnoreCaseKeys,
+    pub resolver: LastFmRadioTrackResolver,
+    pub client_order: bool,
+    pub discovery_target: Option<i32>,
+}
+
+/// The rest of a two-part radio, for the listener it was started for, and the task making it.
+/// Dropping it (expired or pushed out) stops the task; a follow-up waiting on it makes the rest
+/// itself, and drops that work when it stops waiting.
+struct FollowUp {
+    listener: Option<String>,
+    made: Instant,
+    rest: Shared<BoxFuture<'static, Vec<Song>>>,
+    bytes: Arc<AtomicUsize>,
+    maker: AbortHandle,
+}
+
+impl Drop for FollowUp {
+    fn drop(&mut self) {
+        self.maker.abort();
+    }
+}
+
+/// How many songs each source is asked for: a few more than the radio holds, since filler and
+/// the listener's one-star songs are left out, and more for a radio mostly of outside songs.
+fn ask_count(count: i32, discovery_target: Option<i32>) -> i32 {
+    match discovery_target {
+        Some(pct) if pct >= 50 => 150,
+        _ => (count + 10).min(100),
+    }
+}
+
+/// How many of the blend's first picks are looked up ahead: every pick a radio with no
+/// discovery share resolves, and for one with a share about as many as it resolves before its
+/// quotas are met.
+fn look_ahead_count(count: i32, discovery_target: Option<i32>) -> usize {
+    let resolved = (f64::from(count.max(0)) * PICK_HEADROOM).ceil() as usize;
+    match discovery_target {
+        None => resolved,
+        Some(_) => resolved.max(count.max(0) as usize + DISCOVERY_BATCH_SIZE),
+    }
+}
+
+fn not_sounds_alike(source: &dyn IRadioSource) -> bool {
+    source.provider() != SOUNDS_ALIKE
+}
+
+/// The rests kept no longer than `kept_for`.
+fn drop_expired(follow_ups: &mut HashMap<String, FollowUp>, kept_for: Duration) {
+    follow_ups.retain(|_, kept| kept.made.elapsed() < kept_for);
+}
+
+fn drop_oldest(follow_ups: &mut HashMap<String, FollowUp>) {
+    let oldest = follow_ups
+        .iter()
+        .min_by_key(|(_, kept)| kept.made)
+        .map(|(token, _)| token.clone());
+    if let Some(oldest) = oldest {
+        follow_ups.remove(&oldest);
+    }
+}
+
+fn kept_bytes(follow_ups: &HashMap<String, FollowUp>) -> usize {
+    follow_ups
+        .values()
+        .map(|kept| kept.bytes.load(Ordering::Relaxed))
+        .sum()
+}
+
+/// The oldest rests out until the others hold at most `bytes_at_most`, the newest always kept.
+fn drop_past_bytes(follow_ups: &mut HashMap<String, FollowUp>, bytes_at_most: usize) {
+    while follow_ups.len() > 1 && kept_bytes(follow_ups) > bytes_at_most {
+        drop_oldest(follow_ups);
+    }
+}
+
+/// The memory a finished rest holds: its songs, their texts and the library rows they carry.
+fn rest_bytes(rest: &Vec<Song>) -> usize {
+    rest.capacity() * size_of::<Song>() + rest.iter().map(song_heap_bytes).sum::<usize>()
+}
+
+fn song_heap_bytes(song: &Song) -> usize {
+    let named = [&song.id, &song.title, &song.artist, &song.album];
+    let optional = [
+        &song.artist_id,
+        &song.album_id,
+        &song.genre,
+        &song.suffix,
+        &song.cover_art_url,
+        &song.cover_art_url_large,
+        &song.isrc,
+        &song.release_date,
+        &song.album_artist,
+        &song.external_provider,
+        &song.external_id,
+        &song.music_brainz_recording_id,
+        &song.primary_artist,
+        &song.suggested_by,
+    ];
+    let lists = [&song.isrcs, &song.artists, &song.credited_artists];
+    let texts: usize = named
+        .into_iter()
+        .chain(optional.into_iter().flatten())
+        .chain(lists.into_iter().flatten())
+        .map(String::capacity)
+        .sum();
+    let lists: usize = lists
+        .into_iter()
+        .map(|list| list.capacity() * size_of::<String>())
+        .sum();
+    let row = song.library_row.as_deref().map_or(0, |row| {
+        2 * size_of::<usize>() + size_of::<Value>() + value_heap_bytes(row)
+    });
+    texts + lists + row
+}
+
+/// What a JSON value holds beyond itself. An object is an insertion-ordered map: a table of
+/// positions seven eighths full at most, with room for as many fields as the table takes.
+fn value_heap_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text.capacity(),
+        Value::Array(items) => {
+            items.capacity() * size_of::<Value>() + items.iter().map(value_heap_bytes).sum::<usize>()
+        }
+        Value::Object(fields) if !fields.is_empty() => {
+            let table = (fields.len() * 8).div_ceil(7).next_power_of_two();
+            let field = size_of::<u64>() + size_of::<String>() + size_of::<Value>();
+            table * 7 / 8 * field
+                + table * (size_of::<usize>() + 1)
+                + fields
+                    .iter()
+                    .map(|(name, value)| name.capacity() + value_heap_bytes(value))
+                    .sum::<usize>()
+        }
+        _ => 0,
+    }
+}
+
+/// What follows a head already sent: [`not_in_head`], spaced by artist from the head's last song
+/// on, so the same artist never plays on both sides of the seam.
+fn after_head(head: &[Song], full: Vec<Song>, count: i32) -> Vec<Song> {
+    last_fm_radio_spacing::spread(
+        &not_in_head(head, full, count),
+        |song: &Song| Some(song.artist.clone()),
+        head.last().map(|song| song.artist.as_str()),
+    )
+}
+
+/// The full radio with the head already sent left out (the same library song, or the same
+/// artist and title), at most `count` songs in all with the head.
+fn not_in_head(head: &[Song], full: Vec<Song>, count: i32) -> Vec<Song> {
+    let ids: HashSet<&str> = head.iter().map(|song| song.id.as_str()).collect();
+    let keys: HashSet<String> = head
+        .iter()
+        .map(|song| seed_normalizer::track_key(&song.artist, &song.title))
+        .collect();
+    let room = (count.max(0) as usize).saturating_sub(head.len());
+    full.into_iter()
+        .filter(|song| {
+            !ids.contains(song.id.as_str())
+                && !keys.contains(&seed_normalizer::track_key(&song.artist, &song.title))
+        })
+        .take(room)
+        .collect()
+}
 
 /// Song radio: the parts shared across requests, with each request's resolver handed to
 /// [`SongRadioService::build`].
@@ -54,6 +265,11 @@ pub struct SongRadioService {
     resolve_budget: Mutex<Duration>,
     /// The family, whose kid profiles get clean radio.
     family: Option<Arc<FamilyStore>>,
+    follow_up_bytes_at_most: Mutex<usize>,
+    /// The rest of each two-part radio, by its follow-up token: at most
+    /// [`FOLLOW_UPS_KEPT_AT_MOST`], none older than `follow_up_kept`.
+    follow_ups: Mutex<HashMap<String, FollowUp>>,
+    follow_up_kept: Mutex<Duration>,
 }
 
 impl SongRadioService {
@@ -70,7 +286,10 @@ impl SongRadioService {
             outcomes,
             randomizer: Mutex::new(default_randomizer()),
             resolve_budget: Mutex::new(DISCOVERY_RESOLVE_BUDGET),
+            follow_up_bytes_at_most: Mutex::new(FOLLOW_UP_BYTES_AT_MOST),
             family: None,
+            follow_ups: Mutex::new(HashMap::new()),
+            follow_up_kept: Mutex::new(FOLLOW_UP_KEPT),
         }
     }
 
@@ -115,20 +334,212 @@ impl SongRadioService {
         client_order: bool,
         discovery_target: Option<i32>,
     ) -> Vec<Song> {
-        let discovery_target = discovery_target.map(|pct| pct.clamp(0, 100));
-        let target_count = count.max(0) as usize;
-        let ask_count = match discovery_target {
-            Some(pct) if pct >= 50 => 150,
-            _ => (count + 10).min(100),
+        let asked = SourceAsk {
+            seed: seed.clone(),
+            count,
+            listener: listener.map(str::to_string),
+            auth: auth.clone(),
+            bans: bans.clone(),
+            resolver: resolver.remembering(),
+            client_order,
+            discovery_target,
         };
-        let exclude_sounds_alike = |source: &dyn IRadioSource| source.provider() != SOUNDS_ALIKE;
+        let songs = self.whole(self.start_asking(&asked), &asked).await;
+        self.served(listener, &songs);
+        songs
+    }
+
+    /// The whole radio: every answer read as it arrives with the lookups started ahead, then
+    /// the blend of them all.
+    async fn whole(&self, mut ask: RadioAsk, asked: &SourceAsk) -> Vec<Song> {
+        let _lookups = self.look_ahead(&mut ask, asked).await;
+        let answers = ask.all().await;
+        self.finish(asked, asked.count, true, answers).await
+    }
+
+    /// The radio as it was made before answers were read as they arrive: every source waited
+    /// for, then every pick looked up. The radio bench's baseline.
+    #[cfg(test)]
+    pub(crate) async fn build_waiting_for_all(&self, asked: &SourceAsk) -> Vec<Song> {
+        let SourceAsk {
+            seed,
+            count,
+            auth,
+            discovery_target,
+            ..
+        } = asked;
+        let count = *count;
+        let clamped = discovery_target.map(|pct| pct.clamp(0, 100));
+        let source_filter: Option<&(dyn Fn(&dyn IRadioSource) -> bool + Sync)> = if clamped == Some(100) {
+            Some(&not_sounds_alike)
+        } else {
+            None
+        };
+        let lookup = RadioSeed {
+            artist: seed_normalizer::artist(&seed.artist),
+            title: seed_normalizer::title(&seed.title),
+            ..seed.clone()
+        };
+        let answers = self
+            .sources
+            .ask_all(&lookup, ask_count(count, clamped), auth, source_filter)
+            .await;
+        let songs = self.finish(asked, count, true, answers).await;
+        self.served(asked.listener.as_deref(), &songs);
+        songs
+    }
+
+    /// The radio answered at a soft deadline with the sources that have answered by then (the
+    /// others dropped), never widened to genre songs: the bench's measure of answering early.
+    #[cfg(test)]
+    pub(crate) async fn build_by_deadline(&self, asked: &SourceAsk, deadline: Duration) -> Vec<Song> {
+        let asked = SourceAsk {
+            resolver: asked.resolver.remembering(),
+            ..asked.clone()
+        };
+        let mut ask = self.start_asking(&asked);
+        let _lookups = tokio::time::timeout(deadline, self.look_ahead(&mut ask, &asked)).await;
+        let answers = ask.answers();
+        self.finish(&asked, asked.count, false, answers).await
+    }
+
+    /// [`Self::build`] for a caller that takes its radio in two parts (Octo's apps, with
+    /// `octoProgressive`). When the sources that answer from this server's own data already
+    /// know the seed well, their first [`HEAD_SONGS`] songs come back at once with a follow-up
+    /// token, while the sources over the network keep answering; [`Self::follow_up`] then hands
+    /// over the rest of the radio as [`Self::build`] would have made it, the head left out. When
+    /// they do not, the whole radio comes back as [`Self::build`] makes it, with no token.
+    pub async fn start(self: &Arc<Self>, asked: SourceAsk) -> (Vec<Song>, Option<String>) {
+        let asked = SourceAsk {
+            resolver: asked.resolver.remembering(),
+            ..asked
+        };
+        let mut ask = self.start_asking(&asked);
+        while !ask.local_done() {
+            if ask.next().await.is_none() {
+                break;
+            }
+        }
+        let local = ask.answers();
+        let knows_seed = asked.seed.is_artist() || !radio_blend::library_led(&local, asked.count);
+        let leads = asked.count > HEAD_SONGS && knows_seed;
+        let head = if leads {
+            self.finish(&asked, HEAD_SONGS.min(asked.count), false, local)
+                .await
+        } else {
+            Vec::new()
+        };
+        if head.is_empty() {
+            let songs = self.whole(ask, &asked).await;
+            self.served(asked.listener.as_deref(), &songs);
+            return (songs, None);
+        }
+        self.served(asked.listener.as_deref(), &head);
+        info!(
+            "Radio for '{} - {}': {} songs from this server's own sources first, the rest to follow",
+            asked.seed.artist,
+            asked.seed.title,
+            head.len()
+        );
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let listener = asked.listener.clone();
+        let service = Arc::clone(self);
+        let sent = head.clone();
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::clone(&bytes);
+        let rest: BoxFuture<'static, Vec<Song>> = Box::pin(async move {
+            let full = service.whole(ask, &asked).await;
+            let rest = after_head(&sent, full, asked.count);
+            service.served(asked.listener.as_deref(), &rest);
+            finished.store(rest_bytes(&rest), Ordering::Relaxed);
+            let bytes_at_most = *service.follow_up_bytes_at_most.lock();
+            drop_past_bytes(&mut service.follow_ups.lock(), bytes_at_most);
+            rest
+        });
+        let rest = rest.shared();
+        let maker = tokio::spawn(rest.clone()).abort_handle();
+        let kept_for = *self.follow_up_kept.lock();
+        let bytes_at_most = *self.follow_up_bytes_at_most.lock();
+        let mut follow_ups = self.follow_ups.lock();
+        drop_expired(&mut follow_ups, kept_for);
+        while follow_ups.len() >= FOLLOW_UPS_KEPT_AT_MOST {
+            drop_oldest(&mut follow_ups);
+        }
+        follow_ups.insert(
+            token.clone(),
+            FollowUp {
+                listener,
+                made: Instant::now(),
+                rest,
+                bytes,
+                maker,
+            },
+        );
+        drop_past_bytes(&mut follow_ups, bytes_at_most);
+        (head, Some(token))
+    }
+
+    /// The memory the finished rests kept now hold, as [`FOLLOW_UP_BYTES_AT_MOST`] counts it.
+    pub fn follow_up_bytes(&self) -> usize {
+        kept_bytes(&self.follow_ups.lock())
+    }
+
+    /// The memory the kept rests may hold ([`FOLLOW_UP_BYTES_AT_MOST`]), for tests.
+    pub fn set_follow_up_bytes_at_most(&self, bytes: usize) {
+        *self.follow_up_bytes_at_most.lock() = bytes;
+    }
+
+    /// How many two-part radios are kept for their follow-up now.
+    pub fn follow_ups_kept(&self) -> usize {
+        self.follow_ups.lock().len()
+    }
+
+    /// How long the rest of a two-part radio is kept ([`FOLLOW_UP_KEPT`]), for tests.
+    pub fn set_follow_up_kept(&self, kept: Duration) {
+        *self.follow_up_kept.lock() = kept;
+    }
+
+    /// The longest a follow-up waits for its rest: the sources' answers and the genre songs a
+    /// radio short of outside songs asks for after them (each within the source timeout), the
+    /// resolution budget, and [`FOLLOW_UP_MARGIN`].
+    pub fn follow_up_wait(&self) -> Duration {
+        self.sources.source_timeout() * 2 + *self.resolve_budget.lock() + FOLLOW_UP_MARGIN
+    }
+
+    /// The rest of the radio [`Self::start`] began under `token`, once its sources have all
+    /// answered, for the listener it was started for, as often as they ask until it is dropped.
+    pub async fn follow_up(&self, token: &str, listener: Option<&str>) -> FollowUpAnswer {
+        let kept_for = *self.follow_up_kept.lock();
+        let rest = {
+            let mut follow_ups = self.follow_ups.lock();
+            drop_expired(&mut follow_ups, kept_for);
+            match follow_ups.get(token) {
+                Some(kept) if kept.listener.as_deref() == listener => kept.rest.clone(),
+                _ => return FollowUpAnswer::Gone,
+            }
+        };
+        match tokio::time::timeout(self.follow_up_wait(), rest).await {
+            Ok(songs) => FollowUpAnswer::Rest(songs),
+            Err(_) => FollowUpAnswer::Late,
+        }
+    }
+
+    fn start_asking(&self, asked: &SourceAsk) -> RadioAsk {
+        let SourceAsk {
+            seed,
+            count,
+            auth,
+            discovery_target,
+            ..
+        } = asked;
+        let count = *count;
+        let discovery_target = discovery_target.map(|pct| pct.clamp(0, 100));
         let source_filter: Option<&(dyn Fn(&dyn IRadioSource) -> bool + Sync)> =
             if discovery_target == Some(100) {
-                Some(&exclude_sounds_alike)
+                Some(&not_sounds_alike)
             } else {
                 None
             };
-
         // Strip collab/feature decoration so the catalogs find the canonical artist.
         let lookup = RadioSeed {
             artist: seed_normalizer::artist(&seed.artist),
@@ -136,10 +547,103 @@ impl SongRadioService {
             ..seed.clone()
         };
         // A few more than asked for: filler and the listener's one-star songs are left out.
-        let mut answers = self
-            .sources
-            .ask_all(&lookup, ask_count, auth, source_filter)
-            .await;
+        self.sources
+            .start_asking(&lookup, ask_count(count, discovery_target), auth, source_filter)
+    }
+
+    /// Reads the answers as they arrive, and while a source is still on its way starts the
+    /// library lookups the blend of the answers so far would make (the ones already in first),
+    /// so they are done or under way when the last source answers: at most [`look_ahead_count`]
+    /// for the whole radio. Once the last source has answered, no new lookup starts (the final
+    /// resolution asks for what it needs, in its own order); the ones under way finish for it,
+    /// until the set handed back is dropped.
+    async fn look_ahead(&self, ask: &mut RadioAsk, asked: &SourceAsk) -> JoinSet<()> {
+        let SourceAsk {
+            seed,
+            count,
+            listener,
+            auth,
+            bans,
+            resolver,
+            discovery_target,
+            ..
+        } = asked;
+        let count = *count;
+        let listener = listener.as_deref();
+        let mut lookups = JoinSet::new();
+        let gate = Arc::new(Semaphore::new(LOOK_AHEAD_AT_ONCE));
+        let mut started: HashSet<(String, String)> = HashSet::new();
+        let discovery_target = discovery_target.map(|pct| pct.clamp(0, 100));
+        let looked = look_ahead_count(count, discovery_target);
+        let seed_key = seed_normalizer::track_key(&seed.artist, &seed.title);
+        let seed_id = seed.library_song.as_ref().map(|song| song.id.as_str());
+        loop {
+            if ask.network_pending() && started.len() < looked {
+                let answers: Vec<RadioAnswer> = ask
+                    .answers()
+                    .into_iter()
+                    .map(|answer| radio_blend::without_filler_or_bans(answer, bans))
+                    .collect();
+                let weights = self.sources.weights(listener, false);
+                let picks = radio_blend::blend(&answers, &weights, looked, &seed_key, seed_id, count);
+                for pick in picks {
+                    if started.len() >= looked {
+                        break;
+                    }
+                    let (None, Some(track)) = (&pick.library_song, &pick.track) else {
+                        continue;
+                    };
+                    let asked = (track.artist.clone(), track.title.clone());
+                    if !started.insert(asked.clone()) {
+                        continue;
+                    }
+                    let resolver = resolver.clone();
+                    let auth = auth.clone();
+                    let gate = Arc::clone(&gate);
+                    lookups.spawn(async move {
+                        let Ok(_permit) = gate.acquire_owned().await else {
+                            return;
+                        };
+                        resolver
+                            .try_find_local_match_checked(&asked.0, &asked.1, &auth)
+                            .await;
+                    });
+                }
+            }
+            if ask.next().await.is_none() {
+                break;
+            }
+        }
+        gate.close();
+        lookups
+    }
+
+    /// The radio from the sources' answers: the library's own neighbors and tag answers when no
+    /// catalog knows the seed, the blend, each pick resolved local first, and the order.
+    /// `widen`: a radio short of outside songs may ask the sources for its genre's songs too (a
+    /// two-part radio's first part never does, so it never waits on the network).
+    async fn finish(
+        &self,
+        asked: &SourceAsk,
+        count: i32,
+        widen: bool,
+        mut answers: Vec<RadioAnswer>,
+    ) -> Vec<Song> {
+        let SourceAsk {
+            seed,
+            listener,
+            auth,
+            bans,
+            resolver,
+            client_order,
+            discovery_target,
+            ..
+        } = asked;
+        let listener = listener.as_deref();
+        let client_order = *client_order;
+        let discovery_target = discovery_target.map(|pct| pct.clamp(0, 100));
+        let target_count = count.max(0) as usize;
+        let ask_count = ask_count(count, discovery_target);
 
         // When no catalog has songs like this very song, the seed's own tags know its style
         // better than a guess from its artist's name, which for a YouTube upload is only the
@@ -323,6 +827,7 @@ impl SongRadioService {
                     }
                 }
                 if outside_candidates.len() < target_count
+                    && widen
                     && !ran_tag_all
                     && budget.checked_sub(started.elapsed()).is_some()
                     && let Some(genre) = seed
@@ -412,6 +917,7 @@ impl SongRadioService {
 
                 if pct >= 50
                     && outside_candidates.len() < outside_target
+                    && widen
                     && !ran_tag_all
                     && budget.checked_sub(started.elapsed()).is_some()
                     && let Some(genre) = seed
@@ -482,20 +988,6 @@ impl SongRadioService {
             );
         }
 
-        if let Some(outcomes) = &self.outcomes {
-            outcomes.served(
-                listener,
-                songs.iter().map(|song| {
-                    (
-                        song.id.as_str(),
-                        radio_provider::from_display_name(song.suggested_by.as_deref()),
-                    )
-                }),
-                None,
-                true,
-            );
-        }
-
         // A library-led radio keeps its order: its neighbors often share the seed's artist (one
         // uploader for a whole playlist), and spacing by artist would push every one of them
         // back. Pure outside-only radio (100%) has no library neighbors, so keep artist spacing.
@@ -537,6 +1029,23 @@ impl SongRadioService {
                 share,
                 &mut *random,
             )
+        }
+    }
+
+    /// What radio learns from: these songs went out to `listener`, each for its source.
+    fn served(&self, listener: Option<&str>, songs: &[Song]) {
+        if let Some(outcomes) = &self.outcomes {
+            outcomes.served(
+                listener,
+                songs.iter().map(|song| {
+                    (
+                        song.id.as_str(),
+                        radio_provider::from_display_name(song.suggested_by.as_deref()),
+                    )
+                }),
+                None,
+                true,
+            );
         }
     }
 
