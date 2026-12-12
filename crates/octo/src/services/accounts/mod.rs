@@ -2,6 +2,7 @@
 //! API keys, JWT issuance, and all Subsonic / OpenSubsonic authentication forms.
 
 pub mod auth;
+mod earlier_passwords;
 pub mod error;
 pub mod store;
 pub mod throttle;
@@ -428,14 +429,25 @@ impl AccountService {
     pub async fn delete_user_by_id(&self, id: &str) -> Result<String, AccountError> {
         let deleted = self.store.delete_user_by_id(id).await;
         if deleted.is_ok() {
+            self.throttle.forget_account(id);
             self.refresh_keeper().await;
         }
         deleted
     }
 
     pub async fn delete_user_by_username(&self, username: &str) -> Result<String, AccountError> {
+        let account_id = self
+            .store
+            .get_by_username(username)
+            .await
+            .ok()
+            .flatten()
+            .map(|rec| rec.id);
         let deleted = self.store.delete_user_by_username(username).await;
         if deleted.is_ok() {
+            if let Some(account_id) = account_id {
+                self.throttle.forget_account(&account_id);
+            }
             self.refresh_keeper().await;
         }
         deleted
@@ -592,13 +604,15 @@ impl AccountService {
             return AccountAuthOutcome::InvalidCredentials;
         };
         if !constant_time_eq(stored.as_bytes(), password.as_bytes()) {
-            self.throttle.record_failure(client_ip, Some(username));
+            self.failed_sign_in(client_ip, username, &rec, |earlier| {
+                constant_time_eq(earlier.as_bytes(), password.as_bytes())
+            });
             return AccountAuthOutcome::InvalidCredentials;
         }
         if rec.disabled {
             return AccountAuthOutcome::Disabled;
         }
-        self.throttle.record_success(client_ip, Some(username));
+        self.signed_in(client_ip, username, &rec);
         let now_utc = format_utc(self.clock.now());
         let _ = self.store.touch_last_login(rec.uk, now_utc).await;
         AccountAuthOutcome::Accepted(AuthUser::from(&rec))
@@ -726,21 +740,10 @@ impl AccountService {
             return AccountAuthOutcome::InvalidCredentials;
         };
 
-        let matched = if let (Some(token), Some(salt)) = (t, s) {
-            let expected = subsonic_token(&stored, salt);
-            let provided = token.to_ascii_lowercase();
-            constant_time_eq(expected.as_bytes(), provided.as_bytes())
-        } else if let Some(raw_p) = p {
-            match decode_subsonic_password(raw_p) {
-                Some(candidate) => constant_time_eq(stored.as_bytes(), candidate.as_bytes()),
-                None => false,
-            }
-        } else {
-            false
-        };
-
-        if !matched {
-            self.throttle.record_failure(client_ip, Some(username));
+        if !earlier_passwords::subsonic_sign_in_matches(&stored, t, s, p) {
+            self.failed_sign_in(client_ip, username, &rec, |earlier| {
+                earlier_passwords::subsonic_sign_in_matches(earlier, t, s, p)
+            });
             return AccountAuthOutcome::InvalidCredentials;
         }
 
@@ -748,7 +751,7 @@ impl AccountService {
             return AccountAuthOutcome::Disabled;
         }
 
-        self.throttle.record_success(client_ip, Some(username));
+        self.signed_in(client_ip, username, &rec);
         if should_touch(&rec.last_login_utc, self.clock.now()) {
             let _ = self
                 .store

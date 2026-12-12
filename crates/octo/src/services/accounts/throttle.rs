@@ -3,6 +3,9 @@
 //! Enforces two limits over a 15-minute window:
 //! - 20 wrong attempts per `(ip, username)` pair
 //! - 100 wrong attempts per `ip` across all accounts/keys
+//!
+//! It also keeps the last few passwords each account signed in with (sealed), so a sign-in that
+//! still carries one after a change is known for the person's own, not a guess.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -24,6 +27,8 @@ pub struct AccountThrottle {
 struct ThrottleState {
     per_account: HashMap<(String, String), VecDeque<DateTime<Utc>>>,
     per_ip: HashMap<String, VecDeque<DateTime<Utc>>>,
+    /// The sealed passwords each account signed in with, newest first, by account id.
+    signed_in_with: HashMap<String, VecDeque<String>>,
 }
 
 impl Default for AccountThrottle {
@@ -36,6 +41,8 @@ impl AccountThrottle {
     pub const WINDOW: TimeDelta = TimeDelta::minutes(15);
     pub const MAX_PER_ACCOUNT: usize = 20;
     pub const MAX_PER_IP: usize = 100;
+    /// How many passwords an account signed in with are kept, the current one included.
+    pub const KEPT_PASSWORDS: usize = 3;
     const MAX_BUCKETS: usize = 10_000;
 
     pub fn new(clock: Clock) -> Self {
@@ -109,6 +116,38 @@ impl AccountThrottle {
         let key = (throttle_address(&ip), u.to_ascii_lowercase());
         self.state.lock().per_account.remove(&key);
     }
+
+    /// Keeps `sealed` as the password the account `account_id` signed in with last. Only a right
+    /// password reaches here, so nothing a guesser sends is ever kept.
+    pub fn signed_in_with(&self, account_id: &str, sealed: &str) {
+        let mut state = self.state.lock();
+        if !state.signed_in_with.contains_key(account_id) && state.signed_in_with.len() >= Self::MAX_BUCKETS {
+            return;
+        }
+        let kept = state.signed_in_with.entry(account_id.to_string()).or_default();
+        if kept.front().is_some_and(|newest| newest == sealed) {
+            return;
+        }
+        kept.retain(|earlier| earlier != sealed);
+        kept.push_front(sealed.to_string());
+        kept.truncate(Self::KEPT_PASSWORDS);
+    }
+
+    /// Drops every password kept for `account_id`, once the account is deleted.
+    pub fn forget_account(&self, account_id: &str) {
+        self.state.lock().signed_in_with.remove(account_id);
+    }
+
+    /// The sealed passwords the account `account_id` signed in with other than `current`,
+    /// newest first.
+    pub fn earlier_passwords(&self, account_id: &str, current: &str) -> Vec<String> {
+        self.state
+            .lock()
+            .signed_in_with
+            .get(account_id)
+            .map(|kept| kept.iter().filter(|sealed| *sealed != current).cloned().collect())
+            .unwrap_or_default()
+    }
 }
 
 fn bucket_wait(tries: &mut VecDeque<DateTime<Utc>>, now: DateTime<Utc>, limit: usize) -> Option<Duration> {
@@ -162,5 +201,67 @@ where
     let drop_count = map.len().saturating_sub(max_len);
     for (k, _) in keys_by_age.into_iter().take(drop_count) {
         map.remove(&k);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn five_sign_ins_keep_the_newest_three_passwords_of_an_account() {
+        let throttle = AccountThrottle::default();
+        for n in 1..=5 {
+            throttle.signed_in_with("account", &format!("sealed-{n}"));
+        }
+        assert_eq!(
+            throttle.earlier_passwords("account", "none of them"),
+            vec!["sealed-5", "sealed-4", "sealed-3"]
+        );
+        assert_eq!(
+            throttle.earlier_passwords("account", "sealed-5"),
+            vec!["sealed-4", "sealed-3"]
+        );
+    }
+
+    #[test]
+    fn signing_in_again_with_a_kept_password_keeps_it_once() {
+        let throttle = AccountThrottle::default();
+        for sealed in ["sealed-a", "sealed-b", "sealed-a", "sealed-a"] {
+            throttle.signed_in_with("account", sealed);
+        }
+        assert_eq!(
+            throttle.earlier_passwords("account", "none of them"),
+            vec!["sealed-a", "sealed-b"]
+        );
+    }
+
+    #[test]
+    fn no_more_accounts_are_kept_than_the_bucket_cap() {
+        let throttle = AccountThrottle::default();
+        for n in 0..AccountThrottle::MAX_BUCKETS {
+            throttle.signed_in_with(&format!("account-{n}"), "sealed");
+        }
+        let past_the_cap = format!("account-{}", AccountThrottle::MAX_BUCKETS);
+        throttle.signed_in_with(&past_the_cap, "sealed");
+        assert!(throttle.earlier_passwords(&past_the_cap, "other").is_empty());
+        assert_eq!(throttle.earlier_passwords("account-0", "other"), vec!["sealed"]);
+        throttle.signed_in_with("account-0", "sealed-new");
+        assert_eq!(
+            throttle.earlier_passwords("account-0", "other"),
+            vec!["sealed-new", "sealed"]
+        );
+    }
+
+    #[test]
+    fn a_forgotten_account_keeps_no_passwords_and_frees_its_place() {
+        let throttle = AccountThrottle::default();
+        for n in 0..AccountThrottle::MAX_BUCKETS {
+            throttle.signed_in_with(&format!("account-{n}"), "sealed");
+        }
+        throttle.forget_account("account-0");
+        assert!(throttle.earlier_passwords("account-0", "other").is_empty());
+        throttle.signed_in_with("newcomer", "sealed");
+        assert_eq!(throttle.earlier_passwords("newcomer", "other"), vec!["sealed"]);
     }
 }
