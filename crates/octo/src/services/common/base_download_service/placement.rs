@@ -18,7 +18,7 @@ use octo_core::models::domain::Song;
 use octo_core::settings::DownloadSource;
 use octo_core::tagging::candidate_sources::is_various_artists;
 use octo_media::cover::{cover_files, cover_image};
-use octo_media::tags::KeptIdentityTags;
+use octo_media::tags::{KeptIdentityTags, TagCommitter, release_fact_tags};
 use tracing::{debug, error, info, warn};
 
 use super::tagging::AlbumSiblingFile;
@@ -39,7 +39,7 @@ use crate::services::gate::gated_fs::{
 use crate::services::gate::library_read::{open_tags_handle, read_identity_tags};
 use crate::services::gate::locks::{LocksRef, Unlocked};
 use crate::services::gate::outer_loop::{Exit, LoopOutcome};
-use crate::services::gate::tag_commit::StagedCommitter;
+use crate::services::gate::tag_commit::{GatedTagCommitter, StagedCommitter};
 use crate::services::i_download_service::HeldEnd;
 use crate::services::library::library_edit_service::{EditScope, check_canonical_personal_scope};
 use crate::services::library::navidrome_song_path_resolver::{get_full_path, is_inside};
@@ -523,6 +523,7 @@ impl BaseDownloadService {
                 mtime_ns: i64,
                 record: Option<LocalSongMapping>,
                 still_for: Vec<String>,
+                album_id: Option<String>,
             },
         }
 
@@ -588,7 +589,7 @@ impl BaseDownloadService {
                         }
 
                         let staging = this.staging_folder();
-                        let (target, committed) = {
+                        let (target, committed, album_id) = {
                             let _placing = PLACEMENT.placing(locks).await;
                             if let Some(stale) = first_stale_in(passes) {
                                 return Err(Exit::Stale(stale));
@@ -598,7 +599,7 @@ impl BaseDownloadService {
                                 return Ok(HeldStep::Later);
                             }
                             let extension = get_extension(&held.held_path);
-                            let (target, made) = match &held.values {
+                            let (target, made, joins) = match &held.values {
                                 Some(values) => {
                                     let root = if held.root.trim().is_empty() {
                                         this.download_path()
@@ -638,12 +639,18 @@ impl BaseDownloadService {
                                             return Ok(HeldStep::Later);
                                         }
                                     };
+                                    // The album folder it goes into, when its album's files are there already.
+                                    let joins = filed
+                                        .album_dir
+                                        .clone()
+                                        .filter(|_| filed.album_existed)
+                                        .map(|dir| (dir, filed.values.clone()));
                                     let target = if filed.settled.taken.is_some() {
                                         PathHelper::resolve_unique_path(&filed.settled.path)
                                     } else {
                                         filed.settled.path
                                     };
-                                    (target, made)
+                                    (target, made, joins)
                                 }
                                 None => {
                                     let mut target = held.target.clone();
@@ -666,7 +673,7 @@ impl BaseDownloadService {
                                     } else {
                                         Vec::new()
                                     };
-                                    (target, made)
+                                    (target, made, None)
                                 }
                             };
                             let committed = match commit_move_file_off_thread(
@@ -692,7 +699,22 @@ impl BaseDownloadService {
                             if let Some(folder) = Path::new(&held.held_path).parent() {
                                 let _ = remove_dir_post_commit(passes, committed.as_ref(), folder);
                             }
-                            (target, committed)
+                            let album_id = {
+                                let child = passes.for_child();
+                                let placed = target.clone();
+                                gated_fs::run_blocking(move || {
+                                    Ok(match &joins {
+                                        Some((dir, values)) => join_folder_grouping(&child, dir, values, &placed),
+                                        None => AlbumSiblingFile::read(&placed).album_id().map(str::to_string),
+                                    })
+                                })
+                                .await
+                                .unwrap_or_else(|e| {
+                                    warn!("Could not read the album grouping of the held {target}: {e}");
+                                    None
+                                })
+                            };
+                            (target, committed, album_id)
                         };
                         let _ = committed;
                         if let Err(e) = this
@@ -715,20 +737,22 @@ impl BaseDownloadService {
                             mtime_ns,
                             record,
                             still_for,
+                            album_id,
                         })
                     })
                 },
             )
             .await;
 
-        let (target, size, mtime_ns, record, still_for) = match outcome {
+        let (target, size, mtime_ns, record, still_for, album_id) = match outcome {
             LoopOutcome::Done(HeldStep::Placed {
                 target,
                 size,
                 mtime_ns,
                 record,
                 still_for,
-            }) => (target, size, mtime_ns, record, still_for),
+                album_id,
+            }) => (target, size, mtime_ns, record, still_for, album_id),
             LoopOutcome::Done(HeldStep::GaveWay) => return HeldEnd::GaveWay,
             LoopOutcome::Done(HeldStep::Later)
             | LoopOutcome::JudgedError(_)
@@ -761,7 +785,7 @@ impl BaseDownloadService {
         self.local_library.trigger_library_scan(false).await;
         if let Some(values) = &held.values {
             let scope = PlacedScope::of(is_pool.then_some(still_for.as_slice()));
-            self.note_placed(values, &target, scope, None);
+            self.note_placed(values, &target, scope, album_id.as_deref());
         }
         info!(
             "Placed the held {} where the layout files it: {target}",
@@ -2899,6 +2923,37 @@ fn loose_tracks_of(dir: &str, values: &LayoutValues) -> Vec<String> {
         })
         .map(|file| file.to_string_lossy().into_owned())
         .collect()
+}
+
+/// The values the library server groups an album by (its release id, release date and version)
+/// of the album folder at `dir`, written onto the held file just `placed` in it, as a download
+/// that joins an album folder takes them. A held file was tagged before the files placed beside
+/// it were there: it may carry a release id they lack, or lack the one they carry, and one file
+/// grouped apart from the rest splits the album in the library server. The folder's file is the
+/// one placement takes an album's facts from. Returns the release id the file carries after.
+fn join_folder_grouping(passes: &PassSet, dir: &str, values: &LayoutValues, placed: &str) -> Option<String> {
+    let own = AlbumSiblingFile::read(placed);
+    let Some(file) = folder_fact_file(dir, values, placed) else {
+        return own.album_id().map(str::to_string);
+    };
+    let folder = AlbumSiblingFile::read(&file);
+    if folder.grouping() == own.grouping() {
+        return own.album_id().map(str::to_string);
+    }
+    let written = GatedTagCommitter::new(passes).commit(Path::new(placed), &mut |tags| {
+        release_fact_tags::tidy(tags, false, folder.grouping());
+        Ok(())
+    });
+    match written {
+        Ok(()) => {
+            info!("{placed} takes the album grouping of {file}, the album folder it joined");
+            folder.album_id().map(str::to_string)
+        }
+        Err(e) => {
+            warn!("Could not write the album grouping of {file} onto the held {placed}: {e}");
+            own.album_id().map(str::to_string)
+        }
+    }
 }
 
 /// One audio file of the album folder at `dir`, never the song's own `landed` file, to read the
