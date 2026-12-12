@@ -82,6 +82,7 @@ pub fn no_rules() -> Rules {
         sort: Vec::new(),
         limit: None,
         limit_percent: None,
+        offset: None,
         json_len: 0,
     }
 }

@@ -805,6 +805,12 @@ pub fn render(
                 ("RacyWindowMs", n_num(own.racy_window_ms)),
                 ("WatchdogMs", n_num(own.watchdog_ms)),
                 ("ParseDeadlineMs", n_num(own.parse_deadline_ms)),
+                ("AutoImportPlaylists", Node::Bool(own.auto_import_playlists)),
+                ("PlaylistsPath", n_str(&own.playlists_path)),
+                (
+                    "DefaultPlaylistPublicVisibility",
+                    Node::Bool(own.default_playlist_public_visibility),
+                ),
             ]),
         );
     }
@@ -1332,6 +1338,14 @@ pub fn validate_own_library(patch: &JsonObject) -> Result<Option<String>, AppErr
         {
             return Ok(Some(format!("{name} must be from {low} to {high}.")));
         }
+    }
+    if let Some(key) = key_of(patch, "PlaylistsPath")
+        && let Some(Node::String(value)) = patch.get(&key)
+        && !crate::services::playlist_files::glob::valid(value)
+    {
+        return Ok(Some(
+            "PlaylistsPath has a pattern Octo can't read: check its brackets and braces.".to_string(),
+        ));
     }
     Ok(None)
 }

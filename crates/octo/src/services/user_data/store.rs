@@ -232,10 +232,14 @@ const MIGRATIONS: &[Migration] = &[
         CREATE INDEX idx_pending_source_alias_unbound ON pending_source_alias(item_type) WHERE bound_id IS NULL;
     ",
     },
+    Migration {
+        to_version: 7,
+        sql: crate::services::playlist_files::store::PLAYLIST_FILE_V7_SQL,
+    },
 ];
 
 pub const USERDATA_SCHEMA: Schema = Schema {
-    version: 6,
+    version: 7,
     min_reader_version: 1,
     migrations: MIGRATIONS,
 };
@@ -797,19 +801,69 @@ impl UserDataStore {
         let username = username.trim().to_string();
         let item_type_str = item_type.as_str().to_string();
         let item_id = item_id.to_string();
+        let rated_utc = format_utc(Utc::now());
         store
             .write(move |tx| {
                 tx.execute(
-                    "INSERT INTO annotation (username, item_type, item_id, rating)
-                     VALUES (?1, ?2, ?3, ?4)
+                    "INSERT INTO annotation (username, item_type, item_id, rating, rated_utc)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT(username, item_type, item_id) DO UPDATE SET
-                         rating = excluded.rating",
-                    params![username, item_type_str, item_id, rating],
+                         rating = excluded.rating,
+                         rated_utc = excluded.rated_utc",
+                    params![username, item_type_str, item_id, rating, rated_utc],
                 )?;
                 Ok(())
             })
             .await?;
         Ok(())
+    }
+
+    /// When `username` gave each rating they gave, as `(item type, item id, time)`.
+    pub async fn rated_times_for_user(
+        &self,
+        username: &str,
+    ) -> Result<Vec<(ItemType, String, String)>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(Vec::new());
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        Ok(store
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT item_type, item_id, rated_utc FROM annotation
+                     WHERE username = ?1 AND rated_utc IS NOT NULL",
+                )?;
+                let rows = stmt.query_map([&username], |row| {
+                    let kind = match row.get::<_, String>(0)?.as_str() {
+                        "album" => ItemType::Album,
+                        "artist" => ItemType::Artist,
+                        _ => ItemType::Song,
+                    };
+                    Ok((kind, row.get(1)?, row.get(2)?))
+                })?;
+                rows.collect()
+            })
+            .await?)
+    }
+
+    /// Every rated song's average rating over everyone who rated it, in hundredths (Navidrome's
+    /// `average_rating`, rounded to two decimals).
+    pub async fn average_song_ratings(&self) -> Result<HashMap<String, i64>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(HashMap::new());
+        }
+        let store = self.ensure_open().await?;
+        Ok(store
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT item_id, CAST(round(avg(rating) * 100) AS INTEGER) FROM annotation
+                     WHERE item_type = 'song' AND rating > 0 GROUP BY item_id",
+                )?;
+                let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?;
+                rows.collect()
+            })
+            .await?)
     }
 
     /// Records a completed scrobble: increments `play_count` and sets `last_played_utc` on the
@@ -1733,6 +1787,9 @@ impl UserDataStore {
                 if pl.is_smart() {
                     return Ok(Err(UserDataError::SmartPlaylistImmutable));
                 }
+                if crate::services::playlist_files::store::synced_from_file(tx, &id)? {
+                    return Ok(Err(crate::services::playlist_files::store::synced_refusal()));
+                }
                 if let Some(n) = new_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
                     pl.name = n;
                 }
@@ -1790,6 +1847,9 @@ impl UserDataStore {
                 let mutates_tracks = !patch.add_song_ids.is_empty() || !patch.remove_indexes.is_empty();
                 if pl.is_smart() && mutates_tracks {
                     return Ok(Err(UserDataError::SmartPlaylistImmutable));
+                }
+                if mutates_tracks && crate::services::playlist_files::store::synced_from_file(tx, &id)? {
+                    return Ok(Err(crate::services::playlist_files::store::synced_refusal()));
                 }
                 if let Some(name) = patch.name {
                     let trimmed = name.trim();

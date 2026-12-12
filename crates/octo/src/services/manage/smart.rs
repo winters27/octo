@@ -73,9 +73,9 @@ async fn walk_rules(
     {
         return Err(ManageError::new(10, octo_code::RULES_INVALID, USES_ITSELF));
     }
-    let owner_libs = match read.accounts.get_user_by_username(read.owner).await {
-        Ok(Some(owner)) => owner.library_ids,
-        Ok(None) => Vec::new(),
+    let (owner_libs, owner_admin) = match read.accounts.get_user_by_username(read.owner).await {
+        Ok(Some(owner)) => (owner.library_ids, owner.is_admin),
+        Ok(None) => (Vec::new(), false),
         Err(error) => {
             warn!(
                 "smart playlist: the owner {} could not be read: {error}",
@@ -95,7 +95,7 @@ async fn walk_rules(
         libs: Some(libs),
         clean_only: read.clean_only,
         unrated_is_explicit: read.unrated_is_explicit,
-        admin: false,
+        admin: owner_admin,
         with_missing: false,
     };
     let ctx = ListCtx {
@@ -127,8 +127,16 @@ async fn walk_rules(
     } else {
         None
     };
-    let hits = walk_keys(ctx, read.owner, &compiled, Some(rules.smart_cap(total))).await?;
-    Ok((hits.into_iter().map(|hit| (hit.row, hit.id)).collect(), total))
+    let skipped = rules.skipped();
+    let cap = rules.smart_cap(total).saturating_add(skipped);
+    let hits = walk_keys(ctx, read.owner, &compiled, Some(cap)).await?;
+    Ok((
+        hits.into_iter()
+            .skip(skipped)
+            .map(|hit| (hit.row, hit.id))
+            .collect(),
+        total,
+    ))
 }
 
 /// The song ids of [`matching`].

@@ -588,7 +588,7 @@ fn each_list_refuses_the_sorts_it_cannot_walk() {
         .expect_err("the sort is refused")
         .message
     };
-    assert_eq!(refused_sort(ListKind::Song, "bitrate"), words::SORT_SONGS);
+    assert_eq!(refused_sort(ListKind::Song, "averagerating"), words::SORT_SONGS);
     assert_eq!(refused_sort(ListKind::Album, "track"), words::SORT_ALBUMS);
     assert_eq!(refused_sort(ListKind::Artist, "year"), words::SORT_ARTISTS);
     // Annotation and random keys follow each kind's own list, not the song list.
@@ -630,6 +630,7 @@ fn each_list_refuses_the_sorts_it_cannot_walk() {
         (ListKind::Album, Field::AlbumRating),
         (ListKind::Artist, Field::ArtistLoved),
         (ListKind::Song, Field::Random),
+        (ListKind::Song, Field::BitRate),
     ] {
         assert!(rules_sql::sorts(kind, &field));
     }

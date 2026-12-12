@@ -20,6 +20,8 @@ pub const RULES_MAX_DEPTH: usize = 4;
 pub const MAX_DAYS: i64 = 36_500;
 /// Longest tag name a `tag:` field uses.
 pub const TAG_NAME_MAX: usize = 64;
+/// Most songs an offset skips.
+pub const MAX_OFFSET: i64 = 1_000_000;
 
 /// The words a rule set is refused with.
 pub mod words {
@@ -39,6 +41,7 @@ pub mod words {
     pub const MATCH_MODE: &str = "Match all or any rules.";
     pub const LIMIT: &str = "Choose a limit from 1 to 2,000 songs.";
     pub const PERCENT: &str = "Choose a percentage from 1 to 100.";
+    pub const OFFSET: &str = "Skip from 0 to 1,000,000 songs.";
     pub const PATH_ADMIN: &str = "Only an admin can filter by file path.";
     pub const NEVER_SAVED: &str = "Missing, trashed and unreadable songs can't be part of a saved playlist.";
     pub const MISSING_ADMIN: &str = "Only an admin can list missing or unreadable songs.";
@@ -278,11 +281,154 @@ pub enum Field {
     ReadError,
     Random,
     Tag(String),
+    OriginalYear,
+    ReleaseYear,
+    OriginalDate,
+    ReleaseDate,
+    Size,
+    LibraryId,
+    DateModified,
+    DateLoved,
+    AlbumDateLoved,
+    ArtistDateLoved,
+    AlbumPlayCount,
+    AlbumLastPlayed,
+    AlbumDateModified,
+    AlbumDuration,
+    AlbumSongCount,
+    AlbumSize,
+    ArtistPlayCount,
+    ArtistLastPlayed,
+    SortTitle,
+    SortAlbum,
+    SortArtist,
+    SortAlbumArtist,
+    AlbumComment,
+    CatalogNumber,
+    DiscSubtitle,
+    Lyrics,
+    Codec,
+    MbzAlbumId,
+    MbzAlbumArtistId,
+    MbzArtistId,
+    MbzReleaseTrackId,
+    MbzReleaseGroupId,
+    RgAlbumGain,
+    RgAlbumPeak,
+    RgTrackGain,
+    RgTrackPeak,
+    DateRated,
+    AlbumDateRated,
+    ArtistDateRated,
+    /// The song's average rating over everyone who rated it, to two decimals; 0 when unrated.
+    AverageRating,
+    /// The song's credited artists in one of Navidrome's roles (`role:composer`).
+    Role(String),
 }
+
+/// Navidrome's participant roles (`model.AllRoles`), the names a `role:` field takes.
+pub const ROLES: [&str; 14] = [
+    "artist",
+    "albumartist",
+    "composer",
+    "conductor",
+    "lyricist",
+    "arranger",
+    "producer",
+    "director",
+    "engineer",
+    "mixer",
+    "remixer",
+    "djmixer",
+    "performer",
+    "maincredit",
+];
+
+const PLAIN_NAMES: [(Field, &str); 78] = [
+    (Field::Title, "title"),
+    (Field::Artist, "artist"),
+    (Field::AlbumArtist, "albumartist"),
+    (Field::Album, "album"),
+    (Field::Genre, "genre"),
+    (Field::Year, "year"),
+    (Field::Date, "date"),
+    (Field::Loved, "loved"),
+    (Field::Rating, "rating"),
+    (Field::PlayCount, "playcount"),
+    (Field::LastPlayed, "lastplayed"),
+    (Field::Added, "added"),
+    (Field::AlbumAdded, "albumadded"),
+    (Field::Duration, "duration"),
+    (Field::BitRate, "bitrate"),
+    (Field::SampleRate, "samplerate"),
+    (Field::BitDepth, "bitdepth"),
+    (Field::Channels, "channels"),
+    (Field::Suffix, "suffix"),
+    (Field::Compilation, "compilation"),
+    (Field::HasCover, "hascover"),
+    (Field::HasLyrics, "haslyrics"),
+    (Field::Mbid, "mbid"),
+    (Field::Bpm, "bpm"),
+    (Field::Comment, "comment"),
+    (Field::Track, "track"),
+    (Field::Disc, "disc"),
+    (Field::ExplicitStatus, "explicitstatus"),
+    (Field::AlbumLoved, "albumloved"),
+    (Field::AlbumRating, "albumrating"),
+    (Field::ArtistLoved, "artistloved"),
+    (Field::ArtistRating, "artistrating"),
+    (Field::Playlist, "playlist"),
+    (Field::Path, "path"),
+    (Field::Missing, "missing"),
+    (Field::Trashed, "trashed"),
+    (Field::ReadError, "readerror"),
+    (Field::Random, "random"),
+    (Field::OriginalYear, "originalyear"),
+    (Field::ReleaseYear, "releaseyear"),
+    (Field::OriginalDate, "originaldate"),
+    (Field::ReleaseDate, "releasedate"),
+    (Field::Size, "size"),
+    (Field::LibraryId, "library_id"),
+    (Field::DateModified, "datemodified"),
+    (Field::DateLoved, "dateloved"),
+    (Field::AlbumDateLoved, "albumdateloved"),
+    (Field::ArtistDateLoved, "artistdateloved"),
+    (Field::AlbumPlayCount, "albumplaycount"),
+    (Field::AlbumLastPlayed, "albumlastplayed"),
+    (Field::AlbumDateModified, "albumdatemodified"),
+    (Field::AlbumDuration, "albumduration"),
+    (Field::AlbumSongCount, "albumsongcount"),
+    (Field::AlbumSize, "albumsize"),
+    (Field::ArtistPlayCount, "artistplaycount"),
+    (Field::ArtistLastPlayed, "artistlastplayed"),
+    (Field::SortTitle, "sorttitle"),
+    (Field::SortAlbum, "sortalbum"),
+    (Field::SortArtist, "sortartist"),
+    (Field::SortAlbumArtist, "sortalbumartist"),
+    (Field::AlbumComment, "albumcomment"),
+    (Field::CatalogNumber, "catalognumber"),
+    (Field::DiscSubtitle, "discsubtitle"),
+    (Field::Lyrics, "lyrics"),
+    (Field::Codec, "codec"),
+    (Field::MbzAlbumId, "mbz_album_id"),
+    (Field::MbzAlbumArtistId, "mbz_album_artist_id"),
+    (Field::MbzArtistId, "mbz_artist_id"),
+    (Field::MbzReleaseTrackId, "mbz_release_track_id"),
+    (Field::MbzReleaseGroupId, "mbz_release_group_id"),
+    (Field::RgAlbumGain, "rgalbumgain"),
+    (Field::RgAlbumPeak, "rgalbumpeak"),
+    (Field::RgTrackGain, "rgtrackgain"),
+    (Field::RgTrackPeak, "rgtrackpeak"),
+    (Field::DateRated, "daterated"),
+    (Field::AlbumDateRated, "albumdaterated"),
+    (Field::ArtistDateRated, "artistdaterated"),
+    (Field::AverageRating, "averagerating"),
+];
 
 impl Field {
     /// Reads a field name: lower case after trimming; `created` is the first form's name for
-    /// `added`; `tag:<name>` takes 1 to 64 of `a-z`, `0-9` and `_`.
+    /// `added`; `tag:<name>` takes 1 to 64 of `a-z`, `0-9` and `_`; `role:<name>` takes one of
+    /// [`ROLES`].
     pub fn parse(raw: &str) -> Option<Field> {
         let lower = raw.trim().to_ascii_lowercase();
         if let Some(name) = lower.strip_prefix("tag:") {
@@ -293,99 +439,32 @@ impl Field {
                     .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
             return fits.then(|| Field::Tag(name.to_string()));
         }
-        Some(match lower.as_str() {
-            "title" => Field::Title,
-            "artist" => Field::Artist,
-            "albumartist" => Field::AlbumArtist,
-            "album" => Field::Album,
-            "genre" => Field::Genre,
-            "year" => Field::Year,
-            "date" => Field::Date,
-            "loved" => Field::Loved,
-            "rating" => Field::Rating,
-            "playcount" => Field::PlayCount,
-            "lastplayed" => Field::LastPlayed,
-            "added" | "created" => Field::Added,
-            "albumadded" => Field::AlbumAdded,
-            "duration" => Field::Duration,
-            "bitrate" => Field::BitRate,
-            "samplerate" => Field::SampleRate,
-            "bitdepth" => Field::BitDepth,
-            "channels" => Field::Channels,
-            "suffix" => Field::Suffix,
-            "compilation" => Field::Compilation,
-            "hascover" => Field::HasCover,
-            "haslyrics" => Field::HasLyrics,
-            "mbid" => Field::Mbid,
-            "bpm" => Field::Bpm,
-            "comment" => Field::Comment,
-            "track" => Field::Track,
-            "disc" => Field::Disc,
-            "explicitstatus" => Field::ExplicitStatus,
-            "albumloved" => Field::AlbumLoved,
-            "albumrating" => Field::AlbumRating,
-            "artistloved" => Field::ArtistLoved,
-            "artistrating" => Field::ArtistRating,
-            "playlist" => Field::Playlist,
-            "path" => Field::Path,
-            "missing" => Field::Missing,
-            "trashed" => Field::Trashed,
-            "readerror" => Field::ReadError,
-            "random" => Field::Random,
-            _ => return None,
-        })
+        if let Some(name) = lower.strip_prefix("role:") {
+            return ROLES.contains(&name).then(|| Field::Role(name.to_string()));
+        }
+        if lower == "created" {
+            return Some(Field::Added);
+        }
+        PLAIN_NAMES
+            .iter()
+            .find(|(_, name)| *name == lower)
+            .map(|(field, _)| field.clone())
     }
 
     /// The name the widened form writes.
     pub fn name(&self) -> String {
         match self {
             Field::Tag(name) => format!("tag:{name}"),
+            Field::Role(name) => format!("role:{name}"),
             other => other.plain_name().to_string(),
         }
     }
 
     fn plain_name(&self) -> &'static str {
-        match self {
-            Field::Title => "title",
-            Field::Artist => "artist",
-            Field::AlbumArtist => "albumartist",
-            Field::Album => "album",
-            Field::Genre => "genre",
-            Field::Year => "year",
-            Field::Date => "date",
-            Field::Loved => "loved",
-            Field::Rating => "rating",
-            Field::PlayCount => "playcount",
-            Field::LastPlayed => "lastplayed",
-            Field::Added => "added",
-            Field::AlbumAdded => "albumadded",
-            Field::Duration => "duration",
-            Field::BitRate => "bitrate",
-            Field::SampleRate => "samplerate",
-            Field::BitDepth => "bitdepth",
-            Field::Channels => "channels",
-            Field::Suffix => "suffix",
-            Field::Compilation => "compilation",
-            Field::HasCover => "hascover",
-            Field::HasLyrics => "haslyrics",
-            Field::Mbid => "mbid",
-            Field::Bpm => "bpm",
-            Field::Comment => "comment",
-            Field::Track => "track",
-            Field::Disc => "disc",
-            Field::ExplicitStatus => "explicitstatus",
-            Field::AlbumLoved => "albumloved",
-            Field::AlbumRating => "albumrating",
-            Field::ArtistLoved => "artistloved",
-            Field::ArtistRating => "artistrating",
-            Field::Playlist => "playlist",
-            Field::Path => "path",
-            Field::Missing => "missing",
-            Field::Trashed => "trashed",
-            Field::ReadError => "readerror",
-            Field::Random => "random",
-            Field::Tag(_) => "tag",
-        }
+        PLAIN_NAMES
+            .iter()
+            .find(|(field, _)| field == self)
+            .map_or("tag", |(_, name)| *name)
     }
 
     pub fn class(&self) -> FieldClass {
@@ -396,8 +475,22 @@ impl Field {
             | Field::Suffix
             | Field::Comment
             | Field::Mbid
-            | Field::Path => FieldClass::Text,
-            Field::Artist | Field::Genre | Field::Tag(_) => FieldClass::MultiText,
+            | Field::Path
+            | Field::SortTitle
+            | Field::SortAlbum
+            | Field::SortArtist
+            | Field::SortAlbumArtist
+            | Field::AlbumComment
+            | Field::CatalogNumber
+            | Field::DiscSubtitle
+            | Field::Lyrics
+            | Field::Codec
+            | Field::MbzAlbumId
+            | Field::MbzAlbumArtistId
+            | Field::MbzArtistId
+            | Field::MbzReleaseTrackId
+            | Field::MbzReleaseGroupId => FieldClass::Text,
+            Field::Artist | Field::Genre | Field::Tag(_) | Field::Role(_) => FieldClass::MultiText,
             Field::Year
             | Field::Rating
             | Field::PlayCount
@@ -410,7 +503,21 @@ impl Field {
             | Field::Disc
             | Field::Duration
             | Field::AlbumRating
-            | Field::ArtistRating => FieldClass::Number,
+            | Field::ArtistRating
+            | Field::OriginalYear
+            | Field::ReleaseYear
+            | Field::Size
+            | Field::LibraryId
+            | Field::AlbumPlayCount
+            | Field::AlbumDuration
+            | Field::AlbumSongCount
+            | Field::AlbumSize
+            | Field::ArtistPlayCount
+            | Field::RgAlbumGain
+            | Field::RgAlbumPeak
+            | Field::RgTrackGain
+            | Field::RgTrackPeak
+            | Field::AverageRating => FieldClass::Number,
             Field::Loved
             | Field::Compilation
             | Field::HasCover
@@ -420,8 +527,20 @@ impl Field {
             | Field::Missing
             | Field::Trashed
             | Field::ReadError => FieldClass::Bool,
-            Field::Added | Field::AlbumAdded | Field::LastPlayed => FieldClass::Time,
-            Field::Date => FieldClass::Date,
+            Field::Added
+            | Field::AlbumAdded
+            | Field::LastPlayed
+            | Field::DateModified
+            | Field::DateLoved
+            | Field::AlbumDateLoved
+            | Field::ArtistDateLoved
+            | Field::AlbumLastPlayed
+            | Field::AlbumDateModified
+            | Field::ArtistLastPlayed
+            | Field::DateRated
+            | Field::AlbumDateRated
+            | Field::ArtistDateRated => FieldClass::Time,
+            Field::Date | Field::OriginalDate | Field::ReleaseDate => FieldClass::Date,
             Field::ExplicitStatus => FieldClass::Enum,
             Field::Playlist => FieldClass::Playlist,
             Field::Random => FieldClass::SortOnly,
@@ -444,29 +563,24 @@ impl Field {
                 | Field::AlbumRating
                 | Field::ArtistLoved
                 | Field::ArtistRating
+                | Field::DateLoved
+                | Field::AlbumDateLoved
+                | Field::ArtistDateLoved
+                | Field::AlbumPlayCount
+                | Field::AlbumLastPlayed
+                | Field::ArtistPlayCount
+                | Field::ArtistLastPlayed
+                | Field::DateRated
+                | Field::AlbumDateRated
+                | Field::ArtistDateRated
         )
     }
 }
 
-/// Whether a song list (and so a smart playlist) can sort by `field`.
+/// Whether a song list (and so a smart playlist) can sort by `field`: the song keys the rules
+/// compiler has SQL for.
 pub fn sorts_songs(field: &Field) -> bool {
-    matches!(
-        field,
-        Field::Title
-            | Field::Artist
-            | Field::AlbumArtist
-            | Field::Album
-            | Field::Year
-            | Field::Added
-            | Field::Duration
-            | Field::Disc
-            | Field::Track
-            | Field::Rating
-            | Field::PlayCount
-            | Field::LastPlayed
-            | Field::Loved
-            | Field::Random
-    )
+    super::rules_sql::sorts(super::rules_sql::ListKind::Song, field)
 }
 
 /// One comparison.
@@ -505,6 +619,9 @@ pub struct Rules {
     pub sort: Vec<SortKey>,
     pub limit: Option<usize>,
     pub limit_percent: Option<u8>,
+    /// Songs skipped from the front before the limit counts, as Navidrome's `offset`; only a
+    /// rule set with a limit or a percentage uses it.
+    pub offset: Option<usize>,
     /// Length of the JSON the rules were read from; 0 for rules built in code.
     pub json_len: usize,
 }
@@ -560,7 +677,20 @@ impl Rules {
         if let Some(percent) = self.limit_percent {
             out.insert("limitPercent".to_string(), json!(percent));
         }
+        if let Some(offset) = self.offset {
+            out.insert("offset".to_string(), json!(offset));
+        }
         Value::Object(out)
+    }
+
+    /// How many songs the front of the list skips: the offset when a limit or a percentage
+    /// cuts the list, else none (Navidrome applies its offset only together with a limit).
+    pub fn skipped(&self) -> usize {
+        if self.limit.is_some() || self.limit_percent.is_some() {
+            self.offset.unwrap_or(0)
+        } else {
+            0
+        }
     }
 
     /// Whether any rule (not sort key) compares a field `pick` accepts.
@@ -660,11 +790,21 @@ fn read_rules(value: &Value) -> Result<Rules, RuleError> {
                 .ok_or_else(|| RuleError::new(words::PERCENT))?,
         ),
     };
+    let offset = match top.get("offset") {
+        None | Some(Value::Null) => None,
+        Some(raw) => Some(
+            value_as_i64(raw)
+                .filter(|offset| (0..=MAX_OFFSET).contains(offset))
+                .and_then(|offset| usize::try_from(offset).ok())
+                .ok_or_else(|| RuleError::new(words::OFFSET))?,
+        ),
+    };
     Ok(Rules {
         top: group,
         sort,
         limit,
         limit_percent,
+        offset,
         json_len: 0,
     })
 }

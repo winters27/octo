@@ -22,7 +22,7 @@ use crate::services::user_data::{
 };
 
 use super::counts;
-use super::rules::{RuleError, Rules, words};
+use super::rules::{Field, RuleError, Rules, words};
 use super::rules_sql::{self, CompileInput, Compiled, KeyExpr, ListKind, PlaylistBindings, Sql, SqlScope};
 
 /// Most rows one page holds.
@@ -1074,7 +1074,10 @@ pub async fn bind_playlists(
     viewer_libs: Option<&[i64]>,
     now_ms: i64,
 ) -> Result<PlaylistBindings, ListError> {
-    let mut bindings = PlaylistBindings::default();
+    let mut bindings = PlaylistBindings {
+        average_ratings: average_ratings_for(ctx, rules).await?,
+        ..PlaylistBindings::default()
+    };
     for id in rules.uses_playlists() {
         let playlist = usable_playlist(ctx, owner, &id, self_id).await?;
         match playlist.rules() {
@@ -1084,7 +1087,10 @@ pub async fn bind_playlists(
             }
             Some(parsed) => {
                 let inner = parsed.map_err(|_| RuleError::new(words::PLAYLIST_REFUSED))?;
-                let mut inner_bindings = PlaylistBindings::default();
+                let mut inner_bindings = PlaylistBindings {
+                    average_ratings: average_ratings_for(ctx, &inner).await?,
+                    ..PlaylistBindings::default()
+                };
                 for inner_id in inner.uses_playlists() {
                     let named = usable_playlist(ctx, &playlist.owner, &inner_id, Some(&playlist.id)).await?;
                     if named.is_smart() {
@@ -1100,6 +1106,19 @@ pub async fn bind_playlists(
         }
     }
     Ok(bindings)
+}
+
+/// Every rated song's average rating when `rules` compare `averagerating`.
+async fn average_ratings_for(
+    ctx: ListCtx<'_>,
+    rules: &Rules,
+) -> Result<Option<Arc<HashMap<String, i64>>>, ListError> {
+    if !rules.uses_field(&|field| *field == Field::AverageRating) {
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(
+        ctx.user_data.store().average_song_ratings().await?,
+    )))
 }
 
 async fn usable_playlist(
@@ -1174,6 +1193,8 @@ async fn evaluate_in(
     viewer_libs: Option<&[i64]>,
     now_ms: i64,
 ) -> Result<Vec<String>, ListError> {
+    let owner_admin =
+        matches!(ctx.accounts.get_user_by_username(owner).await, Ok(Some(user)) if user.is_admin);
     let libs: Vec<i64> = owner_libs(ctx, owner)
         .await?
         .into_iter()
@@ -1184,6 +1205,7 @@ async fn evaluate_in(
     }
     let scope = SqlScope {
         libs: Some(libs),
+        admin: owner_admin,
         ..SqlScope::saved()
     };
     let compiled = Arc::new(rules_sql::compile(&CompileInput {
@@ -1202,10 +1224,12 @@ async fn evaluate_in(
         }
         None => None,
     };
-    let cap = rules.smart_cap(total);
+    let skipped = rules.skipped();
+    let cap = rules.smart_cap(total).saturating_add(skipped);
     Ok(read_all(ctx, owner, &compiled, cap)
         .await?
         .into_iter()
+        .skip(skipped)
         .map(|hit| hit.id)
         .collect())
 }

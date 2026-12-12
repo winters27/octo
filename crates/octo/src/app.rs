@@ -5112,6 +5112,15 @@ impl AppState {
                 }
             });
         }
+        if settings.startup_mode().is_octo() {
+            crate::services::playlist_files::register(
+                &workers,
+                own_library.clone(),
+                Arc::clone(&user_data),
+                Arc::clone(&accounts),
+                Arc::clone(&settings),
+            );
+        }
         imports
             .service
             .attach_own_library(Arc::clone(&own_library), Arc::clone(&settings));

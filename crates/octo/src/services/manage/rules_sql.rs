@@ -204,6 +204,9 @@ impl SqlScope {
 pub struct PlaylistBindings {
     pub manual: HashMap<String, Vec<String>>,
     pub smart: HashMap<String, Vec<String>>,
+    /// Every rated song's average rating over everyone, in hundredths, read before compiling
+    /// when a rule compares `averagerating`.
+    pub average_ratings: Option<Arc<HashMap<String, i64>>>,
 }
 
 impl PlaylistBindings {
@@ -311,8 +314,9 @@ pub fn compile(input: &CompileInput<'_>) -> Result<Compiled, RuleError> {
     };
     let keys = sort_keys(input.kind, sort, input.seed)?;
     let id_desc = keys.first().is_some_and(|key| key.desc);
-    let uses_annotations =
-        rules.uses_field(&Field::uses_annotations) || keys.iter().any(|key| key.ann.is_some());
+    let uses_annotations = rules.uses_field(&Field::uses_annotations)
+        || keys.iter().any(|key| key.ann.is_some())
+        || sort.iter().any(|key| key.field.uses_annotations());
     let uses_playlists = !builder.set_ids.is_empty();
     let sets = IdSets { sets: builder.sets };
     let fingerprint = fingerprint(input, &sets);
@@ -407,7 +411,9 @@ impl Builder<'_> {
                 Field::Artist => artist_rule(rule.op, &rule.value, out),
                 Field::Genre => genre_rule(rule.op, &rule.value, out),
                 Field::Tag(name) => tag_rule(name, rule.op, &rule.value, out),
+                Field::Role(name) => role_rule(name, rule.op, &rule.value, out),
                 Field::Playlist => self.playlist_rule(rule, out)?,
+                Field::AverageRating => self.average_rule(rule, out),
                 field => match field.class() {
                     FieldClass::Text => match text_column(field) {
                         Some(column) => text_op(column, rule.op, &fold_value(&rule.value), out),
@@ -416,7 +422,7 @@ impl Builder<'_> {
                     FieldClass::Number => number_rule(self.kind, field, rule.op, &rule.value, out),
                     FieldClass::Bool => bool_rule(self.kind, field, rule.op, &rule.value, out),
                     FieldClass::Time => self.time_rule(field, rule.op, &rule.value, out),
-                    FieldClass::Date => date_rule(rule.op, &rule.value, out),
+                    FieldClass::Date => date_rule(date_column(field), rule.op, &rule.value, out),
                     FieldClass::Enum => enum_rule(rule.op, &rule.value, out),
                     FieldClass::MultiText | FieldClass::Playlist | FieldClass::SortOnly => out.push("0"),
                 },
@@ -449,15 +455,75 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// `averagerating` holds for the songs whose average (0 when nobody rated them) passes the
+    /// comparison: bound as the set of rated songs that pass it, or, when an unrated song passes
+    /// it too, as the set of rated songs that fail it.
+    fn average_rule(&mut self, rule: &Rule, out: &mut Sql) {
+        let empty = HashMap::new();
+        let averages = self.playlists.average_ratings.as_deref().unwrap_or(&empty);
+        let wanted = |value: &Value| rules::value_as_f64(value);
+        let holds: Box<dyn Fn(f64) -> bool> = match rule.op {
+            Op::IsPresent => Box::new(|avg| avg != 0.0),
+            Op::IsMissing => Box::new(|avg| avg == 0.0),
+            Op::Between => match rules::between_of(&rule.value)
+                .and_then(|(low, high)| Some((wanted(low)?, wanted(high)?)))
+            {
+                Some((low, high)) => {
+                    let (low, high) = if low <= high { (low, high) } else { (high, low) };
+                    Box::new(move |avg| low <= avg && avg <= high)
+                }
+                None => {
+                    out.push("0");
+                    return;
+                }
+            },
+            op => match wanted(&rule.value) {
+                Some(bound) => match op {
+                    Op::Is => Box::new(move |avg| avg == bound),
+                    Op::IsNot => Box::new(move |avg| avg != bound),
+                    Op::Gt => Box::new(move |avg| avg > bound),
+                    Op::Gte => Box::new(move |avg| avg >= bound),
+                    Op::Lt => Box::new(move |avg| avg < bound),
+                    Op::Lte => Box::new(move |avg| avg <= bound),
+                    _ => {
+                        out.push("0");
+                        return;
+                    }
+                },
+                None => {
+                    out.push("0");
+                    return;
+                }
+            },
+        };
+        let unrated_holds = holds(0.0);
+        let ids: HashSet<String> = averages
+            .iter()
+            .filter(|(_, hundredths)| holds(**hundredths as f64 / 100.0) != unrated_holds)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let index = self.sets.len();
+        self.sets.push(ids);
+        self.set_ids.push(format!("averagerating:{index}"));
+        out.push("octo_in_set(");
+        out.bind(i64::try_from(index).unwrap_or(i64::MAX));
+        out.push(if unrated_holds {
+            ", s.id) = 0"
+        } else {
+            ", s.id) = 1"
+        });
+    }
+
     fn time_rule(&self, field: &Field, op: Op, value: &Value, out: &mut Sql) {
-        if *field == Field::LastPlayed {
-            self.played_rule(op, value, out);
+        if let Some(column) = self.ann_time_column(field) {
+            self.played_rule(column, op, value, out);
             return;
         }
-        let column = if *field == Field::AlbumAdded {
-            "COALESCE(a.created_utc, 0)"
-        } else {
-            "s.created_utc"
+        let column = match field {
+            Field::AlbumAdded => "COALESCE(a.created_utc, 0)",
+            Field::DateModified => "s.updated_utc",
+            Field::AlbumDateModified => "COALESCE(a.updated_utc, 0)",
+            _ => "s.created_utc",
         };
         let ms = |date: NaiveDate| {
             date.and_hms_opt(0, 0, 0)
@@ -494,10 +560,31 @@ impl Builder<'_> {
         }
     }
 
-    /// Last played is text (`2024-05-31T10:00:00Z`); cutoffs compare as text in the same shape.
-    /// Never played counts as not played in the last days.
-    fn played_rule(&self, op: Op, value: &Value, out: &mut Sql) {
-        let column = "octo_ann('song', s.id, 'last_played_utc')";
+    /// The annotation time a field reads (last played, the time of a star), as `octo_ann` text.
+    fn ann_time_column(&self, field: &Field) -> Option<String> {
+        let album = "COALESCE(a.id, s.album_id)";
+        let artist = match self.kind {
+            ListKind::Artist => "r.id",
+            _ => "s.artist_id",
+        };
+        Some(match field {
+            Field::LastPlayed => "octo_ann('song', s.id, 'last_played_utc')".to_string(),
+            Field::DateLoved => "octo_ann('song', s.id, 'starred_utc')".to_string(),
+            Field::AlbumLastPlayed => format!("octo_ann('album', {album}, 'last_played_utc')"),
+            Field::AlbumDateLoved => format!("octo_ann('album', {album}, 'starred_utc')"),
+            Field::ArtistLastPlayed => format!("octo_ann('artist', {artist}, 'last_played_utc')"),
+            Field::ArtistDateLoved => format!("octo_ann('artist', {artist}, 'starred_utc')"),
+            Field::DateRated => "octo_ann('song', s.id, 'rated_utc')".to_string(),
+            Field::AlbumDateRated => format!("octo_ann('album', {album}, 'rated_utc')"),
+            Field::ArtistDateRated => format!("octo_ann('artist', {artist}, 'rated_utc')"),
+            _ => return None,
+        })
+    }
+
+    /// An annotation time is text (`2024-05-31T10:00:00Z`); cutoffs compare as text in the same
+    /// shape. Never played (or never starred) counts as not in the last days.
+    fn played_rule(&self, column: String, op: Op, value: &Value, out: &mut Sql) {
+        let column = column.as_str();
         let day = |date: NaiveDate| format!("{}T00:00:00", date.format("%Y-%m-%d"));
         let ago = |days: i64| {
             DateTime::<Utc>::from_timestamp_millis(self.now_ms - days * DAY_MS)
@@ -647,8 +734,78 @@ fn text_column(field: &Field) -> Option<&'static str> {
         Field::Comment => "s.comment",
         Field::Mbid => "s.mbz_recording_id",
         Field::Path => "CAST(COALESCE(s.rel_path, s.last_rel_path) AS TEXT)",
+        Field::SortTitle => "s.sort_title",
+        Field::SortAlbum => "s.sort_album_name",
+        Field::SortArtist => "s.sort_artist_name",
+        Field::SortAlbumArtist => "s.sort_album_artist_name",
+        Field::AlbumComment => "s.mbz_album_comment",
+        Field::CatalogNumber => "s.catalog_num",
+        Field::DiscSubtitle => "s.disc_subtitle",
+        Field::Lyrics => "s.lyrics",
+        Field::Codec => "s.codec",
+        Field::MbzAlbumId => "s.mbz_album_id",
+        Field::MbzAlbumArtistId => "s.mbz_album_artist_id",
+        Field::MbzArtistId => "s.mbz_artist_id",
+        Field::MbzReleaseTrackId => "s.mbz_release_track_id",
+        Field::MbzReleaseGroupId => "s.mbz_release_group_id",
         _ => return None,
     })
+}
+
+/// The text date column a date field compares: `2024`, `2024-05` or `2024-05-31`.
+fn date_column(field: &Field) -> &'static str {
+    match field {
+        Field::OriginalDate => "s.original_date",
+        Field::ReleaseDate => "s.release_date",
+        _ => "s.date",
+    }
+}
+
+/// Role candidates: the names of the artists the song credits in the role; with none, one empty
+/// name. A positive comparison holds for any name, a negative one for every name.
+fn role_rule(role: &str, op: Op, value: &Value, out: &mut Sql) {
+    let needle = fold_value(value);
+    let names = |out: &mut Sql| {
+        out.push(
+            "SELECT 1 FROM song_artist sa JOIN artist ar ON ar.rk = sa.rk WHERE sa.sk = s.sk AND sa.role = ",
+        );
+        out.bind(role.to_string());
+        out.push(" AND ");
+    };
+    match op {
+        Op::IsPresent | Op::IsMissing => {
+            out.push(if op == Op::IsMissing {
+                "NOT EXISTS ("
+            } else {
+                "EXISTS ("
+            });
+            names(out);
+            out.push("octo_fold(ar.name) <> '')");
+        }
+        op if op.is_negative() => {
+            out.push("NOT EXISTS (");
+            names(out);
+            out.push("NOT (");
+            text_op("ar.name", op, &needle, out);
+            out.push("))");
+            if !text_holds(op, "", &needle) {
+                out.push(" AND EXISTS (");
+                names(out);
+                out.push("ar.name <> '')");
+            }
+        }
+        op => {
+            out.push("EXISTS (");
+            names(out);
+            text_op("ar.name", op, &needle, out);
+            out.push(")");
+            if text_holds(op, "", &needle) {
+                out.push(" OR NOT EXISTS (");
+                names(out);
+                out.push("ar.name <> '')");
+            }
+        }
+    }
 }
 
 /// Artist candidates: the artist, and the album artist when it is set and differs from the
@@ -800,14 +957,51 @@ fn number_column(kind: ListKind, field: &Field) -> Option<&'static str> {
         Field::Rating => "octo_ann('song', s.id, 'rating')",
         Field::PlayCount => "octo_ann('song', s.id, 'play_count')",
         Field::AlbumRating => "octo_ann('album', COALESCE(a.id, s.album_id), 'rating')",
+        Field::OriginalYear => "s.original_year",
+        Field::ReleaseYear => "s.release_year",
+        Field::Size => "s.size",
+        Field::LibraryId => "s.lib",
+        Field::AlbumPlayCount => "octo_ann('album', COALESCE(a.id, s.album_id), 'play_count')",
+        Field::AlbumDuration => "COALESCE(a.duration, 0)",
+        Field::AlbumSongCount => "COALESCE(a.song_count, 0)",
+        Field::AlbumSize => "COALESCE(a.size, 0)",
+        Field::ArtistPlayCount => match kind {
+            ListKind::Artist => "octo_ann('artist', r.id, 'play_count')",
+            _ => "octo_ann('artist', s.artist_id, 'play_count')",
+        },
+        Field::RgAlbumGain => "s.rg_album_gain",
+        Field::RgAlbumPeak => "s.rg_album_peak",
+        Field::RgTrackGain => "s.rg_track_gain",
+        Field::RgTrackPeak => "s.rg_track_peak",
         _ => return None,
     })
 }
 
-/// A number the column compares with: seconds with a fraction for the duration, whole
-/// numbers (rounded, as the first evaluator rounds) for the rest.
+/// Whether a number field holds a fraction: compared without rounding.
+fn fractional(field: &Field) -> bool {
+    matches!(
+        field,
+        Field::Duration
+            | Field::AlbumDuration
+            | Field::RgAlbumGain
+            | Field::RgAlbumPeak
+            | Field::RgTrackGain
+            | Field::RgTrackPeak
+    )
+}
+
+/// Whether a number field is NULL when the file does not set it (a gain of 0 is a real value).
+fn nullable_number(field: &Field) -> bool {
+    matches!(
+        field,
+        Field::RgAlbumGain | Field::RgAlbumPeak | Field::RgTrackGain | Field::RgTrackPeak
+    )
+}
+
+/// A number the column compares with: seconds or decibels with a fraction for the fractional
+/// fields, whole numbers (rounded, as the first evaluator rounds) for the rest.
 fn number_value(field: &Field, value: &Value) -> Option<SqlValue> {
-    if *field == Field::Duration {
+    if fractional(field) {
         rules::value_as_f64(value).map(SqlValue::Real)
     } else {
         rules::value_as_i64(value).map(SqlValue::Integer)
@@ -828,7 +1022,12 @@ fn number_rule(kind: ListKind, field: &Field, op: Op, value: &Value, out: &mut S
         Op::Lte => " <= ",
         Op::IsPresent | Op::IsMissing => {
             out.push(column);
-            out.push(if op == Op::IsPresent { " <> 0" } else { " = 0" });
+            out.push(match (nullable_number(field), op == Op::IsPresent) {
+                (true, true) => " IS NOT NULL",
+                (true, false) => " IS NULL",
+                (false, true) => " <> 0",
+                (false, false) => " = 0",
+            });
             return;
         }
         Op::Between => {
@@ -955,21 +1154,29 @@ fn date_range(value: &Value) -> Option<(NaiveDate, NaiveDate)> {
     Some(if low <= high { (low, high) } else { (high, low) })
 }
 
-const DATE_FIRST_DAY: &str =
-    "(s.date || CASE length(s.date) WHEN 4 THEN '-01-01' WHEN 7 THEN '-01' ELSE '' END)";
+/// The first day of the period a text date column names.
+fn date_first_day(column: &str) -> String {
+    format!("({column} || CASE length({column}) WHEN 4 THEN '-01-01' WHEN 7 THEN '-01' ELSE '' END)")
+}
 
-const DATE_LAST_DAY: &str = "(CASE length(s.date) WHEN 4 THEN s.date || '-12-31' \
-     WHEN 7 THEN date(s.date || '-01', '+1 month', '-1 day') ELSE s.date END)";
+/// The last day of the period a text date column names.
+fn date_last_day(column: &str) -> String {
+    format!(
+        "(CASE length({column}) WHEN 4 THEN {column} || '-12-31' \
+         WHEN 7 THEN date({column} || '-01', '+1 month', '-1 day') ELSE {column} END)"
+    )
+}
 
-/// The release date is text (`2024`, `2024-05` or `2024-05-31`). A year or a month stands for
+/// A release date is text (`2024`, `2024-05` or `2024-05-31`). A year or a month stands for
 /// its whole period: a rule matches when the period overlaps the rule's dates.
-fn date_rule(op: Op, value: &Value, out: &mut Sql) {
+fn date_rule(column: &str, op: Op, value: &Value, out: &mut Sql) {
     let text = |date: NaiveDate| date.format("%Y-%m-%d").to_string();
+    let set = format!("{column} <> '' AND ");
     match op {
         Op::Before => match rules::date_of(value) {
             Some(date) => {
-                out.push("s.date <> '' AND ");
-                out.push(DATE_FIRST_DAY);
+                out.push(&set);
+                out.push(&date_first_day(column));
                 out.push(" < ");
                 out.bind(text(date));
             }
@@ -977,8 +1184,8 @@ fn date_rule(op: Op, value: &Value, out: &mut Sql) {
         },
         Op::After => match rules::date_of(value) {
             Some(date) => {
-                out.push("s.date <> '' AND ");
-                out.push(DATE_LAST_DAY);
+                out.push(&set);
+                out.push(&date_last_day(column));
                 out.push(" > ");
                 out.bind(text(date));
             }
@@ -986,18 +1193,18 @@ fn date_rule(op: Op, value: &Value, out: &mut Sql) {
         },
         Op::Between => match date_range(value) {
             Some((low, high)) => {
-                out.push("s.date <> '' AND ");
-                out.push(DATE_LAST_DAY);
+                out.push(&set);
+                out.push(&date_last_day(column));
                 out.push(" >= ");
                 out.bind(text(low));
                 out.push(" AND ");
-                out.push(DATE_FIRST_DAY);
+                out.push(&date_first_day(column));
                 out.push(" <= ");
                 out.bind(text(high));
             }
             None => out.push("0"),
         },
-        op => text_op("s.date", op, &fold_value(value), out),
+        op => text_op(column, op, &fold_value(value), out),
     }
 }
 
@@ -1076,6 +1283,7 @@ fn key_sql(kind: ListKind, field: &Field, seed: u32) -> Option<(String, Option<A
         (ListKind::Song, Field::LastPlayed) => ann(AnnColumn::LastPlayed),
         (ListKind::Song, Field::Loved) => ann(AnnColumn::Starred),
         (ListKind::Song, Field::Random) => Some((format!("octo_shuffle({}, {seed})", kind.row_expr()), None)),
+        (ListKind::Song, field) => song_key_sql(field).map(|sql| (sql, None)),
         (ListKind::Album, Field::Album) => plain("lower(a.name)"),
         (ListKind::Album, Field::AlbumArtist) => plain("lower(a.album_artist)"),
         (ListKind::Album, Field::Year) => plain("a.max_year"),
@@ -1090,6 +1298,61 @@ fn key_sql(kind: ListKind, field: &Field, seed: u32) -> Option<(String, Option<A
         (ListKind::Artist, Field::Loved | Field::ArtistLoved) => ann(AnnColumn::Starred),
         _ => None,
     }
+}
+
+/// A song sort key that reads the song's own row or its album's: a text column in lower case, a
+/// number or time as it is, a tag's or a role's first value, an annotation as its value (a time
+/// never set reads `''`). Never NULL.
+fn song_key_sql(field: &Field) -> Option<String> {
+    let annotation = |kind: &str, id: &str, column: &str| match column {
+        "last_played_utc" | "starred_utc" | "rated_utc" => {
+            format!("COALESCE(octo_ann('{kind}', {id}, '{column}'), '')")
+        }
+        _ => format!("octo_ann('{kind}', {id}, '{column}')"),
+    };
+    let album = "COALESCE(a.id, s.album_id)";
+    Some(match field {
+        Field::Tag(name) => format!("lower(COALESCE(json_extract(s.tags, '$.\"{name}\"[0]'), ''))"),
+        Field::Role(name) => format!(
+            "lower(COALESCE((SELECT ar.name FROM song_artist sa JOIN artist ar ON ar.rk = sa.rk \
+             WHERE sa.sk = s.sk AND sa.role = '{name}' ORDER BY sa.position LIMIT 1), ''))"
+        ),
+        Field::Genre => "lower(s.genre)".to_string(),
+        Field::Date | Field::OriginalDate | Field::ReleaseDate => date_column(field).to_string(),
+        Field::DateModified => "s.updated_utc".to_string(),
+        Field::AlbumAdded => "COALESCE(a.created_utc, 0)".to_string(),
+        Field::AlbumDateModified => "COALESCE(a.updated_utc, 0)".to_string(),
+        Field::Compilation => "s.compilation".to_string(),
+        Field::HasCover => HAS_COVER.to_string(),
+        Field::ExplicitStatus => EXPLICIT.to_string(),
+        Field::DateLoved => annotation("song", "s.id", "starred_utc"),
+        Field::AlbumRating => annotation("album", album, "rating"),
+        Field::AlbumLoved => annotation("album", album, "starred"),
+        Field::AlbumPlayCount => annotation("album", album, "play_count"),
+        Field::AlbumLastPlayed => annotation("album", album, "last_played_utc"),
+        Field::AlbumDateLoved => annotation("album", album, "starred_utc"),
+        Field::ArtistRating => annotation("artist", "s.artist_id", "rating"),
+        Field::ArtistLoved => annotation("artist", "s.artist_id", "starred"),
+        Field::ArtistPlayCount => annotation("artist", "s.artist_id", "play_count"),
+        Field::ArtistLastPlayed => annotation("artist", "s.artist_id", "last_played_utc"),
+        Field::ArtistDateLoved => annotation("artist", "s.artist_id", "starred_utc"),
+        Field::DateRated => annotation("song", "s.id", "rated_utc"),
+        Field::AlbumDateRated => annotation("album", album, "rated_utc"),
+        Field::ArtistDateRated => annotation("artist", "s.artist_id", "rated_utc"),
+        Field::AverageRating => return None,
+        field if field.class() == FieldClass::Text => {
+            format!("lower({})", text_column(field)?)
+        }
+        field if field.class() == FieldClass::Number => {
+            let column = number_column(ListKind::Song, field)?;
+            if nullable_number(field) {
+                format!("COALESCE({column}, 0)")
+            } else {
+                column.to_string()
+            }
+        }
+        _ => return None,
+    })
 }
 
 /// Whether a `kind` list can be sorted by `field`: the one allowlist `compile` and

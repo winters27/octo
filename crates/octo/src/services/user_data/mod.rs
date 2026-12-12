@@ -147,6 +147,14 @@ impl UserDataService {
             };
             items.insert(row.item_id, item);
         }
+        for (kind, item_id, rated_utc) in self.store.rated_times_for_user(username).await? {
+            let times = match kind {
+                ItemType::Song => &mut cache.rated_songs,
+                ItemType::Album => &mut cache.rated_albums,
+                ItemType::Artist => &mut cache.rated_artists,
+            };
+            times.insert(item_id, rated_utc);
+        }
         let cache = Arc::new(cache);
         let mut caches = self.ann_caches.lock();
         if caches.len() >= KEPT && !caches.contains_key(&key) {

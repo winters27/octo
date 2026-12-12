@@ -31,6 +31,10 @@ pub struct AnnCache {
     pub songs: HashMap<String, AnnRow>,
     pub albums: HashMap<String, AnnRow>,
     pub artists: HashMap<String, AnnRow>,
+    /// When each rating was given, by item type and item id.
+    pub rated_songs: HashMap<String, String>,
+    pub rated_albums: HashMap<String, String>,
+    pub rated_artists: HashMap<String, String>,
 }
 
 impl AnnCache {
@@ -39,6 +43,15 @@ impl AnnCache {
             "song" => Some(&self.songs),
             "album" => Some(&self.albums),
             "artist" => Some(&self.artists),
+            _ => None,
+        }
+    }
+
+    fn rated_of_kind(&self, kind: &str) -> Option<&HashMap<String, String>> {
+        match kind {
+            "song" => Some(&self.rated_songs),
+            "album" => Some(&self.rated_albums),
+            "artist" => Some(&self.rated_artists),
             _ => None,
         }
     }
@@ -159,6 +172,17 @@ fn ann(ctx: &Context<'_>) -> rusqlite::Result<Value> {
         let Some(cache) = slot.as_ref() else {
             return Err(rusqlite::Error::UserFunctionError(OUTSIDE_A_RULES_READ.into()));
         };
+        if field == "rated_utc" {
+            let Some(times) = cache.rated_of_kind(&kind) else {
+                return Err(rusqlite::Error::UserFunctionError(
+                    format!("octo_ann has no item type {kind}").into(),
+                ));
+            };
+            return Ok(id
+                .as_deref()
+                .and_then(|id| times.get(id))
+                .map_or(Value::Null, |time| Value::Text(time.clone())));
+        }
         let Some(items) = cache.of_kind(&kind) else {
             return Err(rusqlite::Error::UserFunctionError(
                 format!("octo_ann has no item type {kind}").into(),

@@ -342,9 +342,13 @@ fn limits_percentages_and_sort_keys_are_checked() {
     assert_eq!(refused(json!({"rules": [], "limitPercent": 0})), words::PERCENT);
     assert_eq!(refused(json!({"rules": [], "limitPercent": 101})), words::PERCENT);
     assert_eq!(
-        refused(json!({"rules": [], "sort": [{"field": "bitrate"}]})),
+        refused(json!({"rules": [], "sort": [{"field": "averagerating"}]})),
         words::SORT_SONGS
     );
+    validate(&rules(
+        json!({"rules": [], "sort": [{"field": "bitrate", "order": "desc"}]}),
+    ))
+    .expect("a smart playlist sorts by any song column, as Navidrome's");
     assert_eq!(
         refused(json!({"rules": [], "sort": [{"field": "title", "order": "sideways"}]})),
         words::NOT_VALID

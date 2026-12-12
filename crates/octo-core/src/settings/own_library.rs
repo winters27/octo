@@ -40,6 +40,19 @@ pub struct OwnLibrarySettings {
 
     /// Config only: how long one file's parse may take.
     pub parse_deadline_ms: i64,
+
+    /// Whether the `.m3u`, `.m3u8` and `.nsp` files in the music folder become playlists of the
+    /// first admin after each scan, Navidrome's `AutoImportPlaylists`.
+    pub auto_import_playlists: bool,
+
+    /// The folders playlist files are imported from: doublestar patterns relative to the music
+    /// folder, separated by `:` (`;` on Windows); empty for every folder. Navidrome's
+    /// `PlaylistsPath`.
+    pub playlists_path: String,
+
+    /// Whether a playlist made from an `.m3u` file is public. Navidrome's
+    /// `DefaultPlaylistPublicVisibility`.
+    pub default_playlist_public_visibility: bool,
 }
 
 impl Default for OwnLibrarySettings {
@@ -55,6 +68,9 @@ impl Default for OwnLibrarySettings {
             racy_window_ms: 2_000,
             watchdog_ms: 60_000,
             parse_deadline_ms: 10_000,
+            auto_import_playlists: true,
+            playlists_path: String::new(),
+            default_playlist_public_visibility: false,
         }
     }
 }
