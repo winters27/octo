@@ -4840,7 +4840,7 @@ body.queue-open .toast-host { right: min(436px, calc(100vw - 20px)); }
   .dock-controls #dock-next .ic { width: 21px; height: 21px; }
   .play-ring { width: 36px; height: 36px; }
   .dock .play-pill { width: 36px; height: 36px; }
-  .dock .play-pill::before { content: ''; position: absolute; inset: -4px; border-radius: 50%; }
+  .dock .play-pill::before { content: ''; position: absolute; inset: -4px 0 -4px -8px; }
   .dock .play-pill .ic { width: 19px; height: 19px; }
   .dock .play-pill .play-icon-stack { width: 19px; height: 19px; }
   .dock-mobile-progress {
