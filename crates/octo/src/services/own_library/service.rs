@@ -2940,12 +2940,13 @@ impl MusicRootChecker for OwnLibraryService {
         // Step 1: own library is off -> NoGuard with zero witness I/O.
         let current_settings = self.settings.current();
         if !current_settings.own_library.enabled && !self.settings.startup_mode().is_octo() {
-            let root_dir = match open_music_root_dir(root, tracker.clone(), true, &self.config_dir).await {
+            let on_disk = self.seam_for_root(root).uses_root_dir();
+            let root_dir = match open_music_root_dir(root, tracker.clone(), on_disk, &self.config_dir).await {
                 Ok(dir) => dir,
                 Err(_) => {
                     let root_buf = root.to_path_buf();
                     let _ = tokio::task::spawn_blocking(move || std::fs::create_dir_all(&root_buf)).await;
-                    match open_music_root_dir(root, tracker, true, &self.config_dir).await {
+                    match open_music_root_dir(root, tracker, on_disk, &self.config_dir).await {
                         Ok(dir) => dir,
                         Err(err) => {
                             return (

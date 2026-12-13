@@ -6670,12 +6670,22 @@ mod tests {
         );
     }
 
+    /// The state a server builds, with its config folder at `config` in place of `/app/config`.
+    fn built_in(config: &Path) -> AppState {
+        AppState::build(SettingsStore::from_env(
+            Vec::new(),
+            Some(config.join("settings.json")),
+        ))
+    }
+
     /// The restart tracker is built with the state, so it holds the values the process started
     /// with; a later change shows as pending.
     #[tokio::test]
     async fn the_restart_tracker_snapshots_the_settings_the_state_was_built_with() {
         let env = vec![("Subsonic__Url".to_string(), "http://navidrome:4533".to_string())];
-        let store = SettingsStore::from_env(env, None);
+        let config = tempfile::tempdir().expect("a temp dir");
+        let settings_path = config.path().join("settings.json");
+        let store = SettingsStore::from_env(env, Some(settings_path.clone()));
         let state = AppState::build(store);
         assert!(state.restart_tracker.pending(&*state.settings).is_empty());
         state
@@ -6685,17 +6695,15 @@ mod tests {
             state.restart_tracker.pending(&*state.settings),
             vec!["Subsonic:Url".to_string()]
         );
-        assert_eq!(
-            state.settings_writer.file_path(),
-            SettingsStore::default_settings_path()
-        );
+        assert_eq!(state.settings_writer.file_path(), settings_path);
     }
 
     /// The iTunes matches are flushed by a worker, and the Deezer metadata service and cover
     /// lookup share one client, and so one budget.
     #[tokio::test]
     async fn the_metadata_clients_share_one_deezer_budget() {
-        let state = AppState::build(SettingsStore::from_env(Vec::new(), None));
+        let config = tempfile::tempdir().expect("a temp dir");
+        let state = built_in(config.path());
         assert!(
             state
                 .workers
@@ -6732,7 +6740,8 @@ mod tests {
     /// library actions off, and a test state, which must never delete trash on a timer, has none.
     #[tokio::test]
     async fn the_trash_is_swept_on_every_server_and_never_by_a_test_state() {
-        let state = AppState::build(SettingsStore::from_env(Vec::new(), None));
+        let config = tempfile::tempdir().expect("a temp dir");
+        let state = built_in(config.path());
         assert!(
             !state.settings.current().library_actions.enabled,
             "library actions are off"
@@ -6803,7 +6812,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_store_flushers_and_the_release_check_run_as_workers() {
-        let state = AppState::build(SettingsStore::from_env(Vec::new(), None));
+        let config = tempfile::tempdir().expect("a temp dir");
+        let state = built_in(config.path());
         let names: Vec<String> = state.workers.status().into_iter().map(|s| s.name).collect();
         for name in [
             "ExternalIdRegistry",
@@ -6827,7 +6837,8 @@ mod tests {
     /// sees the download service, and StarOnArrival is already listening to the tracker.
     #[tokio::test]
     async fn the_acquisition_pipeline_is_wired_with_its_workers() {
-        let state = AppState::build(SettingsStore::from_env(Vec::new(), None));
+        let config = tempfile::tempdir().expect("a temp dir");
+        let state = built_in(config.path());
         let names: Vec<String> = state.workers.status().into_iter().map(|s| s.name).collect();
         for name in [
             "AcquisitionWorker",
@@ -6911,7 +6922,8 @@ mod tests {
     /// hands its rebuilds to the warmup, and the stores share the external id registry.
     #[tokio::test]
     async fn the_radio_is_wired_with_its_workers() {
-        let state = AppState::build(SettingsStore::from_env(Vec::new(), None));
+        let config = tempfile::tempdir().expect("a temp dir");
+        let state = built_in(config.path());
         let names: Vec<String> = state.workers.status().into_iter().map(|s| s.name).collect();
         for name in [
             "LastFmRadioWarmupService",
@@ -6989,7 +7001,8 @@ mod tests {
     /// shares it.
     #[tokio::test]
     async fn library_actions_are_wired_with_their_workers() {
-        let state = AppState::build(SettingsStore::from_env(Vec::new(), None));
+        let config = tempfile::tempdir().expect("a temp dir");
+        let state = built_in(config.path());
         let names: Vec<String> = state.workers.status().into_iter().map(|s| s.name).collect();
         assert!(
             !names.iter().any(|n| n == "LibraryActionJournal"),
@@ -7089,7 +7102,8 @@ mod tests {
     /// as workers, and the handler-test state keeps their runs in memory.
     #[tokio::test]
     async fn the_genre_backfill_and_the_cover_upgrade_are_wired_with_their_workers() {
-        let state = AppState::build(SettingsStore::from_env(Vec::new(), None));
+        let config = tempfile::tempdir().expect("a temp dir");
+        let state = built_in(config.path());
         let names: Vec<String> = state.workers.status().into_iter().map(|s| s.name).collect();
         for name in [
             "GenreBackfillStore",
@@ -7116,7 +7130,8 @@ mod tests {
     /// hearts already use.
     #[tokio::test]
     async fn the_queues_and_sweeps_are_wired_with_their_workers() {
-        let state = AppState::build(SettingsStore::from_env(Vec::new(), None));
+        let config = tempfile::tempdir().expect("a temp dir");
+        let state = built_in(config.path());
         let names: Vec<String> = state.workers.status().into_iter().map(|s| s.name).collect();
         for name in [
             "NoticeQueue",
@@ -7179,7 +7194,8 @@ mod tests {
     /// notes; the test build leaves that first-set-wins slot to the test.
     #[tokio::test]
     async fn the_production_build_wires_the_trash_notes_and_the_test_build_leaves_them() {
-        let state = AppState::build(SettingsStore::from_env(Vec::new(), None));
+        let config = tempfile::tempdir().expect("a temp dir");
+        let state = built_in(config.path());
         assert!(
             state.own_library.has_trash_notes(),
             "the one-time missing kind fill reads the real trash notes"
@@ -7205,7 +7221,8 @@ mod tests {
     /// With Family off nothing of it runs: no worker, no key file, no family file written.
     #[tokio::test]
     async fn family_off_starts_nothing() {
-        let state = AppState::build(SettingsStore::from_env(Vec::new(), None));
+        let config = tempfile::tempdir().expect("a temp dir");
+        let state = built_in(config.path());
         let names: Vec<String> = state.workers.status().into_iter().map(|s| s.name).collect();
         assert!(!names.iter().any(|n| n == "FamilyStore"), "{names:?}");
 

@@ -966,7 +966,11 @@ async fn the_stop_worker_runs_its_work_once_when_the_supervisor_stops() {
 
 #[tokio::test]
 async fn app_state_build_registers_the_stop_worker() {
-    let state = crate::app::AppState::build(SettingsStore::from_env(Vec::new(), None));
+    let config = tempfile::tempdir().expect("a temp dir");
+    let state = crate::app::AppState::build(SettingsStore::from_env(
+        Vec::new(),
+        Some(config.path().join("settings.json")),
+    ));
     assert!(
         state
             .workers
