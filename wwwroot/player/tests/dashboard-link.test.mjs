@@ -93,7 +93,7 @@ function hydrateWorld({ profile, answer, hostname = 'octo.lan' }) {
     },
   };
   const context = vm.createContext({ ...scope });
-  const names = ['dashboardHref', 'readDashboardPort', 'adminHref', 'hydrateUserProfile'];
+  const names = ['dashboardHref', 'readDashboardPort', 'adminHref', 'applyExtensions', 'hydrateUserProfile'];
   vm.runInContext(`${names.map(appFunction).join('\n')}\nthis.fns = { ${names.join(', ')} };`, context);
   return { ...context.fns, ui, adminLink, topbarAdmin, calls };
 }

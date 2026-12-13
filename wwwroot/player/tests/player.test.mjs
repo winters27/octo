@@ -5762,6 +5762,7 @@ test('T-W1g: modal-fix class cleanup within 190ms, #imm-more radio visibility, #
     queueTab: 'upnext',
     stageTracks: new Map(),
     detailSongs: [],
+    supportsRadioDiscovery: true,
   };
 
   let currentSnap = {

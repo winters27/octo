@@ -1465,7 +1465,7 @@ test('closeOverlay finishes on animationend, syncSlidingThumb tracks active nav 
     },
   };
   const { closeOverlay, syncSlidingThumb, hydrateUserProfile, signOutUser } = runApp(
-    ['prefersReducedMotion', 'clearOverlayTimer', 'closeOverlay', 'syncSlidingThumb', 'dashboardHref', 'adminHref', 'readDashboardPort', 'hydrateUserProfile', 'signOutUser'],
+    ['prefersReducedMotion', 'clearOverlayTimer', 'closeOverlay', 'syncSlidingThumb', 'dashboardHref', 'adminHref', 'readDashboardPort', 'applyExtensions', 'hydrateUserProfile', 'signOutUser'],
     scope,
   );
 

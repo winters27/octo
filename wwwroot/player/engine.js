@@ -433,7 +433,7 @@
       const u = getUserPrefs();
       const mix = root.OctoRadioMix;
       const effectiveRadioPercent = state.radioSession && mix
-        ? mix.effectiveDiscoveryPercent(u.radioDiscoveryPercent ?? 50, state.radioSession.overridePercent)
+        ? radioShare(mix, u.radioDiscoveryPercent ?? 50, state.radioSession.overridePercent)
         : null;
       return {
         queue: state.queue,
@@ -739,8 +739,12 @@
       state.autoRadioFetching = true;
       try {
         let candidates = [];
+        let answered = true;
         if (typeof client?.getSimilarSongs2 === 'function') {
-          candidates = await client.getSimilarSongs2(seedTrack.id, requestCount, { discoveryPercent: discoveryAsk(effective) }).catch(() => []);
+          candidates = await client.getSimilarSongs2(seedTrack.id, requestCount, { discoveryPercent: discoveryAsk(effective) }).catch(() => {
+            answered = false;
+            return [];
+          });
         }
         if (!candidates.length && effective < 100 && typeof client?.getRandomSongs === 'function') {
           candidates = await client.getRandomSongs(16).catch(() => []);
@@ -781,10 +785,10 @@
         const notice = mix ? mix.radioShortfallNotice(effective, picked.length, 12, outsideCount) : null;
         const nextCache = {
           ...buckets,
-          libraryFetched: Boolean(state.radioSession?.cache?.libraryFetched || effective < 100),
-          outsideFetchedAt: Math.max(Number(state.radioSession?.cache?.outsideFetchedAt) || 0, effective),
-          outsideFetchedHigh: Boolean(state.radioSession?.cache?.outsideFetchedHigh || effective >= 50),
-          outsideFetchedPure: Boolean(state.radioSession?.cache?.outsideFetchedPure || effective === 100),
+          libraryFetched: Boolean(state.radioSession?.cache?.libraryFetched || (answered && effective < 100)),
+          outsideFetchedAt: Math.max(Number(state.radioSession?.cache?.outsideFetchedAt) || 0, answered ? effective : 0),
+          outsideFetchedHigh: Boolean(state.radioSession?.cache?.outsideFetchedHigh || (answered && effective >= 50)),
+          outsideFetchedPure: Boolean(state.radioSession?.cache?.outsideFetchedPure || (answered && effective === 100)),
         };
         if (!state.radioSession) {
           nextRadioSessionId += 1;
@@ -1098,6 +1102,11 @@
         let firstRaw = [];
         let sent = [];
         let rest = [];
+        let answered = true;
+        const failed = () => {
+          answered = false;
+          return [];
+        };
         if (typeof client?.radioInParts === 'function') {
           rest = await client.radioInParts(querySeedId, requestCount, {
             discoveryPercent: discoveryAsk(effective),
@@ -1109,9 +1118,9 @@
               sent = mixPart(songs, mix ? mix.firstRadioPicks(count) : Math.min(count, 10), []).picked;
               if (sent.length > 0) replaceUpcomingRadio(sent, { sessionId, kind: 'explicitRadio', gen });
             },
-          }).catch(() => []);
+          }).catch(failed);
         } else if (typeof client?.getSimilarSongs2 === 'function') {
-          firstRaw = await client.getSimilarSongs2(querySeedId, requestCount, { discoveryPercent: discoveryAsk(effective) }).catch(() => []);
+          firstRaw = await client.getSimilarSongs2(querySeedId, requestCount, { discoveryPercent: discoveryAsk(effective) }).catch(failed);
         }
         if (radioFollowUpAbort === abort) radioFollowUpAbort = null;
         if (!sameRadio()) return null;
@@ -1123,10 +1132,10 @@
         const notice = mix ? mix.radioShortfallNotice(effective, picked.length, count, outsideCount) : null;
         state.radioSession.cache = {
           ...buckets,
-          libraryFetched: effective < 100,
-          outsideFetchedAt: effective,
-          outsideFetchedHigh: effective >= 50,
-          outsideFetchedPure: effective === 100,
+          libraryFetched: answered && effective < 100,
+          outsideFetchedAt: answered ? effective : 0,
+          outsideFetchedHigh: answered && effective >= 50,
+          outsideFetchedPure: answered && effective === 100,
         };
         state.radioSession.notice = notice;
         state.radioRetuning = false;
@@ -1251,7 +1260,7 @@
         });
         if (gen !== radioGeneration || state.radioSession?.id !== sessionId) return null;
         const mergedLib = mix ? mix.splitCandidateBuckets(fetchedLib, nextCache) : nextCache;
-        nextCache = { ...nextCache, ...mergedLib, libraryFetched: true };
+        nextCache = { ...nextCache, ...mergedLib, libraryFetched: !libraryFailed };
 
         const nowLibCount = nextCache.libraryPool.filter(t => t && t.id && !exclude.has(t.id)).length;
         const seedGenre = String(session.seedTrack?.genre || '').trim();
@@ -1259,7 +1268,7 @@
           const byGenre = await client.getSongsByGenre(seedGenre, 50).catch(() => []);
           if (gen !== radioGeneration || state.radioSession?.id !== sessionId) return null;
           const mergedGenre = mix ? mix.splitCandidateBuckets(byGenre, nextCache) : nextCache;
-          nextCache = { ...nextCache, ...mergedGenre, libraryFetched: true };
+          nextCache = { ...nextCache, ...mergedGenre };
         }
       }
 

@@ -325,18 +325,19 @@ test('a server without radio discovery is never asked for a discovery share and 
   assert.equal(seen[0].url.searchParams.get('octoOutsideOnly'), null);
 });
 
-function retuneRig(startSongs) {
-  const state = { failing: false };
+function retuneRig(startSongs, engineOpts = {}) {
+  const state = { failing: false, songs: startSongs };
   const { fetchImpl } = radioServer({
     start: () => assert.fail('one list only'),
     followUp: () => assert.fail('no follow-up'),
     whole: () => {
       if (state.failing) throw new TypeError('network changed');
-      return okResponse({ similarSongs2: { song: startSongs } });
+      return okResponse({ similarSongs2: { song: state.songs } });
     },
   });
   const prefs = Prefs.createPrefsStore();
   const eng = Eng.createEngine({
+    ...engineOpts,
     audio: makeAudio(),
     audioB: makeAudio(),
     client: signedClient(fetchImpl),
@@ -417,4 +418,40 @@ test('a change without its outside songs keeps the queue even with library picks
   assert.ok(partial.pickedCount > 0);
   assert.equal(libraryRig.shown().effectivePercent, 25);
   assert.equal(libraryRig.shown().notice === "Couldn't update this radio, so it stays at 100%", false);
+});
+
+test('library songs a failed request did not bring are asked for again on the next move', { timeout: 10000 }, async () => {
+  const rig = retuneRig(out(40));
+  await rig.eng.startSongRadio({ seed: song('seed'), overridePercent: 100 });
+  assert.ok(rig.queueIds().length > 10);
+  rig.state.failing = true;
+  await rig.eng.retuneRadioSession(0);
+  rig.state.failing = false;
+  rig.state.songs = lib(40);
+  const result = await rig.eng.retuneRadioSession(0);
+  assert.ok(result.pickedCount > 10, `picked ${result.pickedCount}`);
+  assert.ok(rig.eng.getSnapshot().queue.slice(1).every(t => !t.isExternal));
+});
+
+test('a radio whose first request failed asks again on the next move', { timeout: 10000 }, async () => {
+  for (const percent of [0, 50]) {
+    const rig = retuneRig([...lib(40), ...out(40)]);
+    rig.state.failing = true;
+    await rig.eng.startSongRadio({ seed: song('seed') });
+    assert.equal(rig.queueIds().length, 1);
+    rig.state.failing = false;
+    const result = await rig.eng.retuneRadioSession(percent);
+    assert.ok(result.pickedCount > 10, `${percent}%: picked ${result.pickedCount}`);
+  }
+});
+
+test('the shown share is the one the radio uses: 0 while the server offers no outside songs', { timeout: 10000 }, async () => {
+  let offered = false;
+  const rig = retuneRig(lib(40), { radioDiscoveryAvailable: () => offered });
+  await rig.eng.startSongRadio({ seed: song('seed') });
+  assert.equal(rig.shown().effectivePercent, 0);
+  await rig.eng.retuneRadioSession(75);
+  assert.equal(rig.shown().effectivePercent, 0);
+  offered = true;
+  assert.equal(rig.shown().effectivePercent, 75, 'the choice is kept for when it is offered again');
 });

@@ -1460,6 +1460,9 @@
       userProfile: null,
       dashboardPort: null,
       extensions: [],
+      extensionsRead: false,
+      extensionsTries: 0,
+      extensionsTimer: null,
       supportsRadioDiscovery: false,
       supportsSongFix: false,
       supportsStreamVersions: false,
@@ -3646,13 +3649,13 @@
 
       const rs = !snap.activeRadio ? snap.radioSession : null;
       syncQueueRadioBar(snap);
-      if (!rs && $('radio-mix-popover') && !$('radio-mix-popover').hidden) {
+      if (!(rs && ui.supportsRadioDiscovery) && $('radio-mix-popover') && !$('radio-mix-popover').hidden) {
         setRadioMixPopoverOpen(false);
       } else if (rs && $('radio-mix-popover') && !$('radio-mix-popover').hidden) {
         renderRadioMixPopoverContent(snap);
       }
 
-      const queueSig = `${ui.queueTab}:${snap.index}:${snap.queue.length}:${snap.history?.length || 0}:${rs?.id || 0}:${rs?.effectivePercent ?? ''}:${Boolean(snap.radioRetuning)}:${snap.queue.map(t => t.id).join(',')}`;
+      const queueSig = `${ui.queueTab}:${snap.index}:${snap.queue.length}:${snap.history?.length || 0}:${rs?.id || 0}:${rs?.effectivePercent ?? ''}:${ui.supportsRadioDiscovery}:${Boolean(snap.radioRetuning)}:${snap.queue.map(t => t.id).join(',')}`;
       if (queueSig !== ui.lastQueueSig) {
         ui.lastQueueSig = queueSig;
         if (isOverlayActive($('queue-drawer-backdrop'))) renderQueueList($('queue-drawer-list'), snap);
@@ -3731,7 +3734,7 @@
       const pill = $('queue-radio-mix-pill');
       const label = $('queue-radio-mix-label');
       if (!bar || !pill || !label) return;
-      const show = Boolean(rs && ui.queueTab === 'upnext');
+      const show = Boolean(rs && ui.supportsRadioDiscovery && ui.queueTab === 'upnext');
       bar.hidden = !show;
       if (show) {
         const mix = root.OctoRadioMix;
@@ -3781,7 +3784,7 @@
         return;
       }
       const rs = !snap.activeRadio ? snap.radioSession : null;
-      const immBarHtml = forceUpNext && rs ? (() => {
+      const immBarHtml = forceUpNext && rs && ui.supportsRadioDiscovery ? (() => {
         const mix = root.OctoRadioMix;
         const modeText = mix ? mix.radioDiscoveryLabel(rs.effectivePercent) : `${rs.effectivePercent}%`;
         return `
@@ -9959,6 +9962,10 @@
       ui.userProfile = null;
       ui.dashboardPort = null;
       ui.extensions = [];
+      ui.extensionsRead = false;
+      ui.extensionsTries = 0;
+      if (ui.extensionsTimer) clearTimeout(ui.extensionsTimer);
+      ui.extensionsTimer = null;
       ui.supportsRadioDiscovery = false;
       ui.supportsSongFix = false;
       ui.supportsStreamVersions = false;
@@ -10054,8 +10061,8 @@
       const username = client.getSession()?.username || '';
       if (username && prefs) prefs.setActiveUser(username);
       const extPromise = typeof client.getOpenSubsonicExtensions === 'function'
-        ? client.getOpenSubsonicExtensions({ timeoutMs: 10000 }).catch(() => null)
-        : Promise.resolve(null);
+        ? client.getOpenSubsonicExtensions({ timeoutMs: 10000 }).catch(err => (hasNoExtensionsCall(err) ? [] : null))
+        : Promise.resolve([]);
       const userPromise = (typeof client.getUser === 'function' && username)
         ? client.getUser(username, { timeoutMs: 10000 }).catch(() => null)
         : Promise.resolve(null);
@@ -10063,19 +10070,8 @@
       const [exts, prof, dashboardPort] = await Promise.all([extPromise, userPromise, dashboardPromise]);
       if ((client.getSession()?.username || '') !== username) return null;
       ui.dashboardPort = dashboardPort;
-      const extList = Array.isArray(exts) ? exts : [];
-      ui.extensions = extList;
-      ui.supportsRadioDiscovery = typeof hasRadioDiscoveryExtension === 'function' ? hasRadioDiscoveryExtension(extList) : false;
-      const hasExt = (name, ver = 1) => (
-        typeof hasOpenSubsonicExtension === 'function'
-          ? hasOpenSubsonicExtension(extList, name, ver)
-          : extList.some(e => (typeof e === 'string' ? e === name : (e?.name === name && (!Array.isArray(e.versions) || e.versions.some(v => Number(v) >= ver)))))
-      );
-      ui.supportsSongFix = hasExt('octoSongFix', 1);
-      ui.supportsStreamVersions = hasExt('octoStreamVersions', 1);
-      ui.supportsManage = hasExt('octoManage', 1);
-      ui.supportsLyricsChoice = hasExt('octoLyrics', 1);
-      ui.supportsRadioFollowUp = hasExt('octoRadioFollowUp', 1);
+      if (Array.isArray(exts)) applyExtensions(exts);
+      else if (!ui.extensionsRead) askExtensionsAgain();
       if (!prof) return null;
       ui.userProfile = prof;
       const adminLink = $('sidebar-admin-link');
@@ -10094,6 +10090,37 @@
         renderCommandPalette({ preserveActiveId: cmdPalette.items[cmdPalette.activeIdx]?.id || '' });
       }
       return prof;
+    }
+
+    function applyExtensions(extList) {
+      const offered = ui.supportsRadioDiscovery;
+      ui.extensions = extList;
+      ui.extensionsRead = true;
+      ui.extensionsTries = 0;
+      if (ui.extensionsTimer) clearTimeout(ui.extensionsTimer);
+      ui.extensionsTimer = null;
+      ui.supportsRadioDiscovery = typeof hasRadioDiscoveryExtension === 'function' ? hasRadioDiscoveryExtension(extList) : false;
+      const hasExt = (name, ver = 1) => (
+        typeof hasOpenSubsonicExtension === 'function'
+          ? hasOpenSubsonicExtension(extList, name, ver)
+          : extList.some(e => (typeof e === 'string' ? e === name : (e?.name === name && (!Array.isArray(e.versions) || e.versions.some(v => Number(v) >= ver)))))
+      );
+      ui.supportsSongFix = hasExt('octoSongFix', 1);
+      ui.supportsStreamVersions = hasExt('octoStreamVersions', 1);
+      ui.supportsManage = hasExt('octoManage', 1);
+      ui.supportsLyricsChoice = hasExt('octoLyrics', 1);
+      ui.supportsRadioFollowUp = hasExt('octoRadioFollowUp', 1);
+      if (offered !== ui.supportsRadioDiscovery && typeof renderPlayerChrome === 'function') renderPlayerChrome(engine.getSnapshot());
+    }
+
+    function hasNoExtensionsCall(err) {
+      return [30, 70].includes(Number(err?.code)) || /HTTP (404|405|410|501)\b/.test(String(err?.message || ''));
+    }
+
+    function askExtensionsAgain() {
+      if (ui.extensionsTimer) clearTimeout(ui.extensionsTimer);
+      ui.extensionsTimer = setTimeout(() => { ui.profilePromise = hydrateUserProfile(); }, Math.min(30000, 1000 * 2 ** ui.extensionsTries));
+      ui.extensionsTries += 1;
     }
 
     /** The dashboard's own port for an admin, or null when it shares this page's port or can't be read. */
@@ -10156,6 +10183,10 @@
     });
     window.addEventListener('pagehide', () => {
       stopInitialLibraryScanWatch();
+    });
+
+    window.addEventListener('online', () => {
+      if (ui.extensionsTimer) ui.profilePromise = hydrateUserProfile();
     });
 
     doc.addEventListener('visibilitychange', () => {
@@ -10853,7 +10884,7 @@
       if (!pop) return;
       if (open) {
         const snap = engine.getSnapshot();
-        if (!snap.radioSession || snap.activeRadio) return;
+        if (!snap.radioSession || snap.activeRadio || !ui.supportsRadioDiscovery) return;
         setTrackMenuOpen(false);
         if (typeof closeTrackMenu === 'function') closeTrackMenu();
         if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
