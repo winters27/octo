@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="dark" />
   <title>Octo</title>
+  <script src="/admin/session-first.js"></script>
   <!-- Absolute paths so the page renders correctly whether the browser is at
        /admin, /admin/, or /admin/index.html. -->
   <link rel="stylesheet" href="/admin/admin.css" />
@@ -17,6 +18,7 @@
   <link rel="stylesheet" href="/admin/smart-playlists.css" />
   <link rel="stylesheet" href="/admin/migration.css" />
   <link rel="stylesheet" href="/admin/libscan.css" />
+  <link rel="stylesheet" href="/brand/signin.css" />
   <link rel="icon" type="image/png" href="/Assets/octo_logo.png" />
   <link rel="stylesheet" href="/fonts/inter.css" />
 </head>
@@ -4775,36 +4777,57 @@
 
   <!-- The dashboard's sign-in. Everything waits behind it until someone signs in, unless
        ADMIN_SIGN_IN is off. -->
-  <div class="signin-gate" id="signin-gate" hidden>
-    <div class="signin-light" aria-hidden="true"></div>
-    <div class="signin-stack">
-    <form class="signin-card" id="gate-form" aria-labelledby="gate-title" novalidate>
-      <div class="signin-brand">
-        <img src="/Assets/octo_logo.png" alt="" class="signin-logo" />
-        <span class="signin-kicker">Server admin</span>
-      </div>
-      <h1 class="signin-title" id="gate-title">Sign in to Octo</h1>
-      <div class="signin-fields" id="gate-bootstrap" hidden>
-        <p class="signin-desc">Create the first <strong>admin</strong> account for this Octo server. Passwords are stored sealed in your config folder.</p>
-        <input class="set-input" id="gate-boot-user" type="text" autocomplete="username" placeholder="Owner username (e.g. brandon)" aria-label="Owner username" />
-        <input class="set-input" id="gate-boot-name" type="text" autocomplete="name" placeholder="Display name (optional)" aria-label="Display name" />
-        <input class="set-input" id="gate-boot-pass" type="password" autocomplete="new-password" placeholder="Password (at least 8 characters)" aria-label="Password" />
-        <input class="set-input" id="gate-boot-confirm" type="password" autocomplete="new-password" placeholder="Confirm password" aria-label="Confirm password" />
-      </div>
-      <div class="signin-fields" id="gate-navidrome">
-        <p class="signin-desc" id="gate-desc">Sign in with your Navidrome admin account (the first account you made in Navidrome). Octo checks it with Navidrome and never keeps the password.</p>
-        <input class="set-input" id="gate-user" type="text" autocomplete="username" placeholder="Username" aria-label="Username" />
-        <input class="set-input" id="gate-pass" type="password" autocomplete="current-password" placeholder="Password" aria-label="Password" />
-      </div>
-      <div class="signin-fields" id="gate-recovery" hidden>
-        <p class="signin-desc" id="gate-recovery-text"></p>
-        <input class="set-input" id="gate-code" type="text" autocomplete="one-time-code" spellcheck="false" placeholder="Recovery code" aria-label="Recovery code" />
-      </div>
-      <div class="modal-error" id="gate-error" role="alert"></div>
-      <button type="submit" class="btn btn-primary signin-submit" id="gate-submit">Sign in</button>
-      <button type="button" class="link-button signin-alt" id="gate-use-code">Use the recovery code</button>
-    </form>
-    <p class="signin-foot">Here to listen? <a href="/player/" data-manage-open="#/">Open the web player</a></p>
+  <div class="signin-gate hz" id="signin-gate" hidden>
+    <div class="hz-scene" aria-hidden="true"><div class="hz-sky"></div><div class="hz-bloom"></div><div class="hz-planet"></div><div class="hz-rim"></div><div class="hz-sweep"></div><div class="hz-mark"></div></div>
+    <div class="hz-stack">
+      <h1 class="hz-title" id="gate-title">Welcome back</h1>
+      <p class="hz-sub" id="gate-where">Sign in to the dashboard</p>
+      <p class="hz-sub" id="gate-recovery-text" hidden></p>
+      <form class="hz-form" id="gate-form" aria-labelledby="gate-title" novalidate>
+        <div class="hz-fields hz-group" id="gate-bootstrap" hidden>
+          <div class="hz-row" data-glyph="user">
+            <label for="gate-boot-user">Username</label>
+            <input id="gate-boot-user" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder=" " />
+          </div>
+          <div class="hz-row" data-glyph="name">
+            <label for="gate-boot-name">Your name (optional)</label>
+            <input id="gate-boot-name" type="text" autocomplete="name" placeholder=" " />
+          </div>
+          <div class="hz-row" data-glyph="lock">
+            <label for="gate-boot-pass">Choose a password</label>
+            <input id="gate-boot-pass" type="password" autocomplete="new-password" aria-describedby="gate-boot-hint" placeholder=" " />
+            <button type="button" class="hz-eye" data-hz-eye="password" aria-label="Show password" aria-pressed="false" aria-controls="gate-boot-pass"></button>
+          </div>
+          <div class="hz-row" data-glyph="again">
+            <label for="gate-boot-confirm">Type it again</label>
+            <input id="gate-boot-confirm" type="password" autocomplete="new-password" placeholder=" " />
+            <button type="button" class="hz-eye" data-hz-eye="password" aria-label="Show password" aria-pressed="false" aria-controls="gate-boot-confirm"></button>
+          </div>
+        </div>
+        <div class="hz-fields hz-group" id="gate-navidrome">
+          <div class="hz-row" data-glyph="user">
+            <label for="gate-user">Username</label>
+            <input id="gate-user" name="username" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder=" " />
+          </div>
+          <div class="hz-row" data-glyph="lock">
+            <label for="gate-pass">Password</label>
+            <input id="gate-pass" name="password" type="password" autocomplete="current-password" placeholder=" " />
+            <button type="button" class="hz-eye" data-hz-eye="password" aria-label="Show password" aria-pressed="false" aria-controls="gate-pass"></button>
+          </div>
+        </div>
+        <div class="hz-fields hz-group" id="gate-recovery" hidden>
+          <div class="hz-row" data-glyph="key">
+            <label for="gate-code">Recovery code</label>
+            <input id="gate-code" type="text" autocomplete="one-time-code" autocapitalize="characters" autocorrect="off" spellcheck="false" aria-describedby="gate-recovery-text" placeholder=" " />
+          </div>
+        </div>
+        <p class="hz-hint" id="gate-boot-hint" hidden>At least 8 characters.</p>
+        <p class="hz-error" id="gate-error" role="alert"></p>
+        <button type="submit" class="hz-go" id="gate-submit">Sign in</button>
+        <button type="button" class="hz-quiet" id="gate-use-code">Use the recovery code</button>
+      </form>
+      <p class="hz-help" id="gate-desc">Sign in with your Navidrome admin account (the first account you made in Navidrome). Octo checks it with Navidrome and never keeps the password.</p>
+      <p class="hz-help">Here to listen? <a href="/player/" data-manage-open="#/">Open the web player</a></p>
     </div>
   </div>
 
@@ -5102,6 +5125,7 @@
   <script src="/admin/launchpad.js"></script>
   <script src="/admin/migration.js"></script>
   <script src="/admin/libscan.js"></script>
+  <script src="/brand/signin.js"></script>
   <script src="/admin/admin.js"></script>
 </body>
 </html>

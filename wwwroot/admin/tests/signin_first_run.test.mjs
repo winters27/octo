@@ -180,3 +180,116 @@ test('the sign-in page keeps no recovery words of its own', () => {
   assert.ok(html.includes('id="gate-recovery-text"'));
   assert.ok(html.includes('Sign in with your Navidrome admin account (the first account you made in Navidrome). Octo checks it with Navidrome and never keeps the password.'));
 });
+
+// session-first.js in the head, with a session answered when the test says so.
+function headScript() {
+  const marks = {};
+  const asked = [];
+  const context = {
+    AbortSignal: { timeout: ms => ms },
+    window: {},
+    document: { documentElement: { setAttribute: (name, value) => { marks[name] = value; }, removeAttribute: name => { delete marks[name]; } } },
+    fetch: (url, options) => new Promise((resolve, reject) => {
+      asked.push({ url, wait: options.signal, answer: body => resolve({ json: async () => body }), fail: () => reject(new Error('down')) });
+    }),
+  };
+  vm.createContext(context);
+  vm.runInContext(readFileSync(new URL('../session-first.js', import.meta.url), 'utf8'), context);
+  return { window: context.window, asked: asked[0], state: () => marks['data-session'] };
+}
+
+test('the dashboard stays out of sight until the answer is that it may show', async () => {
+  for (const [session, state] of [[{ signedIn: true }, undefined], [{ signInOff: true }, undefined], [{ signedIn: false }, 'sign-in'],
+    [{ signedIn: false, needsBootstrap: true }, 'sign-in first-admin']]) {
+    const head = headScript();
+    assert.equal(head.state(), 'asking');
+    head.asked.answer(session);
+    assert.deepEqual(await head.window.OctoSession.first, session);
+    assert.equal(head.state(), state, JSON.stringify(session));
+  }
+  const down = headScript();
+  assert.equal(down.asked.wait, 10000);
+  down.asked.fail();
+  assert.equal(Object.keys(await down.window.OctoSession.first).length, 0);
+  assert.equal(down.state(), 'sign-in');
+  down.window.OctoSession.show();
+  assert.equal(down.state(), undefined);
+});
+
+test('the page asks before its styles load, hides everything but the sign-in, and asks only once', async () => {
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  assert.ok(html.indexOf('/admin/session-first.js') < html.indexOf('rel="stylesheet"'));
+  const css = readFileSync(new URL('../admin.css', import.meta.url), 'utf8');
+  assert.ok(css.includes('html[data-session] body > :not(.signin-gate) { visibility: hidden; }'));
+  const world = page({ session: {} });
+  let shown = 0;
+  let fetched = 0;
+  const { fetch } = world.context;
+  world.context.fetch = (...args) => { fetched += 1; return fetch(...args); };
+  world.context.window = { OctoSession: { first: Promise.resolve({ signedIn: false, navidromeSet: true }), show: () => { shown += 1; } } };
+  world.context.ensureSignedIn();
+  await tick();
+  assert.deepEqual([shown, fetched, world.elements['signin-gate'].hidden], [1, 0, false]);
+});
+
+// The shared sign-in look (brand/signin.js), recording what the gate asks of it.
+function withLook(options) {
+  const world = page(options);
+  const asked = [];
+  for (const id of ['gate-title', 'gate-where', 'gate-desc', 'gate-submit', 'gate-bootstrap', 'gate-boot-hint',
+    'gate-boot-user', 'gate-boot-name', 'gate-boot-pass', 'gate-boot-confirm']) world.elements[id] = element();
+  world.context.location.host = 'music.example:5274';
+  world.context.window = { OctoSignIn: {
+    say: (error, words, field) => { error.textContent = words; if (words) asked.push(['say', words, field ?? null]); },
+    busy: (form, button, words) => asked.push(['busy', words, world.elements['gate-use-code'].disabled]),
+  } };
+  return { ...world, asked, submit: () => world.elements['gate-form'].onsubmit({ preventDefault() {} }) };
+}
+
+test('a wrong password is checked, emptied and said in its own row; anything else leaves it typed', async () => {
+  for (const [signIn, words, left] of [
+    [{ status: 401, body: { error: 'Invalid username or password.' } }, 'Wrong username or password.', ''],
+    [{ status: 401, body: { error: 'That username or password is wrong. Use the one you sign in to Navidrome with.' } }, 'Wrong username or password.', ''],
+    [{ status: 401, body: { error: 'That account is not an administrator.' } }, 'That account is not an administrator.', 'typed'],
+    [{ status: 429, body: { error: 'Too many wrong sign-ins. Try again in 15 minutes.' } }, 'Too many wrong sign-ins. Try again in 15 minutes.', 'typed'],
+    ['down', null, 'typed'],
+  ]) {
+    const world = withLook({ session: { navidromeSet: true, recoveryHint: hint }, signIn });
+    world.context.signInGate();
+    await tick();
+    assert.equal(world.elements['gate-title'].textContent, 'Welcome back');
+    assert.equal(world.elements['gate-where'].textContent, 'Sign in to the dashboard at music.example:5274');
+    world.elements['gate-user'].value = 'mina';
+    world.elements['gate-pass'].value = 'typed';
+    await world.submit();
+    const [checking, done, said] = world.asked;
+    assert.deepEqual([checking[1], done[1]], ['Checking', '']);
+    assert.equal(world.elements['gate-use-code'].disabled, false);
+    assert.equal(said[1], words ?? vm.runInContext('NO_ANSWER', world.context));
+    assert.equal(said[2], left ? null : world.elements['gate-pass']);
+    assert.equal(world.elements['gate-pass'].value, left);
+  }
+});
+
+test('the first admin is welcomed, and a missing name, a short or a different password is said where it is', async () => {
+  const world = withLook({ session: { navidromeSet: true }, signIn: { status: 200, body: { user: { username: 'mina' } } } });
+  world.context.signInGate({ serverMode: 'octo', needsBootstrap: true });
+  await tick();
+  const at = id => world.elements[id];
+  assert.deepEqual([at('gate-title').textContent, at('gate-submit').textContent, at('gate-boot-hint').hidden, at('gate-use-code').hidden],
+    ['Welcome to Octo', 'Create the admin', false, true]);
+  await world.submit();
+  at('gate-boot-user').value = 'mina';
+  at('gate-boot-pass').value = 'short';
+  await world.submit();
+  at('gate-boot-pass').value = 'long enough';
+  at('gate-boot-confirm').value = 'another one';
+  await world.submit();
+  assert.deepEqual(world.asked.map(a => a[2]), [at('gate-boot-user'), at('gate-boot-pass'), at('gate-boot-confirm')]);
+  assert.equal(at('gate-boot-confirm').value, '');
+  assert.equal(world.calls.sent, undefined, 'nothing was sent');
+  at('gate-boot-confirm').value = 'long enough';
+  await world.submit();
+  assert.deepEqual(world.calls.sent, { url: '/api/admin/accounts/bootstrap', body: { username: 'mina', displayName: null, password: 'long enough' } });
+  assert.equal(at('signin-gate').hidden, true);
+});

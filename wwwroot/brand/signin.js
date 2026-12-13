@@ -47,15 +47,27 @@
     button.disabled = busy;
   };
 
+  // The words with a full stop, whoever sent them, each sentence in its own box: a line that has
+  // to break breaks between sentences first. A hyphenated word never breaks across lines.
+  function sentences(words) {
+    var text = String(words || '').trim().replace(/(\w)-(?=\w)/g, '$1‑');
+    if (!text) return [];
+    return text.replace(/[^.!?]$/, '$&.').replace(/([.!?]) +/g, '$1\n').split('\n');
+  }
+
   // Puts `words` in `error`. Given the `field` they are about, they sit in that row where what
-  // was typed was, until the next letter; words too long for the row go under the button. A
-  // hyphenated word never breaks across lines.
+  // was typed was, until the next letter; words too long for the row go under the button.
   S.say = function (error, words, field) {
     var form = error.closest('form');
     form.querySelectorAll('[aria-invalid="true"]').forEach(function (input) { input.removeAttribute('aria-invalid'); });
     error.classList.remove('in-row');
     error.hidden = !words;
-    error.textContent = String(words || '').replace(/(\w)-(?=\w)/g, '$1‑');
+    error.textContent = '';
+    sentences(words).forEach(function (sentence, at) {
+      var part = document.createElement('span');
+      part.textContent = sentence;
+      error.append(at ? ' ' : '', part);
+    });
     if (!words || !field) return;
     field.setAttribute('aria-invalid', 'true');
     field.addEventListener('input', function () { S.say(error, ''); }, { once: true });

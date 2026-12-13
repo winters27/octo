@@ -19,7 +19,7 @@ const script = read('../../brand/signin.js');
 
 class Node {
   constructor(tag, attrs = {}, kids = []) {
-    Object.assign(this, { tag, attrs: { ...attrs }, kids, parent: null, value: attrs.value || '', type: attrs.type || '', heard: {}, hidden: false, disabled: false, textContent: '', scrollWidth: 100, clientWidth: 200, selectionStart: 0 });
+    Object.assign(this, { tag, attrs: { ...attrs }, kids, parent: null, value: attrs.value || '', type: attrs.type || '', heard: {}, hidden: false, disabled: false, parts: [], scrollWidth: 100, clientWidth: 200, selectionStart: 0 });
     for (const kid of kids) kid.parent = this;
     const names = () => (this.attrs.class || '').split(' ').filter(Boolean);
     this.classList = {
@@ -28,6 +28,9 @@ class Node {
       contains: name => names().includes(name),
     };
   }
+  get textContent() { return this.parts.map(part => part.textContent ?? part).join(''); }
+  set textContent(text) { this.parts = text ? [text] : []; }
+  append(...parts) { this.parts.push(...parts); }
   getAttribute(name) { return this.attrs[name] ?? null; }
   setAttribute(name, value) { this.attrs[name] = String(value); }
   hasAttribute(name) { return name in this.attrs; }
@@ -64,7 +67,7 @@ function page() {
   const styles = {};
   const media = [];
   const window = { devicePixelRatio: 1, matchMedia: query => { const m = { query, addEventListener: (_, fn) => { m.changed = fn; } }; media.push(m); return m; } };
-  const document = { activeElement: null, heard: {}, addEventListener(name, fn) { this.heard[name] = fn; }, documentElement: { style: { setProperty: (k, v) => { styles[k] = v; } } } };
+  const document = { activeElement: null, heard: {}, createElement: tag => new Node(tag), addEventListener(name, fn) { this.heard[name] = fn; }, documentElement: { style: { setProperty: (k, v) => { styles[k] = v; } } } };
   vm.runInNewContext(script, { window, document });
   return { sign: window.OctoSignIn, user, pass, eye, error, button, form, styles, media, window, document, press: node => document.heard.click({ target: node }) };
 }
@@ -122,6 +125,17 @@ test('words about the server, or too long for the row, go under the button', () 
   p.error.scrollWidth = 100;
   p.sign.say(p.error, 'Type a username.', p.user);
   assert.equal(p.error.classList.contains('in-row'), false, 'the line sits over the last row only');
+});
+
+test('every sign-in says a thing the same way: a full stop, and a line breaks between sentences first', () => {
+  const p = page();
+  const said = words => { p.sign.say(p.error, words); return p.error.parts.filter(part => part.tag === 'span').map(part => part.textContent); };
+  assert.deepEqual(said('Wrong username or password'), ['Wrong username or password.']);
+  assert.deepEqual(said('Too many wrong sign-ins. Try again in 15 minutes.'), ['Too many wrong sign‑ins.', 'Try again in 15 minutes.']);
+  assert.equal(p.error.textContent, 'Too many wrong sign‑ins. Try again in 15 minutes.');
+  assert.deepEqual(said('Octo at 192.168.1.5:5274 did not answer'), ['Octo at 192.168.1.5:5274 did not answer.']);
+  assert.deepEqual(said(''), []);
+  assert.equal(p.error.hidden, true);
 });
 
 test('one speck stays one device pixel when the browser zoom changes', () => {
@@ -230,4 +244,23 @@ test("the page about the dashboard's own port draws the same scene with no style
   assert.ok(html.includes(SCENE));
   assert.ok(html.includes(LIGHT));
   assert.doesNotMatch(html, /<style|style="|<script|\/admin\/|\/family\//);
+});
+
+test("the dashboard's gate draws the same scene, labels every field and gives each password an eye", () => {
+  const html = read('../index.html');
+  const gate = html.slice(html.indexOf('<div class="signin-gate hz"'), html.indexOf('<!-- Sign-in modal'));
+  assert.ok(gate.includes(SCENE));
+  assert.ok(html.indexOf('/brand/signin.css') > html.indexOf('/admin/libscan.css'));
+  assert.ok(html.indexOf('/brand/signin.js') > 0 && html.indexOf('/brand/signin.js') < html.indexOf('/admin/admin.js"'));
+  const inputs = [...gate.matchAll(/<input id="([\w-]+)"[^>]*type="(\w+)"[^>]*autocomplete="([\w-]+)"[^>]*placeholder=" "/g)];
+  assert.deepEqual(inputs.map(m => [m[1], m[3]]), [
+    ['gate-boot-user', 'username'], ['gate-boot-name', 'name'], ['gate-boot-pass', 'new-password'], ['gate-boot-confirm', 'new-password'],
+    ['gate-user', 'username'], ['gate-pass', 'current-password'], ['gate-code', 'one-time-code']]);
+  for (const [, id, type] of inputs) {
+    assert.ok(gate.includes(`<label for="${id}">`), id);
+    assert.equal(gate.includes(`aria-controls="${id}"`), type === 'password', id);
+  }
+  const styles = read('../admin.css');
+  assert.doesNotMatch(styles, /\.signin-(light|stack|card|brand|logo|kicker|title|fields|desc|submit|alt|foot)\b/, 'the old look is gone');
+  assert.match(styles, /\.signin-gate\.hz \{ position: fixed; inset: 0; z-index: var\(--z-gate\); overflow-y: auto; \}/);
 });

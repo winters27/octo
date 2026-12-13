@@ -162,18 +162,44 @@ function signInGate(opts = {}) {
     const navidromeUnset = !isOcto && session.navidromeSet === false;
     let useCode = navidromeUnset;
     document.getElementById('gate-recovery-text').innerHTML = recoveryWords(isOcto ? { ...session, navidromeSet: true } : session);
+    const form = document.getElementById('gate-form');
+    const look = typeof window === 'undefined' ? null : window.OctoSignIn;
+    const say = (words, field) => {
+      if (look) look.say(err, words, field);
+      else err.textContent = words;
+      field?.focus();
+    };
+    const checking = words => {
+      look?.busy(form, submit, words);
+      toggle.disabled = Boolean(words);
+    };
     const show = () => {
       const bootBox = document.getElementById('gate-bootstrap');
+      const bootHint = document.getElementById('gate-boot-hint');
+      const where = document.getElementById('gate-where');
       if (bootBox) bootBox.hidden = !bootstrapMode;
+      if (bootHint) bootHint.hidden = !bootstrapMode;
       document.getElementById('gate-navidrome').hidden = bootstrapMode || useCode;
       document.getElementById('gate-recovery').hidden = bootstrapMode || !useCode;
+      document.getElementById('gate-recovery-text').hidden = bootstrapMode || !useCode;
       if (toggle) toggle.hidden = bootstrapMode || navidromeUnset;
-      if (title) title.textContent = bootstrapMode ? 'Create your Octo owner account' : 'Sign in to Octo';
-      if (submit) submit.textContent = bootstrapMode ? 'Create owner account' : 'Sign in';
+      if (title) {
+        title.textContent = bootstrapMode || navidromeUnset ? 'Welcome to Octo' : useCode ? 'Recovery code' : 'Welcome back';
+      }
+      if (where) {
+        where.hidden = !bootstrapMode && useCode;
+        where.textContent = bootstrapMode
+          ? 'Create the first admin, the account that runs this server.'
+          : `Sign in to the dashboard at ${location.host}`;
+      }
+      if (submit) submit.textContent = bootstrapMode ? 'Create the admin' : 'Sign in';
       if (desc) {
-        desc.innerHTML = isOcto
-          ? 'Use an Octo <strong>admin</strong> account.'
-          : 'Sign in with your Navidrome admin account (the first account you made in Navidrome). Octo checks it with Navidrome and never keeps the password.';
+        desc.hidden = !bootstrapMode && useCode;
+        desc.innerHTML = bootstrapMode
+          ? 'Passwords are stored sealed in your config folder.'
+          : isOcto
+            ? 'Use an Octo <strong>admin</strong> account.'
+            : 'Sign in with your Navidrome admin account (the first account you made in Navidrome). Octo checks it with Navidrome and never keeps the password.';
       }
       if (toggle) {
         toggle.textContent = useCode
@@ -184,36 +210,42 @@ function signInGate(opts = {}) {
     };
     if (app) app.inert = true;
     gate.hidden = false;
-    if (typeof window !== 'undefined') window.OctoAdminQuickJump?.onGateChange?.(true);
-    err.textContent = '';
+    if (typeof window !== 'undefined') {
+      window.OctoSession?.show();
+      window.OctoAdminQuickJump?.onGateChange?.(true);
+    }
+    say('');
     show();
-    toggle.onclick = () => { useCode = !useCode; err.textContent = ''; show(); };
-    document.getElementById('gate-form').onsubmit = async event => {
+    toggle.onclick = () => { useCode = !useCode; say(''); show(); };
+    form.onsubmit = async event => {
       event.preventDefault();
-      err.textContent = '';
+      say('');
       let path;
       let payload;
       if (bootstrapMode) {
         const u = (bootUser?.value || '').trim();
         const p = bootPass?.value || '';
         const c = bootConfirm?.value || '';
-        if (!u || !p) { err.textContent = 'Username and password are required.'; return; }
-        if (p.length < 8) { err.textContent = 'Password must be at least 8 characters.'; return; }
-        if (p !== c) { err.textContent = 'Passwords do not match.'; return; }
+        if (!u) { say('Choose a username.', bootUser); return; }
+        if (p.length < 8) { say('The password needs at least 8 characters.', bootPass); return; }
+        if (p !== c) {
+          bootConfirm.value = '';
+          say('Not the same. Type it again.', bootConfirm);
+          return;
+        }
         path = '/api/admin/accounts/bootstrap';
         payload = { username: u, displayName: (bootName?.value || '').trim() || null, password: p };
       } else if (useCode) {
         payload = { code: code.value.trim() };
-        if (!payload.code) { err.textContent = 'Type the recovery code.'; return; }
+        if (!payload.code) { say('Type the recovery code.', code); return; }
         path = '/api/admin/auth/recovery';
       } else {
         payload = { username: user.value.trim(), password: pass.value };
-        if (!(payload.username && payload.password)) {
-          err.textContent = 'Both a username and a password are required.';
-          return;
-        }
+        if (!payload.username) { say('Type your username.', user); return; }
+        if (!payload.password) { say('Type your password.', pass); return; }
         path = '/api/admin/browse/auth';
       }
+      checking(bootstrapMode ? 'Setting up' : 'Checking');
       const r = await fetch(path, {
         method: 'POST',
         credentials: 'same-origin',
@@ -221,12 +253,21 @@ function signInGate(opts = {}) {
         body: JSON.stringify(payload),
       }).catch(() => null);
       const data = r ? await r.json().catch(() => ({})) : {};
-      if (!r) { err.textContent = NO_ANSWER; return; }
-      if (!r.ok) { err.textContent = serverWords(data, "Couldn't sign in. Try again in a moment."); return; }
+      if (!r?.ok) {
+        checking('');
+        const words = r ? serverWords(data, "Couldn't sign in. Try again in a moment.") : NO_ANSWER;
+        const refused = r?.status === 401 && !bootstrapMode;
+        const badPassword = refused && !useCode && /username or password/i.test(words);
+        const wrong = badPassword ? pass : refused && useCode ? code : null;
+        if (wrong) wrong.value = '';
+        say(badPassword ? 'Wrong username or password.' : words, wrong);
+        return;
+      }
       // A browser that refuses the cookie would loop back to this screen on every call; say why instead.
       const kept = await fetch('/api/admin/browse/session', { credentials: 'same-origin' }).then(x => x.json()).catch(() => ({}));
+      checking('');
       if (!kept.signedIn) {
-        err.textContent = 'Signed in, but this browser did not keep the sign-in. Allow cookies for this address, and open Octo by the same address each time.';
+        say('Signed in, but this browser did not keep the sign-in. Allow cookies for this address, and open Octo by the same address each time.');
         return;
       }
       pass.value = '';
@@ -268,10 +309,13 @@ function openPlayerAt(route) {
 
 // Asked once at load: already signed in, sign-in switched off, or the sign-in screen first.
 async function ensureSignedIn() {
-  let body = {};
-  try { body = await (await fetch('/api/admin/browse/session', { credentials: 'same-origin' })).json(); } catch { }
-  lastSession = body;
   const host = typeof window === 'undefined' ? {} : window;
+  let body = {};
+  try {
+    body = await (host.OctoSession?.first
+      ?? fetch('/api/admin/browse/session', { credentials: 'same-origin' }).then(reply => reply.json()));
+  } catch { }
+  lastSession = body;
   syncServerModeCopy(body.serverMode);
   startupMode = typeof body.startupMode === 'string' ? body.startupMode : null;
   if (typeof body.playerUrl === 'string' && body.playerUrl) managePlayerUrl = body.playerUrl;

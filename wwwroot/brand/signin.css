@@ -470,6 +470,7 @@ body:has(.hz:not([hidden])) > .ambient { display: none; }
    under the button. Neither moves the fields or the button. */
 .hz-error { order: 1; margin: 14px 4px 0; font-size: 14px; font-weight: 500; line-height: 1.45; text-align: center; text-wrap: balance; color: var(--hz-bad); }
 .hz-error:empty, .hz-error[hidden] { display: none; }
+.hz-error > span { display: inline-block; max-width: 100%; }
 .hz-error.in-row {
   grid-area: 1 / 1;
   align-self: end;
