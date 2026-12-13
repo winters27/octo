@@ -994,12 +994,6 @@ impl GeneratedPlaylistService {
             .iter()
             .filter_map(|song| str_of(song, "id").map(|id| (id, song)))
             .collect();
-        let one_starred = |song: &Node| {
-            own_radio
-                .as_ref()
-                .zip(str_of(song, "id"))
-                .is_some_and(|((_, radio_index), id)| radio_index.left_out(id))
-        };
         let no_exclusions = HashSet::new();
         let explicit = self.explicit_filter_now(username);
         let mut mixes: IndexMap<String, ArtistMix> = IndexMap::new();
@@ -1042,6 +1036,7 @@ impl GeneratedPlaylistService {
                 .filter_map(|pick| {
                     by_id
                         .get(pick.id.as_str())
+                        .filter(|song| !for_you_lists::one_starred(song))
                         .map(|song| ((*song).clone(), pick.why.is_graph_link()))
                 })
                 .collect();
@@ -1053,7 +1048,7 @@ impl GeneratedPlaylistService {
                 let similar = self.similar_artists(&name).await;
                 let (most, draw_seed) = (settings.effective_max_per_artist(), seed(username, &key, period));
                 if linked {
-                    let mut draws = for_you_lists::artist_mix_draws(
+                    let draws = for_you_lists::artist_mix_draws(
                         library,
                         index,
                         artist,
@@ -1062,7 +1057,6 @@ impl GeneratedPlaylistService {
                         most,
                         draw_seed,
                     );
-                    draws.own.retain(|song| !one_starred(song));
                     let topped = for_you_lists::top_up_artist_mix(drawn, &draws, artist, track_count, most);
                     for_you_lists::fill_short_artist_mix(topped, draws.own, artist)
                 } else {
@@ -1117,7 +1111,9 @@ impl GeneratedPlaylistService {
     /// without dropping another listener's), else the index they have. A library too big for
     /// this walk gets its radio's own walk started instead, for the next refresh. Waits up to
     /// [`MIX_SLOT_WAIT`] for another listener's build, and not past `cancellation_token`. None
-    /// without Octo's own radio, while it is off, or with no index.
+    /// without Octo's own radio, while it is off, with no index, or when another graph was
+    /// mounted meanwhile. The index's last use stays as it was: only radio keeps one from going
+    /// idle.
     async fn own_radio_index(
         &self,
         username: &str,
@@ -1127,25 +1123,27 @@ impl GeneratedPlaylistService {
         cancellation_token: &CancellationToken,
     ) -> Option<(GraphView, Arc<LibraryIndex>)> {
         let radio = self.library_radio.as_ref()?;
-        let graph = radio.graph()?;
+        radio.graph()?;
         let now = Utc::now();
-        if !radio.stale(username, now)
-            && let Some(index) = radio.index(username, now)
-        {
-            return Some((graph, index));
-        }
-        if !walk_finished(library) {
+        let fresh = if radio.stale(username, now) {
+            None
+        } else {
+            radio.index_unused(username, now)
+        };
+        let index = if let Some(index) = fresh {
+            index
+        } else if walk_finished(library) {
+            let rows: Vec<IndexRow> = library.iter().filter_map(IndexRow::of_node).collect();
+            radio
+                .index_rows(username, rows, version, cancellation_token, MIX_SLOT_WAIT)
+                .await
+                .or_else(|| radio.index_unused(username, Utc::now()))?
+        } else {
             radio.rebuild(username, &self.proxy, auth);
-            return radio.index(username, now).map(|index| (graph, index));
-        }
-        let rows: Vec<IndexRow> = library.iter().filter_map(IndexRow::of_node).collect();
-        match radio
-            .index_rows(username, rows, version, cancellation_token, MIX_SLOT_WAIT)
-            .await
-        {
-            Some(index) => Some((graph, index)),
-            None => radio.index(username, Utc::now()).map(|index| (graph, index)),
-        }
+            radio.index_unused(username, now)?
+        };
+        let graph = radio.graph_of(&index)?;
+        Some((graph, index))
     }
 
     /// An artist mix's songs as stored for this period.

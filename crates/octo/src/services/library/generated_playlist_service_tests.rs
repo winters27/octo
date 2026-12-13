@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use octo_core::library::generated_playlist_service::SongNames;
 use octo_core::settings::{AppSettings, SubsonicSettings};
 use parking_lot::Mutex;
 use tempfile::TempDir;
@@ -148,6 +149,31 @@ impl Respond for LibraryNavidrome {
                     r#"{"id":"linked","title":"Linked Song","artist":"Linked 0","artistId":"arL0","album":"Linked Album","playCount":2}"#
                         .to_string(),
                 );
+                ok(&format!(r#""searchResult3":{{"song":[{}]}}"#, rows.join(",")))
+            }
+            // erin holds every one of carol's songs twice, the second copy a remaster, and twelve
+            // more by an artist the smart radio does not link, rated one star.
+            "rest/search3"
+                if query.get("u").map(String::as_str) == Some("erin")
+                    && query.get("songOffset").map(String::as_str) == Some("0") =>
+            {
+                let mut rows: Vec<String> = Vec::new();
+                for (copy, mark) in [("", ""), ("-again", " (2011 Remaster)")] {
+                    for i in 0..10 {
+                        rows.push(format!(
+                            r#"{{"id":"cb{i}{copy}","title":"Bunny {i}{mark}","artist":"Bad Bunny","artistId":"arPR","album":"Bunny Album {}{mark}","playCount":9}}"#,
+                            i % 5
+                        ));
+                    }
+                    for artist in 0..4 {
+                        for i in 0..4 {
+                            let rating = if i == 3 { 1 } else { 0 };
+                            rows.push(format!(
+                                r#"{{"id":"cl{artist}-{i}{copy}","title":"Linked Song {artist} {i}{mark}","artist":"Linked {artist}","artistId":"arL{artist}","album":"Linked Album {artist} {i}{mark}","playCount":2,"userRating":{rating}}}"#
+                            ));
+                        }
+                    }
+                }
                 ok(&format!(r#""searchResult3":{{"song":[{}]}}"#, rows.join(",")))
             }
             // A listener's library as they see it, with their own plays and ratings: alice holds
@@ -1377,6 +1403,135 @@ async fn an_artist_mix_the_smart_radio_draws_short_is_topped_up_with_the_artist_
     assert_eq!(songs.len(), 18);
     assert_eq!(bunny.iter().filter(|his| **his).count(), 6);
     assert!(bunny.windows(2).all(|pair| !(pair[0] && pair[1])), "{bunny:?}");
+}
+
+// erin's library holds each song twice: whichever way her mix is filled, each plays once, and
+// none she rated one star plays.
+#[tokio::test]
+async fn an_artist_mix_holds_one_copy_of_a_song_and_none_rated_one_star() {
+    for track_count in [10, 20, 50] {
+        let fixture = fixture().await;
+        let settings = GeneratedPlaylistSettings {
+            track_count,
+            max_per_artist: 8,
+            ..artists_only(1)
+        };
+        let (service, _radio) = service_with_smart_radio(&fixture, settings);
+
+        let songs = mix_of(&service, "erin").await;
+
+        assert!(songs.len() >= 10, "{track_count}: {}", songs.len());
+        assert_eq!(
+            SongNames::of(&songs).len(),
+            songs.len(),
+            "one copy of each: {songs:?}"
+        );
+        assert!(
+            !songs
+                .iter()
+                .any(|song| song.get("userRating").and_then(node_i64) == Some(1)),
+            "{songs:?}"
+        );
+    }
+}
+
+// erin rated four songs one star after her index was built: the mix reads the rating her library
+// gives now.
+#[tokio::test]
+async fn a_song_rated_one_star_since_the_index_was_built_is_out_of_the_mix() {
+    let fixture = fixture().await;
+    let (service, radio) = service_with_smart_radio(&fixture, artists_only(1));
+    let view = radio.graph().expect("mounted");
+    let rows: Vec<IndexRow> = (0..4)
+        .flat_map(|artist| [2, 3].map(|i| (artist, i)))
+        .map(|(artist, i)| IndexRow {
+            id: format!("cl{artist}-{i}"),
+            title: format!("Linked Song {artist} {i}"),
+            artist: format!("Linked {artist}"),
+            album: format!("Linked Album {artist} {i}"),
+            duration: Some(200),
+            ..Default::default()
+        })
+        .collect();
+    let now = chrono::Utc::now();
+    let links = Arc::new(view.links().expect("the links load"));
+    radio.install(
+        "erin",
+        Arc::new(LibraryIndex::build(rows, false, &[], &view, links, 0, now)),
+        now,
+        Builder::Radio,
+    );
+
+    let songs = mix_of(&service, "erin").await;
+
+    let ids: Vec<&str> = songs.iter().filter_map(|song| str_of(song, "id")).collect();
+    assert!(
+        ids.iter().any(|id| id.starts_with("cl") && id.ends_with("-2")),
+        "{ids:?}"
+    );
+    assert!(!ids.iter().any(|id| id.ends_with("-3")), "{ids:?}");
+}
+
+// A mix reads carol's index as it finds it: the last time her radio used it stands.
+#[tokio::test]
+async fn an_artist_mix_is_no_use_of_the_listeners_radio_index() {
+    let fixture = fixture().await;
+    let (service, radio) = service_with_smart_radio(&fixture, artists_only(1));
+    let view = radio.graph().expect("mounted");
+    let used = chrono::Utc::now() - chrono::TimeDelta::hours(2);
+    let rows = vec![IndexRow {
+        id: "cl0-0".into(),
+        title: "Linked Song 0 0".into(),
+        artist: "Linked 0".into(),
+        ..Default::default()
+    }];
+    let links = Arc::new(view.links().expect("the links load"));
+    radio.install(
+        "carol",
+        Arc::new(LibraryIndex::build(rows, false, &[], &view, links, 0, used)),
+        used,
+        Builder::Radio,
+    );
+
+    carols_mix(&service).await;
+
+    assert_eq!(radio.last_used("carol"), Some(used));
+}
+
+// A newer graph is mounted while carol's mix waits for the build slot: her index is built over
+// it, and the mix reads that graph too.
+#[tokio::test]
+async fn an_artist_mix_reads_the_graph_its_index_was_built_over() {
+    use crate::services::radio::open_music_graph_store::test_support::{
+        TestArtistSpec, build_test_octograph_v1,
+    };
+    let fixture = fixture().await;
+    let (service, radio) = service_with_smart_radio(&fixture, artists_only(1));
+    let library = [Node::parse(
+        r#"{"id":"cl0-0","title":"Linked Song 0 0","artist":"Linked 0","album":"A","duration":200}"#,
+    )
+    .unwrap()];
+    let slot = radio.begin_build().expect("the slot is free");
+    let auth = carol_auth();
+    let cancel = CancellationToken::new();
+    let asked = service.own_radio_index("carol", &library, &auth, 0, &cancel);
+    tokio::pin!(asked);
+    assert!(futures::poll!(&mut asked).is_pending());
+    let newer = [TestArtistSpec {
+        name: "Linked 0",
+        mbid: None,
+        era_year: 2018,
+        users: 100,
+        similar: &[],
+    }];
+    radio
+        .graph_store()
+        .install_snapshot_bytes(&build_test_octograph_v1(1_796_000_001, &newer, &[], &[]))
+        .expect("the newer graph mounts");
+    drop(slot);
+
+    let (graph, index) = asked.await.expect("an index");
+    assert_eq!(graph.sha256(), index.graph_sha256());
 }
 
 #[tokio::test]
