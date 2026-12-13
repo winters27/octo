@@ -640,6 +640,7 @@ textarea.set-input { resize: vertical; min-height: 84px; font-family: var(--mono
 select.set-input {
   appearance: none;
   padding-right: 36px;
+  text-overflow: ellipsis;
   cursor: pointer;
   background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'><path fill='%23ffffffb3' d='M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80A8,8,0,0,1,53.66,90.34L128,164.69l74.34-74.35a8,8,0,0,1,11.32,11.32Z'/></svg>");
   background-repeat: no-repeat;
@@ -5548,6 +5549,8 @@ textarea.set-input.layout-template {
 .lb-token-ctrl { min-width: 0; }
 .lb-token-server { grid-column: 2; min-width: 0; font-size: var(--t-meta); }
 .lb-token-server .set-input { width: 100%; }
+.lb-token-server .link-btn { padding: var(--s-xs) 0; text-decoration: underline; text-decoration-color: var(--hairline); text-underline-offset: 2px; }
+.lb-token-server .link-btn:hover { text-decoration-color: currentColor; }
 .lb-token-row > .lfm-check { grid-column: 1 / -1; }
 .lb-token-add { display: flex; gap: var(--s-m); }
 .lb-token-add .set-input { flex: 1 1 auto; min-width: 0; }

@@ -571,7 +571,10 @@ impl ListenBrainzService {
                 username,
                 None,
                 "lost",
-                "Some plays waited too long and were not sent to ListenBrainz.".to_string(),
+                format!(
+                    "Some plays waited too long and were not sent to {}.",
+                    self.server_name(username)
+                ),
             );
         }
     }

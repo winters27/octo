@@ -1430,8 +1430,8 @@ async fn config_sources_masks_secrets_and_shows_lists() {
     // ListenBrainz:SubmitLibraryPlays beside ListenBrainz:SubmitExternalPlays, and
     // Subsonic:OutsideMusic beside Subsonic:ExplicitFilter, and the own server's keys
     // (Server:Mode, OwnLibrary, Gate, Backup and the Open Music Graph's RadioSources keys),
-    // then Soulseek:PreferHigherResolution, listed last.
-    assert_eq!(rows.len(), 241);
+    // ListenBrainz:Url beside ListenBrainz:Token, then Soulseek:PreferHigherResolution, listed last.
+    assert_eq!(rows.len(), 242);
     assert!(!rows.iter().any(|r| {
         r["Key"]
             .as_str()

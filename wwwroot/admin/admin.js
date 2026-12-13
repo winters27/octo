@@ -8,7 +8,7 @@ const NO_ANSWER = "Octo didn't answer. If it's restarting, wait a moment and try
 
 // Text only an engine says: an HTTP status, a stack trace, a library or file-system message, a
 // bare number, or a JSON or markup body.
-const ENGINE_TEXT = /\bHTTP\s*\d{3}\b|^\d{3}\b|\b(Exception|Traceback|panicked|stack backtrace)\b|\bat \w+\.\w+\(|\b(reqwest|hyper|serde|tokio|sqlx)\b|error sending request|os error \d+|No such file|Permission denied|invalid JSON:|^empty body$|^[{<\[]/i;
+const ENGINE_TEXT = /\bHTTP\s*\d{3}\b|^\d{3}\b(?!\.\d)|\b(Exception|Traceback|panicked|stack backtrace)\b|\bat \w+\.\w+\(|\b(reqwest|hyper|serde|tokio|sqlx)\b|error sending request|os error \d+|No such file|Permission denied|invalid JSON:|^empty body$|^[{<\[]/i;
 
 // Every call to Octo's admin API goes through here. Writes carry X-Octo-Admin, which a page on
 // another origin cannot add without a preflight Octo refuses. A 401 that asks for a sign-in shows

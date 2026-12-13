@@ -177,6 +177,14 @@ test('the Check beside the main token checks what is typed and names no listener
   assert.deepEqual(p.calls[1].body, { token: 'typed', url: 'http://koito.lan:4110' });
 });
 
+test('a reason that starts with a home address is shown, not taken for an error code', async () => {
+  const detail = '192.168.1.5:4110 answered, but not the way ListenBrainz does. Check the address.';
+  const p = page(() => reply({ configured: true, valid: false, detail }));
+  p.mainCheck.fire('click');
+  await flush();
+  assert.equal(p.mainLine.textContent, detail);
+});
+
 test('a listener can have a server of their own, kept beside their token and gone with it', async () => {
   const p = page(() => reply({ configured: true, valid: true, userName: 'sam' }));
   p.mainUrl.value = 'http://koito.lan:4110';
