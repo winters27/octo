@@ -13,7 +13,7 @@ Search any song and play it right away. Keep the ones you love as files on your 
 [![Downloads](https://img.shields.io/github/downloads/winters27/octo/total?label=downloads)](https://github.com/winters27/octo/releases)
 [![CI](https://github.com/winters27/octo/actions/workflows/ci.yml/badge.svg)](https://github.com/winters27/octo/actions/workflows/ci.yml)
 
-**[Get the Octo apps](https://github.com/winters27/octo-player/releases/latest)** for Android, iPhone, Windows and Linux · [Octo Player on GitHub](https://github.com/winters27/octo-player)
+**[Get the Octo apps](https://github.com/winters27/octo-player/releases/latest)** for Android, iPhone, Windows, Mac and Linux · [Octo Player on GitHub](https://github.com/winters27/octo-player)
 
 </div>
 
@@ -36,7 +36,7 @@ Octo gives a home server what a streaming app has: search that reaches past your
 - **Keep what you love.** Press **+** or heart a song and Octo downloads the best copy it can find from Soulseek or your own Lidarr, FLAC first, catches a "lossless" file that was made from an MP3, tags it, adds the cover and lyrics, and files it in your library. Whole albums work too.
 - **Bring your music.** Import your liked songs and playlists from Spotify or any other service, see what you already have, and let Octo fetch the rest a few songs an hour. See [Importing your music](#importing-your-music).
 - **Listen in any browser.** The [web player](#the-web-player) needs nothing installed, on a computer or a phone.
-- **Apps for every device.** [Octo's own apps](#octos-own-apps) for Android, iPhone, Windows and Linux, and [any Subsonic app](#compatible-apps) on Mac and everywhere else.
+- **Apps for every device.** [Octo's own apps](#octos-own-apps) for Android, iPhone, Windows, Mac and Linux, and [any Subsonic app](#compatible-apps) everywhere else.
 - **Yours to run.** The files are on your disk, everyone in the house gets their own login and their own stations, and there is nothing to pay each month.
 
 ## Get started
@@ -155,13 +155,14 @@ Before you start:
 
 ## Octo's own apps
 
-Any Subsonic app works with Octo. Its own apps, [Octo Player](https://github.com/winters27/octo-player) for Android, iPhone, Windows and Linux, are made for it: the music Octo finds sits beside your library, and keeping a song is just **Add to library**.
+Any Subsonic app works with Octo. Its own apps, [Octo Player](https://github.com/winters27/octo-player) for Android, iPhone, Windows, Mac and Linux, are made for it: the music Octo finds sits beside your library, and keeping a song is just **Add to library**.
 
 | Device | Get it from the [latest Octo Player release](https://github.com/winters27/octo-player/releases/latest) |
 | --- | --- |
 | Android 10 and newer | the `.apk`, or add [Octo's F-Droid repository](https://winters27.github.io/octo/fdroid/) so it updates through F-Droid, Droid-ify or Neo Store |
 | iPhone, iOS 26 and newer | the `.ipa`, installed with a sideloading app such as AltStore or SideStore (TestFlight is coming) |
 | Windows | the `.msi` installer or the portable zip |
+| Mac with Apple silicon | the `.dmg` |
 | Linux | the AppImage, the Flatpak, the `.deb` or `.rpm`, the Arch Linux package or the portable zip |
 
 Each version is one release with every device's file and what changed, and the apps you have installed update themselves.

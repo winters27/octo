@@ -28,9 +28,9 @@
       { id: 'windows', name: 'Windows', tile: 'Installer or portable', icon: ['windows'],
         note: '64-bit. Installer (.msi) or portable .zip',
         actions: [{ label: 'Get it on GitHub', href: APPS_REPO + '/releases/latest', primary: true, out: true }] },
-      { id: 'mac', name: 'Mac', tile: 'Coming soon', icon: ['apple'], soon: true,
-        note: 'For Apple silicon. Until then, any compatible music app works',
-        actions: [] },
+      { id: 'mac', name: 'Mac', tile: 'For Apple silicon', icon: ['apple'],
+        note: 'Apple silicon. Open the .dmg and drag Octo to Applications',
+        actions: [{ label: 'Get it on GitHub', href: APPS_REPO + '/releases/latest', primary: true, out: true }] },
       { id: 'linux', name: 'Linux', tile: 'AppImage, deb, rpm', icon: ['ubuntu', 'fedora', 'arch'],
         note: 'AppImage, Flatpak, .deb, .rpm and Arch',
         actions: [{ label: 'Get it on GitHub', href: APPS_REPO + '/releases/latest', primary: true, out: true }] }
@@ -122,7 +122,7 @@
     return 'windows';
   }
 
-  // Five tiles for the Status card. A row with a link is one link; Mac has none yet.
+  // Five tiles for the Status card. A row with a link is one link.
   function tiles(doc) {
     var grid = el(doc, 'div', 'app-tiles');
     APPS.rows.forEach(function (row) {

@@ -25,10 +25,10 @@ test('five platforms, each once, and every link goes to octoplayer.app, the F-Dr
   for (const row of apps.data.rows) for (const action of row.actions) assert.match(action.href, allowed, row.id);
 });
 
-test('Mac has no link until its app is out', () => {
-  assert.deepEqual(apps.data.rows.find(row => row.id === 'mac').actions, []);
-  const mac = all(apps.tiles(doc)).find(node => node.className === 'app-tile soon');
-  assert.ok(mac && mac.tag === 'div');
+test('every platform has its app out, Mac too, and a tile that opens it', () => {
+  for (const row of apps.data.rows) assert.ok(row.actions.length > 0 && !row.soon, row.id);
+  const mac = links(apps.tiles(doc)).find(node => all(node).some(part => part.textContent === 'For Apple silicon'));
+  assert.equal(mac.href, 'https://github.com/winters27/octo-player/releases/latest');
 });
 
 test('every link opens in a new tab with noopener', () => {
