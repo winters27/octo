@@ -1,6 +1,6 @@
 //! Reads a public Spotify playlist or album from its link.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use octo_core::common::dotnet::{is_blank, to_lower_invariant};
@@ -10,6 +10,7 @@ use tracing::info;
 
 use super::ImportTrack;
 use super::import_keys::{ImportKeys, seconds_of, str_of};
+use super::spotify_whole_list::{MAX_SONGS, PaceConfig, SpotifyPace, WholeListReader};
 
 /// A refusal from Spotify, in words a person can act on. Status is the HTTP status, when there
 /// was one.
@@ -36,7 +37,16 @@ impl SpotifyException {
     }
 }
 
-/// What a public link held: its name, picture and songs, and whether that was all of them.
+/// Why a list is missing songs the link has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shortfall {
+    /// Spotify stopped answering. `total` is how many songs the list has, when it said.
+    Stopped { total: Option<usize> },
+    /// The list is longer than Octo reads by a link.
+    OverLimit { total: usize },
+}
+
+/// What a public link held: its name, picture and songs, and what is missing from them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkedList {
     pub kind: String,
@@ -44,7 +54,51 @@ pub struct LinkedList {
     pub name: String,
     pub image_url: Option<String>,
     pub tracks: Vec<ImportTrack>,
-    pub capped: bool,
+    /// Why this is not the whole list, or None when it is.
+    pub shortfall: Option<Shortfall>,
+    /// Songs on the list that Spotify no longer names.
+    pub gone: usize,
+    /// The list maker's own files, with no artist or title to find them by.
+    pub unnamed: usize,
+}
+
+impl LinkedList {
+    /// What is missing and what to do about it, in words, or None when nothing is. `again` says
+    /// how to try once more where the person is looking.
+    pub fn missing_note(&self, again: &str) -> Option<String> {
+        const EXPORT: &str = "export the list with TuneMyMusic and import the file";
+        let read = self.tracks.len();
+        let mut notes = Vec::new();
+        match self.shortfall {
+            Some(Shortfall::Stopped { total: Some(total) }) => notes.push(format!(
+                "Octo read {read} of {total} songs before Spotify stopped answering. {again} for the rest, or {EXPORT}."
+            )),
+            Some(Shortfall::Stopped { total: None }) => notes.push(format!(
+                "Spotify showed Octo only {read} songs this time, and the list may have more. {again} for the rest, or {EXPORT}."
+            )),
+            Some(Shortfall::OverLimit { total }) => notes.push(format!(
+                "This list has {total} songs, and Octo reads the first {MAX_SONGS} of a list by its link. For the rest, {EXPORT}."
+            )),
+            None => {}
+        }
+        match self.gone {
+            0 => {}
+            1 => notes.push("1 song has no details on Spotify any more, so it was left out.".to_string()),
+            gone => notes.push(format!(
+                "{gone} songs have no details on Spotify any more, so they were left out."
+            )),
+        }
+        match self.unnamed {
+            0 => {}
+            1 => notes.push(
+                "1 file from the list maker's own computer names no artist, so it was left out.".to_string(),
+            ),
+            unnamed => notes.push(format!(
+                "{unnamed} files from the list maker's own computer name no artist, so they were left out."
+            )),
+        }
+        (!notes.is_empty()).then(|| notes.join(" "))
+    }
 }
 
 static LINK_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
@@ -57,30 +111,59 @@ static NEXT_DATA: LazyLock<Regex> = LazyLock::new(|| {
         .expect("the page pattern compiles")
 });
 
-/// Reads a public Spotify playlist or album from its link, with no sign-in, through the page
-/// Spotify serves for embedding it in other sites. That page carries the first 100 songs, with
-/// their title, artists and length (no album for a playlist), which is the most a link can give
-/// without an account. Larger lists say so, and an exported file reads them whole.
+/// The pace every reader of the real Spotify shares.
+static PACE: LazyLock<Arc<SpotifyPace>> = LazyLock::new(|| Arc::new(SpotifyPace::new(PaceConfig::default())));
+
+/// Reads a public Spotify playlist or album from its link, with no sign-in, starting from the
+/// page Spotify serves for embedding it in other sites. That page carries at most the first 100
+/// songs and drops the list maker's own files without saying so, so the visitor token on it is
+/// used to ask for the whole list. When Spotify does not give it, the page's songs stand, with a
+/// note that there may be more.
 pub struct SpotifyLinkReader {
     /// The named "spotify-embed" client (20 s, a browser-like user agent).
     http: reqwest::Client,
     base: String,
+    lists_base: String,
+    pace: Arc<SpotifyPace>,
 }
 
 impl SpotifyLinkReader {
     pub const CLIENT_NAME: &str = "spotify-embed";
-    /// What the embed page holds at most; a list this long may be longer.
-    pub const EMBED_CAP: usize = 100;
+    /// An embed page with this many songs may stand for a longer list. It holds 100 at most, and
+    /// fewer when some of the first 100 are files of the list maker's own.
+    const MAY_BE_LONGER: usize = 50;
 
     pub fn new(http: reqwest::Client) -> Self {
-        Self::with_base(http, "https://open.spotify.com")
+        SpotifyLinkReader {
+            http,
+            base: "https://open.spotify.com".to_string(),
+            lists_base: "https://spclient.wg.spotify.com".to_string(),
+            pace: PACE.clone(),
+        }
     }
 
     /// The same, against another address: tests point it at a local server.
+    #[cfg(test)]
     pub fn with_base(http: reqwest::Client, base: &str) -> Self {
+        Self::with_pace(
+            http,
+            base,
+            PaceConfig {
+                spacing: Duration::ZERO,
+                slow_down: Duration::ZERO,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_pace(http: reqwest::Client, base: &str, pace: PaceConfig) -> Self {
+        let base = base.trim_end_matches('/').to_string();
         SpotifyLinkReader {
             http,
-            base: base.trim_end_matches('/').to_string(),
+            lists_base: base.clone(),
+            base,
+            pace: Arc::new(SpotifyPace::new(pace)),
         }
     }
 
@@ -101,9 +184,16 @@ impl SpotifyLinkReader {
     }
 
     pub async fn read(&self, link: &str) -> anyhow::Result<LinkedList> {
+        self.read_again(link, &[]).await
+    }
+
+    /// The list as it is now. `known` holds the songs an earlier read of it named, so only songs
+    /// added since are looked up.
+    pub async fn read_again(&self, link: &str, known: &[ImportTrack]) -> anyhow::Result<LinkedList> {
         let Some((kind, id)) = Self::parse(Some(link)) else {
             return Err(SpotifyException::new("That is not a link to a Spotify playlist or album.").into());
         };
+        self.pace.turn().await;
         let response = self
             .http
             .get(format!("{}/embed/{kind}/{id}", self.base))
@@ -127,11 +217,27 @@ impl SpotifyLinkReader {
             .into());
         }
         let page = response.text().await?;
-        let read = Self::parse_page(&kind, &id, &page).ok_or_else(|| {
-            SpotifyException::new(format!(
-                "Octo could not read the songs on that {kind}'s page. Spotify may have changed it."
-            ))
-        })?;
+        let state = page_state(&page);
+        let shown = state
+            .as_ref()
+            .and_then(|state| Self::shown_list(&kind, &id, state))
+            .ok_or_else(|| {
+                SpotifyException::new(format!(
+                    "Octo could not read the songs on that {kind}'s page. Spotify may have changed it."
+                ))
+            })?;
+        let read = match state.as_ref().and_then(visitor_token) {
+            Some(token) => {
+                let whole = WholeListReader {
+                    http: &self.http,
+                    base: &self.lists_base,
+                    pace: &self.pace,
+                    token,
+                };
+                whole.complete(shown, known).await
+            }
+            None => shown,
+        };
         info!(
             "Read {} songs from Spotify {kind} {id} by its link",
             read.tracks.len()
@@ -140,12 +246,13 @@ impl SpotifyLinkReader {
     }
 
     /// The list the embed page describes, or None when it is not the page Octo knows.
+    #[cfg(test)]
     pub fn parse_page(kind: &str, id: &str, page: &str) -> Option<LinkedList> {
-        let found = NEXT_DATA.captures(page)?;
-        let root: Value = serde_json::from_str(&found[1]).ok()?;
-        let entity = ["props", "pageProps", "state", "data", "entity"]
-            .iter()
-            .try_fold(&root, |at, step| at.as_object()?.get(*step))?;
+        Self::shown_list(kind, id, &page_state(page)?)
+    }
+
+    fn shown_list(kind: &str, id: &str, state: &Value) -> Option<LinkedList> {
+        let entity = state.get("data")?.get("entity")?;
         if !entity.is_object() {
             return None;
         }
@@ -159,7 +266,9 @@ impl SpotifyLinkReader {
             .and_then(|sources| sources.iter().find_map(|source| str_of(source, "url")));
         let album = (kind == "album").then(|| name.clone());
         let mut tracks = Vec::new();
+        let mut shown = 0;
         if let Some(list) = entity.get("trackList").and_then(Value::as_array) {
+            shown = list.len();
             for row in list {
                 let Some(title) = str_of(row, "title").filter(|t| !is_blank(t)) else {
                     continue;
@@ -187,16 +296,38 @@ impl SpotifyLinkReader {
                 });
             }
         }
-        let capped = tracks.len() >= Self::EMBED_CAP;
         Some(LinkedList {
             kind: kind.to_string(),
             id: id.to_string(),
             name,
             image_url: image,
             tracks,
-            capped,
+            shortfall: (shown >= Self::MAY_BE_LONGER).then_some(Shortfall::Stopped { total: None }),
+            gone: 0,
+            unnamed: 0,
         })
     }
+}
+
+/// What the embed page was drawn from.
+fn page_state(page: &str) -> Option<Value> {
+    let found = NEXT_DATA.captures(page)?;
+    let mut root: Value = serde_json::from_str(&found[1]).ok()?;
+    Some(
+        root.get_mut("props")?
+            .get_mut("pageProps")?
+            .get_mut("state")?
+            .take(),
+    )
+}
+
+/// The token the page gives everyone who opens it, signed in or not.
+fn visitor_token(state: &Value) -> Option<&str> {
+    let session = state.get("settings")?.get("session")?;
+    session
+        .get("accessToken")?
+        .as_str()
+        .filter(|token| !is_blank(token))
 }
 
 #[cfg(test)]
@@ -249,6 +380,17 @@ pub(crate) mod tests {
         }
     }
 
+    /// The stand-in page's visitor token.
+    pub(crate) const VISITOR: &str = "visitor-token";
+
+    /// An embed page of `count` songs that gives a visitor token, for tests.
+    pub(crate) fn embed_page_with_token(count: usize, name: &str) -> String {
+        embed_page(count, name).replace(
+            r#""state":{"#,
+            &format!(r#""state":{{"settings":{{"session":{{"accessToken":"{VISITOR}"}}}},"#),
+        )
+    }
+
     /// An embed page of `count` songs, for tests.
     pub(crate) fn embed_page(count: usize, name: &str) -> String {
         let rows = (1..=count)
@@ -276,11 +418,12 @@ pub(crate) mod tests {
         assert_eq!(list.tracks[0].artist, "Artist 1, Guest");
         assert_eq!(list.tracks[0].seconds, Some(200));
         assert_eq!(list.tracks[0].key, format!("spotify:{:022}", 1));
-        assert!(!list.capped);
-        assert!(
+        assert_eq!(list.shortfall, None);
+        assert_eq!(
             SpotifyLinkReader::parse_page("playlist", "p", &embed_page(100, "Road trip"))
                 .expect("read")
-                .capped
+                .shortfall,
+            Some(Shortfall::Stopped { total: None })
         );
         assert!(SpotifyLinkReader::parse_page("playlist", "p", "<html>changed</html>").is_none());
     }

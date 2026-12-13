@@ -1387,6 +1387,60 @@ async fn unreachable_shim_during_refresh_advances_read_utc_without_blocking_othe
 }
 
 #[tokio::test]
+async fn a_whole_list_is_never_cut_back_when_spotify_later_shows_only_part_of_it() {
+    use super::super::spotify_link_reader::tests::embed_page_with_token;
+    let rig = rig().await;
+    let uris: Vec<_> = (1..=100)
+        .map(|i| serde_json::json!({ "uri": format!("spotify:track:{i:022}") }))
+        .collect();
+    let mut owned = uris.clone();
+    owned.extend((1..=40).map(
+        |i| serde_json::json!({ "uri": format!("spotify:local:Own+Artist+{i}:Own+Album:Own+Song+{i}:200") }),
+    ));
+    Mock::given(path(format!("/embed/playlist/{THEIRS}")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(embed_page_with_token(100, "Road trip"), "text/html"),
+        )
+        .with_priority(1)
+        .mount(&rig.server)
+        .await;
+    Mock::given(path(format!("/playlist/v2/playlist/{THEIRS}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "length": owned.len(), "contents": { "items": owned }
+        })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&rig.server)
+        .await;
+
+    let added = rig
+        .service
+        .add_link("alice", &format!("https://open.spotify.com/playlist/{THEIRS}"))
+        .await
+        .unwrap();
+    assert_eq!(added.message, "Added Road trip, 140 songs.");
+    let id = added.list_id.unwrap();
+    let whole = rig.store.get("alice", &id).unwrap();
+    assert_eq!((whole.tracks.len(), whole.partial.as_deref()), (140, None));
+
+    assert!(rig.service.set_auto_refresh("alice", &id, true).ok);
+    *rig.now.lock() += TimeDelta::days(1);
+    rig.service.loop_once().await.unwrap();
+
+    let after = rig.store.get("alice", &id).unwrap();
+    assert_eq!(after.tracks, whole.tracks);
+    assert!(after.read_utc > whole.read_utc);
+    assert!(
+        after
+            .partial
+            .as_deref()
+            .is_some_and(|note| note.contains("only 100 songs") && note.contains("kept the 140")),
+        "{:?}",
+        after.partial
+    );
+}
+
+#[tokio::test]
 async fn refresh_failure_surfaces_no_playable_and_unsupported_notes_in_partial() {
     use wiremock::matchers::{method, query_param};
     let rig = rig().await;

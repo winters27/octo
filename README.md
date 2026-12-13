@@ -1250,10 +1250,10 @@ waits out a Soulseek outage instead of taking a YouTube copy. Lists and the tric
 No account, app or key is needed. For Spotify, Apple Music, YouTube Music, Amazon Music, TIDAL,
 Deezer, Qobuz, SoundCloud, Pandora and YouTube, the page walks you through TuneMyMusic's free
 export to a file, private playlists and liked songs included, and the file comes back to
-Octo. Octo also reads a public Spotify playlist or album by its link (the first 100 songs), a
-CSV from Exportify or Soundiiz (any CSV with a title and an artist column), the zip from
-Spotify's own **Download your data**, and a plain list of one Artist - Title a line, from a
-file or pasted. `IMPORTS_SONGS_PER_HOUR` (20) paces the trickle and `IMPORTS_REFRESH_HOURS` (6)
+Octo. Octo also reads every song of a public Spotify playlist or album by its link (if Spotify
+gives only part of it, the list says so and what to do), a CSV from Exportify or Soundiiz (any
+CSV with a title and an artist column), the zip from Spotify's own **Download your data**, and
+a plain list of one Artist - Title a line, from a file or pasted. `IMPORTS_SONGS_PER_HOUR` (20) paces the trickle and `IMPORTS_REFRESH_HOURS` (6)
 reads lists from a link that are kept or fetching again, so new songs there reach them.
 
 Lists an earlier version saved from a Spotify account sign-in stay, matched and fetched like any

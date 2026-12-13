@@ -189,11 +189,15 @@ impl ImportStore {
             read.get_missing = existing.get_missing;
             read.family_approved = existing.family_approved;
             read.matched_utc = existing.matched_utc;
+            let mut matched: HashMap<&str, &Option<String>> = HashMap::with_capacity(existing.tracks.len());
+            for track in &existing.tracks {
+                matched.entry(&track.key).or_insert(&track.library_id);
+            }
             for track in &mut read.tracks {
                 if track.library_id.is_none()
-                    && let Some(known) = existing.tracks.iter().find(|t| t.key == track.key)
+                    && let Some(library_id) = matched.get(track.key.as_str())
                 {
-                    track.library_id = known.library_id.clone();
+                    track.library_id = (*library_id).clone();
                 }
             }
         }

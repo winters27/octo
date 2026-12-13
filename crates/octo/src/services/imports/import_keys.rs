@@ -77,8 +77,12 @@ fn find_ascii_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
 
 /// A length in milliseconds as whole seconds: a whole number above 0, rounded half to even.
 pub(crate) fn seconds_of(value: Option<&Value>) -> Option<i32> {
-    let ms = value.and_then(Value::as_i64).filter(|ms| *ms > 0)?;
-    Some(dotnet::round(ms as f64 / 1000.0, 0) as i32)
+    whole_seconds(value.and_then(Value::as_i64)?)
+}
+
+/// Milliseconds above 0 as whole seconds, rounded half to even.
+pub(crate) fn whole_seconds(ms: i64) -> Option<i32> {
+    (ms > 0).then(|| dotnet::round(ms as f64 / 1000.0, 0) as i32)
 }
 
 /// A member that is a string, or None.

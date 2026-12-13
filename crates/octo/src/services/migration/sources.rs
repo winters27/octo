@@ -1560,11 +1560,9 @@ async fn extract_spotify_public_url(raw_url: &str) -> Result<MigrationBundle, Mi
         .await
         .map_err(|e| MigrationError::InvalidInput(e.to_string()))?;
     let mut b = BundleBuilder::new(SourceKind::Spotify, format!("Spotify ({})", link.name));
-    if link.capped {
-        b.bundle.warnings.push(
-            "Spotify public playlist links only expose the first 100 tracks. For larger playlists, click Export via TuneMyMusic and drop the CSV here.".to_string(),
-        );
-    }
+    b.bundle
+        .warnings
+        .extend(link.missing_note("Try the link again later"));
     let mut indices = Vec::with_capacity(link.tracks.len());
     for t in link.tracks {
         let idx = b.intern_track(SourceTrack {

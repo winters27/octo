@@ -13,6 +13,8 @@ pub mod import_store;
 pub mod import_streaming;
 pub mod import_views;
 pub mod spotify_link_reader;
+mod spotify_whole_list;
+mod spotify_wire;
 pub mod text_list;
 pub mod trickle_queue;
 pub mod trickle_worker;

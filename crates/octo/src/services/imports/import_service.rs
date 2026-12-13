@@ -24,7 +24,7 @@ use super::import_store::ImportStore;
 use super::import_views::{
     ApprovalView, ImportActionResult, ImportOverview, ListDetail, ListSummary, TrackView, TrickleView,
 };
-use super::spotify_link_reader::{SpotifyException, SpotifyLinkReader};
+use super::spotify_link_reader::{Shortfall, SpotifyException, SpotifyLinkReader};
 use super::text_list::{self, TextLine, TextList};
 use super::trickle_queue::TrickleQueue;
 use super::trickle_worker::TrickleWorker;
@@ -541,7 +541,13 @@ impl ImportService {
         if let Some((kind, id)) = SpotifyLinkReader::parse(Some(link)) {
             // Read the remote page before locking the per-user gate so a slow network read never
             // blocks other actions for this user.
-            let read = match self.links.read(link).await {
+            let list_id = format!("link-{kind}-{id}");
+            let known = self
+                .store
+                .get(user, &list_id)
+                .map(|list| list.tracks)
+                .unwrap_or_default();
+            let read = match self.links.read_again(link, &known).await {
                 Ok(read) => read,
                 Err(e) => {
                     return match e.downcast_ref::<SpotifyException>() {
@@ -552,11 +558,27 @@ impl ImportService {
             };
             let gate = self.gate(user);
             let _held = gate.lock().await;
-            let list_id = format!("link-{kind}-{id}");
+            let held = self.store.get(user, &list_id).map_or(0, |list| list.tracks.len());
+            if matches!(read.shortfall, Some(Shortfall::Stopped { .. })) && read.tracks.len() < held {
+                let note = format!(
+                    "Spotify showed Octo only {} songs this time, so Octo kept the {held} it read before. Use Read again later to bring the list up to date.",
+                    read.tracks.len()
+                );
+                let now = self.now();
+                self.store.update(user, &list_id, |list| {
+                    list.read_utc = now;
+                    list.partial = Some(note.clone());
+                });
+                self.match_and_follow(user).await;
+                return Ok(ImportActionResult::ok(note)
+                    .with_list(Some(list_id))
+                    .with_count(held as i32));
+            }
             if let Some(full) = self.room_for(user, &[(list_id.clone(), read.tracks.len())]) {
                 return Ok(ImportActionResult::failed(full));
             }
             let count = read.tracks.len();
+            let partial = read.missing_note("Use Read again later");
             self.store.save(ImportList {
                 id: list_id.clone(),
                 owner: user.to_string(),
@@ -567,12 +589,7 @@ impl ImportService {
                 total: count as i32,
                 tracks: read.tracks,
                 read_utc: self.now(),
-                partial: read.capped.then(|| {
-                    format!(
-                        "A link shows only the first {} songs. Export the list with TuneMyMusic and import the file for the whole list.",
-                        SpotifyLinkReader::EMBED_CAP
-                    )
-                }),
+                partial,
                 ..Default::default()
             });
             self.forget_unheld_answers();
