@@ -28,7 +28,7 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::{
     DISCOVERY_RESOLVE_BUDGET, FOLLOW_UPS_KEPT_AT_MOST, FOLLOW_UPS_MADE_AT_ONCE, FOLLOW_UPS_MADE_PER_LISTENER,
-    FollowUpAnswer, HEAD_SONGS, SongRadioService, SourceAsk, after_head, look_ahead_count,
+    FollowUpAnswer, HEAD_SONGS, Played, SongRadioService, SourceAsk, after_head, look_ahead_count,
 };
 use crate::controllers::subsonic::route_tests::TestMetadata;
 use crate::services::i_download_service::DirectStreamInfo;
@@ -915,6 +915,43 @@ fn the_rest_never_opens_with_the_artist_the_first_part_closed_on() {
     let rest = after_head(&head, full, 5);
     assert_eq!(rest.len(), 3);
     assert_ne!(rest[0].artist, "B", "{rest:?}");
+}
+
+/// A song by one artist, its title its id.
+fn titled(title: &str) -> Song {
+    Song {
+        id: title.into(),
+        artist: "An Artist".into(),
+        title: title.into(),
+        ..Default::default()
+    }
+}
+
+// Titles that share their words but not their recording each play, in one radio and across its
+// two parts; a remaster or a featured credit makes no other song.
+#[test]
+fn a_radio_keeps_remixes_takes_and_movements_apart() {
+    for (one, other, apart) in [
+        (
+            "Bad Romance (Chew Fu Remix)",
+            "Bad Romance (Skrillex Remix)",
+            true,
+        ),
+        ("Sonata No. 14 (Adagio)", "Sonata No. 14 (Presto)", true),
+        ("1. Allegro", "3. Allegro", true),
+        ("Interlude (Alpha)", "Interlude (Beta)", true),
+        ("Song (Alternate Take)", "Song", true),
+        ("Song (Live)", "Song", true),
+        ("Song (Acoustic)", "Song", true),
+        ("Song (2011 Remaster)", "Song", false),
+        ("Song (feat. Guest)", "Song", false),
+    ] {
+        let mut played = Played::after(&RadioSeed::new("An Artist", one, None, None));
+        assert!(!played.take(&titled(one)), "{one}");
+        assert_eq!(played.take(&titled(other)), apart, "{one} / {other}");
+        let rest = after_head(&[titled(one)], vec![titled(one), titled(other)], 10);
+        assert_eq!(rest.len(), usize::from(apart), "{one} / {other}");
+    }
 }
 
 /// The search3 queries the library was asked, in order.

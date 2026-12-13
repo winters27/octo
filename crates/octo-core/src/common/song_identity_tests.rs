@@ -939,3 +939,69 @@ fn listed_credits_stand_in_for_splitting() {
         ArtistAgreement::Unknown
     );
 }
+
+#[test]
+fn recording_key_keeps_songs_that_share_a_title_apart() {
+    for (one, other) in [
+        ("Bad Romance (Chew Fu Remix)", "Bad Romance (Skrillex Remix)"),
+        ("Sonata No. 14 (Adagio)", "Sonata No. 14 (Presto)"),
+        ("1. Allegro", "3. Allegro"),
+        ("01 - Molto vivace", "02 - Molto vivace"),
+        ("I. Allegro", "III. Allegro"),
+        ("Interlude (Alpha)", "Interlude (Beta)"),
+        ("Song (Alternate Take)", "Song"),
+        ("Song - Alternate Take", "Song"),
+        ("Song (Live)", "Song"),
+        ("Song (Acoustic)", "Song"),
+        ("Song (Live)", "Song (Acoustic)"),
+        ("Song (Radio Edit)", "Song"),
+        ("Song, Pt. 1", "Song, Pt. 2"),
+    ] {
+        assert_ne!(
+            SongIdentity::recording_key("An Artist", one),
+            SongIdentity::recording_key("An Artist", other),
+            "{one} / {other}"
+        );
+        assert_ne!(
+            SongIdentity::recording_title_key(one),
+            SongIdentity::recording_title_key(other),
+            "{one} / {other}"
+        );
+    }
+    assert_ne!(
+        SongIdentity::recording_key("An Artist", "Song"),
+        SongIdentity::recording_key("Another", "Song")
+    );
+}
+
+#[test]
+fn recording_key_is_one_for_the_copies_of_a_recording() {
+    for (one, other) in [
+        ("Song", "Song"),
+        ("Song", "Song (2011 Remaster)"),
+        ("Song", "Song - Remastered 2009"),
+        ("Song", "Song (Album Version)"),
+        ("Song", "Song [Mono]"),
+        ("Song", "Song (Deluxe Edition)"),
+        ("Song", "Song (feat. Guest)"),
+        ("Song", "Song ft. Guest"),
+        ("Song", "07. Song"),
+        ("Song", "An Artist - Song"),
+        ("Song (Live)", "Song (Live) [2011 Remaster]"),
+        ("Song (Skrillex Remix)", "Song - Skrillex Remix (Remastered)"),
+        ("Song (Alternate Take)", "Song - Alternate Take"),
+        ("Sonata No. 14 (Adagio)", "Sonata No. 14 (Adagio) [2011 Remaster]"),
+        ("1. Allegro", "01 - Allegro (Remastered)"),
+        ("Song, Pt. 2", "Song, Part II"),
+    ] {
+        assert_eq!(
+            SongIdentity::recording_key("An Artist", one),
+            SongIdentity::recording_key("An Artist", other),
+            "{one} / {other}"
+        );
+    }
+    assert_eq!(
+        SongIdentity::recording_key("Ye", "Song"),
+        SongIdentity::recording_key("Kanye West feat. Guest", "Song")
+    );
+}

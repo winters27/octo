@@ -644,7 +644,8 @@ fn song_key(artist: Option<&str>, title: Option<&str>) -> String {
 }
 
 /// The songs a list holds already, whichever copy of each it took: the album's and the hits
-/// collection's copies of one song are one name, a live take another.
+/// collection's copies of one song are one name, a live take, another remix or another movement
+/// its own ([`SongIdentity::recording_key`]).
 #[derive(Debug, Default)]
 pub struct SongNames(std::collections::HashSet<String>);
 
@@ -680,7 +681,8 @@ impl SongNames {
 
     fn name(song: &Node) -> Option<String> {
         let title = str_of(song, "title").filter(|title| !SongIdentity::key(title).is_empty())?;
-        Some(song_key(str_of(song, "artist"), Some(title)))
+        let artist = str_of(song, "artist").unwrap_or_default();
+        Some(SongIdentity::recording_key(artist, title))
     }
 }
 

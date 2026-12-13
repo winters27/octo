@@ -343,6 +343,32 @@ fn a_songs_name_is_its_title_key_with_the_signs_of_one_recording_left_out() {
     );
 }
 
+// With a marker in a title it is read into its parts, which tell apart what the plain title would.
+#[test]
+fn a_songs_name_keeps_remixes_takes_and_movements_apart() {
+    for (one, other) in [
+        ("Bad Romance (Chew Fu Remix)", "Bad Romance (Skrillex Remix)"),
+        ("Sonata No. 14 (Adagio)", "Sonata No. 14 (Presto)"),
+        ("1. Allegro", "3. Allegro"),
+        ("I. Allegro", "III. Allegro"),
+        ("Interlude (Alpha)", "Interlude (Beta)"),
+        ("Song (Alternate Take)", "Song"),
+        ("Song (Live)", "Song"),
+        ("Song (Acoustic)", "Song"),
+    ] {
+        let remastered = |title: &str| format!("{title} [2011 Remaster]");
+        assert_ne!(song_name(one), song_name(other));
+        assert_ne!(
+            song_name(&remastered(one)),
+            song_name(&remastered(other)),
+            "{one} / {other}"
+        );
+        for title in [one, other] {
+            assert_eq!(song_name(title), song_name(&remastered(title)), "{title}");
+        }
+    }
+}
+
 #[test]
 fn a_radio_reads_no_file_when_its_seed_is_in_the_index() {
     let dir = tempfile::tempdir().unwrap();

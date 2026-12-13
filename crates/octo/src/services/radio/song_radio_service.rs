@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use indexmap::IndexMap;
-use octo_core::common::skipped_takes;
+use octo_core::common::{SongIdentity, skipped_takes};
 use octo_core::last_fm::last_fm_radio_placement::{self, Spacing};
 use octo_core::last_fm::last_fm_radio_recommendation_service::{
     IgnoreCaseKeys, Randomizer, default_randomizer,
@@ -280,25 +280,25 @@ fn after_head(head: &[Song], full: Vec<Song>, count: i32) -> Vec<Song> {
 }
 
 /// The full radio with the head already sent left out (the same library song, or the same
-/// artist and title), at most `count` songs in all with the head.
+/// recording by artist and title), at most `count` songs in all with the head.
 fn not_in_head(head: &[Song], full: Vec<Song>, count: i32) -> Vec<Song> {
     let ids: HashSet<&str> = head.iter().map(|song| song.id.as_str()).collect();
     let keys: HashSet<String> = head
         .iter()
-        .map(|song| seed_normalizer::track_key(&song.artist, &song.title))
+        .map(|song| SongIdentity::recording_key(&song.artist, &song.title))
         .collect();
     let room = (count.max(0) as usize).saturating_sub(head.len());
     full.into_iter()
         .filter(|song| {
             !ids.contains(song.id.as_str())
-                && !keys.contains(&seed_normalizer::track_key(&song.artist, &song.title))
+                && !keys.contains(&SongIdentity::recording_key(&song.artist, &song.title))
         })
         .take(room)
         .collect()
 }
 
 /// The songs a radio holds already and its seed, so none plays twice: neither the same song nor
-/// another copy of it, by artist and title ([`seed_normalizer::track_key`]).
+/// another copy of it, by artist and title ([`SongIdentity::recording_key`]).
 struct Played {
     ids: HashSet<String>,
     keys: HashSet<String>,
@@ -329,7 +329,7 @@ impl Played {
     }
 
     fn key(artist: &str, title: &str) -> Option<String> {
-        (!title.trim().is_empty()).then(|| seed_normalizer::track_key(artist, title))
+        (!title.trim().is_empty()).then(|| SongIdentity::recording_key(artist, title))
     }
 }
 

@@ -1529,6 +1529,103 @@ fn versioned_key(parsed: &SongTitle) -> String {
     }
 }
 
+/// The key of the artist a song is filed under, the best known of their names.
+fn primary_key(artist: &str, parsed: &SongTitle) -> String {
+    let credit = SongIdentity::parse_artists(credit_text(artist, parsed));
+    let primary = SongIdentity::key(credit.primary());
+    match ALIASES.get(primary.as_str()) {
+        Some(alias) => (*alias).to_string(),
+        None => primary,
+    }
+}
+
+fn recording_title(parsed: &SongTitle) -> String {
+    let number = movement_number(parsed).unwrap_or_default();
+    let versions = SongIdentity::distinct_versions(parsed, None);
+    [&number, &parsed.key]
+        .into_iter()
+        .chain(&parsed.extras)
+        .chain(&parsed.remixers)
+        .chain(&versions)
+        .flat_map(|part| part.chars())
+        .filter(|ch| *ch != ' ')
+        .collect()
+}
+
+/// Titles many movements and album sections share, told apart by their number alone. Keys.
+static SECTION_NAMES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    HashSet::from([
+        "adagietto",
+        "adagio",
+        "allegretto",
+        "allegro",
+        "allemande",
+        "andante",
+        "andantino",
+        "aria",
+        "chorale",
+        "chorus",
+        "courante",
+        "epilogue",
+        "finale",
+        "fugue",
+        "gavotte",
+        "gigue",
+        "grave",
+        "interlude",
+        "intermezzo",
+        "intro",
+        "introduction",
+        "larghetto",
+        "largo",
+        "lento",
+        "maestoso",
+        "menuet",
+        "menuetto",
+        "minuet",
+        "moderato",
+        "outro",
+        "overture",
+        "prelude",
+        "presto",
+        "prologue",
+        "recitative",
+        "recitativo",
+        "rondo",
+        "sarabande",
+        "scherzo",
+        "skit",
+        "variation",
+        "vivace",
+    ])
+});
+
+/// The number in front of a movement or section ("3. Allegro", "07 - Molto vivace"), which
+/// [`SongIdentity::parse_title`] takes off as a track number; None for any other title.
+fn movement_number(parsed: &SongTitle) -> Option<String> {
+    if !parsed
+        .raw
+        .trim_start()
+        .starts_with(|ch: char| ch.is_ascii_digit())
+    {
+        return None;
+    }
+    parsed
+        .core
+        .split_whitespace()
+        .take(2)
+        .any(|word| SECTION_NAMES.contains(SongIdentity::key(word).as_str()))
+        .then_some(())?;
+    let text = SongIdentity::fold(&parsed.raw);
+    let numbered = TRACK_NUMBER.captures(&utf16_class_view(&text))?.get(1)?.start();
+    let digits = text[..numbered].split(|ch: char| !ch.is_ascii_digit());
+    let numbers: Vec<&str> = digits
+        .map(|number| number.trim_start_matches('0'))
+        .filter(|number| !number.is_empty())
+        .collect();
+    Some(numbers.join("."))
+}
+
 impl SongIdentity {
     /// How far apart two lengths may be and still be one recording.
     pub const LENGTH_TOLERANCE_SECONDS: i32 = 3;
@@ -2218,18 +2315,28 @@ impl SongIdentity {
     /// Rihanna)" share one; "Song (Live)" has its own.
     pub fn match_key(artist: &str, title: &str) -> String {
         let parsed = Self::parse_title(title, Some(artist));
-        let credit = Self::parse_artists(credit_text(artist, &parsed));
-        let mut primary = Self::key(credit.primary());
-        if let Some(alias) = ALIASES.get(primary.as_str()) {
-            primary = (*alias).to_string();
-        }
-        format!("{primary}|{}", versioned_key(&parsed))
+        format!("{}|{}", primary_key(artist, &parsed), versioned_key(&parsed))
     }
 
     /// The title part of [`SongIdentity::match_key`], for songs already known to share an
     /// artist, such as the tracks of one album.
     pub fn title_key(title: &str) -> String {
         versioned_key(&Self::parse_title(title, None))
+    }
+
+    /// A key for "this very recording", for a list that plays each once: [`Self::match_key`] that
+    /// also tells apart two remixers, two bracketed subtitles ("Sonata No. 14 (Adagio)" and
+    /// "(Presto)", "Song (Alternate Take)" and "Song") and two numbered movements ("1. Allegro"
+    /// and "3. Allegro"). A remaster or an album version is still the same one.
+    pub fn recording_key(artist: &str, title: &str) -> String {
+        let parsed = Self::parse_title(title, Some(artist));
+        format!("{}|{}", primary_key(artist, &parsed), recording_title(&parsed))
+    }
+
+    /// The title part of [`SongIdentity::recording_key`], its letters and digits in the order a
+    /// title names them.
+    pub fn recording_title_key(title: &str) -> String {
+        recording_title(&Self::parse_title(title, None))
     }
 
     /// Whether two names are one artist, whole: case, accents, a leading "The", stylized

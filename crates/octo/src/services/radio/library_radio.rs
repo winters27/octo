@@ -301,7 +301,8 @@ fn song_name(title: &str) -> String {
 /// [`song_name`] with the title already read: `plain` without its featured credits, and `norm`,
 /// the `norm_text` of that. An ASCII title's letters and digits in `norm` are its
 /// [`SongIdentity::key`] unless a sign in it stands for a word, so a big library's index reads
-/// each title once.
+/// each title once. Only a title with a marker is read into its parts
+/// ([`SongIdentity::recording_title_key`]), which keep the order a plain title has them in.
 fn song_name_from(title: &str, plain: &str, norm: &str) -> String {
     let name = if plain.is_ascii() && !plain.contains(['&', '+']) && !norm.is_empty() {
         norm.replace(' ', "")
@@ -313,7 +314,7 @@ fn song_name_from(title: &str, plain: &str, norm: &str) -> String {
         name.contains(word)
     });
     if marked {
-        SongIdentity::title_key(title).replace(['|', '+', ' '], "")
+        SongIdentity::recording_title_key(title)
     } else {
         name
     }

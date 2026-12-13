@@ -758,3 +758,38 @@ fn a_mix_holds_one_copy_of_a_song_held_twice() {
         assert_eq!(SongNames::of(&drawn).len(), 40, "{seed}");
     }
 }
+
+// Titles that share their words but not their recording are each a song of the mix.
+#[test]
+fn a_mix_keeps_remixes_takes_and_movements_apart() {
+    let titles = [
+        "Bad Romance (Chew Fu Remix)",
+        "Bad Romance (Skrillex Remix)",
+        "Sonata No. 14 (Adagio)",
+        "Sonata No. 14 (Presto)",
+        "1. Allegro",
+        "3. Allegro",
+        "Interlude (Alpha)",
+        "Interlude (Beta)",
+        "Song",
+        "Song (Alternate Take)",
+        "Song (Live)",
+        "Song (Acoustic)",
+    ];
+    let copies = ["Song (2011 Remaster)", "Song (feat. Guest)", "Song"];
+    let library: Vec<Node> = titles
+        .iter()
+        .chain(&copies)
+        .enumerate()
+        .map(|(at, title)| {
+            Node::parse(&format!(
+                r#"{{"id":"s{at}","title":"{title}","artist":"An Artist","artistId":"ar"}}"#
+            ))
+            .expect("a song parses")
+        })
+        .collect();
+    for seed in 0..20 {
+        let drawn = select(&library, 50, 50, 0, 30, now(), seed);
+        assert_eq!(drawn.len(), titles.len(), "{}", ids(&drawn));
+    }
+}
