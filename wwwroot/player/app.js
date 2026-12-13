@@ -1442,6 +1442,7 @@
     const ui = {
       backLayers: root.OctoBackLayers?.createBackLayers({ win: window }) || null,
       pages: root.OctoPageScroll?.createPageScroll({ win: window, stage: () => $('main-stage'), storage: tabStorage() }) || null,
+      firstVisit: root.OctoFirstVisit?.create({ doc, win: window, storage: window.localStorage }) || null,
       keeper: root.OctoStageKeeper?.createStageKeeper({
         win: window,
         areas: () => ['main-stage', 'queue-drawer-list', 'imm-queue-panel', 'sidebar-playlist-list'].map($).filter(Boolean),
@@ -10132,6 +10133,7 @@
       const err = $('auth-error');
       err.hidden = !errorMsg;
       err.textContent = errorMsg;
+      ui.firstVisit?.arrive();
       $($('auth-user')?.value && $('auth-pass')?.value ? 'auth-submit' : 'auth-user')?.focus();
     }
 
@@ -10244,6 +10246,7 @@
 
     async function enterApp() {
       showShell();
+      ui.firstVisit?.remember();
       ui.profilePromise = hydrateUserProfile();
       // The server's library tools load beside the profile; routes that need them wait on
       // their own, so the rest of the app never waits for them
@@ -10301,12 +10304,6 @@
         resumeInitialLibraryScanWatch();
       }
     });
-
-    if ($('auth-where')) {
-      const name = window.location?.hostname || '';
-      const readable = /^[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}$/i.test(name);
-      $('auth-where').textContent = readable ? `Sign in to the music at ${name}` : 'Sign in to your music';
-    }
 
     function fillSignInFromLink() {
       const [route, query = ''] = String(window.location?.hash || '').split('?');

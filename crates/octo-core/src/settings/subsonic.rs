@@ -597,6 +597,11 @@ impl Default for SubsonicSettings {
 }
 
 impl SubsonicSettings {
+    /// Whether a Navidrome address is saved.
+    pub fn url_set(&self) -> bool {
+        self.url.as_deref().is_some_and(|url| !is_blank(url))
+    }
+
     pub fn effective_sync_catalog_max_songs(&self) -> i32 {
         self.sync_catalog_max_songs.clamp(50, 5000)
     }

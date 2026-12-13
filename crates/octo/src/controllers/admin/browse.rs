@@ -398,13 +398,7 @@ pub async fn recovery_sign_in(
 
 /// Whether a Navidrome address is saved (`Subsonic:Url` not blank).
 fn navidrome_set(state: &AppState) -> bool {
-    state
-        .settings
-        .current()
-        .subsonic
-        .url
-        .as_deref()
-        .is_some_and(|url| !is_blank(url))
+    state.settings.current().subsonic.url_set()
 }
 
 /// Where a person finds the recovery code on this install: the command that shows Octo's log,
@@ -450,7 +444,11 @@ pub async fn browse_session(
     let off = snapshot.admin.sign_in_off();
     let mode = snapshot.server.mode;
     let needs_bootstrap = if mode == ServerMode::Octo {
-        state.accounts.user_count().await.unwrap_or(0) == 0
+        state
+            .accounts
+            .user_count()
+            .await
+            .is_ok_and(|accounts| accounts == 0)
     } else {
         false
     };

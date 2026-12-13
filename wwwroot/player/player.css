@@ -942,6 +942,8 @@ html[data-theme="daylight"] .field input { background: #ffffff; }
 /* ── Sign-in ──────────────────────────────────────────────────────────── */
 /* Its look is Horizon, /brand/signin.css; here is only where it sits over the player. */
 .auth-screen.hz { position: fixed; inset: 0; z-index: var(--z-modal); overflow-y: auto; }
+.auth-screen .hz-stack { transition: opacity 180ms linear; }
+.auth-screen.is-asking .hz-stack { opacity: 0; transition: none; }
 
 /* ── Shell ────────────────────────────────────────────────────────────── */
 .shell {

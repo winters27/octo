@@ -21,7 +21,7 @@ const slice = (from, to) => {
 };
 
 // The sign-in's handlers over stand-in elements and a client that answers with `outcome`.
-function world(outcome = null, hash = '', hostname = 'music.example.com') {
+function world(outcome = null, hash = '') {
   const els = new Map();
   const $ = id => {
     if (!els.has(id)) els.set(id, { id, value: '', textContent: '', hidden: false, heard: {}, focused: 0, focus() { this.focused += 1; }, addEventListener(name, fn) { this.heard[name] = fn; } });
@@ -33,7 +33,7 @@ function world(outcome = null, hash = '', hostname = 'music.example.com') {
     URLSearchParams,
     ui: { authMode: 'password' },
     window: {
-      location: { hostname, hash },
+      location: { hostname: 'music.example.com', hash },
       history: { replaceState: (_, __, to) => calls.went.push(to) },
       OctoSignIn: { say: (_, words, field) => calls.said.push([words, field?.id || null]), busy: (_, __, words) => calls.busy.push(words) },
     },
@@ -41,27 +41,17 @@ function world(outcome = null, hash = '', hostname = 'music.example.com') {
     enterApp: async () => { calls.entered += 1; },
   };
   vm.createContext(context);
-  vm.runInContext(`${slice('  function isSubsonicAuthError(err)', '  function hasRadioDiscoveryExtension(')}\n${slice("    if ($('auth-where')", '    function setAccountMenuOpen(')}`, context);
+  vm.runInContext(`${slice('  function isSubsonicAuthError(err)', '  function hasRadioDiscoveryExtension(')}\n${slice('    function fillSignInFromLink()','    function setAccountMenuOpen(')}`, context);
   return { $, ui: context.ui, calls, submit: () => $('auth-form').heard.submit({ preventDefault() {} }) };
 }
 
-test('the sign-in names its server, labels every field and keeps what a password manager needs', () => {
-  assert.equal(world().$('auth-where').textContent, 'Sign in to the music at music.example.com');
+test('the sign-in labels every field and keeps what a password manager needs', () => {
   for (const id of ['auth-user', 'auth-pass', 'auth-apikey']) {
     assert.match(screen, new RegExp(`<label for="${id}">[^<]+</label>\\s*<input [^>]*id="${id}"[^>]*placeholder=" "`));
   }
   assert.match(screen, /id="auth-user" name="username" autocomplete="username"/);
   assert.match(screen, /id="auth-pass" name="password" autocomplete="current-password"/);
-  assert.match(screen, /<a href="\/admin">Open the dashboard<\/a>/);
   assert.doesNotMatch(screen, /octo_logo|auth-card|auth-seg|onerror/);
-});
-
-test('an address nobody would call a name is left out of the greeting', () => {
-  for (const hostname of ['192.168.50.21', 'localhost', '127.0.0.1', 'nas', '[fe80::1]', '']) {
-    assert.equal(world(null, '', hostname).$('auth-where').textContent, 'Sign in to your music', hostname);
-  }
-  assert.equal(world(null, '', 'demo.octoplayer.app').$('auth-where').textContent, 'Sign in to the music at demo.octoplayer.app');
-  assert.equal(world(null, '', 'nas.local').$('auth-where').textContent, 'Sign in to the music at nas.local');
 });
 
 test('a link can fill the sign-in, which still waits for a press and leaves the address bar', async () => {

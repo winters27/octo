@@ -811,15 +811,35 @@ async fn admin_redirects_to_the_dashboard_page() {
 /// reverse proxy's path prefix is kept. Amperfy checks the address before signing in.
 #[tokio::test]
 async fn root_redirects_to_the_web_app() {
+    let app = navidrome_at(Some("http://192.0.2.1:4533"));
     for uri in ["/", "/?u=admin&p=secret&v=1.16.1&c=Amperfy&f=json"] {
-        let r = get_(uri, &[]).await;
+        let r = send_to(&app, Method::GET, uri, &[]).await;
         assert_eq!(r.status, StatusCode::FOUND, "{uri}");
         assert_eq!(r.header("location"), Some("app/"), "{uri}");
         assert!(r.body.is_empty(), "{uri}");
     }
-    let r = send(Method::HEAD, "/", &[]).await;
+    let r = send_to(&app, Method::HEAD, "/", &[]).await;
     assert_eq!(r.status, StatusCode::FOUND);
     assert_eq!(r.header("location"), Some("app/"));
+}
+
+#[tokio::test]
+async fn root_opens_the_player_while_no_navidrome_address_is_saved() {
+    for url in [None, Some("  ")] {
+        let app = navidrome_at(url);
+        for method in [Method::GET, Method::HEAD] {
+            let r = send_to(&app, method.clone(), "/", &[]).await;
+            assert_eq!(r.status, StatusCode::FOUND, "{method} {url:?}");
+            assert_eq!(r.header("location"), Some("player/"), "{method} {url:?}");
+        }
+    }
+}
+
+/// Octo in front of the Navidrome at `url`.
+fn navidrome_at(url: Option<&str>) -> octo_gate_ticket::Guarded<App> {
+    let mut settings = AppSettings::default();
+    settings.subsonic.url = url.map(str::to_string);
+    AppState::for_tests(settings).map(|state| build_with(state, app_routes(&assets())))
 }
 
 #[tokio::test]

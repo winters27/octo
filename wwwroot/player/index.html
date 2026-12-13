@@ -109,8 +109,9 @@
   <div class="auth-screen hz" id="auth-screen" hidden>
     <div class="hz-scene" aria-hidden="true"><div class="hz-sky"></div><div class="hz-bloom"></div><div class="hz-planet"></div><div class="hz-rim"></div><div class="hz-sweep"></div><div class="hz-mark"></div></div>
     <main class="hz-stack">
-      <h1 class="hz-title">Welcome back</h1>
+      <h1 class="hz-title" id="auth-title" tabindex="-1">Welcome to Octo</h1>
       <p class="hz-sub" id="auth-where">Sign in to your music</p>
+      <a class="hz-go hz-solo" id="auth-setup" href="/admin" hidden>Create the first admin</a>
       <form class="hz-form" id="auth-form" novalidate>
         <div class="hz-fields hz-group" id="auth-pass-fields">
           <div class="hz-row" data-glyph="user">
@@ -136,7 +137,7 @@
         <button type="button" class="hz-quiet" id="auth-mode-key">Use an API key instead</button>
         <button type="button" class="hz-quiet" id="auth-mode-pass" hidden>Use your password instead</button>
       </form>
-      <p class="hz-help">Need to set up an account or scan your library? <a href="/admin">Open the dashboard</a></p>
+      <p class="hz-help" id="auth-help"><span id="auth-help-words">No account yet? Ask whoever runs this server.</span> <a id="auth-dashboard" href="/admin" hidden>Open the dashboard</a></p>
     </main>
   </div>
 
@@ -719,6 +720,7 @@
   <script src="/player/radio-stations.js"></script>
   <script src="/player/wash.js" defer></script>
   <script src="/brand/signin.js"></script>
+  <script src="/player/first-visit.js"></script>
   <script src="/player/app.js"></script>
 </body>
 </html>

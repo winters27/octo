@@ -1,7 +1,8 @@
 //! The catch-all `/{**endpoint}`: every method, every path no route claims, in this order.
 //!
-//! - `/` has no `endpoint`: a GET or HEAD is a 302 to `app/`, Navidrome's web app (#80), and
-//!   any other method goes on with an empty endpoint;
+//! - `/` has no `endpoint`: a GET or HEAD is a 302 to `app/`, Navidrome's web app (#80), or to
+//!   `player/`, Octo's own, when there is no Navidrome behind it; any other method goes on with
+//!   an empty endpoint;
 //! - Octo-owned paths (lower-cased path starting with `admin` (which also matches
 //!   `administrator`...) or `api/admin`, starting with `assets/`, or equal to `favicon.ico`)
 //!   get the ProblemDetails 404 and are never relayed;
@@ -37,12 +38,13 @@ pub async fn catch_all(State(state): State<AppState>, req: Request) -> Response 
     let endpoint = endpoint_of(req.uri().path());
     // The bare address binds no endpoint at all, and Amperfy checks the server address before
     // signing in (#80). In Octo mode it sends to Octo's own web player (`player/`); in Navidrome
-    // mode it keeps sending to Navidrome's web app (`app/`). Relative, so a reverse proxy's path
+    // mode it sends to Navidrome's web app (`app/`), or, while no Navidrome address is saved, to
+    // the player, whose first screen says what is missing. Relative, so a reverse proxy's path
     // prefix is preserved. Other methods go on with an empty endpoint.
     if endpoint.is_empty() && (req.method() == Method::GET || req.method() == Method::HEAD) {
         return match state.settings.startup_mode().mode() {
-            ServerMode::Octo => redirect_relative("player/"),
-            ServerMode::Navidrome => redirect_relative("app/"),
+            ServerMode::Navidrome if state.settings.current().subsonic.url_set() => redirect_relative("app/"),
+            ServerMode::Navidrome | ServerMode::Octo => redirect_relative("player/"),
         };
     }
     if is_octo_owned(&endpoint) {

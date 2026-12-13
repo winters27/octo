@@ -90,6 +90,18 @@ async fn get_cookie(app: &App, uri: &str, cookie: &str) -> Reply {
     send(app, Method::GET, uri, &[("Cookie", cookie)], None).await
 }
 
+/// A server whose accounts can't be read is not a new one: nobody is asked to create its first admin.
+#[tokio::test]
+async fn accounts_that_cannot_be_read_never_look_like_a_new_server() {
+    let f = OctoFactory::new();
+    std::fs::write(f._dir.path().join("accounts.db"), "not a database ".repeat(400)).expect("a broken file");
+
+    let session = get(&f.app, "/api/admin/browse/session").await.json();
+
+    assert_eq!(session["serverMode"], "octo");
+    assert_eq!(session["needsBootstrap"], false);
+}
+
 #[tokio::test]
 async fn octo_bootstrap_dashboard_auth_role_revocation_and_recovery_reset() {
     let f = OctoFactory::new();
