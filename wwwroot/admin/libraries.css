@@ -98,3 +98,7 @@
 .libs-choice input { margin-top: 3px; accent-color: var(--accent); flex: 0 0 auto; }
 .libs-choice-t { display: block; font-size: var(--t-table); font-weight: 500; color: var(--ink); }
 .libs-choice-d { display: block; margin-top: var(--s-2xs); font-size: var(--t-label); color: var(--text-muted); line-height: 1.45; }
+
+@media (pointer: coarse) {
+  .libs-field .set-input { min-height: 44px; }
+}

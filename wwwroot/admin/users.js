@@ -165,7 +165,7 @@
       + `<div class="users-libs-grid">${boxes}</div>`;
   }
 
-  function renderUsersList(users, libs) {
+  function renderUsersList(users, libs, familyUserIds = []) {
     const list = Array.isArray(users) ? users : [];
     if (!list.length) {
       return '<div class="users-empty">'
@@ -177,9 +177,10 @@
     const rows = list.map(user => {
       const display = (user.displayName || '').trim() || user.username;
       const lastAdmin = isLastActiveAdmin(user, list);
+      const familyPill = familyUserIds.includes(user.id) ? '<span class="users-pill">Family</span>' : '';
       const rolePill = user.isAdmin
-        ? '<span class="users-pill admin">Admin</span>'
-        : '<span class="users-pill">Listener</span>';
+        ? `<span class="users-pill admin">Admin</span>${familyPill}`
+        : familyPill || '<span class="users-pill">Listener</span>';
       const disabledPill = user.disabled
         ? '<span class="users-pill disabled">Disabled</span>'
         : '';
@@ -248,6 +249,8 @@
     let keysUserId = null;
     let currentKeys = [];
     let revealedKey = null;
+    let openId = null;
+    let openedFrom = null;
 
     function findUser(id) {
       return (payload.users || []).find(u => u.id === id) || null;
@@ -258,9 +261,28 @@
       if (app) app.inert = on;
     }
 
+    // Heard on the whole page: a button switched off while it sends drops the keyboard there. A new
+    // API key on screen is never shown again, so only Done puts it away.
+    function onKey(event) {
+      if (event.key !== 'Escape' || event.defaultPrevented || revealedKey) return;
+      event.preventDefault?.();
+      closeModal(openId);
+    }
+
+    // The button in the list as it is now: a save draws the list again.
+    function listButton(btn) {
+      if (!btn || btn.isConnected !== false) return btn;
+      const { usersAction, userId } = btn.dataset;
+      return Array.from(byId('users-list-root')?.querySelectorAll?.('[data-users-action]') || [])
+        .find(now => now.dataset.usersAction === usersAction && now.dataset.userId === userId) || null;
+    }
+
     function openModal(id) {
       const modal = byId(id);
       if (!modal) return;
+      openedFrom = doc.activeElement?.dataset?.usersAction || doc.activeElement?.id ? doc.activeElement : null;
+      if (!openId) doc.addEventListener?.('keydown', onKey);
+      openId = id;
       setAppInert(true);
       modal.hidden = false;
       const firstInput = modal.querySelector('input:not([disabled]):not([type="hidden"])');
@@ -272,6 +294,9 @@
       if (!modal) return;
       modal.hidden = true;
       setAppInert(false);
+      if (openId) doc.removeEventListener?.('keydown', onKey);
+      openId = null;
+      listButton(openedFrom)?.focus?.({ preventScroll: true });
     }
 
     function draw() {
@@ -286,7 +311,9 @@
       if (statsEl) statsEl.innerHTML = renderStats(payload.users);
 
       const listEl = byId('users-list-root');
-      if (listEl) listEl.innerHTML = renderUsersList(payload.users, libs);
+      const onList = listEl?.contains?.(doc.activeElement) ? doc.activeElement : null;
+      if (listEl) listEl.innerHTML = renderUsersList(payload.users, libs, payload.familyUserIds || []);
+      if (onList) (listButton(onList) || byId('users-add-btn'))?.focus?.({ preventScroll: true });
     }
 
     async function loadLibraries() {

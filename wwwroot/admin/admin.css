@@ -104,7 +104,8 @@
   --good: #28cd41;
   --warn: #ff9500;
   --bad: #ef4444;
-  --destructive: rgba(255, 59, 48, 0.85);
+  --destructive: #d62f26;                   /* white words on it read at 4.9:1 */
+  --destructive-hover: #bd2920;
   --good-wash: rgba(40, 205, 65, 0.14);
   --warn-wash: rgba(255, 149, 0, 0.10);
   --bad-wash: rgba(239, 68, 68, 0.12);
@@ -453,7 +454,7 @@ h1[tabindex="-1"]:focus-visible { outline-offset: 4px; border-radius: var(--r-ro
   font-variant-numeric: tabular-nums;
   display: none;
 }
-.sidebar-nav-badge.bad  { display: inline-block; background: var(--bad); color: #fff; }
+.sidebar-nav-badge.bad  { display: inline-block; background: var(--destructive); color: #fff; }
 .sidebar-nav-badge.good { display: inline-block; background: var(--good-wash); color: var(--good); }
 .sidebar-nav-badge.neutral { display: inline-block; background: var(--accent-tonal); color: var(--ink-1); }
 
@@ -805,7 +806,7 @@ input[type="number"].set-input { max-width: 160px; }
 }
 /* A hairline above every part of a card that follows something shown, so a hidden first row never
  * leaves a line at the top. */
-.set-card > :not([hidden]):not([type="hidden"]) ~ :not([type="hidden"]) { border-top: 1px solid var(--hairline); }
+.set-card > :not([hidden]):not([data-manage-hidden]):not([type="hidden"]) ~ :not([type="hidden"]) { border-top: 1px solid var(--hairline); }
 /* Rows wrapped in a set-group keep the card's hairline between them. */
 .set-group > :not([hidden]):not([type="hidden"]) ~ :not([type="hidden"]) { border-top: 1px solid var(--hairline); }
 .set-row.stack { flex-direction: column; align-items: stretch; gap: var(--s-l); }
@@ -1011,6 +1012,9 @@ input[type="number"].set-input { max-width: 160px; }
 .set-more > summary:hover { color: var(--ink); }
 .set-more > summary:focus-visible { outline-offset: -3px; }
 .set-more > .set-row { border-top: 1px solid var(--hairline); }
+/* With the row above it left out, an open fold is the whole card, so its caret goes too. */
+[data-manage-hidden] + .set-more[open] > summary { display: none; }
+[data-manage-hidden] + .set-more[open] > summary + .set-row { border-top: 0; }
 
 /* A small group inside a card: a quiet label over its own rows. */
 .set-group-label { padding: var(--s-xl) var(--s-2xl) 0; font-size: var(--t-label); font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--text-muted); }
@@ -1704,7 +1708,7 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .ask-desc:empty { display: none; }
 .ask-label { font-size: var(--t-label); color: var(--ink-2); }
 .btn-primary.btn-destructive { background: var(--destructive); color: #fff; }
-.btn-primary.btn-destructive:hover { background: #d62f26; color: #fff; }
+.btn-primary.btn-destructive:hover { background: var(--destructive-hover); color: #fff; }
 .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
 
 /* ── Better quality: lossy songs, five columns ── */
@@ -5133,6 +5137,10 @@ textarea.set-input.layout-template {
   align-items: center;
   margin-bottom: var(--s-m);
   pointer-events: none;
+}
+.admin-work-pill-wrap:has(.admin-work-pill.is-idle[aria-expanded="false"]) {
+  position: relative;
+  top: 0;
 }
 .admin-work-anchor {
   position: relative;

@@ -31,6 +31,23 @@ test('error, warning and good ink read at 4.5:1 on the brightest glass', () => {
   }
 });
 
+test('white words read at 4.5:1 on the red button, held or not, and on the red count', () => {
+  for (const name of ['destructive', 'destructive-hover']) {
+    const ratio = contrast([255, 255, 255], hex(token(name)));
+    assert.ok(ratio >= 4.5, `${name} is ${ratio.toFixed(2)}:1`);
+  }
+  assert.match(css, /\.btn-primary\.btn-destructive \{ background: var\(--destructive\); color: #fff; \}/);
+  assert.match(css, /\.sidebar-nav-badge\.bad\s+\{ display: inline-block; background: var\(--destructive\); color: #fff; \}/);
+});
+
+test('with nothing running, the work pill does not follow the scroll over the page', () => {
+  assert.match(css, /\.admin-work-pill-wrap:has\(\.admin-work-pill\.is-idle\[aria-expanded="false"\]\) \{\s*position: relative;\s*top: 0;/);
+});
+
+test('a row left out in Octo mode takes the line under it along', () => {
+  assert.match(css, /\.set-card > :not\(\[hidden\]\):not\(\[data-manage-hidden\]\):not\(\[type="hidden"\]\) ~ :not\(\[type="hidden"\]\) \{ border-top:/);
+});
+
 test('muted words read at 4.5:1 on the brightest glass', () => {
   const alpha = Number(token('text-muted').match(/([\d.]+)\)$/)[1]);
   const shown = BRIGHTEST.map(v => Math.round(255 * alpha + v * (1 - alpha)));

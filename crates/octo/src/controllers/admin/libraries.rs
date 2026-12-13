@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::{info, warn};
 
-use super::plumbing::{error_json, ok};
+use super::plumbing::{error_json, object_result, ok};
 use crate::app::AppState;
 use crate::http::routes::RouteSet;
 use crate::services::accounts::{UpdateUserInput, UserSummary};
@@ -336,6 +336,15 @@ fn everyone_by_default() -> bool {
     true
 }
 
+/// A refusal of what was typed in `field` (`name` or `path`), so the dialog puts the keyboard
+/// back there.
+fn refused_field(field: &str, words: &str) -> Response {
+    object_result(
+        StatusCode::BAD_REQUEST,
+        &json!({ "error": words, "field": field }),
+    )
+}
+
 /// Octo's own folders a library may not hold: its settings folder.
 fn reserved_folders(state: &AppState) -> Vec<PathBuf> {
     state
@@ -397,11 +406,11 @@ async fn add(State(state): State<AppState>, caller: Option<Extension<AdminCaller
     }
     let name = match libraries::check_name(&asked.name, &records, None) {
         Ok(name) => name,
-        Err(refusal) => return error_json(StatusCode::BAD_REQUEST, &refusal.words()),
+        Err(refusal) => return refused_field("name", &refusal.words()),
     };
     let folder = match libraries::check_folder(&asked.path, &records, &reserved_folders(&state)) {
         Ok(folder) => folder,
-        Err(refusal) => return error_json(StatusCode::BAD_REQUEST, &refusal.words(&asked.path)),
+        Err(refusal) => return refused_field("path", &refusal.words(&asked.path)),
     };
     let folder_text = folder.to_string_lossy().into_owned();
     let named = FamilyService::named_library_ids(&state);
@@ -473,7 +482,7 @@ async fn rename(
     }
     let name = match libraries::check_name(&asked.name, &records, Some(id)) {
         Ok(name) => name,
-        Err(refusal) => return error_json(StatusCode::BAD_REQUEST, &refusal.words()),
+        Err(refusal) => return refused_field("name", &refusal.words()),
     };
     match libraries::rename(&store, id, name.clone()).await {
         Ok(true) => {}
