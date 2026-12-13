@@ -1255,6 +1255,26 @@ async fn songs_without_a_match_are_listed_after_the_first_scan() {
         "a song Octo found is not listed"
     );
     assert!(super::unmatched_songs_csv(&found.songs).contains("\"Deleted Later\""));
+
+    kit.tell(
+        "INSERT INTO pending_source_alias
+             (source_kind, item_type, source_id, library_id, rel_path, title, created_utc)
+         SELECT 'navidrome', 'song', 'just-moved', p.library_id, 'Just/Moved.mp3', 'Just Moved',
+                strftime('%Y-%m-%dT%H:%M:%fZ', t.ours, '+0.001 seconds')
+         FROM pending_source_alias p
+         JOIN moved_state t ON t.kind = 'tried' AND t.source_id = CAST(p.library_id AS TEXT)
+         WHERE p.title = 'Deleted Later';",
+    )
+    .await;
+    let lists_it = |found: &super::Unmatched| found.songs.iter().any(|song| song.title == "Just Moved");
+    let before = super::unmatched(&kit.state.user_data).await.expect("read");
+    assert!(
+        before.looking && !lists_it(&before),
+        "a song a later move brought is not missing until Octo has looked for it"
+    );
+    kit.reconcile().await;
+    let after = super::unmatched(&kit.state.user_data).await.expect("read");
+    assert!(lists_it(&after), "and then it is");
     kit.end().await;
 }
 
