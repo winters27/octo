@@ -2,6 +2,7 @@
 //! pipeline.
 
 pub mod admin_root;
+pub mod body_budget;
 pub mod catch_all;
 pub mod error;
 pub mod pipeline;

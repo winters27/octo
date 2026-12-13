@@ -10,6 +10,7 @@ use octo_subsonic::Parameters;
 use octo_subsonic::subsonic_request_parser::{RequestParts, join_values, parse_query, read_request};
 
 use crate::app::AppState;
+use crate::http::body_budget::{self, Unread};
 use crate::middleware::family_gate::{Format, subsonic_error_coded};
 
 /// The most bytes a `/rest` body may hold (uploads and `importFile` have their own limits).
@@ -19,11 +20,22 @@ pub const TOO_LARGE: &str = "That request is too large.";
 /// The `octoCode` of the too-large refusal.
 pub const TOO_LARGE_CODE: &str = "too_large";
 pub const DISAGREE: &str = "Sign-in details disagree.";
+pub const BUSY: &str = "Octo is taking in other uploads right now. Try again in a minute.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyRefusal {
     TooLarge,
     Disagree,
+    Busy,
+}
+
+impl From<Unread> for BodyRefusal {
+    fn from(unread: Unread) -> Self {
+        match unread {
+            Unread::TooLarge => BodyRefusal::TooLarge,
+            Unread::Busy => BodyRefusal::Busy,
+        }
+    }
 }
 
 impl BodyRefusal {
@@ -31,6 +43,7 @@ impl BodyRefusal {
         match self {
             BodyRefusal::TooLarge => 10,
             BodyRefusal::Disagree => 40,
+            BodyRefusal::Busy => 0,
         }
     }
 
@@ -38,6 +51,7 @@ impl BodyRefusal {
         match self {
             BodyRefusal::TooLarge => TOO_LARGE,
             BodyRefusal::Disagree => DISAGREE,
+            BodyRefusal::Busy => BUSY,
         }
     }
 
@@ -45,7 +59,7 @@ impl BodyRefusal {
     pub fn octo_code(self) -> Option<&'static str> {
         match self {
             BodyRefusal::TooLarge => Some(TOO_LARGE_CODE),
-            BodyRefusal::Disagree => None,
+            BodyRefusal::Disagree | BodyRefusal::Busy => None,
         }
     }
 }
@@ -61,9 +75,7 @@ pub async fn read_capped(parts: &Parts, body: Body, limit: usize) -> Result<Byte
     if stated.is_some_and(|length| length > limit as u64) {
         return Err(BodyRefusal::TooLarge);
     }
-    let bytes = axum::body::to_bytes(body, limit)
-        .await
-        .map_err(|_| BodyRefusal::TooLarge)?;
+    let bytes = body_budget::read(body, limit).await?;
     let content_type = parts
         .headers
         .get(CONTENT_TYPE)

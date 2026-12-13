@@ -1548,8 +1548,9 @@ async fn pass_native(
     }
     let (mut parts, body) = req.into_parts();
     let client = ClientAddress::of(&parts.extensions);
-    let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let body = match crate::http::body_budget::read(body, MAX_BODY).await {
+        Ok(body) => body,
+        Err(unread) => return unread.into_response(),
     };
     let content_type = header_text(&parts.headers, "content-type");
     let reading = read_once(parts.uri.query(), content_type.as_deref(), &body);

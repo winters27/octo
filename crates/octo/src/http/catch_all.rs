@@ -57,10 +57,10 @@ pub async fn catch_all(State(state): State<AppState>, req: Request) -> Response 
             Err(refused) => return refused,
         }
     } else {
-        let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BODY).await else {
-            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
-        };
-        body
+        match crate::http::body_budget::read(body, MAX_REQUEST_BODY).await {
+            Ok(body) => body,
+            Err(unread) => return unread.into_response(),
+        }
     };
     let incoming = Arc::new(IncomingRequest::from_parts(&parts, body));
     let parameters = incoming.parameters();

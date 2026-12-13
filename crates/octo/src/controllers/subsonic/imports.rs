@@ -15,6 +15,7 @@ use tracing::info;
 use super::caller_checks::{SubsonicCall, is_successful_subsonic_response, listener_name};
 use crate::app::AppState;
 use crate::controllers::admin::imports::app_error;
+use crate::http::body_budget::{self, Unread};
 use crate::http::error::{AppError, AppResult, SUBSONIC_VERSION};
 use crate::http::routes::RouteSet;
 use crate::services::imports::ImportActionResult;
@@ -161,12 +162,16 @@ pub async fn import_text(State(state): State<AppState>, req: Request) -> AppResu
 /// name.
 pub async fn import_file(State(state): State<AppState>, req: Request) -> AppResult {
     let (parts, body) = req.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, IMPORT_FILE_BODY).await else {
-        return Ok(error(
-            &state,
-            0,
-            "That file is larger than 64 MB. Split it into smaller files.",
-        ));
+    let body = match body_budget::read(body, IMPORT_FILE_BODY).await {
+        Ok(body) => body,
+        Err(Unread::TooLarge) => {
+            return Ok(error(
+                &state,
+                0,
+                "That file is larger than 64 MB. Split it into smaller files.",
+            ));
+        }
+        Err(Unread::Busy) => return Ok(error(&state, 0, crate::http::rest_body::BUSY)),
     };
     let call = SubsonicCall::from_parts(&state, &parts, body.clone());
     let user = match caller(&state, &call).await {
