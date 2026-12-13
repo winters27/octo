@@ -44,6 +44,7 @@
   --bg: #0c0c0d;
   --film: rgba(9, 10, 11, 0.62);
   --film-solid: #101113;
+  --notice-bg: #1b1b1d;
   --hairline: rgba(255, 255, 255, 0.065);
   --surface: rgba(20, 22, 26, 0.78);
   --surface-strong: rgba(17, 19, 22, 0.96);
@@ -150,6 +151,7 @@ html[data-theme="oled"] {
   --bg: #000000;
   --film: rgba(0, 0, 0, 0.78);
   --film-solid: #000000;
+  --notice-bg: #17181a;
   --hairline: rgba(255, 255, 255, 0.08);
   --surface: rgba(14, 16, 19, 0.94);
   --surface-strong: rgba(10, 11, 13, 0.98);
@@ -190,6 +192,7 @@ html[data-theme="daylight"] {
   --bg: #efeeea;
   --film: rgba(250, 249, 246, 0.70);
   --film-solid: #f7f6f3;
+  --notice-bg: #fdfcfa;
   --hairline: rgba(24, 32, 38, 0.09);
   --surface: rgba(255, 255, 255, 0.84);
   --surface-strong: rgba(255, 255, 255, 0.97);
@@ -4833,8 +4836,14 @@ body.queue-open .toast-host { right: min(436px, calc(100vw - 20px)); }
     bottom: calc(var(--mobile-tab-h) + var(--dock-h) + 40px + env(safe-area-inset-bottom));
   }
   body.queue-open .toast-host { right: 12px; }
+  body:has(> .menu:not([hidden])) .toast-host { z-index: calc(var(--z-menu) - 1); }
   body:has(> .modal-backdrop:not([hidden])) .toast-host { top: calc(12px + env(safe-area-inset-top)); bottom: auto; }
-  .toast { max-width: none; }
+  .toast {
+    max-width: none;
+    background: var(--notice-bg);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
 
   /* Queue: a bottom sheet with a grab handle */
   .queue-drawer {
