@@ -431,7 +431,7 @@ async fn a_song_that_never_shows_fails_after_its_own_copy_was_tried() {
         .create("alex", "ext-test-song-4", RequestQuality::Best, None)
         .await
         .expect("made");
-    let failed = eventually_long(|| state_of(&setup, &made.id) == RequestState::Failed).await;
+    let failed = eventually(|| state_of(&setup, &made.id) == RequestState::Failed).await;
     assert!(failed, "{:?}", setup.service.get(&made.id));
     let request = setup.service.get(&made.id).expect("kept");
     assert_eq!(request.failure.as_deref(), Some(NOT_SHOWN_MESSAGE));
@@ -484,7 +484,7 @@ async fn a_copy_navidrome_shows_where_it_never_showed_the_link_is_done() {
         .create("alex", "ext-test-song-30", RequestQuality::Best, None)
         .await
         .expect("made");
-    assert!(eventually_long(|| state_of(&setup, &made.id) == RequestState::Done).await);
+    assert!(eventually(|| state_of(&setup, &made.id) == RequestState::Done).await);
     watcher.await.expect("joins");
     assert_eq!(setup.world.pool.store().link_state().unshown, 1);
     assert_eq!(
@@ -536,7 +536,7 @@ async fn a_link_missed_while_navidrome_is_still_scanning_never_counts_toward_cop
         .create("alex", "ext-test-song-32", RequestQuality::Best, None)
         .await
         .expect("made");
-    assert!(eventually_long(|| state_of(&setup, &made.id) == RequestState::Done).await);
+    assert!(eventually(|| state_of(&setup, &made.id) == RequestState::Done).await);
     watcher.await.expect("joins");
     assert_eq!(
         setup.world.pool.store().link_state().unshown,
@@ -1223,7 +1223,7 @@ async fn a_member_who_cannot_see_the_shared_library_gets_a_pool_copy_when_the_ow
     let shared = format!("{}/Artist/Album/40.flac", setup.world.music());
     // The link is made before the pool records it as Alex's, so the wait is for the record.
     assert!(
-        eventually_long(|| {
+        eventually(|| {
             std::fs::symlink_metadata(&link).is_ok()
                 && setup
                     .world
@@ -1360,17 +1360,6 @@ async fn two_such_members_share_one_pool_copy() {
     );
 }
 
-/// [`eventually`], giving up only where it would never hold: after a minute.
-async fn eventually_long(mut check: impl FnMut() -> bool) -> bool {
-    for _ in 0..3000 {
-        if check() {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    check()
-}
-
 // ---- Racing decisions, the weekly limit and members who leave, on many threads ---------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1434,7 +1423,7 @@ async fn approve_decline_and_cancel_at_once_settle_on_one_decision() {
     }
     let fetched = setup.fetcher.clone();
     assert!(
-        eventually_long(|| fetched.asked.lock().len() == approved).await,
+        eventually(|| fetched.asked.lock().len() == approved).await,
         "each approved request is fetched once: {} fetches for {approved}",
         fetched.asked.lock().len()
     );
@@ -1551,7 +1540,7 @@ async fn remove_as_the_family_page_does(setup: &Setup, user: &str, navidrome: Du
 /// Waits until no request is being fetched: each one holds the service from its start until it has
 /// let go of what it landed, so after this nothing more can land.
 async fn every_request_ended(setup: &Setup) -> bool {
-    eventually_long(|| Arc::strong_count(&setup.service) == 1).await
+    eventually(|| Arc::strong_count(&setup.service) == 1).await
 }
 
 #[tokio::test]

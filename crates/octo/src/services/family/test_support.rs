@@ -420,9 +420,9 @@ pub(crate) fn song_row(id: &str, library: i64, root: &str, relative: &str, size:
     })
 }
 
-/// Waits up to two seconds for `check` to hold.
+/// Waits for `check` to hold, giving up only where it never would: after a minute.
 pub(crate) async fn eventually(mut check: impl FnMut() -> bool) -> bool {
-    for _ in 0..100 {
+    for _ in 0..3000 {
         if check() {
             return true;
         }

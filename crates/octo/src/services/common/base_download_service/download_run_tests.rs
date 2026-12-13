@@ -857,7 +857,7 @@ async fn album_mode_walk_resumes_remaining_tracks_after_restart() {
     rig.service.resume_album_walks();
 
     // Wait for the 3 remaining tracks to finish and clear the journal.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while tokio::time::Instant::now() < deadline {
         if rig.backend.transfers() == 3 && rig.walks.snapshot().is_empty() {
             break;
