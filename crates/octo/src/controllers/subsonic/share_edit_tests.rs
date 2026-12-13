@@ -13,7 +13,7 @@ use super::test_app::{Reply, get, send};
 use crate::app::{AppState, TestServices};
 use crate::http::pipeline::{App, app_routes, build_with};
 use crate::http::static_files::StaticAssets;
-use crate::services::accounts::{CreateUserInput, UserRoles};
+use crate::services::accounts::{AccountThrottle, CreateUserInput, UserRoles};
 
 const OWNER: &str = "u=owner&p=OwnerPass123!&v=1.16.1&c=octo-web";
 const LISTENER: &str = "u=listener&p=ListenerPass123!&v=1.16.1&c=octo-web";
@@ -304,6 +304,29 @@ async fn the_players_password_change_takes_effect_at_once() {
     )
     .await;
     assert_eq!(new_sign_in.envelope()["status"], "ok", "{}", new_sign_in.text());
+    server.stop().await;
+}
+
+/// Someone changing their password is already signed in, so the wait names the password and its
+/// length, never "sign-in attempts" and "later".
+#[tokio::test]
+async fn too_many_wrong_passwords_say_how_long_to_wait() {
+    let server = OctoServer::start().await;
+    let mut last = None;
+    for attempt in 0..=AccountThrottle::MAX_PER_ACCOUNT {
+        let form = format!(
+            "u=listener&p={}&v=1.16.1&c=octo-web&f=json&username=listener&password={}",
+            enc(&format!("NotMyPassword{attempt}")),
+            enc("BrandNewPass456")
+        );
+        last = Some(form_post(&server.app, "changePassword", form).await);
+    }
+    let last = last.expect("an answer");
+    failed_with(&last, 0);
+    assert_eq!(
+        last.envelope()["error"]["message"],
+        "Too many password attempts. Try again in 15 minutes."
+    );
     server.stop().await;
 }
 

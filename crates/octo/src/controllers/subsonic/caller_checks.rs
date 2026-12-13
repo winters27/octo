@@ -191,10 +191,10 @@ pub(crate) async fn check_caller(state: &AppState, call: &SubsonicCall) -> Optio
                     .create_error("json", 43, "Multiple authentication mechanisms provided")
                     .into_response(),
             ),
-            crate::services::accounts::AccountAuthOutcome::RateLimited(_) => Some(
+            crate::services::accounts::AccountAuthOutcome::RateLimited(wait) => Some(
                 state
                     .subsonic_response_builder
-                    .create_error("json", 0, "Too many sign-in attempts. Try again later.")
+                    .create_error("json", 0, &super::accounts::too_many_passwords(wait))
                     .into_response(),
             ),
             _ => Some(

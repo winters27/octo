@@ -20,10 +20,10 @@ use octo_core::settings::{AppSettings, ServerMode, ServerSettings};
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
 use parking_lot::Mutex;
 use serde_json::Value;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use super::scrobble_links::{LAST_FM_CALLBACK_PATH, NO_LAST_FM_KEY, octo_code};
+use super::scrobble_links::{LAST_FM_CALLBACK_PATH, NO_LAST_FM_KEY, NOT_OCTO, octo_code};
 use super::test_app::*;
 use crate::app::AppState;
 use crate::http::pipeline::App;
@@ -526,24 +526,57 @@ async fn no_last_fm_key_gives_the_plain_message() {
     let f = Fixture::new(false).await;
     let links = f.links(LEE).await;
     assert_eq!(links["lastFm"]["available"], false);
-    assert_eq!(links["lastFm"]["message"], NO_LAST_FM_KEY);
+    assert_eq!(links["lastFm"]["message"], NO_LAST_FM_KEY.others);
 
     let reply = f.get(&format!("/rest/linkLastFm?{LEE}")).await;
     let envelope = reply.envelope();
     assert_eq!(envelope["status"], "failed");
     assert_eq!(envelope["error"]["octoCode"], octo_code::NO_LAST_FM_KEY);
-    assert_eq!(envelope["error"]["message"], NO_LAST_FM_KEY);
-    assert!(NO_LAST_FM_KEY.contains("Ask your admin"));
+    assert_eq!(envelope["error"]["message"], NO_LAST_FM_KEY.others);
+    assert!(NO_LAST_FM_KEY.others.contains("Ask your admin"));
     assert!(f.last_fm.calls.lock().is_empty());
 }
 
+/// An admin is told what to do and where on the dashboard, never to ask an admin.
 #[tokio::test]
-async fn navidrome_mode_points_people_to_their_admin() {
-    let state = AppState::for_tests(AppSettings::default());
+async fn the_owner_is_told_what_to_do_about_a_missing_last_fm_key() {
+    let f = Fixture::new(false).await;
+    let links = f.links(OWNER).await;
+    assert_eq!(links["lastFm"]["message"], NO_LAST_FM_KEY.admin);
+    assert!(!NO_LAST_FM_KEY.admin.contains("Ask"));
+    let envelope = f.get(&format!("/rest/linkLastFm?{OWNER}")).await.envelope();
+    assert_eq!(envelope["error"]["message"], NO_LAST_FM_KEY.admin);
+
+    let ready = Fixture::new(true).await.links(OWNER).await;
+    assert_eq!(ready["lastFm"]["message"], Value::Null, "nothing is missing");
+}
+
+#[tokio::test]
+async fn navidrome_mode_points_people_to_their_admin_and_an_admin_to_the_dashboard() {
+    let nd = MockServer::start().await;
+    for (user, admin) in [("winters", true), ("lee", false)] {
+        Mock::given(method("GET"))
+            .and(path("/rest/getUser"))
+            .and(query_param("u", user))
+            .respond_with(navidrome_json(&format!(
+                r#"{{"subsonic-response":{{"status":"ok","version":"1.16.1","type":"navidrome","user":{{"username":"{user}","adminRole":{admin}}}}}}}"#
+            )))
+            .mount(&nd)
+            .await;
+    }
+    let state = AppState::for_tests(settings(&nd.uri()));
     state.settings.fix_startup_mode();
     let app = app(&state);
-    let reply = get(&app, "/rest/getScrobbleLinks?u=lee&p=x&v=1.16.1&c=test&f=json").await;
-    let envelope = reply.envelope();
-    assert_eq!(envelope["status"], "failed", "{}", reply.text());
-    assert_eq!(envelope["error"]["octoCode"], octo_code::NOT_OCTO);
+    for (user, words) in [
+        ("winters", NOT_OCTO.admin),
+        ("lee", NOT_OCTO.others),
+        ("nobody", NOT_OCTO.others),
+    ] {
+        let ask = format!("/rest/getScrobbleLinks?u={user}&p=x&v=1.16.1&c=test&f=json");
+        let reply = get(&app, &ask).await;
+        let envelope = reply.envelope();
+        assert_eq!(envelope["status"], "failed", "{}", reply.text());
+        assert_eq!(envelope["error"]["octoCode"], octo_code::NOT_OCTO);
+        assert_eq!(envelope["error"]["message"], words, "{user}");
+    }
 }

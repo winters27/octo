@@ -6,12 +6,14 @@
 //! existing Navidrome behavior is completely unchanged.
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use chrono::TimeDelta;
 use octo_core::settings::ServerMode;
 use octo_subsonic::SubsonicReply;
 use octo_subsonic::subsonic_response_builder::{SUBSONIC_NAMESPACE, SUBSONIC_VERSION};
@@ -26,6 +28,7 @@ use crate::services::accounts::{
     AccountAuthOutcome, CreateUserInput, Principal, UpdateUserInput, UserRoles, UserSummary,
     decode_subsonic_password, extract_bearer_header,
 };
+use crate::services::admin::SignInThrottle;
 
 /// Server compatibility metadata emitted in Octo-mode Subsonic envelopes.
 pub const OCTO_SUBSONIC_TYPE: &str = "navidrome";
@@ -420,12 +423,20 @@ pub async fn authenticate_octo_call(
         AccountAuthOutcome::InvalidCredentials | AccountAuthOutcome::Disabled => {
             Err(Box::new(subsonic_err(call, 40, "Wrong username or password")))
         }
-        AccountAuthOutcome::RateLimited(_) => Err(Box::new(subsonic_err(
-            call,
-            0,
-            "Too many sign-in attempts. Try again later.",
-        ))),
+        AccountAuthOutcome::RateLimited(wait) => {
+            Err(Box::new(subsonic_err(call, 0, &too_many_passwords(wait))))
+        }
     }
+}
+
+/// What a person reads once their wrong passwords are used up, with how long to wait. It fits a
+/// sign-in and a password change by someone already signed in.
+pub(crate) fn too_many_passwords(wait: Duration) -> String {
+    let wait = TimeDelta::from_std(wait).unwrap_or(SignInThrottle::WINDOW);
+    format!(
+        "Too many password attempts. Try again in {}.",
+        SignInThrottle::minutes(wait)
+    )
 }
 
 async fn relay_passthrough(state: &AppState, call: &SubsonicCall) -> Response {

@@ -36,7 +36,7 @@ pub(crate) fn dashboard_port(state: &AppState) -> Option<u16> {
 
 /// Whether the caller may open the dashboard: an active Octo admin in Octo mode, one of
 /// Navidrome's admins (asked with the caller's own sign-in) otherwise.
-async fn may_open_dashboard(state: &AppState, call: &SubsonicCall) -> Result<bool, Box<Response>> {
+pub(super) async fn may_open_dashboard(state: &AppState, call: &SubsonicCall) -> Result<bool, Box<Response>> {
     if !state.settings.startup_mode().is_octo() {
         return Ok(navidrome_admin(state, call).await);
     }

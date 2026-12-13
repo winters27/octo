@@ -16,6 +16,7 @@ use tracing::{info, warn};
 
 use super::accounts::authenticate_octo_call;
 use super::action_helpers::SubsonicCall;
+use super::dashboard_address::may_open_dashboard;
 use super::manage::common::{manage_err, manage_ok};
 use crate::app::AppState;
 use crate::controllers::family::account::save_member_listen_brainz_token;
@@ -40,14 +41,43 @@ pub mod octo_code {
     pub const BAD_CALLBACK: &str = "lastfm-callback-invalid";
 }
 
-/// What a person reads when the server has no Last.fm key. They never supply one themselves.
-pub const NO_LAST_FM_KEY: &str = "Last.fm isn't set up on this server yet. Ask your admin to add a Last.fm API key and shared secret in Octo's settings, then link your account here.";
-const NOT_OCTO: &str = "Linking from here needs Octo to run its own music server. Ask your admin to link Last.fm or ListenBrainz for you.";
+/// A sentence in two voices: what to do, for an admin who can do it, and whom to ask, for
+/// everyone else.
+pub struct Words {
+    pub admin: &'static str,
+    pub others: &'static str,
+}
+
+impl Words {
+    fn to(&self, admin: bool) -> &'static str {
+        if admin { self.admin } else { self.others }
+    }
+}
+
+/// What a person reads when the server has no Last.fm key.
+pub const NO_LAST_FM_KEY: Words = Words {
+    admin: "Last.fm needs an API key and shared secret first. Add them on the dashboard's Last.fm page, then link your account here.",
+    others: "Last.fm isn't set up on this server yet. Ask your admin to add a Last.fm API key and shared secret in Octo's settings, then link your account here.",
+};
+/// What a person reads in Navidrome mode, where an admin links everyone on the dashboard.
+pub const NOT_OCTO: Words = Words {
+    admin: "In Navidrome mode, Last.fm and ListenBrainz are linked on the dashboard, for you and for everyone else. Open its Last.fm or ListenBrainz page.",
+    others: "Linking from here needs Octo to run its own music server. Ask your admin to link Last.fm or ListenBrainz for you.",
+};
 const TOKEN_MISSING: &str =
     "Paste your ListenBrainz user token. You'll find it on listenbrainz.org under Settings.";
-const NOT_SAVED: &str = "Octo could not save your link. Ask your admin to check Octo's settings file.";
-const SCROBBLING_OFF: &str =
-    "Your admin has turned off scrobbling for your account, so nothing is sent until they turn it back on.";
+const NOT_SAVED: Words = Words {
+    admin: "Octo could not save your link. Check that Octo can write its settings file, then try again.",
+    others: "Octo could not save your link. Ask your admin to check Octo's settings file.",
+};
+const SCROBBLING_OFF: Words = Words {
+    admin: "Scrobbling is turned off for your account, so nothing is sent. Turn it on under your name on the dashboard's Users page.",
+    others: "Your admin has turned off scrobbling for your account, so nothing is sent until they turn it back on.",
+};
+const SET_IN_ENVIRONMENT: Words = Words {
+    admin: "Unlinked for now. This link is set in Octo's environment, so it comes back after Octo restarts. Remove it there to end it for good.",
+    others: "Unlinked for now. Your admin set this link in Octo's environment, so it comes back after Octo restarts. Ask them to remove it there.",
+};
 
 pub fn routes() -> RouteSet {
     RouteSet::new()
@@ -72,6 +102,7 @@ pub fn routes() -> RouteSet {
 struct Person {
     call: SubsonicCall,
     username: String,
+    admin: bool,
     scrobbling_allowed: bool,
 }
 
@@ -82,7 +113,8 @@ struct Person {
 async fn person(state: &AppState, req: Request) -> Result<Person, Response> {
     let call = SubsonicCall::read(state, req).await?;
     if state.settings.startup_mode().mode() != ServerMode::Octo {
-        return Err(refuse(&call, 0, octo_code::NOT_OCTO, NOT_OCTO));
+        let admin = may_open_dashboard(state, &call).await.unwrap_or(false);
+        return Err(refuse(&call, 0, octo_code::NOT_OCTO, NOT_OCTO.to(admin)));
     }
     let principal = authenticate_octo_call(state, &call)
         .await
@@ -102,6 +134,7 @@ async fn person(state: &AppState, req: Request) -> Result<Person, Response> {
     Ok(Person {
         call,
         username,
+        admin: principal.is_admin(),
         scrobbling_allowed,
     })
 }
@@ -114,7 +147,8 @@ fn last_fm_ready(settings: &AppSettings) -> bool {
     !is_blank(&settings.last_fm.api_key) && !is_blank(&settings.last_fm.api_secret)
 }
 
-fn last_fm_status(state: &AppState, settings: &AppSettings, user: &str) -> Value {
+fn last_fm_status(state: &AppState, settings: &AppSettings, person: &Person) -> Value {
+    let user = person.username.as_str();
     let available = last_fm_ready(settings);
     let found = state
         .last_fm_scrobbles
@@ -124,7 +158,7 @@ fn last_fm_status(state: &AppState, settings: &AppSettings, user: &str) -> Value
     let linked = found.as_ref().is_some_and(|entry| entry.connected);
     json!({
         "available": available,
-        "message": (!available).then_some(NO_LAST_FM_KEY),
+        "message": (!available).then_some(NO_LAST_FM_KEY.to(person.admin)),
         "linked": linked,
         "account": found.as_ref().and_then(|entry| entry.last_fm_user.clone()),
         "notice": found.as_ref().and_then(|entry| entry.notice.clone()),
@@ -184,8 +218,8 @@ pub async fn get_scrobble_links(State(state): State<AppState>, req: Request) -> 
         json!({
             "user": user,
             "scrobblingAllowed": person.scrobbling_allowed,
-            "scrobblingOffMessage": (!person.scrobbling_allowed).then_some(SCROBBLING_OFF),
-            "lastFm": last_fm_status(&state, &settings, user),
+            "scrobblingOffMessage": (!person.scrobbling_allowed).then_some(SCROBBLING_OFF.to(person.admin)),
+            "lastFm": last_fm_status(&state, &settings, &person),
             "listenBrainz": listen_brainz,
         }),
     )
@@ -220,7 +254,12 @@ pub async fn link_last_fm(State(state): State<AppState>, req: Request) -> Respon
         Err(refused) => return refused,
     };
     if !last_fm_ready(&state.settings.current()) {
-        return refuse(&person.call, 0, octo_code::NO_LAST_FM_KEY, NO_LAST_FM_KEY);
+        return refuse(
+            &person.call,
+            0,
+            octo_code::NO_LAST_FM_KEY,
+            NO_LAST_FM_KEY.to(person.admin),
+        );
     }
     let Some(base) = callback_base(&person.call) else {
         return refuse(
@@ -260,7 +299,7 @@ pub async fn unlink_last_fm(State(state): State<AppState>, req: Request) -> Resp
     };
     let from_environment = !from_file && state.settings.current().last_fm.session_for(user).is_some();
     let message = if from_environment {
-        "Unlinked for now. Your admin set this link in Octo's environment, so it comes back after Octo restarts. Ask them to remove it there."
+        SET_IN_ENVIRONMENT.to(person.admin)
     } else {
         "Unlinked. To remove Octo from your Last.fm account too, open Settings, Applications on last.fm."
     };
@@ -297,11 +336,11 @@ pub async fn link_listen_brainz(State(state): State<AppState>, req: Request) -> 
         Ok(true) => {}
         Ok(false) => {
             warn!("The ListenBrainz token {user} linked was not saved");
-            return refuse(&person.call, 0, octo_code::NOT_SAVED, NOT_SAVED);
+            return refuse(&person.call, 0, octo_code::NOT_SAVED, NOT_SAVED.to(person.admin));
         }
         Err(error) => {
             warn!("The ListenBrainz token {user} linked could not be saved: {error}");
-            return refuse(&person.call, 0, octo_code::NOT_SAVED, NOT_SAVED);
+            return refuse(&person.call, 0, octo_code::NOT_SAVED, NOT_SAVED.to(person.admin));
         }
     }
     state.listen_brainz.clear_trouble(&user);
@@ -342,14 +381,14 @@ pub async fn unlink_listen_brainz(State(state): State<AppState>, req: Request) -
     let user = person.username.clone();
     if let Err(error) = save_member_listen_brainz_token(&state, &user, None).await {
         warn!("The ListenBrainz token of {user} could not be removed: {error}");
-        return refuse(&person.call, 0, octo_code::NOT_SAVED, NOT_SAVED);
+        return refuse(&person.call, 0, octo_code::NOT_SAVED, NOT_SAVED.to(person.admin));
     }
     state.listen_brainz.clear_trouble(&user);
     info!("{user} unlinked their ListenBrainz account");
     let settings = state.settings.current();
     let shared = !state.family_credentials.is_member(&user) && !is_blank(&settings.listen_brainz.token);
     let message = if shared {
-        "Unlinked. Your plays now go to the ListenBrainz account your admin set for this server."
+        "Unlinked. Your plays now go to the ListenBrainz account set for this server."
     } else {
         "Unlinked. Your plays are no longer sent to ListenBrainz."
     };
@@ -401,7 +440,7 @@ pub async fn last_fm_callback(State(state): State<AppState>, RawQuery(query): Ra
         }
         Err(LastFmConnectError::Settings(error)) => {
             warn!("A Last.fm link was approved but could not be saved: {error}");
-            callback_page(StatusCode::SERVICE_UNAVAILABLE, false, NOT_SAVED)
+            callback_page(StatusCode::SERVICE_UNAVAILABLE, false, NOT_SAVED.to(false))
         }
     }
 }
