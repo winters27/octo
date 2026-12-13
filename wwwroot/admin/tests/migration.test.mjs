@@ -192,6 +192,15 @@ test('migration.js summarizePreviewKpis and summarizeReportKpis format 6 balance
   assert.equal(reportKpis[0].value, '4');
   assert.equal(reportKpis[1].sub, '1,350 Navidrome IDs kept as aliases, so old links resolve');
   assert.equal(reportKpis[4].sub, '2 play queues · 1 bookmark · 4 shares');
+  assert.equal(reportKpis[2].sub, 'Ratings, hearts, and play counts');
+  assert.equal(
+    M.summarizeReportKpis({ annotationsImported: 340, songsDated: 2827 })[2].sub,
+    'Ratings, hearts, and play counts · 2,827 songs kept the date you added them'
+  );
+  assert.equal(
+    M.summarizeReportKpis({ songsDated: 1 })[2].sub,
+    'Ratings, hearts, and play counts · 1 song kept the date you added it'
+  );
   assert.equal(previewKpis[0].sub, '2 libraries · 6 per-user library grants');
   assert.equal(previewKpis[3].sub, '2 play queues · 1 bookmark · 4 shares');
   assert.equal(previewKpis[4].sub, '5 radio stations · 2 player bitrate caps');

@@ -1,8 +1,9 @@
 //! Navidrome-to-Octo read-only migration engine: inspects `navidrome.db`, decrypts Navidrome
 //! AES-256-GCM passwords with default or custom `PasswordEncryptionKey`, transfers users,
-//! libraries, ID aliases, annotations, playlists, smart rules, queues, bookmarks, shares,
-//! internet radio, per-player caps, and scrobbler links idempotently into Octo's own stores.
+//! libraries, ID aliases, added dates, annotations, playlists, smart rules, queues, bookmarks,
+//! shares, internet radio, per-player caps, and scrobbler links idempotently into Octo's own stores.
 
+pub mod added_dates;
 pub mod aes_gcm;
 pub mod binder;
 pub mod importer;
@@ -53,7 +54,7 @@ mod tests {
     use crate::app::{AppState, TestServices};
     use crate::services::own_library::service::opening_kit::{Ending, LOCK_FAILED, OpeningKit};
 
-    fn build_fixture_navidrome_db(path: &Path, goose_version: i64, password_key: &str) {
+    pub(super) fn build_fixture_navidrome_db(path: &Path, goose_version: i64, password_key: &str) {
         let conn = Connection::open(path).expect("create fixture navidrome.db");
         conn.execute_batch(
             "
@@ -843,7 +844,7 @@ mod tests {
         let _ = runner.await;
     }
 
-    fn write_tagged_mp3(song_path: &Path, title: &str, artist: &str, album: &str, year: u32) {
+    pub(super) fn write_tagged_mp3(song_path: &Path, title: &str, artist: &str, album: &str, year: u32) {
         std::fs::create_dir_all(song_path.parent().expect("album dir")).expect("create album dir");
         let mut bytes = vec![0u8; 417 * 20];
         for frame in 0..20 {

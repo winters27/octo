@@ -13,6 +13,7 @@ use serde::Serialize;
 use tracing::{info, warn};
 use unicode_normalization::UnicodeNormalization;
 
+use super::added_dates::navidrome_dates;
 use super::binder::reconcile_pending_source_aliases;
 use super::library_map;
 use super::passwords::{
@@ -41,6 +42,9 @@ pub struct MigrationReport {
     pub users_updated: usize,
     pub aliases_recorded: usize,
     pub pending_aliases_queued: usize,
+    /// Songs in Octo's library that kept the date Navidrome added them. A song Octo finds later
+    /// takes its date then.
+    pub songs_dated: usize,
     pub annotations_imported: usize,
     pub playlists_imported: usize,
     pub smart_playlists_imported: usize,
@@ -364,6 +368,11 @@ pub async fn run_navidrome_migration_with(
             .await
             .map_err(|e| MigrationError::Failed(format!("Could not stage pending source aliases: {e}")))?
     };
+    state
+        .user_data
+        .stage_source_dates(&navidrome_dates(&snap))
+        .await
+        .map_err(|e| MigrationError::Failed(format!("Could not stage the dates music was added: {e}")))?;
 
     if let Some(ud_store) = state.user_data.live_store() {
         let bound_rows: Vec<(String, String, String)> = ud_store
@@ -859,6 +868,7 @@ pub async fn run_navidrome_migration_with(
         users_updated,
         aliases_recorded,
         pending_aliases_queued,
+        songs_dated: reconcile_outcome.songs_dated,
         annotations_imported,
         playlists_imported,
         smart_playlists_imported,

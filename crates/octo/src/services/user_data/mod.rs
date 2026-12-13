@@ -29,8 +29,8 @@ pub use store::{AnnColumn, AnnGroup, AnnValue, AnnotationVersion, PlaylistSummar
 pub use store::{
     BindExternalOutcome, BookmarkRecord, ExternalTrackRecord, HybridProgress, InternetRadioRecord, ItemType,
     MigrationJobItemError, MigrationJobRecord, PendingFavoriteRecord, PendingSourceAliasRecord,
-    PlayQueueRecord, PlayerCapRecord, PlaylistRecord, RekeyOutcome, ShareRecord, USERDATA_DB,
-    USERDATA_SCHEMA, UpdatePlaylistPatch, UserAnnotation, UserDataStore, format_utc,
+    PlayQueueRecord, PlayerCapRecord, PlaylistRecord, RekeyOutcome, ShareRecord, StagedSourceDates,
+    USERDATA_DB, USERDATA_SCHEMA, UpdatePlaylistPatch, UserAnnotation, UserDataStore, format_utc,
 };
 
 /// Leaves the album holds a removed person's release requests kept, as
@@ -740,6 +740,18 @@ impl UserDataService {
         aliases: &[PendingSourceAliasRecord],
     ) -> Result<usize, UserDataError> {
         self.store.upsert_pending_source_aliases(aliases).await
+    }
+
+    pub async fn stage_source_dates(&self, dates: &[StagedSourceDates]) -> Result<usize, UserDataError> {
+        self.store.stage_source_dates(dates).await
+    }
+
+    pub async fn list_bound_source_dates(&self) -> Result<Vec<(StagedSourceDates, String)>, UserDataError> {
+        self.store.list_bound_source_dates().await
+    }
+
+    pub async fn clear_source_dates(&self, dates: &[StagedSourceDates]) -> Result<(), UserDataError> {
+        self.store.clear_source_dates(dates).await
     }
 
     pub async fn list_unbound_source_aliases(&self) -> Result<Vec<PendingSourceAliasRecord>, UserDataError> {

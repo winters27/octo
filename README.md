@@ -116,7 +116,7 @@ Editing tags and covers, smart playlists and Needs attention need Octo's own ser
 
 **Move to Octo** on the dashboard takes you from Navidrome to Octo's own server when you're ready. Nothing moves until you ask, and you see what it found before it imports anything.
 
-- **What comes across:** people, libraries, playlists (smart ones too), favorites, ratings, play counts, play queues, bookmarks, share links, internet radio stations, and Last.fm and ListenBrainz connections.
+- **What comes across:** people, libraries, playlists (smart ones too), favorites, ratings, play counts, the dates your music was added, play queues, bookmarks, share links, internet radio stations, and Last.fm and ListenBrainz connections.
 - **Your Navidrome database is only ever read.** Octo also saves a backup of its own data first.
 - **Passwords:** nearly everyone keeps the password they use now. The review names anyone who needs a new one, and you set it there, so nobody is locked out. If you gave Navidrome its own `ND_PASSWORDENCRYPTIONKEY`, enter it there.
 - **Going back:** you can return to Navidrome later, but changes you made inside Octo (playlists, favorites, ratings, shares and accounts) stay in Octo.

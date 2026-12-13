@@ -146,11 +146,12 @@ async fn run_migration(
     match run_navidrome_migration_with(&state, &opts, &choices).await {
         Ok(report) => {
             info!(
-                "{} ran Navidrome migration from {} (users_created={}, annotations={}, playlists={}, switched_to_octo={})",
+                "{} ran Navidrome migration from {} (users_created={}, annotations={}, songs_dated={}, playlists={}, switched_to_octo={})",
                 AdminCaller::describe(caller.as_ref().map(|Extension(c)| c)),
                 report.db_path,
                 report.users_created,
                 report.annotations_imported,
+                report.songs_dated,
                 report.playlists_imported,
                 report.switched_to_octo_mode
             );

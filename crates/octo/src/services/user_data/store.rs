@@ -236,10 +236,19 @@ const MIGRATIONS: &[Migration] = &[
         to_version: 7,
         sql: crate::services::playlist_files::store::PLAYLIST_FILE_V7_SQL,
     },
+    Migration {
+        to_version: 8,
+        sql: "
+        ALTER TABLE pending_source_alias ADD COLUMN added_ms INTEGER;
+        ALTER TABLE pending_source_alias ADD COLUMN birth_ms INTEGER;
+        CREATE INDEX idx_pending_source_alias_dates ON pending_source_alias(item_type)
+            WHERE added_ms IS NOT NULL OR birth_ms IS NOT NULL;
+    ",
+    },
 ];
 
 pub const USERDATA_SCHEMA: Schema = Schema {
-    version: 7,
+    version: 8,
     min_reader_version: 1,
     migrations: MIGRATIONS,
 };
@@ -3705,6 +3714,100 @@ impl UserDataStore {
         Ok(written)
     }
 
+    /// Stages the dates the old server added items on, for aliases already stored. A bound alias
+    /// takes them too, so a move run again brings the dates an earlier one left behind.
+    pub async fn stage_source_dates(&self, dates: &[StagedSourceDates]) -> Result<usize, UserDataError> {
+        if dates.is_empty() {
+            return Ok(0);
+        }
+        let store = self.ensure_open().await?;
+        let batch = dates.to_vec();
+        let staged = store
+            .write(move |tx| {
+                let mut stmt = tx.prepare_cached(
+                    "UPDATE pending_source_alias SET added_ms = ?4, birth_ms = ?5
+                     WHERE source_kind = ?1 AND item_type = ?2 AND source_id = ?3",
+                )?;
+                let mut count = 0usize;
+                for item in &batch {
+                    count += stmt.execute(params![
+                        item.source_kind,
+                        item.item_type.as_str(),
+                        item.source_id,
+                        item.added_ms,
+                        item.birth_ms,
+                    ])?;
+                }
+                Ok(count)
+            })
+            .await?;
+        Ok(staged)
+    }
+
+    /// The staged dates whose alias has found its Octo item, each with that item's id.
+    pub async fn list_bound_source_dates(&self) -> Result<Vec<(StagedSourceDates, String)>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(Vec::new());
+        }
+        let store = self.ensure_open().await?;
+        let rows = store
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT source_kind, item_type, source_id, added_ms, birth_ms, bound_id
+                     FROM pending_source_alias
+                     WHERE (added_ms IS NOT NULL OR birth_ms IS NOT NULL) AND bound_id IS NOT NULL
+                     ORDER BY source_kind ASC, item_type ASC, source_id ASC",
+                )?;
+                let list = stmt
+                    .query_map([], |row| {
+                        let raw_type: String = row.get(1)?;
+                        Ok((
+                            StagedSourceDates {
+                                source_kind: row.get(0)?,
+                                item_type: ItemType::parse(&raw_type).unwrap_or(ItemType::Song),
+                                source_id: row.get(2)?,
+                                added_ms: row.get(3)?,
+                                birth_ms: row.get(4)?,
+                            },
+                            row.get(5)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(list)
+            })
+            .await?;
+        Ok(rows)
+    }
+
+    /// Clears staged dates now on their Octo items. Dates staged again since they were read stay.
+    pub async fn clear_source_dates(&self, dates: &[StagedSourceDates]) -> Result<(), UserDataError> {
+        if dates.is_empty() {
+            return Ok(());
+        }
+        let store = self.ensure_open().await?;
+        let batch = dates.to_vec();
+        store
+            .write(move |tx| {
+                let mut stmt = tx.prepare_cached(
+                    "UPDATE pending_source_alias SET added_ms = NULL, birth_ms = NULL
+                     WHERE source_kind = ?1 AND item_type = ?2 AND source_id = ?3
+                       AND added_ms IS ?4 AND birth_ms IS ?5",
+                )?;
+                for item in &batch {
+                    stmt.execute(params![
+                        item.source_kind,
+                        item.item_type.as_str(),
+                        item.source_id,
+                        item.added_ms,
+                        item.birth_ms,
+                    ])?;
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
     pub async fn list_unbound_source_aliases(&self) -> Result<Vec<PendingSourceAliasRecord>, UserDataError> {
         if !self.exists_or_open() {
             return Ok(Vec::new());
@@ -4109,6 +4212,17 @@ pub struct PendingSourceAliasRecord {
     pub bound_id: Option<String>,
     pub bound_utc: Option<String>,
     pub created_utc: String,
+}
+
+/// When the old server added an item and when its file was born, in Unix milliseconds, kept on
+/// its alias until they are on the Octo item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedSourceDates {
+    pub source_kind: String,
+    pub item_type: ItemType,
+    pub source_id: String,
+    pub added_ms: Option<i64>,
+    pub birth_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

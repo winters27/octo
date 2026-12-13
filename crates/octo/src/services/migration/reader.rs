@@ -6,6 +6,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use chrono::{DateTime, NaiveDateTime};
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -172,6 +174,9 @@ pub struct NdMigSong {
     pub album: String,
     pub duration_secs: Option<i32>,
     pub missing: bool,
+    /// When Navidrome added the song, in Unix milliseconds.
+    pub added_ms: Option<i64>,
+    pub birth_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +184,8 @@ pub struct NdMigAlbum {
     pub id: String,
     pub name: String,
     pub album_artist: String,
+    pub missing: bool,
+    pub added_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -388,6 +395,40 @@ fn table_exists(conn: &Connection, name: &str) -> bool {
     .is_ok()
 }
 
+fn column_or_null(cols: &HashSet<String>, name: &'static str) -> &'static str {
+    if cols.contains(name) { name } else { "NULL" }
+}
+
+/// A Navidrome time as Unix milliseconds: text with or without an offset, or a Unix number of
+/// seconds, milliseconds, microseconds or nanoseconds. Empty, zero and unreadable times, and any
+/// before 1970 (Go's zero time is year 1), answer None.
+pub(super) fn navidrome_ms(value: ValueRef<'_>) -> Option<i64> {
+    let ms = match value {
+        ValueRef::Integer(n) => match n.unsigned_abs() {
+            ..100_000_000_000 => n.saturating_mul(1_000),
+            ..100_000_000_000_000 => n,
+            ..100_000_000_000_000_000 => n / 1_000,
+            _ => n / 1_000_000,
+        },
+        ValueRef::Text(raw) => {
+            let text = std::str::from_utf8(raw).ok()?.trim();
+            DateTime::parse_from_rfc3339(text)
+                .or_else(|_| DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f%:z"))
+                .or_else(|_| DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f %z"))
+                .or_else(|_| DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f %z %Z"))
+                .map(|at| at.timestamp_millis())
+                .or_else(|_| {
+                    NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f")
+                        .or_else(|_| NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f"))
+                        .map(|at| at.and_utc().timestamp_millis())
+                })
+                .ok()?
+        }
+        ValueRef::Null | ValueRef::Real(_) | ValueRef::Blob(_) => return None,
+    };
+    (ms > 0).then_some(ms)
+}
+
 fn table_columns(conn: &Connection, table: &str) -> HashSet<String> {
     let mut cols = HashSet::new();
     let sql = format!("PRAGMA table_info({table})");
@@ -576,9 +617,12 @@ pub fn read_navidrome_snapshot(
         } else {
             "0"
         };
+        let added_col = column_or_null(&cols, "created_at");
+        let birth_col = column_or_null(&cols, "birth_time");
         let sql = format!(
             "SELECT id, {lib_col}, COALESCE(path, ''), COALESCE(album_id, ''), COALESCE(artist_id, ''),
-                    {title_col}, {artist_col}, {album_col}, {duration_col}, {missing_col}
+                    {title_col}, {artist_col}, {album_col}, {duration_col}, {missing_col},
+                    {added_col}, {birth_col}
              FROM media_file"
         );
         if let Ok(mut stmt) = conn.prepare(&sql)
@@ -594,6 +638,8 @@ pub fn read_navidrome_snapshot(
                     album: r.get(7)?,
                     duration_secs: r.get::<_, Option<i32>>(8)?.filter(|&d| d > 0),
                     missing: r.get::<_, i64>(9)? != 0,
+                    added_ms: navidrome_ms(r.get_ref(10)?),
+                    birth_ms: navidrome_ms(r.get_ref(11)?),
                 })
             })
         {
@@ -604,19 +650,31 @@ pub fn read_navidrome_snapshot(
     }
 
     let mut albums = Vec::new();
-    if table_exists(conn, "album")
-        && let Ok(mut stmt) =
-            conn.prepare("SELECT id, COALESCE(name, ''), COALESCE(album_artist, '') FROM album")
-        && let Ok(rows) = stmt.query_map([], |r| {
-            Ok(NdMigAlbum {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                album_artist: r.get(2)?,
+    if table_exists(conn, "album") {
+        let cols = table_columns(conn, "album");
+        let missing_col = if cols.contains("missing") {
+            "COALESCE(missing, 0)"
+        } else {
+            "0"
+        };
+        let added_col = column_or_null(&cols, "created_at");
+        let sql = format!(
+            "SELECT id, COALESCE(name, ''), COALESCE(album_artist, ''), {missing_col}, {added_col} FROM album"
+        );
+        if let Ok(mut stmt) = conn.prepare(&sql)
+            && let Ok(rows) = stmt.query_map([], |r| {
+                Ok(NdMigAlbum {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    album_artist: r.get(2)?,
+                    missing: r.get::<_, i64>(3)? != 0,
+                    added_ms: navidrome_ms(r.get_ref(4)?),
+                })
             })
-        })
-    {
-        for row in rows.flatten() {
-            albums.push(row);
+        {
+            for row in rows.flatten() {
+                albums.push(row);
+            }
         }
     }
 

@@ -225,7 +225,10 @@
       {
         label: 'Stars & plays',
         value: fmtNum(r.annotationsImported),
-        sub: 'Ratings, hearts, and play counts',
+        sub:
+          Number(r.songsDated || 0) > 0
+            ? `Ratings, hearts, and play counts · ${countOf(r.songsDated, 'song kept the date you added it', 'songs kept the date you added them')}`
+            : 'Ratings, hearts, and play counts',
       },
       {
         label: 'Playlists',

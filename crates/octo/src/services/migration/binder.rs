@@ -7,6 +7,7 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use unicode_normalization::UnicodeNormalization;
 
+use super::added_dates::apply_source_dates;
 use super::matcher::{IndexedSong, MigrationLibraryIndex, extract_isrcs_from_tags_json};
 use super::model::{SourceKind, SourceTrack};
 use super::normalizer::{clean_streaming_title, normalize_file_path, path_without_extension};
@@ -52,16 +53,20 @@ async fn run_reconcile_pass(
             if out.aliases_written > 0
                 || out.songs_bound > 0
                 || out.albums_bound > 0
-                || out.artists_bound > 0 =>
+                || out.artists_bound > 0
+                || out.songs_dated > 0
+                || out.albums_dated > 0 =>
         {
             tracing::info!(
-                "MIGRATION AUTO-RECONCILE bound {} songs, {} albums, {} artists ({} aliases, {} annotations, {} playlist entries rekeyed)",
+                "MIGRATION AUTO-RECONCILE bound {} songs, {} albums, {} artists ({} aliases, {} annotations, {} playlist entries rekeyed); {} songs and {} albums kept the dates they were added",
                 out.songs_bound,
                 out.albums_bound,
                 out.artists_bound,
                 out.aliases_written,
                 out.rekey.annotations_rekeyed,
                 out.rekey.playlist_entries_rekeyed,
+                out.songs_dated,
+                out.albums_dated,
             );
         }
         Ok(_) => {}
@@ -192,6 +197,9 @@ pub struct SourceAliasReconcileOutcome {
     pub songs_bound: usize,
     pub albums_bound: usize,
     pub artists_bound: usize,
+    /// Songs given the date their old server added them.
+    pub songs_dated: usize,
+    pub albums_dated: usize,
     pub rekey: RekeyOutcome,
 }
 
@@ -268,7 +276,21 @@ struct MatchPlan {
     artists_bound: usize,
 }
 
+/// Binds the aliases of a move that now have their Octo item, then puts the old server's added
+/// dates on every bound item still waiting for its own.
 pub async fn reconcile_pending_source_aliases(
+    own_library: &OwnLibraryService,
+    accounts: &AccountService,
+    user_data: &UserDataService,
+) -> Result<SourceAliasReconcileOutcome, MigrationError> {
+    let mut outcome = bind_unbound_aliases(own_library, accounts, user_data).await?;
+    let dated = apply_source_dates(own_library, user_data).await?;
+    outcome.songs_dated = dated.songs;
+    outcome.albums_dated = dated.albums;
+    Ok(outcome)
+}
+
+async fn bind_unbound_aliases(
     own_library: &OwnLibraryService,
     accounts: &AccountService,
     user_data: &UserDataService,
@@ -493,6 +515,7 @@ pub async fn reconcile_pending_source_aliases(
         albums_bound: plan.albums_bound,
         artists_bound: plan.artists_bound,
         rekey,
+        ..Default::default()
     })
 }
 
