@@ -235,20 +235,20 @@ impl RadioSourceSet {
 
     /// The artist's own songs from this server's own data; none without any.
     pub fn artist_songs(&self, artist: &str, count: usize) -> Vec<SimilarTrack> {
-        self.from_own_data(|source| source.artist_songs(artist, count))
+        self.ask_own_data(|source| source.artist_songs(artist, count))
     }
 
     /// Artists like this one from this server's own data; none without any.
     pub fn similar_artists(&self, artist: &str, count: usize) -> Vec<SimilarArtist> {
-        self.from_own_data(|source| source.similar_artists(artist, count))
+        self.ask_own_data(|source| source.similar_artists(artist, count))
     }
 
     /// The artist's genres from this server's own data; none without any.
     pub fn artist_genres(&self, artist: &str, count: usize) -> Vec<String> {
-        self.from_own_data(|source| source.artist_genres(artist, count))
+        self.ask_own_data(|source| source.artist_genres(artist, count))
     }
 
-    fn from_own_data<T>(&self, ask: impl Fn(&dyn IRadioSource) -> Vec<T>) -> Vec<T> {
+    fn ask_own_data<T>(&self, ask: impl Fn(&dyn IRadioSource) -> Vec<T>) -> Vec<T> {
         let weights = self.weights(None, false);
         self.available()
             .iter()
