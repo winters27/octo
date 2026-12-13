@@ -2636,7 +2636,7 @@ test('Album Detail, Artist Detail, and track rows expose direct Octo edit trigge
       }),
     },
   };
-  const { showAlbumDetail, showArtistDetail } = runApp(['trackRowHtml', 'showAlbumDetail', 'showArtistDetail'], scope);
+  const { showAlbumDetail, showArtistDetail } = runApp(['pageMoreHtml', 'detailHeartIcon', 'detailHeartHtml', 'trackRowHtml', 'showAlbumDetail', 'showArtistDetail'], scope);
 
   await showAlbumDetail('al-1', { updateHash: false });
   assert.match(stage.innerHTML, /data-edit-album-tags="al-1"/);

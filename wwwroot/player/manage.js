@@ -1236,15 +1236,22 @@
         const title = cellText('title', item);
         const cls = `m-row${on ? ' is-selected' : ''}${i === active ? ' is-active' : ''}${item.missing ? ' is-missing' : ''}`;
         const check = `<div class="m-cell m-c-check" role="gridcell" data-m-check><span class="m-check${on ? ' is-on' : ''}" aria-hidden="true"><svg class="ic"><use href="#pi-check"/></svg></span></div>`;
-        const play = `<div class="m-cell m-c-act" role="gridcell"><button type="button" class="icon-btn icon-btn-sm m-play" data-m-play="${i}" tabindex="-1" aria-label="Play ${esc(title)}"><svg class="ic" aria-hidden="true"><use href="#pi-play"/></svg></button><button type="button" class="icon-btn icon-btn-sm m-row-menu" data-m-row-menu="${i}" tabindex="-1" aria-label="More actions for ${esc(title)}" title="More actions"><svg class="ic" aria-hidden="true"><use href="#pi-dots"/></svg></button></div>`;
+        const menuBtn = `<button type="button" class="icon-btn icon-btn-sm m-row-menu" data-m-row-menu="${i}" tabindex="-1" aria-label="More actions for ${esc(title)}" title="More actions"><svg class="ic" aria-hidden="true"><use href="#pi-dots"/></svg></button>`;
+        const play = `<div class="m-cell m-c-act" role="gridcell"><button type="button" class="icon-btn icon-btn-sm m-play" data-m-play="${i}" tabindex="-1" aria-label="Play ${esc(title)}"><svg class="ic" aria-hidden="true"><use href="#pi-play"/></svg></button>${menuBtn}</div>`;
         if (isPhone()) {
-          return `<div class="${cls} is-two" role="row" id="${rowId(i)}" aria-rowindex="${i + 2}" aria-selected="${on}" data-m-index="${i}" data-m-id="${esc(id)}" data-m-measure style="transform:translateY(${top}px)">
+          const isSong = kind === 'song';
+          const now = isSong ? deps.nowPlaying?.() : null;
+          const playing = now && String(now.id) === id ? ` is-playing${now.playing ? '' : ' is-paused'}` : '';
+          const loved = item.starred ? '<svg class="ic track-loved is-on" role="img" aria-label="Favorite"><use href="#pi-heart-fill"/></svg>' : '';
+          const bars = isSong ? '<span class="m-now" aria-hidden="true"><span class="eq-bars"><i></i><i></i><i></i></span></span>' : '';
+          const end = isSong ? `<div class="m-cell m-c-len" role="gridcell">${esc(cellText('duration', item))}</div><div class="m-cell m-c-act" role="gridcell">${menuBtn}</div>` : play;
+          return `<div class="${cls} is-two${playing}" role="row" id="${rowId(i)}" aria-rowindex="${i + 2}" aria-selected="${on}" data-m-index="${i}" data-m-id="${esc(id)}" data-m-measure style="transform:translateY(${top}px)">
             ${check}
             <div class="m-cell m-c-two" role="gridcell">
-              <span class="m-thumb${kind === 'artist' ? ' is-round' : ''}">${thumbHtml(item, 80)}</span>
-              <span class="m-two"><span class="m-two-title" title="${esc(title)}">${esc(title)}${flagsHtml(item)}</span><span class="m-two-sub">${esc(subText(item))}</span></span>
+              <span class="m-thumb${kind === 'artist' ? ' is-round' : ''}">${thumbHtml(item, 80)}${bars}</span>
+              <span class="m-two"><span class="m-two-title" title="${esc(title)}">${esc(title)}${flagsHtml(item)}</span><span class="m-two-sub">${loved}${esc(subText(item))}</span></span>
             </div>
-            ${play}
+            ${end}
           </div>`;
         }
         const cells = columns().map(col => {
@@ -2401,6 +2408,14 @@
         barAction,
         clearSelection,
         selectionCount: () => sel.count(),
+        songStarred: (ids, stamp) => {
+          if (kind !== 'song') return;
+          const hit = model.loadedItems().filter(item => ids.has(String(item.id)));
+          if (!hit.length) return;
+          hit.forEach(item => { item.starred = stamp; });
+          version += 1;
+          paint(true);
+        },
         hasFocus: () => {
           const ae = doc.activeElement;
           const tag = String(ae?.tagName || '').toLowerCase();
@@ -2463,7 +2478,7 @@
         if (!pl || destroyed || !container.isConnected || !isCurrent()) return;
         const actions = container.querySelector('.detail-actions');
         if (!actions || actions.querySelector('[data-m-edit-rules]')) return;
-        actions.insertAdjacentHTML('afterbegin', `<a class="btn" data-m-edit-rules href="#/smart/${encodeURIComponent(String(playlistId))}"><svg class="ic" aria-hidden="true"><use href="#pi-sliders"/></svg>Edit rules</a>`);
+        actions.insertAdjacentHTML('afterbegin', `<a class="btn in-more" data-m-edit-rules href="#/smart/${encodeURIComponent(String(playlistId))}"><svg class="ic" aria-hidden="true"><use href="#pi-sliders"/></svg>Edit rules</a>`);
       } catch {
         // a manual playlist has no rules to edit
       }
@@ -2535,6 +2550,7 @@
       backSheets,
       hasUnsaved: () => Boolean(inspector?.hasUnsaved() || smart?.hasUnsaved()),
       selectionCount: () => (list ? list.selectionCount() : 0),
+      songStarred: (ids, stamp) => list?.songStarred?.(ids, stamp),
       runCount: () => runs.size,
       destroy,
     };

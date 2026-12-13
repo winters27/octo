@@ -4692,15 +4692,7 @@ body.queue-open .toast-host { right: min(436px, calc(100vw - 20px)); }
   .album-main .detail-artist-link, .album-main .detail-byline strong { font-size: 16px; }
   .album-main .detail-actions { margin-top: 14px; }
   .colophon { order: 2; margin-top: 18px; }
-
-  .track-row { gap: 12px; padding: 6px 8px; min-height: 58px; }
-  .track-tools .star-rating,
-  .track-tools [data-add-to-pl],
-  .track-tools [data-play-next] { display: none; }
-  .track-tools { opacity: 1; }
-  .track-tools [data-toggle-star]:not([aria-pressed="true"]) { opacity: 0.55; }
   .track-tools .add-lib-btn:not(.is-busy):not(.is-done):not(.is-failed) { opacity: 0.82; }
-  .track-dur { width: 40px; font-size: 12.5px; }
 
   /* The slab: one frosted glaze sheet at the foot holding the mini player, a hairline, and
    * the tabs. Its 30px corners are concentric with what is inside: 12px in, the mini
@@ -6112,22 +6104,6 @@ html[data-theme="daylight"] .songs-col-btn .sort-ic {
   .track-plays {
     display: none;
   }
-  .track-row.has-cols {
-    grid-template-columns: 24px 42px minmax(0, 1fr) auto 40px;
-    column-gap: 10px;
-  }
-  .track-row.has-cols .track-num {
-    width: 24px;
-  }
-  .track-row.has-cols .track-main {
-    min-width: 0;
-  }
-  .track-row.has-cols .track-tools {
-    width: auto;
-  }
-  .track-sub-album {
-    display: inline;
-  }
   .songs-controls .inline-filter {
     flex: 1 1 100%;
     min-width: 0;
@@ -6137,20 +6113,6 @@ html[data-theme="daylight"] .songs-col-btn .sort-ic {
   }
   .artists-sort-select-wrap {
     display: inline-flex;
-  }
-}
-
-@media (max-width: 420px) {
-  .track-row.has-cols {
-    grid-template-columns: 20px 42px minmax(0, 1fr) auto 36px;
-    column-gap: 8px;
-    padding: 6px 6px;
-  }
-  .track-row.has-cols .track-num {
-    width: 20px;
-  }
-  .track-row.has-cols .track-dur {
-    width: 36px;
   }
 }
 
@@ -7417,7 +7379,7 @@ html[data-theme="daylight"] .fix-banner.is-error {
 
   .range-bar { height: 44px; margin: -8px 0; }
   .imm-vol-bar { margin: 0; }
-  .imm-artist.is-link { margin: -12px 0 -8px; padding: 15px 0 8px; }
+  .imm-artist.is-link { position: relative; z-index: 1; margin: -12px 0 -8px; padding: 15px 0 8px; }
   .imm-seek-wrap { margin-top: 22px; }
   .imm-seek-wrap .range-bar { margin: -13px 0 0; }
   .imm-times { align-items: flex-start; margin-top: 0; }
@@ -7441,4 +7403,8 @@ html[data-theme="daylight"] .fix-banner.is-error {
     border-radius: 2px / 22px;
     background-clip: padding-box;
   }
+}
+@media (pointer: coarse) and (max-width: 380px) {
+  .imm-actions-bar { max-width: none; margin-inline: -10px; }
+  .imm-actions-bar .quality-pill { padding: 0 7px; }
 }

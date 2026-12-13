@@ -904,7 +904,7 @@ html[data-theme="daylight"] .m-smart-preview { background: rgb(24 32 38 / 0.03);
 
 /* ── Phones ─────────────────────────────────────────────────────────── */
 @media (max-width: 768px) {
-  .m-list { --m-row-h: 64px; }
+  .m-list { --m-row-h: 58px; }
   .m-desk-only { display: none !important; }
   .m-controls { margin-left: 0; width: 100%; }
   .m-switch { margin-left: auto; }
@@ -1008,6 +1008,7 @@ html[data-theme="daylight"] .m-smart-preview { background: rgb(24 32 38 / 0.03);
   .m-switch-opt::before { content: ''; position: absolute; inset: -3px 0; }
   .m-headrow { height: 46px; }
   .m-headrow .m-cell { overflow: visible; }
+  .m-list-status .m-link::before { margin-top: 2px; }
   .m-link,
   .m-colhead,
   .m-headrow .m-check { position: relative; }

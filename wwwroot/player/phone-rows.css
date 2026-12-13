@@ -1,0 +1,176 @@
+/* Phones: how a song row spends its width, and the one row of actions on an album, artist or
+   playlist page. A row is cover (or track number), title over artist, length, dots. The title gets
+   what is left and wraps rather than end in dots; the artist line fades where it runs out. What is
+   playing, and what is picked, shows over the cover. */
+
+.phone-act,
+.track-loved,
+.m-now,
+.q-grip,
+.q-menu,
+.track-sub-len,
+.track-sub.is-phone-only { display: none; }
+
+@media (max-width: 768px) {
+  .track-row,
+  .track-row.has-cols {
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr) auto auto;
+    gap: 0;
+    min-height: 58px;
+    padding: 7px 0 7px 6px;
+  }
+  .track-row:not(.has-thumb) { grid-template-columns: 26px minmax(0, 1fr) auto auto; }
+  .track-row .track-thumb,
+  .track-row .track-num { grid-area: 1 / 1; }
+  .track-row .track-thumb { width: 44px; height: 44px; }
+  .track-row.has-thumb .track-num { display: none; }
+  .track-row.has-thumb.is-playing .track-num,
+  .m-row.is-playing .m-now {
+    z-index: 2;
+    display: grid;
+    place-items: center;
+    place-content: center;
+    width: 44px;
+    height: 44px;
+    border-radius: var(--r-xs);
+    background: rgb(0 0 0 / 0.56);
+  }
+  .track-row.has-thumb .track-num { position: relative; }
+  .track-row.has-thumb .track-num .eq-bars i,
+  .m-row .m-now .eq-bars i { background: #ffffff; }
+  .m-row.is-paused .eq-bars i { animation-play-state: paused; }
+  .track-row .track-main,
+  .track-row.has-cols .track-main { grid-area: 1 / 2; padding: 0 8px 0 10px; }
+  .track-row .track-dur,
+  .track-row.has-cols .track-dur { grid-area: 1 / 3; width: auto; font-size: 12.5px; }
+  .track-row .track-tools,
+  .track-row.has-cols .track-tools { position: relative; z-index: 1; grid-area: 1 / 4; gap: 0; width: auto; margin: 0 -6px; opacity: 1; }
+  .track-tools > :not(.add-lib-btn):not(.track-more-btn) { display: none; }
+  .track-tools > .add-lib-btn,
+  .track-tools > .track-more-btn { width: 44px; height: 44px; }
+  .track-fmt-badge { display: none; }
+
+  .track-title,
+  .q-item-title {
+    overflow: visible;
+    overflow-wrap: anywhere;
+    text-overflow: clip;
+    white-space: normal;
+    line-height: 1.26;
+  }
+  .track-sub,
+  .q-item-sub {
+    margin-right: -6px;
+    padding-right: 14px;
+    text-overflow: clip;
+    -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 14px), transparent);
+    mask-image: linear-gradient(90deg, #000 calc(100% - 14px), transparent);
+  }
+
+  .track-row.is-loved .track-loved,
+  .track-loved.is-on {
+    display: inline-block;
+    width: 11px;
+    height: 11px;
+    margin-right: 5px;
+    color: var(--accent-bright);
+    vertical-align: -1px;
+  }
+  .track-row .track-title .track-loved { margin: 0 0 0 5px; }
+  html[data-theme="daylight"] .track-row .track-loved,
+  html[data-theme="daylight"] .track-loved.is-on { color: var(--accent); }
+  .is-favorites .track-row.is-loved .track-loved { display: none; }
+  .is-favorites .track-row:not(.is-loved) > :not(.track-tools) { opacity: 0.45; }
+
+  .track-row:has(.add-lib-btn) .track-dur { display: none; }
+  .track-row:has(.add-lib-btn) .track-sub-len { display: inline; }
+  .track-row:has(.add-lib-btn) .track-sub.is-phone-only { display: block; }
+
+  .q-item { gap: 0; min-height: 58px; padding: 7px 0 7px 6px; }
+  .q-item .track-thumb { width: 44px; height: 44px; }
+  .q-item-meta { padding: 0 8px 0 10px; }
+  .q-item-title { font-size: 14px; }
+  .q-item[data-q-jump] > .time-label,
+  .q-item > .q-reorder-btns,
+  .q-item > [data-q-remove] { display: none; }
+  .q-item[data-h-play] > .time-label { padding-right: 10px; }
+  .q-item .track-sub-len { display: inline; }
+  .q-item > .q-grip,
+  .q-item > .q-menu { display: inline-flex; flex: 0 0 44px; width: 44px; height: 44px; opacity: 1; }
+  .q-grip { cursor: grab; touch-action: none; -webkit-user-select: none; user-select: none; }
+  .is-sorting .q-item { transition: transform 140ms var(--ease-out); }
+  .is-sorting .q-item.is-held {
+    position: relative;
+    z-index: 2;
+    background: var(--notice-bg);
+    box-shadow: var(--float-depth);
+    transition: none;
+  }
+
+  .m-row.is-two {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    align-items: center;
+    padding: 7px 0;
+  }
+  .m-row.is-two .m-c-two { grid-area: 1 / 1; align-items: center; gap: 10px; padding: 0 8px 0 6px; }
+  .m-row.is-two .m-c-check {
+    grid-area: 1 / 1;
+    z-index: 1;
+    display: none;
+    width: 44px;
+    height: 44px;
+    margin-left: 6px;
+    padding: 0;
+    border-radius: var(--r-xs);
+    background: rgb(0 0 0 / 0.46);
+  }
+  .m-row.is-two:has(.m-thumb.is-round) .m-c-check { border-radius: 50%; }
+  .is-select-mode .m-row.is-two .m-c-check { display: grid; }
+  .is-select-mode .m-row.is-two .m-now { display: none; }
+  .m-row.is-two .m-check { border-color: rgb(255 255 255 / 0.92); border-radius: 50%; }
+  .m-row.is-two .m-check.is-on { border-color: transparent; }
+  .m-two { flex: 1 1 auto; }
+  .m-two-title { font-size: 14px; font-weight: 560; line-height: 1.26; }
+  .m-two-sub {
+    margin-right: -6px;
+    padding-right: 14px;
+    -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 14px), transparent);
+    mask-image: linear-gradient(90deg, #000 calc(100% - 14px), transparent);
+  }
+  .m-thumb { position: relative; }
+  .m-now { position: absolute; inset: 0; }
+  .m-row.is-two .m-c-len {
+    padding: 0;
+    overflow: visible;
+    color: var(--ink-3);
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+  .m-row.is-two .m-c-act { gap: 0; margin: 0 -6px; padding: 0; }
+  .m-row.is-two .m-c-act .icon-btn { width: 44px; height: 44px; }
+  .m-headrow { grid-template-columns: 50px minmax(0, 1fr); }
+  .m-headrow .m-cell.m-c-act { display: none; }
+  .m-list:not(.is-select-mode) .m-headrow .m-check { visibility: hidden; }
+
+  .track-menu,
+  .item-context-menu { background: color-mix(in srgb, var(--notice-bg) 97%, transparent); }
+  .track-menu .menu-head-name,
+  .item-context-menu .menu-head-name { overflow: visible; overflow-wrap: anywhere; white-space: normal; }
+
+  .phone-act { display: inline-flex; }
+  .detail-actions .in-more { display: none; }
+  .detail-actions { gap: 8px; width: 100%; max-width: 440px; margin-inline: auto; }
+  .detail-actions > [data-play-detail],
+  .detail-actions > [data-shuffle-detail],
+  .detail-actions > [data-artist-play] { flex: 1 1 0; min-width: 0; min-height: 46px; padding: 0 12px; }
+  .detail-actions > .detail-add-btn { order: 1; flex: 1 0 100%; min-height: 46px; }
+  .detail-actions > .icon-btn { flex: 0 0 44px; width: 44px; height: 44px; color: var(--ink-1); }
+  .detail-actions > .icon-btn + .icon-btn { margin-left: -8px; }
+  .detail-actions > .icon-btn .ic { width: 22px; height: 22px; }
+  .detail-actions > .icon-btn[aria-pressed="true"] { color: var(--accent-bright); }
+  html[data-theme="daylight"] .detail-actions > .icon-btn[aria-pressed="true"] { color: var(--accent); }
+  .detail-actions > [aria-busy="true"] { opacity: 0.6; }
+}

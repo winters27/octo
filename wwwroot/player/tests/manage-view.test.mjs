@@ -103,7 +103,7 @@ function fakeTimers() {
   };
 }
 
-function setup({ answers = {}, deps = {} } = {}) {
+function setup({ answers = {}, deps = {}, phone = false } = {}) {
   const win = load();
   const timers = fakeTimers();
   const body = fakeElement('body');
@@ -111,7 +111,7 @@ function setup({ answers = {}, deps = {} } = {}) {
   doc.body = body;
   doc.createElement = tag => fakeElement(tag);
   const winTarget = fakeElement('window');
-  Object.assign(winTarget, { innerHeight: 800, innerWidth: 1280, scrollY: 0, location: { hash: '#/albums' }, history: { state: null, replaceState() {} } });
+  Object.assign(winTarget, { innerHeight: 800, innerWidth: 1280, scrollY: 0, location: { hash: '#/albums' }, history: { state: null, replaceState() {} }, matchMedia: () => ({ matches: phone }) });
   const hosts = { bar: fakeElement(), inspector: fakeElement(), sheet: fakeElement(), pop: fakeElement(), slab: fakeElement(), toast: fakeElement() };
   const calls = [];
   const reply = (endpoint, params) => {
@@ -166,8 +166,8 @@ const translateOf = el => Number(/translateY\(([-\d.]+)px\)/.exec(el.style.trans
 // A list view on a fake page. The view draws its rows into the spacer as HTML; the fake turns
 // each row into an element whose height comes from its content, the way a browser lays out a
 // row whose title wraps. The spacer starts 200 px below the top of the page.
-function listPage({ list, rowHeight, deps = {}, answers = {} }) {
-  const t = setup({ answers: { ...answers, getLibraryList: list }, deps });
+function listPage({ list, rowHeight, deps = {}, answers = {}, phone = false }) {
+  const t = setup({ answers: { ...answers, getLibraryList: list }, deps, phone });
   const make = () => {
     const el = fakeElement('div');
     el.style.setProperty = (k, v) => { el.style[k] = v; };
@@ -1277,4 +1277,27 @@ test('a list opened fresh starts at its top, and coming back reads on until the 
   } finally {
     page.manage.destroy();
   }
+});
+
+test('a phone song row is cover, title, length and dots; the liked mark and the playing song show without a redraw of the list', async () => {
+  const page = listPage({
+    phone: true,
+    list: () => Promise.resolve({ libraryList: { total: 2, items: [{ id: 's0', title: 'Redbone', artist: 'Band', duration: 326, starred: '2026-01-01' }, { id: 's1', title: 'Stan', artist: 'Band', duration: 404 }], next: null } }),
+    rowHeight: () => 58,
+    deps: { nowPlaying: () => ({ id: 's1', playing: true }) },
+  });
+  page.manage.renderRoute({ name: 'songs' });
+  await flush();
+  const rows = () => page.paints.at(-1).map(r => r.chunk);
+  assert.match(rows()[0], /m-two-sub"><svg class="ic track-loved is-on"/);
+  assert.match(rows()[0], /m-c-len" role="gridcell">326</);
+  assert.doesNotMatch(rows().join(''), /data-m-play/, 'a tap on the row plays it');
+  assert.equal((rows().join('').match(/data-m-row-menu/g) || []).length, 2);
+  assert.match(rows()[1], /class="m-row is-two is-playing"/);
+  assert.doesNotMatch(rows()[1], /track-loved/);
+  page.manage.songStarred(new Set(['s1']), '2026-02-02');
+  assert.match(rows()[1], /track-loved is-on/);
+  page.manage.songStarred(new Set(['s1']), undefined);
+  assert.doesNotMatch(rows()[1], /track-loved/);
+  page.manage.destroy();
 });

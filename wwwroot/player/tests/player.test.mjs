@@ -1657,9 +1657,7 @@ test('Desktop shell visual polish, sidebar playlists reachability, filter-menu E
   assert.match(playerCss, /@container dock \(max-width: 580px\)\s*\{[\s\S]*?\.vol-wrap \.range-bar\s*\{[^}]*width:\s*0/);
   assert.match(playerCss, /\.songs-col-head\s*\{[^}]*grid-template-columns:[^;]*minmax\(220px,\s*2\.2fr\)\s+minmax\(120px,\s*1fr\)/);
   assert.match(playerCss, /\.track-row\.has-cols\s*\{[^}]*grid-template-columns:[^;]*minmax\(220px,\s*2\.2fr\)\s+minmax\(120px,\s*1fr\)/);
-  assert.match(playerCss, /@media \(max-width: 768px\)\s*\{[\s\S]*?\.track-row\.has-cols\s*\{[^}]*grid-template-columns:\s*24px 42px minmax\(0, 1fr\) auto 40px/);
-  assert.match(playerCss, /@media \(max-width: 768px\)\s*\{[\s\S]*?\.track-row\.has-cols \.track-tools\s*\{\s*width:\s*auto;\s*\}/);
-  assert.match(playerCss, /@media \(max-width: 420px\)\s*\{[\s\S]*?\.track-row\.has-cols\s*\{[^}]*grid-template-columns:\s*20px 42px minmax\(0, 1fr\) auto 36px/);
+  assert.match(read('../phone-rows.css'), /@media \(max-width: 768px\) \{\s*\.track-row,\s*\.track-row\.has-cols \{[^}]*grid-template-columns: 44px minmax\(0, 1fr\) auto auto;/);
   assert.match(manageCss, /\.workspace\s*\{\s*transition:\s*margin-left 220ms var\(--ease-out\),\s*padding-right 240ms var\(--ease-out\);/);
   assert.match(appSrc, /applySidebarRail\(w > 768 && w <= 1023,\s*false\)/);
   assert.match(appSrc, /if \(ev\.key !== 'Escape' && typeof ui\.closeSongsFilterMenu === 'function'\) return;/);
