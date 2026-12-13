@@ -200,6 +200,13 @@ test('phones never zoom in on a field, and the eye is a full touch target', () =
   for (const [, px] of css.matchAll(/--hz-(?:row|go)-h: (\d+)px/g)) assert.ok(Number(px) >= 44, px);
 });
 
+test("an error in a row starts on the same edge as the row's label and words, with the caret clear of it", () => {
+  assert.match(block(css, '\n.hz-row > input {'), /padding: [^;]+ 52px;/);
+  assert.match(block(css, '\n.hz-row > label {'), /left: 52px;/);
+  assert.match(block(css, '\n.hz-error.in-row {'), /margin: [^;]+ 52px;/);
+  assert.match(css, /in-row:not\(:empty\)\) \.hz-row > input\[aria-invalid='true'\] \{ padding-left: 48px; \}/);
+});
+
 // ── the pages ───────────────────────────────────────────────────────────────────────────
 
 const PARTS = ['sky', 'bloom', 'planet', 'rim', 'sweep', 'mark'];

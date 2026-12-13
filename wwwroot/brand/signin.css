@@ -474,7 +474,7 @@ body:has(.hz:not([hidden])) > .ambient { display: none; }
   grid-area: 1 / 1;
   align-self: end;
   order: 0;
-  margin: 0 18px calc(var(--hz-row-h) / 2 - 21px) 56px;
+  margin: 0 18px calc(var(--hz-row-h) / 2 - 21px) 52px;
   font-size: 15px;
   line-height: 24px;
   letter-spacing: -0.01em;
@@ -486,6 +486,7 @@ body:has(.hz:not([hidden])) > .ambient { display: none; }
 @media (max-width: 360px) { .hz-error.in-row { margin-right: 10px; font-size: 14px; } }
 .hz-row:has(> input[aria-invalid='true']) { --hz-row-ring: color-mix(in srgb, var(--hz-bad) 45%, transparent); background: var(--hz-bad-fill); }
 .hz-row:has(> input[aria-invalid='true'])::after { background: var(--hz-bad); }
+.hz-form:has(.hz-error.in-row:not(:empty)) .hz-row > input[aria-invalid='true'] { padding-left: 48px; }
 .hz-form:has(.hz-error.in-row:not(:empty)) .hz-row > input[aria-invalid='true'] ~ .hz-eye { visibility: hidden; }
 
 .hz-go {
