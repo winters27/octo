@@ -416,12 +416,19 @@ impl NavidromeIdentityService {
         }
         self.inner.state.lock().libraries = libraries.clone();
 
-        // An explicit pin wins. Absent one, behave exactly as before and take the first entry,
-        // so an existing install's download target cannot move on update. A pin that no longer
+        // An explicit pin wins. Absent one, take Navidrome's main library, the lowest number,
+        // since some Navidrome versions list libraries by name. A pin that no longer
         // matches anything Navidrome reports falls back the same way rather than stranding
         // downloads.
         let pinned = settings.subsonic.library_path.trim();
-        let mut chosen = &libraries[0];
+        let number = |library: &&NavidromeLibrary| {
+            library
+                .id
+                .as_deref()
+                .and_then(|id| id.parse::<i64>().ok())
+                .unwrap_or(i64::MAX)
+        };
+        let mut chosen = libraries.iter().min_by_key(number).unwrap_or(&libraries[0]);
         if !pinned.is_empty() {
             match libraries.iter().find(|l| l.folder == pinned) {
                 Some(found) => chosen = found,
@@ -752,7 +759,7 @@ mod tests {
             Some(("admin".into(), "tok".into(), "salt".into()))
         );
 
-        // Unpinned, the first library wins, and it is not mounted here: nothing is adopted.
+        // Unpinned, the main library wins, and it is not mounted here: nothing is adopted.
         let ids = service(&server.uri(), Some(("admin", "pw")), "");
         assert_eq!(ids.detect_music_folder(true).await, None);
         assert_eq!(ids.effective_download_path("./downloads"), "./downloads");
@@ -803,6 +810,29 @@ mod tests {
 
         assert_eq!(ids.ensure_admin_jwt().await, None);
         assert_eq!(logins(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn the_main_library_is_the_music_folder_in_whatever_order_navidrome_lists_them() {
+        let (main, kids) = (
+            tempfile::tempdir().expect("temp dir"),
+            tempfile::tempdir().expect("temp dir"),
+        );
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/library"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                { "id": 2, "name": "Kids", "path": kids.path().to_string_lossy() },
+                { "id": 1, "name": "Music Library", "path": main.path().to_string_lossy() },
+            ])))
+            .mount(&server)
+            .await;
+        let ids = service(&server.uri(), None, "");
+        ids.capture_login(br#"{"token":"jwt","isAdmin":true,"username":"admin"}"#);
+        assert_eq!(
+            ids.detect_music_folder(true).await,
+            Some(main.path().to_string_lossy().into_owned())
+        );
     }
 
     #[tokio::test]
