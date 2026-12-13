@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 
 use crate::controllers::subsonic::accounts::{OCTO_SUBSONIC_SERVER_VERSION, OCTO_SUBSONIC_TYPE};
 use crate::services::accounts::UserSummary;
+use crate::services::manage::item_pictures::PictureOf;
 use crate::services::subsonic::subsonic_proxy_service::{RawRelayResult, RelayResponse};
 use crate::services::user_data::{BookmarkRecord, InternetRadioRecord, NowPlayingSnapshot};
 
@@ -1247,6 +1248,11 @@ pub fn shares(fmt: &WireFormat, items: &[ShareView]) -> RenderedReply {
     }
 }
 
+fn station_cover(station: &InternetRadioRecord) -> Option<String> {
+    let picture = station.picture.as_ref()?;
+    Some(PictureOf::Station.cover_id(&station.id, &picture.version))
+}
+
 /// `getInternetRadioStations`
 pub fn internet_radio_stations(fmt: &WireFormat, items: &[InternetRadioRecord]) -> RenderedReply {
     match fmt {
@@ -1259,6 +1265,9 @@ pub fn internet_radio_stations(fmt: &WireFormat, items: &[InternetRadioRecord]) 
                     .attr("streamUrl", st.stream_url.as_str());
                 if !st.homepage_url.is_empty() {
                     el.set_attr("homePageUrl", st.homepage_url.as_str());
+                }
+                if let Some(cover) = station_cover(st) {
+                    el.set_attr("coverArt", cover);
                 }
                 wrap.push(el);
             }
@@ -1274,6 +1283,9 @@ pub fn internet_radio_stations(fmt: &WireFormat, items: &[InternetRadioRecord]) 
                     obj.insert("streamUrl".into(), st.stream_url.clone().into());
                     if !st.homepage_url.is_empty() {
                         obj.insert("homePageUrl".into(), st.homepage_url.clone().into());
+                    }
+                    if let Some(cover) = station_cover(st) {
+                        obj.insert("coverArt".into(), cover.into());
                     }
                     Value::Object(obj)
                 })

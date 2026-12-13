@@ -4,7 +4,7 @@
 //! so SQLite never writes WAL/SHM sidecars or mutates mtime in Navidrome's data folder.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use chrono::DateTime;
 use md5::{Digest as _, Md5};
@@ -15,12 +15,12 @@ use serde_json::{Map, Value, json};
 use super::aes_gcm::{
     DEFAULT_NAVIDROME_KEY, NAVIDROME_KEY_SUM_PROPERTY, decrypt_navidrome_password, navidrome_key_sum,
 };
-use super::artist_pictures::artist_picture;
 use super::model::SourceKind;
 use super::nd_tables::{NdTables, Unreadable, in_their_order};
 use super::passwords::{
     UnusableUsername, UserPasswordOutcome, not_carried, plan_passwords_without_accounts, unusable_usernames,
 };
+use super::pictures::Uploaded;
 use super::preflight::{
     MusicFilesPreflight, PreflightInput, PreflightLibraryRoot, PreflightSampleTrack,
     probe_music_files_preflight,
@@ -137,12 +137,8 @@ pub struct NavidromeSnapshot {
     pub listen_brainz_tokens: Vec<(String, String)>,
     /// Each dated play Navidrome kept.
     pub plays: Vec<NdMigPlay>,
-    /// Pictures people uploaded for playlists and stations.
-    pub pictures: usize,
-    /// Each picture uploaded for an artist: their id and the file.
-    pub artist_pictures: Vec<(String, PathBuf)>,
-    /// Uploaded artist pictures whose file is not beside the database.
-    pub pictures_not_there: usize,
+    /// Pictures people uploaded for artists, playlists and stations.
+    pub(super) pictures: Uploaded,
     /// Share links to music Navidrome no longer has.
     pub dead_shares: usize,
     /// Whether this Navidrome says who may use which library.
@@ -248,28 +244,7 @@ impl NavidromeSnapshot {
                 )
             });
         }
-        if self.pictures_not_there > 0 {
-            lines.push(if self.pictures_not_there == 1 {
-                "1 artist picture you uploaded isn't beside navidrome.db, so it stays in Navidrome. Give Octo Navidrome's whole data folder and run the move again to bring it.".to_string()
-            } else {
-                format!(
-                    "{} artist pictures you uploaded aren't beside navidrome.db, so they stay in Navidrome. Give Octo Navidrome's whole data folder and run the move again to bring them.",
-                    grouped(self.pictures_not_there as u64)
-                )
-            });
-        }
-        if self.pictures > 0 {
-            lines.push(format!(
-                "{} uploaded for playlists or stations {} in Navidrome. Octo has no place for {} yet.",
-                if self.pictures == 1 {
-                    "1 picture".to_string()
-                } else {
-                    format!("{} pictures", grouped(self.pictures as u64))
-                },
-                if self.pictures == 1 { "stays" } else { "stay" },
-                if self.pictures == 1 { "it" } else { "them" },
-            ));
-        }
+        lines.extend(self.pictures.not_there_sentence());
         lines
     }
 }
@@ -824,18 +799,12 @@ pub fn read_navidrome_snapshot(
         album.added_ms = added.get(&album.id).copied();
     }
 
-    let mut pictures = 0usize;
-    let mut artist_pictures = Vec::new();
-    let mut pictures_not_there = 0usize;
+    let mut pictures = Uploaded::default();
     let artists = tables.read("artist", "artists", &["id", "name", "uploaded_image"], |row| {
         let id = row.needed("id")?;
         let name = row.text("name")?;
-        let picture = row.text("uploaded_image")?;
-        if !picture.trim().is_empty() {
-            match artist_picture(path, picture.trim()) {
-                Some(path) => artist_pictures.push((id.clone(), path)),
-                None => pictures_not_there += 1,
-            }
+        if let Some(file) = pictures.file(path, "artist", &row.text("uploaded_image")?) {
+            pictures.artists.push((id.clone(), file));
         }
         Ok(Some(NdMigArtist { id, name }))
     });
@@ -915,7 +884,9 @@ pub fn read_navidrome_snapshot(
             let id = row.needed("id")?;
             let mut songs = playlist_songs.remove(&id).unwrap_or_default();
             songs.sort_by_key(|(position, _)| *position);
-            pictures += usize::from(!row.text("uploaded_image")?.trim().is_empty());
+            if let Some(file) = pictures.file(path, "playlist", &row.text("uploaded_image")?) {
+                pictures.playlists.push((id.clone(), file));
+            }
             Ok(Some(NdMigPlaylist {
                 id,
                 owner_username: owner_or_admin(&row.text("owner_id")?),
@@ -1080,13 +1051,17 @@ pub fn read_navidrome_snapshot(
         "radio stations",
         &["id", "name", "stream_url", "home_page_url", "uploaded_image"],
         |row| {
-            pictures += usize::from(!row.text("uploaded_image")?.trim().is_empty());
-            Ok(Some(NdMigRadio {
+            let radio = NdMigRadio {
                 id: row.needed("id")?,
                 name: row.needed("name")?,
                 stream_url: row.needed("stream_url")?,
                 home_page_url: row.text("home_page_url")?,
-            }))
+            };
+            if let Some(file) = pictures.file(path, "radio", &row.text("uploaded_image")?) {
+                let station = (radio.id.clone(), radio.stream_url.clone(), file);
+                pictures.stations.push(station);
+            }
+            Ok(Some(radio))
         },
     );
 
@@ -1210,8 +1185,6 @@ pub fn read_navidrome_snapshot(
         listen_brainz_tokens,
         plays,
         pictures,
-        artist_pictures,
-        pictures_not_there,
         dead_shares,
         library_access_known: tables.has(grants_table),
         unread,

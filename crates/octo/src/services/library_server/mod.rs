@@ -57,6 +57,7 @@ use crate::services::accounts::{
 use crate::services::common::StarOnArrival;
 use crate::services::family::public_address::normalize_address;
 use crate::services::i_download_service::DirectStreamInfo;
+use crate::services::manage::item_pictures::{self, PictureOf, Shown};
 use crate::services::manage::service::{ManageClock, SystemClock};
 use crate::services::manage::smart::{SmartRead, duration_of, matching};
 use crate::services::outside_music::OUTSIDE_OFF;
@@ -1541,7 +1542,7 @@ impl LibraryServer {
             duration,
             created: pl.created_utc.clone(),
             changed,
-            cover_art,
+            cover_art: self.playlist_cover(&pl.id, cover_art).await,
             smart_rules: smart_rules_of(pl),
         };
         Ok((view, songs))
@@ -1649,9 +1650,51 @@ impl LibraryServer {
             duration,
             created: pl.created_utc.clone(),
             changed,
-            cover_art,
+            cover_art: self.playlist_cover(&pl.id, cover_art).await,
             smart_rules: smart_rules_of(pl),
         })
+    }
+
+    /// The picture kept for playlist `id`.
+    async fn playlist_picture(&self, id: &str) -> Option<Shown> {
+        let (data, id) = (self.user_data.store().data_dir(), id.to_string());
+        tokio::task::spawn_blocking(move || PictureOf::Playlist.shown(&data, &id))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// The cover id of playlist `id`: its own picture's, else `songs`, its first song's.
+    async fn playlist_cover(&self, id: &str, songs: String) -> String {
+        match self.playlist_picture(id).await {
+            Some(picture) => PictureOf::Playlist.cover_id(id, &picture.version),
+            None => songs,
+        }
+    }
+
+    /// The picture kept for the playlist or station cover id `id` names. A playlist's is only for
+    /// whoever may open the playlist.
+    async fn item_picture(
+        &self,
+        id: &str,
+        size: Option<i32>,
+        principal: &Principal,
+    ) -> Option<cover::CoverArtBytes> {
+        let (data, cover_id) = (self.user_data.store().data_dir(), id.to_string());
+        let (kind, id, path) = tokio::task::spawn_blocking(move || {
+            let (kind, id) = item_pictures::find(&data, &cover_id)?;
+            let path = kind.path(&data, &id);
+            Some((kind, id, path))
+        })
+        .await
+        .ok()??;
+        if kind == PictureOf::Playlist {
+            let (owner, public) = self.user_data.store().playlist_owner(&id).await.ok()??;
+            if !sees_playlist(principal, &owner, public) {
+                return None;
+            }
+        }
+        cover::extract_cover(query::CoverTarget::image(path), size).await
     }
 
     fn external_track_cover_art(&self, ext: &ExternalTrackRecord) -> String {
@@ -1754,7 +1797,7 @@ impl LibraryServer {
             duration,
             created: pl.created_utc.clone(),
             changed: pl.updated_utc.clone(),
-            cover_art,
+            cover_art: self.playlist_cover(&pl.id, cover_art).await,
             smart_rules: smart_rules_of(pl),
         })
     }
@@ -1811,12 +1854,7 @@ impl LibraryServer {
             Ok(None) => return response::error(fmt, 70, "Playlist not found"),
             Err(e) => return map_user_data_error(fmt, e),
         };
-        let allowed = pl.public
-            || principal.is_admin()
-            || principal
-                .username()
-                .is_some_and(|u| u.eq_ignore_ascii_case(&pl.owner));
-        if !allowed {
+        if !sees_playlist(principal, &pl.owner, pl.public) {
             return response::error(fmt, 50, "User is not authorized for the given operation");
         }
         match self.hydrate_playlist(&pl, principal, scope).await {
@@ -2356,7 +2394,7 @@ impl LibraryServer {
         for raw_id in raw_ids {
             // Check playlist ID first (manual or smart).
             if let Ok(Some(pl)) = self.user_data.get_playlist(&raw_id).await {
-                let allowed = pl.public || principal.is_admin() || pl.owner.eq_ignore_ascii_case(username);
+                let allowed = sees_playlist(principal, &pl.owner, pl.public);
                 if allowed && let Ok((_, songs)) = self.hydrate_playlist(&pl, principal, scope).await {
                     for s in songs {
                         if seen.insert(s.id.clone()) {
@@ -2943,6 +2981,9 @@ impl LibraryServer {
         };
         let scope = LibraryScope::for_principal(&principal, None);
         let uploaded_size = parse_i64(params, "size").and_then(|v| i32::try_from(v).ok());
+        if let Some(found) = self.item_picture(id, uploaded_size, &principal).await {
+            return Ok(Some(found));
+        }
         if let Some(found) = self.artist_picture(id, uploaded_size, &scope).await {
             return Ok(Some(found));
         }
@@ -3665,4 +3706,13 @@ pub(crate) fn etag_matches_if_none_match(headers: &HeaderMap, etag: &str) -> boo
         .flat_map(|s| s.split(','))
         .map(str::trim)
         .any(|candidate| candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == target)
+}
+
+/// Whether `principal` may open a playlist of `owner`'s.
+fn sees_playlist(principal: &Principal, owner: &str, public: bool) -> bool {
+    public
+        || principal.is_admin()
+        || principal
+            .username()
+            .is_some_and(|user| user.eq_ignore_ascii_case(owner))
 }

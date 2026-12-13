@@ -21,6 +21,7 @@ use crate::http::pipeline::{App, app_routes, build_with, build_with_port};
 use crate::http::static_files::StaticAssets;
 use crate::middleware::admin_port_split::LocalPort;
 use crate::services::accounts::{CreateUserInput, UserRoles};
+use crate::services::manage::item_pictures::PictureOf;
 
 const OWNER: (&str, &str) = ("owner", "OwnerPass123!");
 const LISTENER: (&str, &str) = ("listener", "ListenerPass123!");
@@ -985,6 +986,30 @@ async fn people_radios_and_shares_follow_roles() {
     .await;
     assert_eq!(stations.total(), Some(1));
     assert_eq!(stations.list()[0]["homePageUrl"], "http://radio.example");
+    assert_eq!(stations.list()[0]["imageAbsent"], true);
+    let mut jpeg = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(40, 30)
+        .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+        .expect("jpeg");
+    PictureOf::Station
+        .store(
+            &harness.state.user_data.store().data_dir(),
+            &station_id,
+            &jpeg.into_inner(),
+        )
+        .expect("picture");
+    let pictured = call(
+        app,
+        Method::GET,
+        &format!("/api/radio/{station_id}"),
+        Some(&listener),
+        None,
+    )
+    .await;
+    assert_eq!(pictured.body["uploadedImage"], format!("{station_id}.jpg"));
+    assert_eq!(pictured.body["imageWidth"], 40);
+    assert_eq!(pictured.body["imageHeight"], 30);
+    assert!(pictured.body["imageHash"].is_string() && pictured.body["imageAbsent"].is_null());
     let removed = call(
         app,
         Method::DELETE,

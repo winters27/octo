@@ -31,6 +31,7 @@ use self::playlists::TrackRef;
 use super::LibraryServer;
 use super::query::LibraryScope;
 use crate::services::accounts::{AccountAuthOutcome, AuthUser, Principal, extract_bearer_header};
+use crate::services::manage::item_pictures::Shown;
 use crate::services::own_library::service::REQUEST_OPEN_WAIT;
 use crate::services::subsonic::subsonic_proxy_service::RawRelayResult;
 use crate::services::user_data::{UserAnnotation, UserDataError};
@@ -43,6 +44,20 @@ const LOGIN_BODY_LIMIT: usize = 8 * 1024;
 pub(super) const TOKEN_HEADER: &str = "X-Nd-Authorization";
 const NOT_SIGNED_IN: &str = "Not authenticated";
 const WRONG_SIGN_IN: &str = "Invalid username or password";
+
+/// What Navidrome says about the picture of a playlist or station: the file it was uploaded as, its
+/// size, and the hash its web pages load it by.
+fn picture_fields(value: &mut Value, id: &str, picture: Option<&Shown>) {
+    let Some(fields) = value.as_object_mut() else {
+        return;
+    };
+    if let Some(picture) = picture {
+        fields.insert("uploadedImage".into(), json!(format!("{id}.jpg")));
+        fields.insert("imageHash".into(), json!(picture.version));
+        fields.insert("imageWidth".into(), json!(picture.width));
+        fields.insert("imageHeight".into(), json!(picture.height));
+    }
+}
 
 /// Which native surface a relayed endpoint names.
 enum NativePath {

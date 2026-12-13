@@ -588,7 +588,7 @@ async fn bind_unbound_aliases(
     if let Some(data) = user_data.db_path().parent().map(std::path::Path::to_path_buf)
         && !artists.is_empty()
     {
-        tokio::task::spawn_blocking(move || super::artist_pictures::settle(&data, &artists))
+        tokio::task::spawn_blocking(move || super::pictures::settle(&data, &artists))
             .await
             .map_err(|e| MigrationError::Failed(format!("Could not place the artist pictures: {e}")))?
             .map_err(|e| MigrationError::Failed(format!("Could not place the artist pictures: {e}")))?;

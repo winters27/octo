@@ -27,6 +27,7 @@ use crate::app::{AppState, TestServices};
 use crate::http::pipeline::{App, app_routes, build_with};
 use crate::http::static_files::StaticAssets;
 use crate::services::accounts::{CreateUserInput, UserRoles};
+use crate::services::manage::item_pictures::PictureOf;
 
 mod parity_tests;
 
@@ -1488,6 +1489,117 @@ async fn octo_mode_serves_user_data_shares_smart_playlists_and_transcoding() {
 fn jpeg_helper_produces_valid_dimensions() {
     let bytes = make_jpeg(120, 80, [10, 20, 30]);
     assert_eq!(cover_image::measure(&bytes), Some((120, 80)));
+}
+
+#[tokio::test]
+async fn a_playlists_picture_is_only_for_whoever_may_open_the_playlist_and_goes_with_it() {
+    let harness = OctoHarness::start().await;
+    let app = &harness.app;
+    let state = &harness.state;
+    let config = harness._temp.path().join("config");
+    let playlist = state
+        .user_data
+        .create_manual_playlist("owner", "Morning Coffee", "", false, Vec::new())
+        .await
+        .expect("playlist");
+    let station = state
+        .user_data
+        .create_internet_radio("Radio Fenwick", "http://radio.example.test/live", "")
+        .await
+        .expect("station");
+    let bare = get(
+        app,
+        &format!("/rest/getInternetRadioStations?{OWNER_AUTH}&f=json"),
+    )
+    .await;
+    assert!(
+        bare.envelope()["internetRadioStations"]["internetRadioStation"][0]["coverArt"].is_null(),
+        "{}",
+        bare.text()
+    );
+    for (kind, id, width) in [
+        (PictureOf::Playlist, &playlist.id, 320),
+        (PictureOf::Station, &station.id, 240),
+    ] {
+        kind.store(&config, id, &make_jpeg(width, width, [10, 200, 90]))
+            .expect("picture");
+    }
+
+    let lists = get(app, &format!("/rest/getPlaylists?{OWNER_AUTH}&f=json")).await;
+    let cover = lists.envelope()["playlists"]["playlist"]
+        .as_array()
+        .expect("playlists")
+        .iter()
+        .find(|list| list["name"] == "Morning Coffee")
+        .and_then(|list| list["coverArt"].as_str())
+        .expect("cover")
+        .to_string();
+    assert!(cover.starts_with(&format!("pl-{}_", playlist.id)), "{cover}");
+    let opened = get(
+        app,
+        &format!("/rest/getPlaylist?{OWNER_AUTH}&f=json&id={}", playlist.id),
+    )
+    .await;
+    assert_eq!(opened.envelope()["playlist"]["coverArt"], cover.as_str());
+    let stations = get(
+        app,
+        &format!("/rest/getInternetRadioStations?{LISTENER_AUTH}&f=json"),
+    )
+    .await;
+    let station_cover = stations.envelope()["internetRadioStations"]["internetRadioStation"][0]["coverArt"]
+        .as_str()
+        .expect("station cover")
+        .to_string();
+    assert!(
+        station_cover.starts_with(&format!("ra-{}_", station.id)),
+        "{station_cover}"
+    );
+
+    let ids = [cover, format!("pl-{}", playlist.id), playlist.id.clone()];
+    for size in ["", "&size=200"] {
+        let side = if size.is_empty() { 320 } else { 200 };
+        for id in &ids {
+            let seen = get(app, &format!("/rest/getCoverArt?{OWNER_AUTH}&id={id}{size}")).await;
+            assert_eq!(cover_image::measure(&seen.body), Some((side, side)), "{id}{size}");
+            let hidden = get(app, &format!("/rest/getCoverArt?{LISTENER_AUTH}&id={id}{size}")).await;
+            assert_ne!(hidden.body, seen.body, "{id}{size}: a private playlist's picture");
+            assert_ne!(
+                cover_image::measure(&hidden.body),
+                Some((side, side)),
+                "{id}{size}"
+            );
+        }
+    }
+    let heard = get(
+        app,
+        &format!("/rest/getCoverArt?{LISTENER_AUTH}&id={station_cover}"),
+    )
+    .await;
+    assert_eq!(cover_image::measure(&heard.body), Some((240, 240)));
+
+    let opens = format!(
+        "/rest/updatePlaylist?{OWNER_AUTH}&f=json&playlistId={}&public=true",
+        playlist.id
+    );
+    assert_eq!(get(app, &opens).await.envelope()["status"], "ok");
+    let shared = get(app, &format!("/rest/getCoverArt?{LISTENER_AUTH}&id={}", ids[0])).await;
+    assert_eq!(
+        cover_image::measure(&shared.body),
+        Some((320, 320)),
+        "once it is public"
+    );
+
+    for path in [
+        format!("deletePlaylist?{OWNER_AUTH}&id={}", playlist.id),
+        format!("deleteInternetRadioStation?{OWNER_AUTH}&id={}", station.id),
+    ] {
+        assert_eq!(
+            get(app, &format!("/rest/{path}&f=json")).await.envelope()["status"],
+            "ok"
+        );
+    }
+    assert!(!PictureOf::Playlist.path(&config, &playlist.id).exists());
+    assert!(!PictureOf::Station.path(&config, &station.id).exists());
 }
 
 #[tokio::test]

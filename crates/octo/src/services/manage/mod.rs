@@ -87,6 +87,7 @@ pub mod art;
 pub mod artist_images;
 pub mod candidates;
 pub mod image_in;
+pub mod item_pictures;
 
 #[cfg(test)]
 mod art_tests;

@@ -5,7 +5,6 @@
 
 pub mod added_dates;
 pub mod aes_gcm;
-mod artist_pictures;
 pub mod binder;
 mod editions;
 pub mod importer;
@@ -16,6 +15,7 @@ pub mod model;
 mod nd_tables;
 pub mod normalizer;
 pub mod passwords;
+mod pictures;
 pub mod preflight;
 pub mod reader;
 pub mod sources;

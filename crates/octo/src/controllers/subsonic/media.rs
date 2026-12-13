@@ -61,6 +61,7 @@ use crate::services::i_download_service::StreamPlay;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::library::GeneratedPlaylist;
 use crate::services::library_server::media::{guarded_range, suffix_of};
+use crate::services::manage::item_pictures;
 use crate::services::outside_music::outside_saves;
 use crate::services::prefetch::convert_rules::{Ask, AskOf, GateClient};
 use crate::services::prefetch::held_files::{Candidate, Held, ServeInputs};
@@ -2350,6 +2351,11 @@ async fn cached_library_cover(
         return Err(NotKept::Ask);
     };
     if !cache.is_on() || super::caller_checks::is_true(call.param("square")) {
+        return Err(NotKept::Ask);
+    }
+    if state.settings.startup_mode().mode() == octo_core::settings::ServerMode::Octo
+        && item_pictures::is_for_some_only(state.user_data.store().data_dir(), id.to_string()).await
+    {
         return Err(NotKept::Ask);
     }
     let credential = SubsonicCredential::from(&call.parameters);

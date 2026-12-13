@@ -483,14 +483,19 @@ fn user_value(user: &UserSummary) -> Value {
 }
 
 fn radio_value(station: &InternetRadioRecord) -> Value {
-    json!({
+    let mut value = json!({
         "id": station.id,
         "name": station.name,
         "streamUrl": station.stream_url,
         "homePageUrl": station.homepage_url,
         "createdAt": station.created_utc,
         "updatedAt": station.updated_utc,
-    })
+    });
+    super::picture_fields(&mut value, &station.id, station.picture.as_ref());
+    if station.picture.is_none() {
+        value["imageAbsent"] = json!(true);
+    }
+    value
 }
 
 fn share_value(share: &ShareRecord) -> Value {

@@ -596,14 +596,6 @@ async fn what_octo_cannot_do_is_said_and_an_app_keeps_the_limit_used_last() {
             report.not_carried
         );
     }
-    assert!(
-        report
-            .not_carried
-            .iter()
-            .any(|line| line.contains("uploaded for playlists or stations")),
-        "{:?}",
-        report.not_carried
-    );
     let cap = kit
         .state
         .user_data
@@ -772,7 +764,7 @@ async fn an_artist_keeps_the_picture_uploaded_in_navidrome_until_octo_gets_anoth
         report
             .not_carried
             .iter()
-            .any(|line| line.starts_with("1 artist picture you uploaded isn't beside navidrome.db")),
+            .any(|line| line.starts_with("3 pictures you uploaded aren't beside navidrome.db")),
         "{:?}",
         report.not_carried
     );
@@ -784,7 +776,7 @@ async fn an_artist_keeps_the_picture_uploaded_in_navidrome_until_octo_gets_anoth
         !report
             .not_carried
             .iter()
-            .any(|line| line.contains("artist picture"))
+            .any(|line| line.starts_with("3 pictures"))
     );
     kit.start_the_library().await;
     kit.reconcile().await;
@@ -814,6 +806,120 @@ async fn an_artist_keeps_the_picture_uploaded_in_navidrome_until_octo_gets_anoth
     kit.end().await;
 }
 
+#[tokio::test]
+async fn playlists_and_stations_keep_their_pictures_through_every_run_until_they_are_deleted() {
+    for version in ["0.65.0", "develop"] {
+        let kit = Kit::new(version);
+        let ask = |sql: &str| -> (String, String) {
+            kit.navidrome()
+                .query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
+                .expect("uploaded picture")
+        };
+        let (playlist, playlist_file) =
+            ask("SELECT id, uploaded_image FROM playlist WHERE name = 'Morning Coffee'");
+        let (_, station_file) = ask("SELECT id, uploaded_image FROM radio WHERE name = 'Radio Fenwick'");
+        let (playlists, stations) = (
+            kit.dir.path().join("artwork/playlist"),
+            kit.dir.path().join("artwork/radio"),
+        );
+        let config = kit.dir.path().join("config");
+        let of_playlist = || std::fs::read(config.join(format!("playlist-images/{playlist}.jpg"))).ok();
+        let of_station = |id: &str| std::fs::read(config.join(format!("station-images/{id}.jpg"))).ok();
+
+        kit.run().await;
+        assert_eq!(of_playlist(), None, "{version}: no file, no picture");
+        for (folder, file, shade) in [(&playlists, &playlist_file, 10), (&stations, &station_file, 20)] {
+            std::fs::create_dir_all(folder).expect("artwork");
+            std::fs::write(folder.join(file), picture(shade)).expect("picture");
+        }
+        let report = kit.run().await;
+        assert!(
+            report
+                .not_carried
+                .iter()
+                .all(|line| !line.contains("playlists or stations")),
+            "{version}: {:?}",
+            report.not_carried
+        );
+        let radios = kit
+            .state
+            .user_data
+            .list_internet_radios()
+            .await
+            .expect("stations");
+        let fenwick = radios
+            .iter()
+            .find(|radio| radio.name == "Radio Fenwick")
+            .expect("Radio Fenwick");
+        assert_eq!(
+            fenwick.picture.as_ref().map(|shown| (shown.width, shown.height)),
+            Some((8, 8)),
+            "{version}"
+        );
+        assert_eq!(radios.iter().filter(|radio| radio.picture.is_some()).count(), 1);
+        let (first_list, first_station) = (of_playlist(), of_station(&fenwick.id));
+        assert!(first_list.is_some() && first_station.is_some(), "{version}");
+        assert_ne!(first_list, first_station, "{version}: each has its own");
+
+        kit.run().await;
+        assert_eq!(
+            of_playlist(),
+            first_list,
+            "{version}: a second run changes nothing"
+        );
+        assert_eq!(of_station(&fenwick.id), first_station, "{version}");
+
+        kit.state
+            .user_data
+            .update_internet_radio(&fenwick.id, "Radio Fenwick", "http://moved.example.test/live", "")
+            .await
+            .expect("new address");
+        std::fs::write(playlists.join(&playlist_file), picture(90)).expect("picture");
+        std::fs::write(stations.join(&station_file), picture(100)).expect("picture");
+        kit.run().await;
+        let second = of_playlist();
+        assert!(
+            second.is_some() && second != first_list,
+            "{version}: the newer one wins"
+        );
+        assert!(
+            of_station(&fenwick.id).is_some_and(|now| Some(now) != first_station),
+            "{version}: also for a station whose address changed in Octo"
+        );
+
+        std::fs::remove_file(config.join(format!("playlist-images/{playlist}.jpg"))).expect("lost");
+        kit.run().await;
+        assert_eq!(of_playlist(), second, "{version}: a lost picture comes back");
+
+        std::fs::write(
+            config.join(format!("playlist-images/{playlist}.jpg")),
+            b"set in Octo",
+        )
+        .expect("own");
+        std::fs::write(playlists.join(&playlist_file), picture(200)).expect("picture");
+        kit.run().await;
+        assert_eq!(of_playlist().as_deref(), Some(&b"set in Octo"[..]), "{version}");
+
+        kit.state
+            .user_data
+            .delete_playlist(&playlist, "mara", true)
+            .await
+            .expect("delete the playlist");
+        kit.state
+            .user_data
+            .delete_internet_radio(&fenwick.id)
+            .await
+            .expect("delete the station");
+        assert_eq!(
+            of_playlist(),
+            None,
+            "{version}: the picture goes with the playlist"
+        );
+        assert_eq!(of_station(&fenwick.id), None, "{version}: and with the station");
+        kit.end().await;
+    }
+}
+
 #[test]
 fn a_picture_kept_under_the_old_id_moves_to_the_artist_once_it_is_known() {
     let data = tempfile::tempdir().expect("tempdir");
@@ -823,8 +929,7 @@ fn a_picture_kept_under_the_old_id_moves_to_the_artist_once_it_is_known() {
     std::fs::write(images.join("other.jpg"), b"moved").expect("picture");
     std::fs::write(images.join("mine.jpg"), b"set in Octo").expect("picture");
     let pair = |old: &str, octo: &str| (old.to_string(), octo.to_string());
-    super::artist_pictures::settle(data.path(), &[pair("old", "new"), pair("other", "mine")])
-        .expect("settle");
+    super::pictures::settle(data.path(), &[pair("old", "new"), pair("other", "mine")]).expect("settle");
     assert_eq!(std::fs::read(images.join("new.jpg")).expect("new"), b"moved");
     assert_eq!(
         std::fs::read(images.join("mine.jpg")).expect("mine"),
