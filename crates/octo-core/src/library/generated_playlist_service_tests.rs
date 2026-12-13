@@ -738,3 +738,23 @@ fn the_state_keeps_artist_mixes_and_leaves_them_out_of_the_file_while_there_are_
     let old: UserMixes = serde_json::from_str(&without).expect("an older state reads");
     assert!(old.artist_mixes.is_empty());
 }
+
+#[test]
+fn a_mix_holds_one_copy_of_a_song_held_twice() {
+    let mut twice = pool(40, 20);
+    let copies: Vec<Node> = pool(40, 20)
+        .iter()
+        .map(|song| {
+            let mut copy = song.to_value();
+            copy["id"] = format!("{}-again", str_of(song, "id").unwrap_or_default()).into();
+            copy["title"] = format!("{} (2011 Remaster)", str_of(song, "title").unwrap_or_default()).into();
+            Node::parse(&copy.to_string()).expect("JSON")
+        })
+        .collect();
+    twice.extend(copies);
+    for seed in 0..20 {
+        let drawn = select(&twice, 50, 50, 50, 30, now(), seed);
+        assert_eq!(drawn.len(), 40, "every song, whichever copy");
+        assert_eq!(SongNames::of(&drawn).len(), 40, "{seed}");
+    }
+}

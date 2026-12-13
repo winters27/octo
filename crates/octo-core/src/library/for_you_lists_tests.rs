@@ -716,3 +716,116 @@ fn a_topped_up_mix_under_ten_songs_is_filled_to_ten_with_the_artists_own() {
     );
     assert_eq!(ids(&mix).len(), 10, "every song once");
 }
+
+/// `songs` and another copy of each, as a collection's remaster.
+fn held_twice(songs: Vec<Node>) -> Vec<Node> {
+    let copies: Vec<Node> = songs
+        .iter()
+        .map(|song| {
+            let mut copy = song.to_value();
+            copy["id"] = format!("{}-again", str_of(song, "id").unwrap_or_default()).into();
+            copy["title"] = format!("{} (2011 Remaster)", str_of(song, "title").unwrap_or_default()).into();
+            Node::parse(&copy.to_string()).expect("JSON")
+        })
+        .collect();
+    [songs, copies].concat()
+}
+
+fn one_copy_each(songs: &[Node]) -> bool {
+    SongNames::of(songs).len() == songs.len()
+}
+
+#[test]
+fn a_draw_holds_one_copy_of_a_song_held_twice() {
+    let library = held_twice(by("Radiohead", 8));
+    let pool: Vec<&Node> = library.iter().collect();
+    for seed in 0..20 {
+        let drawn = draw(&pool, 20, i32::MAX, seed);
+        assert_eq!(drawn.len(), 8, "every song, whichever copy");
+        assert!(one_copy_each(&drawn), "{seed}");
+    }
+    let untitled: Vec<Node> = (0..3)
+        .map(|i| {
+            let s = S {
+                title: Some(""),
+                ..Default::default()
+            };
+            song(&format!("u{i}"), "Radiohead", s)
+        })
+        .collect();
+    let pool: Vec<&Node> = untitled.iter().collect();
+    assert_eq!(draw(&pool, 20, i32::MAX, 1).len(), 3, "no title names no song");
+}
+
+// The same song by the artist and by another credit of theirs is one song across the two halves.
+#[test]
+fn an_artist_mix_never_holds_the_artists_song_again_as_a_similar_artists() {
+    let shared = |id: &str, artist: &str, artist_id: &str| {
+        let value = json!({"id": id, "title": "Shared", "artist": artist, "artistId": artist_id});
+        Node::parse(&value.to_string()).expect("JSON")
+    };
+    let library = [
+        vec![shared("own", "Radiohead", "ar-Radiohead")],
+        vec![shared("again", "Radiohead feat. Portishead", "ar-Portishead")],
+        by("Portishead", 2),
+    ]
+    .concat();
+    let similar = vec!["Portishead".to_string(), "Radiohead".to_string()];
+    let mix = artist_mix(&library, "ar-Radiohead", &similar, 10, 10, 3);
+    assert_eq!(mix.len(), 3);
+    assert!(one_copy_each(&mix), "{mix:?}");
+}
+
+#[test]
+fn an_artist_mix_holds_no_song_rated_one_star_by_either_side() {
+    let rated = |artist: &str| -> Vec<Node> {
+        (0..4)
+            .map(|i| {
+                let s = S {
+                    rating: if i < 2 { 1 } else { 0 },
+                    ..Default::default()
+                };
+                song(&format!("{artist}-{i}"), artist, s)
+            })
+            .collect()
+    };
+    let library = [rated("Radiohead"), rated("Portishead")].concat();
+    let similar = vec!["Portishead".to_string()];
+    let mix = artist_mix(&library, "ar-Radiohead", &similar, 10, 10, 3);
+    assert_eq!(
+        ids(&mix),
+        ["Radiohead-2", "Radiohead-3", "Portishead-2", "Portishead-3"]
+            .map(String::from)
+            .into()
+    );
+}
+
+// The radio's draw holds one copy; topping it up or filling it never adds the other.
+#[test]
+fn a_topped_up_or_filled_mix_never_adds_another_copy_of_a_song() {
+    let library = held_twice([by("Radiohead", 6), by("Portishead", 3), by("Massive Attack", 3)].concat());
+    let index = ArtistIndex::new(&library);
+    let similar = vec!["Portishead".to_string(), "Massive Attack".to_string()];
+    let first = |artist: &str| {
+        library
+            .iter()
+            .find(|song| str_of(song, "artist") == Some(artist))
+            .expect("held")
+            .clone()
+    };
+    for seed in 0..30 {
+        let draws = artist_mix_draws(&library, &index, "ar-Radiohead", &similar, 20, 3, seed);
+        let drawn = vec![first("Portishead"), first("Radiohead"), first("Massive Attack")];
+        let topped = top_up_artist_mix(drawn, &draws, "ar-Radiohead", 20, 3);
+        assert!(topped.len() > 6, "{topped:?}");
+        assert!(one_copy_each(&topped), "{seed}: {topped:?}");
+    }
+    let twice: Vec<Node> = library
+        .iter()
+        .filter(|song| str_of(song, "artist") == Some("Radiohead"))
+        .cloned()
+        .collect();
+    let filled = fill_short_artist_mix(vec![first("Portishead")], twice, "ar-Radiohead");
+    assert_eq!(filled.len(), 7);
+    assert!(one_copy_each(&filled), "{filled:?}");
+}

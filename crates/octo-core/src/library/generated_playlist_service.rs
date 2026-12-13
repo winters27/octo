@@ -513,8 +513,9 @@ pub fn count_countries<'a>(
 }
 
 /// A shuffled draw of up to `count` songs, never more than `max_per_artist` by one artist, with
-/// `new_share` percent kept for songs new to the listener when there are enough. The cap is
-/// never relaxed: a mix that cannot be filled without breaking it is shorter.
+/// `new_share` percent kept for songs new to the listener when there are enough, and one copy of
+/// each song. The cap is never relaxed: a mix that cannot be filled without breaking it is
+/// shorter.
 pub fn select(
     pool: &[Node],
     count: i32,
@@ -533,10 +534,11 @@ pub fn select(
 
     let mut taken: BTreeSet<usize> = BTreeSet::new();
     let mut per_artist: HashMap<String, i32> = HashMap::new();
+    let mut names = SongNames::default();
     let mut try_take = |index: usize, taken: &mut BTreeSet<usize>| {
         let artist = artist_key(shuffled[index]);
         let already = per_artist.get(&artist).copied().unwrap_or(0);
-        if already >= max_per_artist {
+        if already >= max_per_artist || !names.take(shuffled[index]) {
             return;
         }
         per_artist.insert(artist, already + 1);
@@ -639,6 +641,47 @@ pub fn blend(
 
 fn song_key(artist: Option<&str>, title: Option<&str>) -> String {
     SongIdentity::match_key(artist.unwrap_or_default(), title.unwrap_or_default())
+}
+
+/// The songs a list holds already, whichever copy of each it took: the album's and the hits
+/// collection's copies of one song are one name, a live take another.
+#[derive(Debug, Default)]
+pub struct SongNames(std::collections::HashSet<String>);
+
+impl SongNames {
+    /// The names of `songs`.
+    pub fn of<'a>(songs: impl IntoIterator<Item = &'a Node>) -> Self {
+        let mut names = Self::default();
+        for song in songs {
+            names.take(song);
+        }
+        names
+    }
+
+    /// Whether `song` is new to the list, which then holds it. A row with no title is
+    /// always new.
+    pub fn take(&mut self, song: &Node) -> bool {
+        Self::name(song).is_none_or(|name| self.0.insert(name))
+    }
+
+    /// How many songs the list holds by name.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether the list holds a copy of `song`.
+    pub fn holds(&self, song: &Node) -> bool {
+        Self::name(song).is_some_and(|name| self.0.contains(&name))
+    }
+
+    fn name(song: &Node) -> Option<String> {
+        let title = str_of(song, "title").filter(|title| !SongIdentity::key(title).is_empty())?;
+        Some(song_key(str_of(song, "artist"), Some(title)))
+    }
 }
 
 /// The mix's id: "og" and 20 base-62 characters of SHA-256 over the listener and the mix key.

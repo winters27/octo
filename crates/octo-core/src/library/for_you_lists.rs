@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Months, NaiveDate, NaiveDateTime, TimeDelta, Utc};
 use indexmap::IndexMap;
 
-use super::generated_playlist_service::{compare_ordinal, int_of, str_of};
+use super::generated_playlist_service::{SongNames, compare_ordinal, int_of, str_of};
 use crate::common::SongIdentity;
 use crate::common::dotnet::to_lower_invariant;
 use crate::common::dotnet_random::DotnetRandom;
@@ -261,7 +261,8 @@ pub fn artist_mix(
 }
 
 /// The two seeded draws an artist mix takes its songs from: all the artist's own songs, and up
-/// to `count` songs by `similar` artists, at most `max_per_artist` by any one of those.
+/// to `count` songs by `similar` artists, at most `max_per_artist` by any one of those. One copy
+/// of each song across the two, and none the listener rated one star.
 pub struct ArtistMixDraws {
     pub own: Vec<Node>,
     pub others: Vec<Node>,
@@ -284,17 +285,19 @@ pub fn artist_mix_draws(
         .into_iter()
         .flatten()
         .filter_map(|at| songs.get(*at))
+        .filter(|song| !one_starred(song))
         .collect();
+    let own = draw(&own, own.len(), i32::MAX, seed);
+    let names = SongNames::of(&own);
     let others: Vec<&Node> = index
         .positions_by_artists(similar)
         .into_iter()
         .filter(|at| index.keys.get(*at).is_some_and(|key| key != artist))
         .filter_map(|at| songs.get(at))
+        .filter(|song| !one_starred(song) && !names.holds(song))
         .collect();
-    ArtistMixDraws {
-        own: draw(&own, own.len(), i32::MAX, seed),
-        others: draw(&others, count, max_per_artist, seed.wrapping_add(1)),
-    }
+    let others = draw(&others, count, max_per_artist, seed.wrapping_add(1));
+    ArtistMixDraws { own, others }
 }
 
 /// [`artist_mix`] read from `index`, built from `songs`.
@@ -351,7 +354,8 @@ pub const TOP_UP_ARTIST_SHARE: usize = 3;
 /// the songs by similar artists it left out (at most `max_per_artist` by any one across the
 /// mix), spread evenly through it, then the artist's own songs while they stay at most one in
 /// [`TOP_UP_ARTIST_SHARE`], each between two other artists' songs and as far from the artist's
-/// others as the mix allows. A mix that cannot place one more apart stays short.
+/// others as the mix allows. No song joins beside another copy of it. A mix that cannot place
+/// one more apart stays short.
 pub fn top_up_artist_mix(
     drawn: Vec<Node>,
     draws: &ArtistMixDraws,
@@ -361,6 +365,7 @@ pub fn top_up_artist_mix(
 ) -> Vec<Node> {
     let id = |song: &Node| str_of(song, "id").unwrap_or_default().to_string();
     let taken: HashSet<String> = drawn.iter().map(id).collect();
+    let mut names = SongNames::of(&drawn);
     let most = usize::try_from(max_per_artist).unwrap_or(0);
     let mut per_artist: HashMap<String, usize> = HashMap::new();
     for song in &drawn {
@@ -372,7 +377,7 @@ pub fn top_up_artist_mix(
             break;
         }
         let held = per_artist.entry(artist_key(song)).or_insert(0);
-        if taken.contains(&id(song)) || *held >= most {
+        if taken.contains(&id(song)) || *held >= most || !names.take(song) {
             continue;
         }
         *held += 1;
@@ -385,7 +390,7 @@ pub fn top_up_artist_mix(
         if length >= count || (own_count + 1) * TOP_UP_ARTIST_SHARE > length + 1 {
             break;
         }
-        if taken.contains(&id(song)) {
+        if taken.contains(&id(song)) || !names.take(song) {
             continue;
         }
         own.push(song.clone());
@@ -404,7 +409,8 @@ pub fn top_up_artist_mix(
 pub const TOP_UP_FEWEST: usize = 10;
 
 /// `mix` as it is from [`TOP_UP_FEWEST`] songs up; a shorter one filled to that many with the
-/// artist's `own` songs, the shorter side spread evenly through the longer.
+/// artist's `own` songs, the shorter side spread evenly through the longer, and no song beside
+/// another copy of it.
 pub fn fill_short_artist_mix(mix: Vec<Node>, own: Vec<Node>, artist: &str) -> Vec<Node> {
     if mix.len() >= TOP_UP_FEWEST {
         return mix;
@@ -413,8 +419,13 @@ pub fn fill_short_artist_mix(mix: Vec<Node>, own: Vec<Node>, artist: &str) -> Ve
         .into_iter()
         .filter(|song| artist_key(song) != artist)
         .collect();
+    let mut names = SongNames::of(&others);
     let wanted = TOP_UP_FEWEST.saturating_sub(others.len());
-    let own: Vec<Node> = own.into_iter().take(wanted).collect();
+    let own: Vec<Node> = own
+        .into_iter()
+        .filter(|song| names.take(song))
+        .take(wanted)
+        .collect();
     if own.len() >= others.len() {
         spread_evenly(own, others)
     } else {
@@ -461,6 +472,11 @@ fn place_apart(mut mix: Vec<Node>, own: Vec<Node>, artist: &str) -> Vec<Node> {
 /// Played often, hearted, or rated 4 or more.
 pub fn loved(song: &Node) -> bool {
     int_of(song, "playCount") >= LOVED_PLAYS || is_starred(song) || int_of(song, "userRating") >= LOVED_RATING
+}
+
+/// Rated one star: a song the listener never wants drawn for them.
+pub fn one_starred(song: &Node) -> bool {
+    int_of(song, "userRating") == 1
 }
 
 /// Songs the listener loved and has not played for `months`: the best loved first, then a
@@ -606,7 +622,7 @@ fn score(song: &Node) -> f64 {
         + 2.0 * f64::from(int_of(song, "userRating"))
 }
 
-/// A seeded shuffle, never more than `max_per_artist` by one artist.
+/// A seeded shuffle, never more than `max_per_artist` by one artist, and one copy of each song.
 pub fn draw(pool: &[&Node], count: usize, max_per_artist: i32, seed: i32) -> Vec<Node> {
     let mut shuffled: Vec<&Node> = pool.to_vec();
     let mut random = DotnetRandom::new(seed);
@@ -615,6 +631,7 @@ pub fn draw(pool: &[&Node], count: usize, max_per_artist: i32, seed: i32) -> Vec
         shuffled.swap(i, j);
     }
     let mut per_artist: HashMap<String, i32> = HashMap::new();
+    let mut names = SongNames::default();
     let mut taken = Vec::new();
     for song in shuffled {
         if taken.len() >= count {
@@ -622,7 +639,7 @@ pub fn draw(pool: &[&Node], count: usize, max_per_artist: i32, seed: i32) -> Vec
         }
         let artist = artist_key(song);
         let already = per_artist.get(&artist).copied().unwrap_or(0);
-        if already >= max_per_artist {
+        if already >= max_per_artist || !names.take(song) {
             continue;
         }
         per_artist.insert(artist, already + 1);
