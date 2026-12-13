@@ -22,10 +22,11 @@ use super::plumbing::{
 use crate::app::AppState;
 use crate::http::routes::RouteSet;
 use crate::services::admin::{AdminCaller, AdminCallerKind};
+use crate::services::backup::archive::MAX_BACKUP_UPLOAD_BYTES;
 use crate::services::backup::{BackupError, SnapshotReason};
 
-/// Maximum upload size accepted for encrypted backup preview/stage requests (512 MiB).
-pub const MAX_BACKUP_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
+/// The largest upload taken: the largest backup and the form around it.
+const MAX_UPLOAD_BYTES: usize = MAX_BACKUP_UPLOAD_BYTES + 1024 * 1024;
 
 /// Maximum age of an admin sign-in session allowed for sensitive backup/restore endpoints.
 pub const RECENT_SIGN_IN_WINDOW: TimeDelta = TimeDelta::minutes(15);
@@ -37,11 +38,11 @@ pub fn routes() -> RouteSet {
         .route("/api/admin/backup/download", post(download))
         .route(
             "/api/admin/backup/restore/preview",
-            post(restore_preview).layer(DefaultBodyLimit::max(MAX_BACKUP_UPLOAD_BYTES)),
+            post(restore_preview).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
         )
         .route(
             "/api/admin/backup/restore/stage",
-            post(restore_stage).layer(DefaultBodyLimit::max(MAX_BACKUP_UPLOAD_BYTES)),
+            post(restore_stage).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
         )
         .route("/api/admin/backup/restore/cancel", post(restore_cancel))
         .route("/api/admin/backup/dismiss-notice", post(dismiss_notice))

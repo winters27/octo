@@ -28,6 +28,9 @@ use crate::services::family::store_file;
 /// The words the store's messages name it by.
 const AREA: &str = "Versions";
 
+/// The file the chosen versions are kept in.
+pub const CHOICES_FILE: &str = "stream-choices.json";
+
 /// The version word of a clean edit.
 const CLEAN: &str = "clean";
 
@@ -305,6 +308,20 @@ impl Plays {
     }
 }
 
+/// The choices file `saved` as a restored server starts with it: the same choices in a new epoch.
+/// An app that saw changes made after the backup would otherwise wait for numbers this server is
+/// about to give other changes. A file that does not read comes back as it is, for the store to
+/// keep aside.
+pub(crate) fn with_new_epoch(saved: Vec<u8>) -> Vec<u8> {
+    match serde_json::from_slice::<ChoicesFile>(&saved) {
+        Ok(mut file) if !file.epoch.trim().is_empty() => {
+            file.epoch = uuid::Uuid::new_v4().simple().to_string();
+            octo_core::json::to_string(&file).into_bytes()
+        }
+        _ => saved,
+    }
+}
+
 /// The chosen versions and the played index.
 pub struct StreamChoices {
     choices_path: Option<PathBuf>,
@@ -328,7 +345,7 @@ impl StreamChoices {
     /// [`Self::open`] keeping at most `caps`.
     pub fn open_with(registry_path: Option<&Path>, caps: ChoiceCaps) -> Self {
         let store = StreamChoices {
-            choices_path: registry_path.map(|path| path.with_file_name("stream-choices.json")),
+            choices_path: registry_path.map(|path| path.with_file_name(CHOICES_FILE)),
             plays_path: registry_path.map(|path| path.with_file_name("stream-plays.json")),
             caps: Mutex::new(caps),
             state: Mutex::new(Choices::default()),

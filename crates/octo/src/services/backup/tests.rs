@@ -17,6 +17,7 @@ use super::archive::verify_sqlite_integrity;
 use super::crypto::{ScryptParams, decrypt, encrypt};
 use super::restore::{APPLYING_JOURNAL_FILE, PENDING_RESTORE_DIR, READY_MARKER_FILE, RestoreSeams};
 use super::*;
+use crate::services::config_folder::{ENTRIES, Entry, InBackup};
 
 const TEST_MIGRATIONS_V1: &[Migration] = &[Migration {
     to_version: 1,
@@ -410,6 +411,7 @@ async fn full_backup_excludes_caches_reports_env_overrides_and_restores_atomical
     // Verify no excluded paths entered the manifest or decrypted ZIP.
     let file_paths: Vec<&str> = manifest.files.iter().map(|f| f.path.as_str()).collect();
     assert!(file_paths.contains(&"settings.json"));
+    assert!(file_paths.contains(&".listenbrainz-library-plays-migrated"));
     assert!(file_paths.contains(&"family.key"));
     assert!(file_paths.contains(&"octo-playlists/roadtrip.m3u8"));
     assert!(file_paths.contains(&"listening/2026-12.jsonl"));
@@ -484,7 +486,7 @@ async fn full_backup_excludes_caches_reports_env_overrides_and_restores_atomical
         .await
         .expect("preview succeeds");
     assert_eq!(preview.database_count, 1);
-    assert_eq!(preview.file_count, 4);
+    assert_eq!(preview.file_count, 5);
     assert!(preview.has_family_key);
     assert!(
         preview
@@ -500,7 +502,7 @@ async fn full_backup_excludes_caches_reports_env_overrides_and_restores_atomical
         .await
         .expect("stage succeeds");
     assert_eq!(staged.database_count, 1);
-    assert_eq!(staged.file_count, 4);
+    assert_eq!(staged.file_count, 5);
     assert!(staged.has_family_key);
     assert_eq!(dst_service.status().staged_restore, Some(staged));
 
@@ -508,7 +510,7 @@ async fn full_backup_excludes_caches_reports_env_overrides_and_restores_atomical
     let result = apply_pending_restore_if_ready(dst_dir.path(), None).expect("restore applied");
     assert!(result.ok, "restore error: {:?}", result.error);
     assert_eq!(result.restored_databases, 1);
-    assert_eq!(result.restored_files, 4);
+    assert_eq!(result.restored_files, 5);
     let before_name = result
         .before_restore_dir
         .clone()
@@ -854,4 +856,256 @@ async fn mid_phase_b_hard_kill_resumes_cleanly_on_next_boot() {
         std::fs::read(before_dir.join("family.key")).expect("saved original key"),
         old_key
     );
+}
+
+fn service_over(dir: &std::path::Path) -> Arc<BackupService> {
+    BackupService::new_with(
+        dir.to_path_buf(),
+        Arc::new(SettingsStore::for_tests(AppSettings::default())),
+        Arc::new(BackupRegistry::with_defaults()),
+        Clock::system(),
+        ScryptParams::FAST_TEST,
+        Arc::new(BackupSeams::default()),
+    )
+}
+
+/// Puts something of its own in every file and folder of the config folder but the databases.
+fn fill_every_entry(dir: &std::path::Path, owner: &str) {
+    for entry in ENTRIES
+        .iter()
+        .filter(|entry| entry.in_backup != InBackup::Database)
+    {
+        let file = if entry.folder {
+            std::fs::create_dir_all(dir.join(entry.name)).expect("a folder");
+            dir.join(entry.name).join("one.json")
+        } else {
+            dir.join(entry.name)
+        };
+        std::fs::write(file, format!("{owner}'s {}", entry.name)).expect("written");
+    }
+}
+
+fn read_entry(dir: &std::path::Path, entry: &Entry) -> Option<String> {
+    let path = dir.join(entry.name);
+    std::fs::read_to_string(if entry.folder { path.join("one.json") } else { path }).ok()
+}
+
+async fn restore(from: &std::path::Path, to: &std::path::Path) -> RestoreResult {
+    let (backup, _) = service_over(from)
+        .create_encrypted_backup("everything people made")
+        .await
+        .expect("a backup");
+    service_over(to)
+        .stage_restore(backup, "everything people made".into())
+        .await
+        .expect("staged");
+    let result = apply_pending_restore_if_ready(to, None).expect("applied");
+    assert!(result.ok, "{:?}", result.error);
+    result
+}
+
+#[tokio::test]
+async fn everything_kept_comes_back_on_an_empty_server_and_nothing_else() {
+    let old = tempfile::tempdir().expect("old server");
+    let new = tempfile::tempdir().expect("new server");
+    fill_every_entry(old.path(), "alex");
+
+    restore(old.path(), new.path()).await;
+
+    for entry in ENTRIES
+        .iter()
+        .filter(|entry| entry.in_backup != InBackup::Database)
+    {
+        let expected = entry.is_kept().then(|| format!("alex's {}", entry.name));
+        let found = if entry.name == restore::RESTORE_RESULT_FILE {
+            None
+        } else {
+            read_entry(new.path(), entry)
+        };
+        assert_eq!(found, expected, "{}", entry.name);
+    }
+}
+
+#[tokio::test]
+async fn a_restore_replaces_what_is_kept_and_leaves_this_disks_own_runs_alone() {
+    let old = tempfile::tempdir().expect("old server");
+    let live = tempfile::tempdir().expect("live server");
+    fill_every_entry(old.path(), "then");
+    std::fs::remove_file(old.path().join("lyrics-choices.json")).expect("nobody had chosen lyrics then");
+    fill_every_entry(live.path(), "now");
+
+    let result = restore(old.path(), live.path()).await;
+
+    for entry in ENTRIES.iter().filter(|entry| {
+        entry.in_backup != InBackup::Database
+            && !["pending-restore", "restore-result.json"].contains(&entry.name)
+    }) {
+        let expected = match entry.name {
+            "lyrics-choices.json" => None,
+            name if entry.is_kept() => Some(format!("then's {name}")),
+            name => Some(format!("now's {name}")),
+        };
+        assert_eq!(read_entry(live.path(), entry), expected, "{}", entry.name);
+    }
+    let before = live.path().join(result.before_restore_dir.expect("kept aside"));
+    assert_eq!(
+        std::fs::read_to_string(before.join("lyrics-choices.json")).expect("kept aside"),
+        "now's lyrics-choices.json"
+    );
+}
+
+#[tokio::test]
+async fn a_backup_from_before_imports_were_kept_leaves_this_servers_imports_where_they_are() {
+    let old = tempfile::tempdir().expect("old server");
+    let live = tempfile::tempdir().expect("live server");
+    std::fs::write(old.path().join("settings.json"), "{}").expect("settings");
+    fill_every_entry(live.path(), "now");
+    let (backup, _) = service_over(old.path())
+        .create_encrypted_backup("made by an older Octo")
+        .await
+        .expect("a backup");
+
+    let unpacked = tempfile::tempdir().expect("unpacked");
+    let mut manifest = archive::extract_and_verify_zip(
+        &decrypt(&backup, "made by an older Octo").expect("decrypts"),
+        unpacked.path(),
+    )
+    .expect("a whole archive");
+    manifest.looked_for = None;
+    let older = encrypt(
+        &archive::build_zip_archive(unpacked.path(), &manifest).expect("a zip"),
+        "made by an older Octo",
+        ScryptParams::FAST_TEST,
+    )
+    .expect("encrypts");
+
+    let service = service_over(live.path());
+    let preview = service
+        .preview_restore(older.clone(), "made by an older Octo".into())
+        .await
+        .expect("previews");
+    assert!(preview.older_and_partial);
+    service
+        .stage_restore(older, "made by an older Octo".into())
+        .await
+        .expect("staged");
+    let result = apply_pending_restore_if_ready(live.path(), None).expect("applied");
+    assert!(result.ok, "{:?}", result.error);
+
+    let now = |name: &str| std::fs::read_to_string(live.path().join(name)).ok();
+    assert_eq!(now("settings.json").as_deref(), Some("{}"));
+    assert_eq!(
+        now("family.json"),
+        None,
+        "the old backup looked for it and had none"
+    );
+    for name in [
+        "imports.json",
+        "lyrics-choices.json",
+        "acoustid-link.json",
+        "sonic-features.json",
+    ] {
+        assert_eq!(now(name), Some(format!("now's {name}")), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn restored_song_versions_start_a_new_list_of_changes() {
+    let old = tempfile::tempdir().expect("old server");
+    let new = tempfile::tempdir().expect("new server");
+    let saved = serde_json::json!({
+        "Epoch": "before",
+        "Seq": 7,
+        "SavedSeq": 7,
+        "Floor": 0,
+        "Records": [{"Key": "daft punk\naerodynamic", "Choice": {
+            "Video": "L93-7vRfxNs", "By": "alex", "At": "2026-12-01T10:00:00.0000000Z", "Seq": 7,
+        }}],
+        "Tombstones": [],
+    });
+    std::fs::write(old.path().join("stream-choices.json"), saved.to_string()).expect("choices");
+
+    restore(old.path(), new.path()).await;
+
+    let restored: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(new.path().join("stream-choices.json")).expect("restored choices"),
+    )
+    .expect("JSON");
+    assert_ne!(restored["Epoch"], "before", "apps ask again from the start");
+    assert!(restored["Epoch"].as_str().is_some_and(|epoch| !epoch.is_empty()));
+    assert_eq!(restored["Records"][0]["Choice"]["Video"], "L93-7vRfxNs");
+    assert_eq!(restored["Seq"], 7);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn keys_stay_readable_by_their_owner_only_while_staged_and_when_restored() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let old = tempfile::tempdir().expect("old server");
+    let new = tempfile::tempdir().expect("new server");
+    fill_every_entry(old.path(), "alex");
+    let (backup, _) = service_over(old.path())
+        .create_encrypted_backup("keys stay private")
+        .await
+        .expect("a backup");
+    service_over(new.path())
+        .stage_restore(backup, "keys stay private".into())
+        .await
+        .expect("staged");
+    let mode =
+        |path: std::path::PathBuf| std::fs::metadata(path).expect("there").permissions().mode() & 0o777;
+    for name in ["settings.json", "acoustid-link.json", "accounts.key"] {
+        let staged = new.path().join(PENDING_RESTORE_DIR).join("files").join(name);
+        assert_eq!(mode(staged), 0o600, "{name}");
+    }
+    assert!(
+        apply_pending_restore_if_ready(new.path(), None)
+            .expect("applied")
+            .ok
+    );
+    for entry in ENTRIES
+        .iter()
+        .filter(|entry| entry.in_backup == InBackup::KeptSecret)
+    {
+        assert_eq!(mode(new.path().join(entry.name)), 0o600, "{}", entry.name);
+    }
+}
+
+#[test]
+fn a_backup_no_restore_would_take_is_refused_when_it_is_made() {
+    let manifest = |files: Vec<BackupFileEntry>| BackupManifest {
+        format_version: MANIFEST_FORMAT_VERSION,
+        octo_version: String::new(),
+        created_utc: Utc::now(),
+        databases: Vec::new(),
+        files,
+        env_overridden_keys: Vec::new(),
+        looked_for: None,
+    };
+    let file = |path: String, size_bytes: u64| BackupFileEntry {
+        path,
+        size_bytes,
+        sha256: String::new(),
+    };
+    let big = manifest(vec![
+        file(
+            "sonic-features.json".into(),
+            archive::MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+        ),
+        file("settings.json".into(), 1),
+    ]);
+    let said = archive::check_restorable(&big)
+        .expect_err("too large")
+        .to_string();
+    assert!(said.contains("sonic-features.json (2048 MB)"), "{said}");
+    let many = manifest(
+        (0..archive::MAX_ARCHIVE_ENTRIES)
+            .map(|n| file(format!("listening/{n}.jsonl"), 1))
+            .collect(),
+    );
+    assert!(archive::check_restorable(&many).is_err());
+    assert!(archive::check_restorable(&manifest(vec![file("settings.json".into(), 1)])).is_ok());
+    assert!(archive::check_uploadable(archive::MAX_BACKUP_UPLOAD_BYTES).is_ok());
+    assert!(archive::check_uploadable(archive::MAX_BACKUP_UPLOAD_BYTES + 1).is_err());
 }

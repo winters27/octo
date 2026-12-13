@@ -35,7 +35,7 @@ use octo_media::audio::{AudioFingerprinter, ILoudnessMeter, LoudnessMeter, Spect
 use octo_subsonic::SubsonicResponseBuilder;
 use tokio_util::sync::CancellationToken;
 
-use crate::services::accounts::{ACCOUNTS_DB, ACCOUNTS_KEY_FILE, AccountService};
+use crate::services::accounts::{ACCOUNTS_DB, AccountService};
 use crate::services::admin::{
     AdminRecoveryCode, AdminRoleCheck, BrowseSessionStore, DirectoryBrowser, SignInThrottle,
 };
@@ -61,6 +61,7 @@ use crate::services::common::HeartGates;
 use crate::services::common::IAcquisitionActivity;
 use crate::services::common::TopSongsService;
 use crate::services::common::album_gates::AlbumGates;
+use crate::services::config_folder::ConfigFolder;
 use crate::services::cover_art::{AnimatedArt, ArtworkHints, HintedArtwork};
 use crate::services::family::LibraryWriteGate as FamilyWriteGate;
 use crate::services::family::family_playlist_store::FamilyKept;
@@ -816,7 +817,7 @@ fn scan_probe(local: Arc<dyn ILocalLibraryService>) -> ScanProbe {
 /// fresh read is asked for.
 fn album_rules(
     navidrome: &NavidromeServices,
-    config_dir: &Path,
+    config_dir: &ConfigFolder,
     snapshot: &Arc<LibrarySnapshot>,
 ) -> Arc<AlbumRuleReader> {
     let local = Arc::clone(&navidrome.local_library);
@@ -943,7 +944,7 @@ fn library_health(
     stores: &Stores,
     quarantine: &Arc<LibraryActionQuarantine>,
     scope: &ScopeResolver,
-    config_dir: Option<&Path>,
+    config_dir: Option<&ConfigFolder>,
 ) -> Arc<LibraryHealthService> {
     // The admin's (in Octo mode the keeper's) marks come through the library; every other
     // listener's through the member marks.
@@ -1092,7 +1093,7 @@ fn prefetch_service(
 #[allow(clippy::too_many_arguments)]
 fn keep_ready_service(
     settings: &Arc<SettingsStore>,
-    config_dir: &Path,
+    config_dir: &ConfigFolder,
     stores: &Stores,
     imports: &Arc<crate::services::imports::ImportService>,
     mixes: &Arc<GeneratedPlaylistService>,
@@ -2218,7 +2219,7 @@ impl NavidromeServices {
 /// The own library's parts from the services built before it.
 fn own_library_parts(
     settings: &Arc<SettingsStore>,
-    config_dir: &Path,
+    config_dir: &ConfigFolder,
     navidrome: &NavidromeServices,
     stores: &Stores,
     gate: GateParts,
@@ -2308,7 +2309,7 @@ fn manage_service(
     accounts: &Arc<AccountService>,
     user_data: &Arc<UserDataService>,
     family: &Arc<FamilyPool>,
-    config_dir: &Path,
+    config_dir: &ConfigFolder,
     library: Option<LibraryStore>,
     clock: Option<Arc<dyn ManageClock>>,
 ) -> Option<Arc<ManageService>> {
@@ -2338,7 +2339,7 @@ fn manage_service(
 /// library's store, held weakly: the journal lives in the own library's write hooks, so a strong
 /// hold would keep both alive for good.
 fn edit_journal(
-    config_dir: &Path,
+    config_dir: &ConfigFolder,
     own_library: &Arc<OwnLibraryService>,
     octo: bool,
     library: Option<LibraryStore>,
@@ -2371,7 +2372,7 @@ impl AdminSignIn {
         settings: &Arc<SettingsStore>,
         stores: &Stores,
         navidrome: &NavidromeServices,
-        config_dir: &Path,
+        config_dir: &ConfigFolder,
     ) -> AdminSignIn {
         AdminSignIn {
             throttle: Arc::new(SignInThrottle::new()),
@@ -2449,14 +2450,14 @@ struct Stores {
 }
 
 impl Stores {
-    fn build(settings: &Arc<SettingsStore>, config_dir: &Path) -> Stores {
+    fn build(settings: &Arc<SettingsStore>, config_dir: &ConfigFolder) -> Stores {
         Self::build_with(settings, config_dir, None)
     }
 
     /// `registry`: a test's own registry in place of the one over `external-ids.json`.
     fn build_with(
         settings: &Arc<SettingsStore>,
-        config_dir: &Path,
+        config_dir: &ConfigFolder,
         registry: Option<Arc<ExternalIdRegistry>>,
     ) -> Stores {
         let ttl_settings = settings.clone();
@@ -2780,7 +2781,7 @@ struct CatalogStandIn {
 }
 
 impl CatalogStandIn {
-    fn wire(clients: &MetadataClients, config_dir: &Path) -> Self {
+    fn wire(clients: &MetadataClients, config_dir: &ConfigFolder) -> Self {
         let pace = ApplePace::shared();
         let apple = Arc::new(AppleCatalog::new(
             Arc::clone(&pace),
@@ -2871,7 +2872,7 @@ struct Lyrics {
 }
 
 impl Lyrics {
-    fn build(settings: &Arc<SettingsStore>, config_dir: Option<&Path>) -> Lyrics {
+    fn build(settings: &Arc<SettingsStore>, config_dir: Option<&ConfigFolder>) -> Lyrics {
         let sources = LyricsService::default_sources(
             lyrics_http::lyrics_http_client(),
             lyrics_http::kugou_http_client(),
@@ -2924,7 +2925,7 @@ impl Lyrics {
     fn library_job(
         &self,
         settings: &Arc<SettingsStore>,
-        config_dir: Option<&Path>,
+        config_dir: Option<&ConfigFolder>,
         navidrome: &NavidromeServices,
     ) -> LyricsLibraryJob {
         let store = Arc::new(LyricsLibraryStore::new(
@@ -2975,7 +2976,7 @@ impl LyricsLibraryJob {
 /// memory (handler tests).
 fn build_tidy(
     settings: &Arc<SettingsStore>,
-    config_dir: Option<&Path>,
+    config_dir: Option<&ConfigFolder>,
     navidrome: &NavidromeServices,
     clients: &MetadataClients,
     stores: &Stores,
@@ -3061,7 +3062,7 @@ struct GenreAndCoverJobs {
 impl GenreAndCoverJobs {
     fn build(
         settings: &Arc<SettingsStore>,
-        config_dir: Option<&Path>,
+        config_dir: Option<&ConfigFolder>,
         navidrome: &NavidromeServices,
         clients: &MetadataClients,
         tag_edit_journal: &Arc<TagEditJournal>,
@@ -3204,7 +3205,7 @@ impl Imports {
     /// `config_dir`: where the two files live; None keeps them in memory (endpoint tests).
     fn build(
         settings: &Arc<SettingsStore>,
-        config_dir: Option<&Path>,
+        config_dir: Option<&ConfigFolder>,
         stores: &Stores,
         navidrome: &NavidromeServices,
         acquisition: &Acquisition,
@@ -3425,7 +3426,7 @@ struct Radio {
 impl Radio {
     fn build(
         settings: &Arc<SettingsStore>,
-        config_dir: &Path,
+        config_dir: &ConfigFolder,
         stores: &Stores,
         navidrome: &NavidromeServices,
         integrations: &Integrations,
@@ -3441,8 +3442,8 @@ impl Radio {
         let state_dir = settings
             .raw("Octo:StateDirectory")
             .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| config_dir.to_path_buf());
+            .map(ConfigFolder::new)
+            .unwrap_or_else(|| config_dir.clone());
         // What radio learns from listening: which source's songs each listener plays through or
         // skips.
         let outcomes = Arc::new(RadioOutcomeStore::new(
@@ -3456,7 +3457,7 @@ impl Radio {
             .clone()
             .unwrap_or_else(|| Arc::new(SonicClient::new(settings.clone())));
         // Each song's transition profile, made in the same reading.
-        let transition_store = Arc::new(TransitionStore::new(&state_dir));
+        let transition_store = Arc::new(TransitionStore::new(state_dir.to_path_buf()));
         // A song found online whose measured tempo changes is a changed row in every list that
         // holds it; the store tells the ids once its own locks are let go.
         let registry = Arc::downgrade(&stores.external_id_registry);
@@ -3816,7 +3817,7 @@ impl Charts {
         navidrome: &NavidromeServices,
         music_metadata: Arc<dyn IMusicMetadataService>,
         apple_base_url: Option<&str>,
-        config_dir: &Path,
+        config_dir: &ConfigFolder,
     ) -> Charts {
         let apple = Arc::new(match apple_base_url {
             Some(base) => {
@@ -4669,10 +4670,7 @@ impl AppState {
             .map(PathBuf::from)
             .unwrap_or_else(SettingsStore::default_settings_path);
         let restart_tracker = RestartTracker::new(&settings);
-        let config_dir = settings_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
+        let config_dir = ConfigFolder::new(settings_path.parent().unwrap_or(Path::new(".")));
         UNROOTED.allow_permanent(&config_dir);
         UNROOTED.allow_permanent(std::env::temp_dir().join("octo-cache"));
         UNROOTED.allow_permanent(std::env::temp_dir().join("octo-staging"));
@@ -5367,9 +5365,6 @@ impl AppState {
         }
         navidrome.subsonic_proxy.set_local_upstream(library_server);
         let backup_registry = Arc::new(BackupRegistry::with_defaults());
-        backup_registry.register_dir("artist-images");
-        backup_registry.register_dir("playlist-images");
-        backup_registry.register_dir("station-images");
         {
             let lib = own_library.clone();
             let fallback_path = own_library.db_path();
@@ -5393,7 +5388,6 @@ impl AppState {
                     fallback_path,
                 },
             );
-            backup_registry.register_file(ACCOUNTS_KEY_FILE);
         }
         {
             let ud = user_data.clone();
@@ -5408,7 +5402,7 @@ impl AppState {
             );
         }
         let backup = BackupService::new(
-            config_dir.clone(),
+            config_dir.to_path_buf(),
             settings.clone(),
             backup_registry,
             Clock::system(),
@@ -5743,9 +5737,9 @@ impl AppState {
         for (key, value) in &overrides.raw_settings {
             store.set_raw(key, Some(value));
         }
-        let config_dir = overrides.config_dir.clone().unwrap_or_else(|| {
+        let config_dir = ConfigFolder::new(overrides.config_dir.clone().unwrap_or_else(|| {
             std::env::temp_dir().join(format!("octo-test-{}", uuid::Uuid::new_v4().simple()))
-        });
+        }));
         UNROOTED.allow_permanent(&config_dir);
         // The download service makes its music folder when it is built. Without a configured one
         // that is "./downloads" beside the test binary's working directory, so a handler test's
@@ -5753,7 +5747,7 @@ impl AppState {
         if store.raw("Library:DownloadPath").is_none() {
             store.set_raw(
                 "Library:DownloadPath",
-                Some(&config_dir.join("music").to_string_lossy()),
+                Some(&Path::join(&config_dir, "music").to_string_lossy()),
             );
         }
         let restart_tracker = Arc::new(RestartTracker::new(&store));
@@ -6263,9 +6257,6 @@ impl AppState {
         }
         navidrome.subsonic_proxy.set_local_upstream(library_server);
         let backup_registry = Arc::new(BackupRegistry::with_defaults());
-        backup_registry.register_dir("artist-images");
-        backup_registry.register_dir("playlist-images");
-        backup_registry.register_dir("station-images");
         {
             let lib = own_library.clone();
             let fallback_path = own_library.db_path();
@@ -6289,7 +6280,6 @@ impl AppState {
                     fallback_path,
                 },
             );
-            backup_registry.register_file(ACCOUNTS_KEY_FILE);
         }
         {
             let ud = user_data.clone();
@@ -6308,7 +6298,7 @@ impl AppState {
         #[cfg(not(test))]
         let backup_kdf = ScryptParams::PRODUCTION;
         let backup = BackupService::new_with(
-            config_dir.clone(),
+            config_dir.to_path_buf(),
             settings.clone(),
             backup_registry,
             Clock::system(),

@@ -36,7 +36,7 @@ pub struct FamilyVault {
 impl FamilyVault {
     /// A vault over `<config_dir>/family.key`, loaded when the file is there. Never creates it.
     pub fn open(config_dir: &Path) -> Self {
-        let path = config_dir.join(KEY_FILE);
+        let path = crate::services::config_folder::at(config_dir, KEY_FILE);
         let keys = match std::fs::read(&path) {
             Ok(bytes) => match keys_from(&bytes) {
                 Some(keys) => Some(keys),

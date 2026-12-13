@@ -379,7 +379,7 @@ impl CoverUpgradeStore {
         let path = path.filter(|path| !is_blank(&path.to_string_lossy()));
         let thumbs = path
             .as_ref()
-            .map(|path| parent_of(path).join("cover-upgrade-found"));
+            .map(|path| crate::services::config_folder::at(&parent_of(path), "cover-upgrade-found"));
         let unrooted = thumbs.as_deref().map(|dir| UNROOTED.allow(dir));
         let run = path.as_deref().and_then(load).unwrap_or_default();
         Self {
@@ -562,7 +562,9 @@ impl CoverUpgradeJournal {
     /// `path` None (or blank) records nothing.
     pub fn new(path: Option<PathBuf>) -> Self {
         let path = path.filter(|path| !is_blank(&path.to_string_lossy()));
-        let backups = path.as_ref().map(|path| parent_of(path).join("cover-backups"));
+        let backups = path
+            .as_ref()
+            .map(|path| crate::services::config_folder::at(&parent_of(path), "cover-backups"));
         let unrooted = path.as_deref().map(|p| UNROOTED.allow(parent_of(p)));
         Self {
             path,

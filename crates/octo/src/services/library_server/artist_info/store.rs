@@ -40,7 +40,7 @@ pub struct ArtistRecord {
 
 /// `<config>/artist-info`.
 pub fn info_dir(config: &Path) -> PathBuf {
-    config.join(INFO_DIR)
+    crate::services::config_folder::at(config, INFO_DIR)
 }
 
 /// What a kept file holds, and the ending of its name.

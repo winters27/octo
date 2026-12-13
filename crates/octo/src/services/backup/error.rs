@@ -27,6 +27,9 @@ pub enum BackupError {
     #[error("A database inside the backup failed integrity checks: {0}")]
     DatabaseCorrupt(String),
 
+    #[error("This backup would be too large to restore: {0}.")]
+    TooLarge(String),
+
     #[error("Another backup or restore operation is already running. Try again in a moment.")]
     Busy,
 
@@ -48,7 +51,9 @@ impl BackupError {
             | BackupError::InvalidArchive(_)
             | BackupError::DatabaseCorrupt(_) => StatusCode::BAD_REQUEST,
             BackupError::Busy => StatusCode::CONFLICT,
-            BackupError::Store(_) | BackupError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            BackupError::Store(_) | BackupError::Io(_) | BackupError::TooLarge(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
         }
     }
 }

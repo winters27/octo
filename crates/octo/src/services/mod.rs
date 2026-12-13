@@ -10,6 +10,7 @@ pub mod apple;
 pub mod backup;
 pub mod charts;
 pub mod common;
+pub mod config_folder;
 pub mod cover_art;
 pub mod crash_reports;
 pub mod family;

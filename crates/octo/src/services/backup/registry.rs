@@ -1,5 +1,5 @@
-//! Positive allowlist registry of SQLite stores, config files, and config subdirectories
-//! included in Octo backups, paired with explicit cache/runtime exclusions.
+//! What goes in Octo's backups: the files and folders [`crate::services::config_folder`] says are
+//! kept and the SQLite stores registered here, paired with explicit cache/runtime exclusions.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,57 +7,7 @@ use std::sync::Arc;
 use octo_store::Store;
 use parking_lot::Mutex;
 
-/// Positive list of durable configuration and state files under `<config_dir>`.
-pub const DEFAULT_BACKUP_FILES: &[&str] = &[
-    "settings.json",
-    "layout-caps.json",
-    "family.key",
-    "family.json",
-    "family-requests.json",
-    "family-saved.json",
-    "family-playlists.json",
-    "family-pool.json",
-    "external-ids.json",
-    "soulseek-holds.json",
-    "rejected-peers.json",
-    "bad-copies.json",
-    "downloads-history.json",
-    "notice-queue.json",
-    "recent-placements.json",
-    "gate-parked.json",
-    "album-walks.json",
-    "album-hearts.json",
-    "mornye-check.json",
-    "list-changed.json",
-    "library-actions.json",
-    "tag-edits.json",
-    "edit-written-v2.json",
-    "upgrades.json",
-    "quality-upgrade.json",
-    "review-sweep.json",
-    "youtube-check.json",
-    "identity-sweep.json",
-    "lidarr-pending.json",
-    "album-rules.json",
-    "keep-ready.json",
-    "apple-store.json",
-    "lastfm-radio-state.json",
-    "artist-countries.json",
-    "generated-playlists.json",
-    "animated-art.json",
-    "chart-countries.json",
-    "genre-names.json",
-    "itunes-masters.json",
-    "lastfm-key.json",
-    "trash-folders.json",
-    "playlist-folders.json",
-    "imports-likes.json",
-    "open-music-graph-overlay.json",
-    "places.bin",
-];
-
-/// Positive list of durable subdirectories under `<config_dir>`.
-pub const DEFAULT_BACKUP_DIRS: &[&str] = &["octo-playlists", "listening"];
+use crate::services::config_folder::{ENTRIES, Entry};
 
 /// Exact top-level or segment names that are NEVER included in a backup or accepted on restore.
 const EXCLUDED_SEGMENTS: &[&str] = &[
@@ -142,12 +92,19 @@ impl BackupRegistry {
         }
     }
 
-    /// Creates a registry pre-populated with Octo's durable config files and subdirectories.
+    /// Creates a registry holding every file and folder [`ENTRIES`] keeps, in its order.
     pub fn with_defaults() -> Self {
+        let kept = |folder: bool| {
+            ENTRIES
+                .iter()
+                .filter(|entry| entry.is_kept() && entry.folder == folder)
+                .map(|entry: &Entry| entry.name.to_string())
+                .collect()
+        };
         Self {
             stores: Mutex::new(Vec::new()),
-            files: Mutex::new(DEFAULT_BACKUP_FILES.iter().map(|s| (*s).to_string()).collect()),
-            dirs: Mutex::new(DEFAULT_BACKUP_DIRS.iter().map(|s| (*s).to_string()).collect()),
+            files: Mutex::new(kept(false)),
+            dirs: Mutex::new(kept(true)),
         }
     }
 

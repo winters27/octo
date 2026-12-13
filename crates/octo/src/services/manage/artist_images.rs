@@ -38,7 +38,7 @@ pub fn valid_id(id: &str) -> bool {
 
 /// `<data>/artist-images`.
 pub fn images_dir(data: &Path) -> PathBuf {
-    data.join(IMAGES_DIR)
+    crate::services::config_folder::at(data, IMAGES_DIR)
 }
 
 /// `<data>/artist-images/<id>.jpg`.
@@ -153,7 +153,9 @@ const MERGE_RECORD: &str = "record.json";
 /// `<data>/edit-runs/<run>/merge-picture`. The saved-cover prune reads only `covers` folders, so
 /// this folder stays as long as the run does.
 pub fn merge_dir(data: &Path, run: &str) -> PathBuf {
-    data.join("edit-runs").join(run).join("merge-picture")
+    crate::services::config_folder::at(data, "edit-runs")
+        .join(run)
+        .join("merge-picture")
 }
 
 /// Gives `into` the picture of the first of `from` that has one, when `into` has none. Before
@@ -243,7 +245,7 @@ pub fn prune_merge_pictures(
     now: SystemTime,
     keep_days: u64,
 ) {
-    let edit_runs_root = data.join("edit-runs");
+    let edit_runs_root = crate::services::config_folder::at(data, "edit-runs");
     for run in purged_runs {
         if open_runs.contains(run) {
             continue;

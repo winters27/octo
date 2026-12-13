@@ -9,10 +9,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use super::archive::{BackupDbEntry, extract_and_verify_zip, verify_extracted_dir};
+use super::archive::{BackupDbEntry, BackupManifest, extract_and_verify_zip, verify_extracted_dir};
 use super::crypto;
 use super::error::BackupError;
-use super::registry::DEFAULT_BACKUP_FILES;
+use crate::services::config_folder::{self, Entry, InBackup};
+use crate::services::soulseek::stream_choices;
 use crate::services::state_file;
 
 /// Staged restore directory under `<config_dir>`.
@@ -24,6 +25,57 @@ pub const READY_MARKER_FILE: &str = "ready.json";
 pub const APPLYING_JOURNAL_FILE: &str = "applying.json";
 /// Outcome notice written under `<config_dir>` after startup applies or rolls back a restore.
 pub const RESTORE_RESULT_FILE: &str = "restore-result.json";
+
+/// What every backup looked for before backups wrote it down. Never add to it: a file these
+/// backups could not hold stays as it is on the server they are restored to.
+pub const LOOKED_FOR_BEFORE_IT_WAS_WRITTEN: &[&str] = &[
+    "settings.json",
+    "layout-caps.json",
+    "accounts.key",
+    "family.key",
+    "family.json",
+    "family-requests.json",
+    "family-saved.json",
+    "family-playlists.json",
+    "family-pool.json",
+    "external-ids.json",
+    "soulseek-holds.json",
+    "rejected-peers.json",
+    "bad-copies.json",
+    "downloads-history.json",
+    "notice-queue.json",
+    "recent-placements.json",
+    "gate-parked.json",
+    "album-walks.json",
+    "album-hearts.json",
+    "mornye-check.json",
+    "list-changed.json",
+    "library-actions.json",
+    "tag-edits.json",
+    "edit-written-v2.json",
+    "upgrades.json",
+    "quality-upgrade.json",
+    "review-sweep.json",
+    "youtube-check.json",
+    "identity-sweep.json",
+    "lidarr-pending.json",
+    "album-rules.json",
+    "keep-ready.json",
+    "apple-store.json",
+    "lastfm-radio-state.json",
+    "artist-countries.json",
+    "generated-playlists.json",
+    "animated-art.json",
+    "chart-countries.json",
+    "genre-names.json",
+    "itunes-masters.json",
+    "lastfm-key.json",
+    "trash-folders.json",
+    "playlist-folders.json",
+    "imports-likes.json",
+    "open-music-graph-overlay.json",
+    "places.bin",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,6 +99,10 @@ pub struct RestorePreview {
     pub has_family_key: bool,
     pub env_overridden_keys: Vec<String>,
     pub current_env_overridden_keys: Vec<String>,
+    /// Made by an Octo that left out many files people care about, such as imported lists: those
+    /// stay on this server as they are.
+    #[serde(default)]
+    pub older_and_partial: bool,
 }
 
 /// Summary persisted in `pending-restore/ready.json` for a staged restore awaiting restart.
@@ -119,7 +175,34 @@ pub fn preview_encrypted_backup(
         has_family_key,
         env_overridden_keys: manifest.env_overridden_keys,
         current_env_overridden_keys,
+        older_and_partial: manifest.looked_for.is_none(),
     })
+}
+
+/// The config files a restore of `manifest` takes the place of: the ones it holds, and the ones it
+/// looked for and did not find, which the restored server must not have either.
+fn files_replaced_by(manifest: &BackupManifest) -> Vec<String> {
+    let mut replaced: Vec<String> = manifest.files.iter().map(|entry| entry.path.clone()).collect();
+    let looked_for: Vec<&str> = match &manifest.looked_for {
+        Some(names) => names
+            .iter()
+            .filter_map(|name| config_folder::entry(name))
+            .filter(|entry| entry.is_kept() && !entry.folder)
+            .map(|entry| entry.name)
+            .collect(),
+        None => LOOKED_FOR_BEFORE_IT_WAS_WRITTEN.to_vec(),
+    };
+    for name in looked_for {
+        if !replaced.iter().any(|path| path == name) {
+            replaced.push(name.to_string());
+        }
+    }
+    replaced
+}
+
+fn is_secret(rel_path: &str) -> bool {
+    config_folder::entry(&rel_path.to_ascii_lowercase())
+        .is_some_and(|Entry { in_backup, .. }| *in_backup == InBackup::KeptSecret)
 }
 
 /// Decrypts, verifies, and atomically stages an encrypted backup into `<config_dir>/pending-restore/`
@@ -363,17 +446,7 @@ pub fn apply_pending_restore_if_ready(
             }
         }
 
-        let mut file_rel_paths: Vec<String> = manifest.files.iter().map(|e| e.path.clone()).collect();
-        for known_file in DEFAULT_BACKUP_FILES
-            .iter()
-            .copied()
-            .chain(std::iter::once("accounts.key"))
-        {
-            if !file_rel_paths.iter().any(|p| p == known_file) {
-                file_rel_paths.push(known_file.to_string());
-            }
-        }
-        for rel_path in file_rel_paths {
+        for rel_path in files_replaced_by(&manifest) {
             let live_path = config_dir.join(&rel_path);
             if live_path.exists() {
                 let backup_path = before_dir.join(&rel_path);
@@ -397,7 +470,7 @@ pub fn apply_pending_restore_if_ready(
             check_fault_seam(moves_done, seams)?;
             let src = pending_dir.join("databases").join(&db.filename);
             let dst = config_dir.join(&db.filename);
-            copy_sync_and_rename(&src, &dst, false)?;
+            copy_sync_and_rename(&src, &dst, false, None)?;
             placed_new.push(dst);
             moves_done += 1;
         }
@@ -406,9 +479,9 @@ pub fn apply_pending_restore_if_ready(
             check_fault_seam(moves_done, seams)?;
             let src = pending_dir.join("files").join(&entry.path);
             let dst = config_dir.join(&entry.path);
-            let is_private_key = entry.path.eq_ignore_ascii_case("family.key")
-                || entry.path.eq_ignore_ascii_case("accounts.key");
-            copy_sync_and_rename(&src, &dst, is_private_key)?;
+            let renew: Option<Renew> =
+                (entry.path == stream_choices::CHOICES_FILE).then_some(stream_choices::with_new_epoch);
+            copy_sync_and_rename(&src, &dst, is_secret(&entry.path), renew)?;
             placed_new.push(dst);
             moves_done += 1;
         }
@@ -480,20 +553,32 @@ fn restore_temp_path(dst: &Path) -> PathBuf {
     dst.with_file_name(name)
 }
 
-fn copy_sync_and_rename(src: &Path, dst: &Path, private_permissions: bool) -> std::io::Result<()> {
+/// What a restored file's contents become, when they may not come back just as they were.
+type Renew = fn(Vec<u8>) -> Vec<u8>;
+
+fn copy_sync_and_rename(
+    src: &Path,
+    dst: &Path,
+    private_permissions: bool,
+    renew: Option<Renew>,
+) -> std::io::Result<()> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let tmp = restore_temp_path(dst);
     let _ = std::fs::remove_file(&tmp);
     {
-        let mut reader = File::open(src)?;
         let mut writer = File::create(&tmp)?;
-        std::io::copy(&mut reader, &mut writer)?;
+        if private_permissions {
+            enforce_private_permissions(&tmp)?;
+        }
+        match renew {
+            Some(renew) => writer.write_all(&renew(std::fs::read(src)?))?,
+            None => {
+                std::io::copy(&mut File::open(src)?, &mut writer)?;
+            }
+        }
         writer.sync_all()?;
-    }
-    if private_permissions {
-        enforce_private_permissions(&tmp)?;
     }
     std::fs::rename(&tmp, dst)?;
     if let Some(parent) = dst.parent() {

@@ -134,8 +134,8 @@ fn quarantine_corrupt_intent(path: &Path) -> bool {
 
 impl FileTagJournal {
     pub fn open(data_dir: &Path) -> io::Result<FileTagJournal> {
-        let intents = data_dir.join("tag-writes");
-        let runs = data_dir.join("edit-runs");
+        let intents = crate::services::config_folder::at(data_dir, "tag-writes");
+        let runs = crate::services::config_folder::at(data_dir, "edit-runs");
         fs::create_dir_all(&intents)?;
         fs::create_dir_all(&runs)?;
         let mut last = 0;

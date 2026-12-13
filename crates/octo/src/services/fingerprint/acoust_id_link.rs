@@ -667,7 +667,7 @@ impl AcoustIdLink {
 
 /// Where the link is kept: `acoustid-link.json` in the config folder.
 pub fn link_file(config_dir: &Path) -> PathBuf {
-    config_dir.join("acoustid-link.json")
+    crate::services::config_folder::at(config_dir, "acoustid-link.json")
 }
 
 /// What the dashboard's AcoustID account row is drawn from.

@@ -600,7 +600,7 @@ impl UserDataStore {
     /// [`Self::ensure_open`] or a write runs (zero extra files in clean Navidrome mode).
     pub fn new(config_dir: &Path) -> Self {
         Self {
-            db_path: config_dir.join(USERDATA_DB),
+            db_path: crate::services::config_folder::at(config_dir, USERDATA_DB),
             live: RwLock::new(None),
             open_lock: Mutex::new(()),
             versions: Versions::new(),

@@ -21,6 +21,9 @@ pub const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Hard ceiling on ZIP entries accepted from an untrusted archive.
 pub const MAX_ARCHIVE_ENTRIES: usize = 50_000;
 
+/// The largest encrypted backup the Backup & restore page takes back (512 MiB).
+pub const MAX_BACKUP_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
+
 /// Metadata stored at `manifest.json` inside every encrypted backup archive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +36,52 @@ pub struct BackupManifest {
     pub files: Vec<BackupFileEntry>,
     #[serde(default)]
     pub env_overridden_keys: Vec<String>,
+    /// Every config file and folder the backup would have held had it been there, so a restore
+    /// knows a missing one was missing. None in backups made before Octo wrote this down, which
+    /// also left out many files ([`super::restore::LOOKED_FOR_BEFORE_IT_WAS_WRITTEN`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub looked_for: Option<Vec<String>>,
+}
+
+/// Refuses a backup no restore would accept, before anyone relies on it.
+pub fn check_restorable(manifest: &BackupManifest) -> Result<(), BackupError> {
+    let sizes = || {
+        let databases = manifest
+            .databases
+            .iter()
+            .map(|d| (d.filename.as_str(), d.size_bytes));
+        let files = manifest.files.iter().map(|f| (f.path.as_str(), f.size_bytes));
+        databases.chain(files)
+    };
+    let total: u64 = sizes().map(|(_, bytes)| bytes).sum();
+    if total > MAX_ARCHIVE_UNCOMPRESSED_BYTES {
+        let (largest, bytes) = sizes().max_by_key(|(_, bytes)| *bytes).unwrap_or_default();
+        return Err(BackupError::TooLarge(format!(
+            "it holds {} MB and Octo can restore at most {} MB. The largest part is {largest} ({} MB)",
+            total / (1024 * 1024),
+            MAX_ARCHIVE_UNCOMPRESSED_BYTES / (1024 * 1024),
+            bytes / (1024 * 1024),
+        )));
+    }
+    let count = sizes().count() + 1;
+    if count > MAX_ARCHIVE_ENTRIES {
+        return Err(BackupError::TooLarge(format!(
+            "it holds {count} files and Octo can restore at most {MAX_ARCHIVE_ENTRIES}"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses an encrypted backup the Backup & restore page would not take back.
+pub fn check_uploadable(bytes: usize) -> Result<(), BackupError> {
+    if bytes > MAX_BACKUP_UPLOAD_BYTES {
+        return Err(BackupError::TooLarge(format!(
+            "the file is {} MB and Octo can restore at most {} MB",
+            bytes / (1024 * 1024),
+            MAX_BACKUP_UPLOAD_BYTES / (1024 * 1024),
+        )));
+    }
+    Ok(())
 }
 
 /// One snapshotted SQLite database recorded in a backup or snapshot manifest.
@@ -297,7 +346,7 @@ pub fn extract_and_verify_zip(zip_bytes: &[u8], dest_dir: &Path) -> Result<Backu
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut out_file = File::create(&out_path)?;
+        let mut out_file = create_private(&out_path)?;
         loop {
             let read = entry
                 .read(&mut buf)
@@ -318,6 +367,19 @@ pub fn extract_and_verify_zip(zip_bytes: &[u8], dest_dir: &Path) -> Result<Backu
     }
 
     verify_extracted_dir(dest_dir)
+}
+
+/// A new file only its owner can read: what is unpacked holds keys and passwords, and may wait in
+/// the config folder until the next start.
+fn create_private(path: &Path) -> std::io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 /// Re-verifies an extracted backup directory (`manifest.json`, path safety, exact file set,

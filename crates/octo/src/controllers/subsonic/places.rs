@@ -53,7 +53,7 @@ pub fn resolve_places_file(env: Option<String>, exe_dir: Option<&Path>, config_d
     exe_dir
         .map(|dir| dir.join(PLACES_FILE))
         .filter(|path| path.is_file())
-        .unwrap_or_else(|| config_dir.join("places.bin"))
+        .unwrap_or_else(|| crate::services::config_folder::at(config_dir, "places.bin"))
 }
 
 /// `code` with `country`, or `name` with `country` and maybe `state`, or `latitude` and

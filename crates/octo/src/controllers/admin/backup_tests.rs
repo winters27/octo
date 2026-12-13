@@ -176,7 +176,9 @@ async fn recent_sign_in_gate_enforces_15_minute_window_and_blocks_recovery_sessi
     )
     .await;
     assert_eq!(preview.status, StatusCode::OK, "{}", preview.text());
-    assert_eq!(preview.json()["fileCount"], 1);
+    let held = preview.json()["files"].to_string();
+    assert!(held.contains("\"stream-choices.json\""), "{held}");
+    assert_eq!(preview.json()["olderAndPartial"], false);
 
     let stage = post_multipart(
         &router,

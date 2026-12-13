@@ -2,9 +2,11 @@
 //!
 //! - On-box snapshots live under `<config_dir>/backups/<YYYY-MM-DD-HHMMSS>/` and keep the newest
 //!   `Backup:KeepSnapshots` completed snapshots (default 7), pruned only after a new snapshot lands.
-//! - Encrypted backups combine a consistent snapshot of every registered SQLite store with the
-//!   allowlisted config files and directories in a verified deflate ZIP encrypted with RFC 7914
-//!   scrypt + ChaCha20-Poly1305 AEAD.
+//! - Encrypted backups combine the config files and folders
+//!   [`config_folder`](crate::services::config_folder) keeps with a consistent snapshot of every
+//!   registered SQLite store, in a verified deflate ZIP encrypted with RFC 7914 scrypt +
+//!   ChaCha20-Poly1305 AEAD. The files are copied first: one that says what was already given to a
+//!   database never knows more than the database beside it.
 //! - Restores decrypt and verify into `<config_dir>/pending-restore/` and are applied synchronously
 //!   on the next startup BEFORE `SettingsStore::load` or any SQLite database opens, with full
 //!   automatic rollback on failure.
@@ -208,19 +210,23 @@ impl BackupService {
         let db_staging = staging.path().join("databases");
         let files_staging = staging.path().join("files");
 
-        let stores = self.registry.stores();
-        let databases = snapshot::snapshot_registered_stores(&stores, &db_staging).await?;
-
         let config_dir = self.config_dir.clone();
         let reg_files = self.registry.files();
         let reg_dirs = self.registry.dirs();
+        let looked_for = reg_files.iter().chain(&reg_dirs).cloned().collect();
+        let files = tokio::task::spawn_blocking(move || {
+            copy_allowlisted_files(&config_dir, &files_staging, &reg_files, &reg_dirs)
+        })
+        .await
+        .map_err(|e| BackupError::Io(e.to_string()))??;
+        let databases = snapshot::snapshot_registered_stores(&self.registry.stores(), &db_staging).await?;
+
         let env_overridden_keys = self.settings.env_overridden_keys();
         let created_utc = normalize_utc(self.clock.now());
         let passphrase_owned = passphrase.to_string();
         let scrypt_params = self.scrypt_params;
 
         let result = tokio::task::spawn_blocking(move || {
-            let files = copy_allowlisted_files(&config_dir, &files_staging, &reg_files, &reg_dirs)?;
             let manifest = BackupManifest {
                 format_version: MANIFEST_FORMAT_VERSION,
                 octo_version: octo_core::VERSION.to_string(),
@@ -228,9 +234,12 @@ impl BackupService {
                 databases,
                 files,
                 env_overridden_keys,
+                looked_for: Some(looked_for),
             };
+            archive::check_restorable(&manifest)?;
             let zip_bytes = archive::build_zip_archive(staging.path(), &manifest)?;
             let encrypted = crypto::encrypt(&zip_bytes, &passphrase_owned, scrypt_params)?;
+            archive::check_uploadable(encrypted.len())?;
             Ok::<_, BackupError>((encrypted, manifest))
         })
         .await
@@ -386,8 +395,9 @@ impl BackupService {
     }
 }
 
-/// Copies allowlisted files and subdirectories from `config_dir` into `dest_files_dir`, enforcing
-/// `is_excluded_rel_path`, skipping symlinks, and computing SHA-256 and byte sizes.
+/// Copies the folders, then the files in their given order, from `config_dir` into
+/// `dest_files_dir`, enforcing `is_excluded_rel_path`, skipping symlinks, and computing SHA-256 and
+/// byte sizes. A file that is gone by the time it is copied is left out.
 fn copy_allowlisted_files(
     config_dir: &Path,
     dest_files_dir: &Path,
@@ -397,19 +407,6 @@ fn copy_allowlisted_files(
     std::fs::create_dir_all(dest_files_dir)?;
     let mut seen = HashSet::new();
     let mut rel_paths = Vec::new();
-
-    for rel in reg_files {
-        if is_excluded_rel_path(rel) {
-            continue;
-        }
-        let src = config_dir.join(rel);
-        let Ok(meta) = std::fs::symlink_metadata(&src) else {
-            continue;
-        };
-        if meta.file_type().is_file() && seen.insert(rel.clone()) {
-            rel_paths.push(rel.clone());
-        }
-    }
 
     for dir_rel in reg_dirs {
         if is_excluded_rel_path(dir_rel) {
@@ -433,7 +430,17 @@ fn copy_allowlisted_files(
         }
     }
 
-    rel_paths.sort();
+    for rel in reg_files {
+        if is_excluded_rel_path(rel) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(config_dir.join(rel)) else {
+            continue;
+        };
+        if meta.file_type().is_file() && seen.insert(rel.clone()) {
+            rel_paths.push(rel.clone());
+        }
+    }
 
     let mut entries = Vec::with_capacity(rel_paths.len());
     for rel in rel_paths {
@@ -442,7 +449,11 @@ fn copy_allowlisted_files(
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::copy(&src, &dst)?;
+        match std::fs::copy(&src, &dst) {
+            Ok(_) => {}
+            Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(failed) => return Err(failed.into()),
+        }
         let (sha256, size_bytes) = archive::sha256_file(&dst)?;
         entries.push(BackupFileEntry {
             path: rel,
@@ -451,6 +462,7 @@ fn copy_allowlisted_files(
         });
     }
 
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(entries)
 }
 

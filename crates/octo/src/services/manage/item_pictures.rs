@@ -40,7 +40,7 @@ impl PictureOf {
     }
 
     pub fn path(self, data: &Path, id: &str) -> PathBuf {
-        data.join(self.dir()).join(format!("{id}.jpg"))
+        crate::services::config_folder::at(data, self.dir()).join(format!("{id}.jpg"))
     }
 
     /// The cover id apps load the picture by.

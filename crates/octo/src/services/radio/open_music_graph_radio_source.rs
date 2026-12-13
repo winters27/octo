@@ -300,7 +300,7 @@ struct UpdateWorker {
 
 impl UpdateWorker {
     async fn run_flight(self, flight_id: u64) -> FlightResult {
-        let dl_tmp = self.store.config_dir().join(DL_TEMP_FILENAME);
+        let dl_tmp = crate::services::config_folder::at(self.store.config_dir(), DL_TEMP_FILENAME);
         let guard = FlightGuard {
             meta: Arc::clone(&self.meta),
             flight_id,
@@ -408,7 +408,7 @@ impl UpdateWorker {
         }
 
         let path_lower = response.url().path().to_ascii_lowercase();
-        let dl_tmp = self.store.config_dir().join(DL_TEMP_FILENAME);
+        let dl_tmp = crate::services::config_folder::at(self.store.config_dir(), DL_TEMP_FILENAME);
         let _tmp_guard = TempFileGuard::new(dl_tmp.clone());
 
         let downloaded = match tokio::time::timeout(self.total_timeout, async {

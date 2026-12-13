@@ -360,7 +360,7 @@ mod tests {
     use chrono::TimeZone;
 
     use super::*;
-    use crate::services::backup::registry::DEFAULT_BACKUP_FILES;
+    use crate::services::config_folder;
 
     fn compress_test_print(items: &[u32]) -> String {
         const MAX_NORMAL: u8 = 7;
@@ -444,7 +444,7 @@ mod tests {
 
     #[test]
     fn scope_cap_backup_and_putback_cleanup() {
-        assert!(DEFAULT_BACKUP_FILES.contains(&BAD_COPIES_FILENAME));
+        assert!(config_folder::entry(BAD_COPIES_FILENAME).is_some_and(config_folder::Entry::is_kept));
 
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join(BAD_COPIES_FILENAME);

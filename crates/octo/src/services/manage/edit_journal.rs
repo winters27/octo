@@ -129,7 +129,7 @@ impl EditJournal {
         library: LibraryStore,
         runtime: tokio::runtime::Handle,
     ) -> io::Result<EditJournal> {
-        let runs = data_dir.join("edit-runs");
+        let runs = crate::services::config_folder::at(data_dir, "edit-runs");
         fs::create_dir_all(&runs)?;
         Ok(EditJournal {
             files,

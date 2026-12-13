@@ -387,11 +387,11 @@ impl TransitionStore {
     /// The store in `dir` (`<dir>/transition-profiles.json` and `<dir>/transition-profiles/`).
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         let dir = dir.into();
-        let index_path = dir.join("transition-profiles.json");
+        let index_path = crate::services::config_folder::at(&dir, "transition-profiles.json");
         let index = load(&index_path);
         let with_bpm = AtomicUsize::new(count_bpm(&index));
         TransitionStore {
-            dir: dir.join("transition-profiles"),
+            dir: crate::services::config_folder::at(&dir, "transition-profiles"),
             index_path,
             inner: Mutex::new(Inner {
                 index,

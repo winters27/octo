@@ -75,7 +75,9 @@ const ARTIST_PICTURE: &str = "artist.jpg";
 
 /// `<data>/edit-runs/<run>/covers`.
 pub fn covers_dir(data: &Path, run: &str) -> PathBuf {
-    data.join("edit-runs").join(run).join("covers")
+    crate::services::config_folder::at(data, "edit-runs")
+        .join(run)
+        .join("covers")
 }
 
 /// Whether what run `target` saved before it changed anything is still kept: a cover run's
@@ -514,7 +516,7 @@ fn write_pictures(
 /// folder whose last change is older. A folder that cannot be removed now is tried again by the
 /// next run. Blocking.
 pub fn prune_saved(data: &Path, now: SystemTime) {
-    let Ok(runs) = std::fs::read_dir(data.join("edit-runs")) else {
+    let Ok(runs) = std::fs::read_dir(crate::services::config_folder::at(data, "edit-runs")) else {
         return;
     };
     let keep = Duration::from_secs(COVER_KEEP_DAYS * 86_400);

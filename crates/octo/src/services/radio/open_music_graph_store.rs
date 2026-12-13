@@ -1004,8 +1004,8 @@ impl OpenMusicGraphStore {
         built_in_fallback: Option<PathBuf>,
     ) -> Self {
         let config_dir = config_dir.as_ref().to_path_buf();
-        let graph_path = config_dir.join(GRAPH_FILENAME);
-        let overlay_path = config_dir.join(OVERLAY_FILENAME);
+        let graph_path = crate::services::config_folder::at(&config_dir, GRAPH_FILENAME);
+        let overlay_path = crate::services::config_folder::at(&config_dir, OVERLAY_FILENAME);
         let unrooted = UNROOTED.allow(&config_dir);
         let overlay = load_overlay(&overlay_path);
         let pick = open_newest_graph(
@@ -1239,7 +1239,7 @@ impl OpenMusicGraphStore {
         };
 
         let chained = Cursor::new(prefix[..prefix_len].to_vec()).chain(reader);
-        let tmp_path = self.config_dir.join(".octo-music-graph.tmp");
+        let tmp_path = crate::services::config_folder::at(&self.config_dir, ".octo-music-graph.tmp");
         let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
         let write_result = gated_fs::unrooted_sync::<Result<u64, StageError>, _>(&tmp_path, |p| {
             let mut out = File::create(p)?;

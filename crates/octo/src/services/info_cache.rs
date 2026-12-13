@@ -63,7 +63,7 @@ impl InfoCache {
 
     /// The cache in `config_dir` ([`INFO_CACHE_DB`]).
     pub fn in_config(config_dir: &Path) -> Self {
-        Self::new(config_dir.join(INFO_CACHE_DB))
+        Self::new(crate::services::config_folder::at(config_dir, INFO_CACHE_DB))
     }
 
     async fn store(&self) -> Option<&Store> {

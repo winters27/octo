@@ -243,7 +243,7 @@ impl AccountStore {
     /// [`Self::ensure_open`] or [`Self::open_if_present`] is called.
     pub fn new(config_dir: &Path) -> Self {
         Self {
-            db_path: config_dir.join(ACCOUNTS_DB),
+            db_path: crate::services::config_folder::at(config_dir, ACCOUNTS_DB),
             live: RwLock::new(None),
             open_lock: Mutex::new(()),
             cached_first_admin: RwLock::new(None),

@@ -893,7 +893,7 @@ impl OwnLibraryService {
 
     /// Path of the own-library SQLite database file in the config folder.
     pub fn db_path(&self) -> PathBuf {
-        self.config_dir.join(LIBRARY_DB)
+        crate::services::config_folder::at(&self.config_dir, LIBRARY_DB)
     }
 
     /// Placement gate parts handed to this service at construction.
@@ -1118,7 +1118,7 @@ impl OwnLibraryService {
             if cancel.is_cancelled() || !self.is_enabled_now() || self.life.lock().is_some() {
                 return;
             }
-            let path = self.config_dir.join(LIBRARY_DB);
+            let path = crate::services::config_folder::at(&self.config_dir, LIBRARY_DB);
             match (self.seams.open_store)(&path) {
                 Ok(store) => {
                     let _ = self.open_retry.lock().take();
@@ -1141,7 +1141,7 @@ impl OwnLibraryService {
         if self.life.lock().is_some() {
             return;
         }
-        let path = self.config_dir.join(LIBRARY_DB);
+        let path = crate::services::config_folder::at(&self.config_dir, LIBRARY_DB);
         let store = match (self.seams.open_store)(&path) {
             Ok(store) => store,
             Err(error) => {
@@ -2078,7 +2078,7 @@ impl OwnLibraryService {
         if self.life.lock().is_some() {
             return Ok(());
         }
-        let path = self.config_dir.join(LIBRARY_DB);
+        let path = crate::services::config_folder::at(&self.config_dir, LIBRARY_DB);
         match (self.seams.open_store)(&path) {
             Ok(store) => {
                 self.stop_open_retry().await;

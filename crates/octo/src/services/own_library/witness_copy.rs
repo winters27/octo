@@ -115,7 +115,7 @@ impl WitnessCopyOps for RealWitnessCopyOps {
 
 /// Returns `<config_dir>/library-witnesses.json`.
 pub fn copy_path(config_dir: &Path) -> PathBuf {
-    config_dir.join(WITNESS_COPY_FILE)
+    crate::services::config_folder::at(config_dir, WITNESS_COPY_FILE)
 }
 
 /// Reads and parses the witness copy at `path`.
