@@ -876,7 +876,7 @@
               </div>
               <select class="set-input" id="f-library-path" name="Subsonic.LibraryPath" data-restart="true" disabled></select>
             </div>
-            <div class="set-row">
+            <div class="set-row" id="library-choice-row">
               <div class="set-info">
                 <div class="set-info-t">Save songs in</div>
                 <div class="set-info-d">Navidrome's folder is best: new songs show up in your library on their own.</div>
@@ -890,10 +890,11 @@
               </div>
               <input type="checkbox" id="f-autodetect-path" name="Subsonic.AutoDetectDownloadPath" hidden />
             </div>
-            <div class="set-row stack" data-depends-on="f-save-songs-in" data-depends-when="chosen" data-depends-hide>
+            <div class="set-row stack" id="library-folder-row" data-depends-on="f-save-songs-in" data-depends-when="chosen" data-depends-hide>
               <div class="set-info">
                 <div class="set-info-t">Folder</div>
-                <div class="set-info-d">A folder inside Octo. <code>/music</code> to begin with.</div>
+                <div class="set-info-d" id="library-folder-words">A folder inside Octo. <code>/music</code> to begin with.</div>
+                <div class="set-info-d" id="library-folder-words-octo" hidden>Your music folder: Octo plays the songs in it and saves new ones there. <code>/music</code> to begin with.</div>
                 <div class="set-info-more">This is a folder inside Octo's container, not on your computer. To use a different folder on your computer, change <code>DOWNLOAD_PATH</code> in <code>.env</code> and restart Octo.</div>
               </div>
               <div class="field-inline">
@@ -985,10 +986,11 @@
         <div class="set-section">
           <div class="set-head">
             <h3 class="set-title">Octo's own library</h3>
-            <p class="set-desc">Octo's own index of your music folder. Navidrome keeps serving your music.</p>
+            <p class="set-desc" id="own-library-words">Octo's own index of your music folder. Navidrome keeps serving your music.</p>
+            <p class="set-desc" id="own-library-words-octo" hidden>Octo plays your music from its own index of your music folder, and keeps it up to date.</p>
           </div>
           <form data-section="own-library" class="set-card" id="own-library-form">
-            <div class="set-row">
+            <div class="set-row" id="own-library-enabled-row">
               <div class="set-info">
                 <div class="set-info-t">Keep Octo's own index</div>
                 <div class="set-info-d">Octo reads your music folder and keeps what it finds in its library database, beside its settings. Its state shows on the Status page.</div>
@@ -996,7 +998,7 @@
               </div>
               <label class="switch"><input type="checkbox" id="f-own-library-enabled" name="OwnLibrary.Enabled" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
-            <details class="set-more">
+            <details class="set-more" id="own-library-more">
               <summary>More settings</summary>
               <div class="set-row">
                 <div class="set-info">
@@ -4911,7 +4913,7 @@
 
         <div class="users-libs" id="ue-libs-section" hidden></div>
         <details class="users-disclosure">
-          <summary>Subsonic permissions &amp; playback cap</summary>
+          <summary>What their apps may do, and streaming quality</summary>
           <div class="users-roles-grid">
             <label class="users-role-check"><input type="checkbox" id="ue-role-stream" checked /><span>Stream audio</span></label>
             <label class="users-role-check"><input type="checkbox" id="ue-role-download" checked /><span>Download files</span></label>

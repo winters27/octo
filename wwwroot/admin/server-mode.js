@@ -81,9 +81,15 @@
     }
   }
 
-  // Parts of a pane whose per-item lists live in the web player in Octo mode: `hide` ids get
-  // data-manage-hidden, `show` ids (cards that point at the player) are shown.
+  // Parts of a pane that differ in Octo mode: `hide` ids get data-manage-hidden, `show` ids are
+  // shown. Most are per-item lists that live in the web player and the cards that point there;
+  // the Library folder page's are what Navidrome decides in the other mode, whose fields stay in
+  // the page so a save sends their stored values back.
   const MANAGE_PANES = {
+    library: {
+      hide: ['library-pick-row', 'library-choice-row', 'library-folder-words', 'own-library-words', 'own-library-enabled-row'],
+      show: ['library-folder-words-octo', 'own-library-words-octo'],
+    },
     health: {
       hide: ['health-overview', 'health-refresh', 'health-gate', 'health-result', 'health-run-wrap', 'health-body', 'health-foot'],
       show: ['health-overview-octo', 'health-manage-card'],
@@ -116,7 +122,7 @@
     return normalizeMode(modeValue) === 'octo' && Object.hasOwn(MANAGE_PANES, section);
   }
 
-  // Hides or shows the manage parts for the mode this server started in, and moves the player
+  // Hides or shows those parts for the mode this server started in, and moves the player
   // caps to the Users pane in Octo mode (back to Smart playlists otherwise).
   function applyManagePanes(doc, modeValue) {
     if (!doc || typeof doc.getElementById !== 'function') return;
@@ -133,6 +139,9 @@
         if (el) el.hidden = !isOcto;
       }
     }
+    // Octo always reads the folder set here, whichever folder was chosen in Navidrome mode, so its
+    // row no longer waits for "A folder I choose".
+    doc.getElementById('library-folder-row')?.setAttribute?.('data-depends-when', isOcto ? 'chosen|navidrome' : 'chosen');
     const caps = doc.getElementById('sp-caps-section');
     const target = doc.getElementById(isOcto ? 'users-caps-slot' : 'sp-caps-home');
     if (caps && target && caps.parentNode !== target && typeof target.appendChild === 'function') {

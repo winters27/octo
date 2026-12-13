@@ -1188,6 +1188,7 @@ async function refreshStatus() {
     if (typeof data.startupMode === 'string' && data.startupMode !== startupMode) {
       startupMode = data.startupMode;
       globalThis.OctoServerMode?.applyManagePanes?.(document, startupMode);
+      if (typeof syncDependents === 'function') syncDependents();
     }
     if (typeof data.playerUrl === 'string' && data.playerUrl) managePlayerUrl = data.playerUrl;
     globalThis.OctoServerMode?.applyManageLinks?.(document, managePlayerUrl);
@@ -1475,6 +1476,7 @@ function syncOwnLibrarySettings() {
   const quickEl = document.getElementById('f-own-library-quick');
   const zeroNote = document.getElementById('own-library-quick-zero-note');
   const octoServes = ownLibraryMode === 'octo';
+  if (octoServes && typeof openFoldOnce === 'function') openFoldOnce(document.getElementById('own-library-more'), true);
   if (watchEl) watchEl.disabled = !octoServes;
   if (watchRow) watchRow.classList.toggle('is-disabled', !octoServes);
   if (watchDesc) {
@@ -8381,6 +8383,17 @@ function libraryStatusLines(status) {
   const line = (state, words, more = '') =>
     `<div class="dot-line"><span class="status-dot ${state}" aria-hidden="true"></span><div class="dot-line-body"><div class="set-info-d">${words}</div>${more}</div></div>`;
   const lines = [];
+  if (status.serverMode === 'octo') {
+    const folder = `<code>${esc(status.effectiveDownloadPath || '(unset)')}</code>`;
+    if (!status.visibleToOcto) {
+      return line('bad', `Octo can't find your music folder, ${folder}.`,
+        `<div class="set-info-more">In Docker, give Octo's container a folder at this path. Or pick another one below.</div>`);
+    }
+    return line('ok', `Octo plays the music in ${folder}.`)
+      + (status.writable
+        ? line('ok', 'New songs are saved there too.')
+        : line('bad', `Octo can't write to ${folder}, so new songs can't be saved.`));
+  }
   const navidromeFolder = `<code>${esc(status.navidromeReports || '')}</code>`;
   if (status.navidromeReports && status.visibleToOcto) {
     lines.push(line('ok', `Navidrome keeps your music in ${navidromeFolder}. Octo can see it.`));
