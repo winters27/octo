@@ -6,7 +6,7 @@ use octo_core::settings::AppSettings;
 use serde_json::{Value, json};
 
 use super::{UpdateFixture, app, request, send};
-use crate::app::AppState;
+use crate::app::{AppState, TestServices};
 use crate::controllers::admin::lastfm::{
     ARTIST_MIX_NOTE, RADIO_ARTIST_GENRE_NOTE, RADIO_DISCOVERY_NOTE, RADIO_TAG_NOTE,
 };
