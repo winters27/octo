@@ -4,7 +4,7 @@
 //! and the report after it.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::Connection;
 use rusqlite::types::{Value, ValueRef};
@@ -118,8 +118,13 @@ impl NdRow<'_> {
     /// The moment in Unix milliseconds. A date that can't be read is counted, and the row comes
     /// without it.
     pub(super) fn date(&self, name: &str) -> Option<i64> {
+        self.date_ns(name).map(|ns| ns / NS_PER_MS)
+    }
+
+    /// [`Self::date`] in Unix nanoseconds, as fine as Navidrome kept it.
+    pub(super) fn date_ns(&self, name: &str) -> Option<i64> {
         let cell = self.cell(name);
-        let found = navidrome_ms(ValueRef::from(cell));
+        let found = navidrome_ns(ValueRef::from(cell));
         if found.is_none() && !no_date(cell) {
             self.date_lost.set(true);
         }
@@ -142,29 +147,51 @@ fn no_date(cell: &Value) -> bool {
     }
 }
 
-/// A Navidrome time as Unix milliseconds: text with or without an offset, or a Unix number of
+const NS_PER_MS: i64 = 1_000_000;
+
+/// Each moment as Unix milliseconds in the order they happened. Navidrome dates several things
+/// within one millisecond, and the later of two must still come out later.
+pub(super) fn in_their_order(moments: HashMap<String, i64>) -> HashMap<String, i64> {
+    let mut moments: Vec<(i64, String)> = moments.into_iter().map(|(id, ns)| (ns, id)).collect();
+    moments.sort_unstable();
+    let mut last: Option<(i64, i64)> = None;
+    moments
+        .into_iter()
+        .map(|(ns, id)| {
+            let ms = match last {
+                Some((before, ms)) if before == ns => ms,
+                Some((_, ms)) => (ns / NS_PER_MS).max(ms + 1),
+                None => ns / NS_PER_MS,
+            };
+            last = Some((ns, ms));
+            (id, ms)
+        })
+        .collect()
+}
+
+/// A Navidrome time as Unix nanoseconds: text with or without an offset, or a Unix number of
 /// seconds, milliseconds, microseconds or nanoseconds. Empty, zero and unreadable times, and any
 /// before 1970 (Go's zero time is year 1), answer None.
-pub(super) fn navidrome_ms(value: ValueRef<'_>) -> Option<i64> {
+pub(super) fn navidrome_ns(value: ValueRef<'_>) -> Option<i64> {
     let number = |n: i64| match n.unsigned_abs() {
-        0..100_000_000_000 => n.saturating_mul(1_000),
-        100_000_000_000..100_000_000_000_000 => n,
-        100_000_000_000_000..100_000_000_000_000_000 => n / 1_000,
-        _ => n / 1_000_000,
+        0..100_000_000_000 => n.saturating_mul(1_000_000_000),
+        100_000_000_000..100_000_000_000_000 => n.saturating_mul(1_000_000),
+        100_000_000_000_000..100_000_000_000_000_000 => n.saturating_mul(1_000),
+        _ => n,
     };
-    let ms = match value {
+    let ns = match value {
         ValueRef::Integer(n) => number(n),
         ValueRef::Real(n) if n.is_finite() => number(n as i64),
         ValueRef::Text(raw) | ValueRef::Blob(raw) => {
             let text = std::str::from_utf8(raw).ok()?.trim();
             match text.parse::<i64>() {
                 Ok(n) => number(n),
-                Err(_) => utc_moment(text)?.timestamp_millis(),
+                Err(_) => utc_moment(text)?.timestamp_nanos_opt()?,
             }
         }
         ValueRef::Null | ValueRef::Real(_) => return None,
     };
-    (ms > 0).then_some(ms)
+    (ns >= NS_PER_MS).then_some(ns)
 }
 
 impl<'c> NdTables<'c> {

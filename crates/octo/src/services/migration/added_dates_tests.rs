@@ -7,7 +7,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::super::aes_gcm::DEFAULT_NAVIDROME_KEY;
-use super::super::nd_tables::navidrome_ms;
+use super::super::nd_tables::navidrome_ns;
 use super::super::tests::{build_fixture_navidrome_db, write_tagged_mp3};
 use super::super::{
     MigrationOptions, MigrationReport, reconcile_pending_source_aliases, run_navidrome_migration,
@@ -17,6 +17,10 @@ use crate::app::{AppState, TestServices};
 use crate::services::library_server::query::{
     AlbumListQuery, AlbumListSort, LibraryQuery, LibraryScope as QueryScope,
 };
+
+fn navidrome_ms(value: ValueRef<'_>) -> Option<i64> {
+    navidrome_ns(value).map(|ns| ns / 1_000_000)
+}
 
 struct Song {
     id: &'static str,

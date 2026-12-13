@@ -15,6 +15,7 @@ use tracing::{info, warn};
 use unicode_normalization::UnicodeNormalization;
 
 use super::added_dates::navidrome_dates;
+use super::artist_pictures;
 use super::binder::reconcile_pending_source_aliases;
 use super::editions;
 use super::library_map;
@@ -269,7 +270,15 @@ pub async fn run_navidrome_migration_with(
         .iter()
         .map(|library| (library.id.max(1), library.path.clone()))
         .collect();
-    library_roots.insert(1, state.music_folder.current_string());
+    let configured = state.music_folder.configured_at_start_string();
+    library_roots.insert(
+        1,
+        if Path::new(&configured).is_dir() {
+            configured
+        } else {
+            state.music_folder.current_string()
+        },
+    );
     let library_open = lib_store.is_some();
     if let Some(lib_store) = lib_store {
         let nd_libs = snap.libraries.clone();
@@ -568,6 +577,7 @@ pub async fn run_navidrome_migration_with(
     }
 
     let listened = listening_plays(&snap, &octo_ids);
+    let picture_ids = octo_ids.clone();
 
     // 3. Stars, ratings, play counts, playlists, queues, bookmarks and shares in userdata.db
     let written = {
@@ -730,6 +740,25 @@ pub async fn run_navidrome_migration_with(
             switched_to_octo_mode = true;
         }
     }
+
+    let pictures_unreadable = {
+        let (snap, data) = (Arc::clone(&snap), state.user_data.db_path());
+        ud_store
+            .write(move |tx| {
+                let Some(data) = data.parent() else {
+                    return Ok(0);
+                };
+                Ok(artist_pictures::carry(
+                    tx,
+                    data,
+                    &snap.artist_pictures,
+                    &picture_ids,
+                )?)
+            })
+            .await
+            .map_err(|e| MigrationError::Failed(format!("Could not bring the artist pictures: {e}")))?
+    };
+    not_carried.extend(artist_pictures::unreadable_sentence(pictures_unreadable));
 
     let reconcile_outcome =
         reconcile_pending_source_aliases(&state.own_library, &state.accounts, &state.user_data).await?;

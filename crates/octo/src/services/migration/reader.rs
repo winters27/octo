@@ -4,9 +4,10 @@
 //! so SQLite never writes WAL/SHM sidecars or mutates mtime in Navidrome's data folder.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::DateTime;
+use md5::{Digest as _, Md5};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -14,8 +15,9 @@ use serde_json::{Map, Value, json};
 use super::aes_gcm::{
     DEFAULT_NAVIDROME_KEY, NAVIDROME_KEY_SUM_PROPERTY, decrypt_navidrome_password, navidrome_key_sum,
 };
+use super::artist_pictures::artist_picture;
 use super::model::SourceKind;
-use super::nd_tables::{NdTables, Unreadable};
+use super::nd_tables::{NdTables, Unreadable, in_their_order};
 use super::passwords::{
     UnusableUsername, UserPasswordOutcome, not_carried, plan_passwords_without_accounts, unusable_usernames,
 };
@@ -135,8 +137,12 @@ pub struct NavidromeSnapshot {
     pub listen_brainz_tokens: Vec<(String, String)>,
     /// Each dated play Navidrome kept.
     pub plays: Vec<NdMigPlay>,
-    /// Pictures people uploaded for playlists, artists and stations.
+    /// Pictures people uploaded for playlists and stations.
     pub pictures: usize,
+    /// Each picture uploaded for an artist: their id and the file.
+    pub artist_pictures: Vec<(String, PathBuf)>,
+    /// Uploaded artist pictures whose file is not beside the database.
+    pub pictures_not_there: usize,
     /// Share links to music Navidrome no longer has.
     pub dead_shares: usize,
     /// Whether this Navidrome says who may use which library.
@@ -242,9 +248,19 @@ impl NavidromeSnapshot {
                 )
             });
         }
+        if self.pictures_not_there > 0 {
+            lines.push(if self.pictures_not_there == 1 {
+                "1 artist picture you uploaded isn't beside navidrome.db, so it stays in Navidrome. Give Octo Navidrome's whole data folder and run the move again to bring it.".to_string()
+            } else {
+                format!(
+                    "{} artist pictures you uploaded aren't beside navidrome.db, so they stay in Navidrome. Give Octo Navidrome's whole data folder and run the move again to bring them.",
+                    grouped(self.pictures_not_there as u64)
+                )
+            });
+        }
         if self.pictures > 0 {
             lines.push(format!(
-                "{} uploaded for playlists, artists or stations {} in Navidrome. Octo has no place for {} yet.",
+                "{} uploaded for playlists or stations {} in Navidrome. Octo has no place for {} yet.",
                 if self.pictures == 1 {
                     "1 picture".to_string()
                 } else {
@@ -304,6 +320,7 @@ pub struct NdMigAlbum {
     pub id: String,
     pub name: String,
     pub album_artist: String,
+    pub release_date: String,
     pub missing: bool,
     pub added_ms: Option<i64>,
 }
@@ -380,6 +397,7 @@ pub struct NdMigShare {
     pub resource_ids: Vec<String>,
     pub expires_at: Option<String>,
     pub visit_count: i64,
+    pub last_visited_at: Option<String>,
     pub downloadable: bool,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
@@ -594,6 +612,27 @@ fn music_folder_before_libraries(tables: &mut NdTables<'_>) -> Option<String> {
         .find(|path| !path.trim().is_empty())
 }
 
+/// The ids an album had in Navidrome 0.5x: a hash of its artist, name and release date. An upgrade
+/// gives albums new ids and leaves share links on the old ones, which then open empty.
+fn ids_before_the_upgrade(album: &NdMigAlbum) -> [String; 2] {
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let id = |text: String| {
+        let mut rest = u128::from_be_bytes(Md5::digest(text.as_bytes()).into());
+        let mut id = [b'0'; 22];
+        for digit in id.iter_mut().rev() {
+            *digit = DIGITS[(rest % 62) as usize];
+            rest /= 62;
+        }
+        id.iter().map(|digit| char::from(*digit)).collect()
+    };
+    let named = format!(
+        "{}\\{}",
+        album.album_artist.to_lowercase(),
+        album.name.to_lowercase()
+    );
+    [id(format!("{named}\\{}", album.release_date)), id(named)]
+}
+
 /// Reads the full Navidrome database read-only into memory.
 pub fn read_navidrome_snapshot(
     path: &Path,
@@ -706,7 +745,8 @@ pub fn read_navidrome_snapshot(
         },
     );
 
-    let songs = tables.read(
+    let mut added = HashMap::new();
+    let mut songs = tables.read(
         "media_file",
         "songs",
         &[
@@ -726,8 +766,10 @@ pub fn read_navidrome_snapshot(
             "track_number",
         ],
         |row| {
+            let id = row.needed("id")?;
+            added.extend(row.date_ns("created_at").map(|at| (id.clone(), at)));
             Ok(Some(NdMigSong {
-                id: row.needed("id")?,
+                id,
                 library_id: row.number("library_id")?.unwrap_or(1),
                 path: row.text("path")?,
                 album_id: row.text("album_id")?,
@@ -742,34 +784,60 @@ pub fn read_navidrome_snapshot(
                 missing: row.flag("missing")?,
                 disc: row.number("disc_number")?.unwrap_or(0),
                 track: row.number("track_number")?.unwrap_or(0),
-                added_ms: row.date("created_at"),
+                added_ms: None,
                 birth_ms: row.date("birth_time"),
             }))
         },
     );
+    let added = in_their_order(added);
+    for song in &mut songs {
+        song.added_ms = added.get(&song.id).copied();
+    }
 
-    let albums = tables.read(
+    let mut added = HashMap::new();
+    let mut albums = tables.read(
         "album",
         "albums",
-        &["id", "name", "album_artist", "missing", "created_at"],
+        &[
+            "id",
+            "name",
+            "album_artist",
+            "release_date",
+            "missing",
+            "created_at",
+        ],
         |row| {
+            let id = row.needed("id")?;
+            added.extend(row.date_ns("created_at").map(|at| (id.clone(), at)));
             Ok(Some(NdMigAlbum {
-                id: row.needed("id")?,
+                id,
                 name: row.text("name")?,
                 album_artist: row.text("album_artist")?,
+                release_date: row.text("release_date")?,
                 missing: row.flag("missing")?,
-                added_ms: row.date("created_at"),
+                added_ms: None,
             }))
         },
     );
+    let added = in_their_order(added);
+    for album in &mut albums {
+        album.added_ms = added.get(&album.id).copied();
+    }
 
     let mut pictures = 0usize;
+    let mut artist_pictures = Vec::new();
+    let mut pictures_not_there = 0usize;
     let artists = tables.read("artist", "artists", &["id", "name", "uploaded_image"], |row| {
-        pictures += usize::from(!row.text("uploaded_image")?.trim().is_empty());
-        Ok(Some(NdMigArtist {
-            id: row.needed("id")?,
-            name: row.text("name")?,
-        }))
+        let id = row.needed("id")?;
+        let name = row.text("name")?;
+        let picture = row.text("uploaded_image")?;
+        if !picture.trim().is_empty() {
+            match artist_picture(path, picture.trim()) {
+                Some(path) => artist_pictures.push((id.clone(), path)),
+                None => pictures_not_there += 1,
+            }
+        }
+        Ok(Some(NdMigArtist { id, name }))
     });
 
     let annotations = tables.read(
@@ -945,12 +1013,21 @@ pub fn read_navidrome_snapshot(
             "resource_type",
             "expires_at",
             "visit_count",
+            "last_visited_at",
             "downloadable",
             "created_at",
             "updated_at",
         ],
         |row| {
-            let named = comma_list(&row.text("resource_ids")?);
+            let mut named = comma_list(&row.text("resource_ids")?);
+            let kind = row.text("resource_type")?.trim().to_ascii_lowercase();
+            if kind == "album" && !named.iter().any(|id| albums.iter().any(|album| album.id == *id)) {
+                named = albums
+                    .iter()
+                    .filter(|album| ids_before_the_upgrade(album).iter().any(|id| named.contains(id)))
+                    .map(|album| album.id.clone())
+                    .collect();
+            }
             let songs_of = |owner: fn(&NdMigSong) -> &String| -> Vec<String> {
                 let mut found: Vec<_> = songs
                     .iter()
@@ -969,7 +1046,7 @@ pub fn read_navidrome_snapshot(
                 });
                 found.into_iter().map(|(_, song)| song.id.clone()).collect()
             };
-            let resource_ids = match row.text("resource_type")?.trim().to_ascii_lowercase().as_str() {
+            let resource_ids = match kind.as_str() {
                 "album" => songs_of(|song| &song.album_id),
                 "artist" => songs_of(|song| &song.artist_id),
                 "playlist" => named
@@ -990,6 +1067,7 @@ pub fn read_navidrome_snapshot(
                 resource_ids,
                 expires_at: row.date("expires_at").and_then(utc_text),
                 visit_count: row.number("visit_count")?.unwrap_or(0).max(0),
+                last_visited_at: row.date("last_visited_at").and_then(utc_text),
                 downloadable: row.number("downloadable")?.unwrap_or(1) != 0,
                 created_at: row.date("created_at").and_then(utc_text),
                 updated_at: row.date("updated_at").and_then(utc_text),
@@ -1132,6 +1210,8 @@ pub fn read_navidrome_snapshot(
         listen_brainz_tokens,
         plays,
         pictures,
+        artist_pictures,
+        pictures_not_there,
         dead_shares,
         library_access_known: tables.has(grants_table),
         unread,

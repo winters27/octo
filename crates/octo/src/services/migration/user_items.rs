@@ -17,6 +17,7 @@ use crate::services::user_data::PlaySet;
 use crate::services::user_data::utc::utc_moment;
 
 /// The Octo ids of everything already matched, by Navidrome's kind and id.
+#[derive(Clone)]
 pub(super) struct OctoIds(HashMap<(String, String), String>);
 
 impl OctoIds {
@@ -32,7 +33,7 @@ impl OctoIds {
     }
 
     /// The Octo id, or Navidrome's own until the item is found.
-    fn of(&self, kind: &str, id: &str) -> String {
+    pub(super) fn of(&self, kind: &str, id: &str) -> String {
         self.0
             .get(&(kind.to_string(), id.to_string()))
             .cloned()
