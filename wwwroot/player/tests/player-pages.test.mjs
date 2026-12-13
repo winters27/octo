@@ -204,6 +204,21 @@ test('on a phone the station cards fit the screen, two-button rows wrap under th
   assert.match(manage, /\.m-rule:not\(\.is-fixed\) > \.m-rule-x \{ position: absolute; right: 0;/);
 });
 
+test('touch reaches 44px on every page, and the widened links never lose their separator dot', () => {
+  const css = read('../player.css');
+  const touch = css.slice(css.lastIndexOf('@media (pointer: coarse) {'));
+  for (const name of ['.btn:not(.btn-sm)', '.sort-select', '.menu-item', '.radio-mode-pill']) assert.ok(touch.slice(0, touch.indexOf('min-height: 44px')).includes(name), name);
+  const reach = touch.slice(touch.indexOf('.btn-sm::before'), touch.indexOf('translate(-50%, -50%)'));
+  for (const name of ['.feature-play', '.album-card-add', '.search-clear', '.detail-artist-link', '.switch']) assert.ok(reach.includes(`${name}::before`), name);
+  assert.match(reach, /width: max\(100%, 44px\);\s*height: max\(100%, 44px\);/);
+  assert.match(touch, /\.range-bar \{ height: 44px;/);
+  assert.match(read('../manage.css'), /\.m-ctl,\s*\.m-sort \.sort-select \{ height: 44px; \}/);
+  assert.match(read('../radio-stations.css'), /\.rs-home::after/);
+  assert.match(read('../radio-stations.css'), /\.rs-row \.pp-meta \{ clip-path: inset\(-26px 0 -26px 15px\); \}/);
+  assert.match(css, /\.kbd-chip \{\s*flex-shrink: 0;[^}]*white-space: nowrap;/);
+  assert.match(css, /\.home-head-row h1 \{ min-width: 0; max-width: 100%; \}/);
+});
+
 test('opening Add to playlist twice never adds the first song as well', () => {
   const app = read('../app.js');
   assert.doesNotMatch(app, /\$\('modal-body'\)\??\.addEventListener|(?<![\w.$])body\.addEventListener\('click'/);

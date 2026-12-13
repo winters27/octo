@@ -1002,5 +1002,27 @@ html[data-theme="daylight"] .m-smart-preview { background: rgb(24 32 38 / 0.03);
   .m-sheet .m-link,
   .m-sheet .m-limit-toggle { min-height: 44px; }
   .m-rule:not(.is-fixed) { padding-right: 48px; }
+  .m-ctl,
+  .m-sort .sort-select { height: 44px; }
+  .m-switch-opt { position: relative; min-width: 44px; height: 38px; }
+  .m-switch-opt::before { content: ''; position: absolute; inset: -3px 0; }
+  .m-headrow { height: 46px; }
+  .m-headrow .m-cell { overflow: visible; }
+  .m-link,
+  .m-colhead,
+  .m-headrow .m-check { position: relative; }
+  .m-link::before,
+  .m-colhead::before,
+  .m-headrow .m-check::before,
+  .m-card-menu::before,
+  .m-card-play::before {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: max(100%, 44px);
+    height: max(100%, 44px);
+    transform: translate(-50%, -50%);
+  }
   .m-rule:not(.is-fixed) > .m-rule-x { top: 22px; }
 }

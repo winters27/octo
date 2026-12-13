@@ -1959,6 +1959,7 @@ html[data-theme="daylight"] .topbar-actions .btn-round.active {
   gap: 16px;
   flex-wrap: wrap;
 }
+.home-head-row h1 { min-width: 0; max-width: 100%; }
 .home-shuffle-btn {
   flex-shrink: 0;
   min-height: 34px;
@@ -5218,7 +5219,9 @@ html[data-theme="daylight"] .settings-select { background-color: #ffffff; }
   font-size: 13px;
 }
 .kbd-chip {
+  flex-shrink: 0;
   min-width: 22px;
+  white-space: nowrap;
   padding: 2px 7px;
   border-radius: 6px;
   background: var(--inset);
@@ -7368,5 +7371,65 @@ html[data-theme="daylight"] .fix-banner.is-error {
   .fix-putback-card {
     flex-direction: column;
     align-items: stretch;
+  }
+}
+
+@media (pointer: coarse) {
+  .btn:not(.btn-sm),
+  .sort-select,
+  .inline-filter,
+  .menu-item,
+  .foot-link,
+  .radio-mode-pill { min-height: 44px; }
+  .detail-actions .btn { padding: 0 16px; }
+  .detail-actions .btn-icon-sm { width: 44px; padding: 0; }
+  .dock-art { width: 44px; height: 44px; }
+
+  .detail-artist-link,
+  .octo-upgrade-dismiss { position: relative; }
+  .btn-sm::before,
+  .feature-play::before,
+  .album-card-add::before,
+  .card-more-btn::before,
+  .octo-upgrade-dismiss::before,
+  .search-clear::before,
+  .detail-artist-link::before,
+  .switch::before {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: max(100%, 44px);
+    height: max(100%, 44px);
+    transform: translate(-50%, -50%);
+  }
+  .imm-tab::before,
+  .queue-tab::before { content: ''; position: absolute; inset: -6px 0; }
+
+  .range-bar { height: 44px; margin: -8px 0; }
+  .imm-vol-bar { margin: 0; }
+  .imm-artist.is-link { margin: -12px 0 -8px; padding: 15px 0 8px; }
+  .imm-seek-wrap { margin-top: 22px; }
+  .imm-seek-wrap .range-bar { margin: -13px 0 0; }
+  .imm-times { align-items: flex-start; margin-top: 0; }
+  .imm-times .time-toggle {
+    display: flex;
+    align-items: flex-start;
+    justify-content: flex-end;
+    min-width: 44px;
+    height: 44px;
+    margin-bottom: -12px;
+  }
+  .imm-transport { position: relative; margin-top: 12px; }
+  .imm-actions-bar { max-width: 100%; padding: 0 4px; }
+  .imm-actions-bar .star-rating { flex: 0 1 220px; min-width: 0; margin: 0; }
+  .imm-actions-bar .quality-pill { margin-left: 0; }
+  .imm-actions-bar .star-btn { flex: 0 1 auto; width: 44px; height: 44px; padding: 0; font-size: 16px; }
+  .eq-slider {
+    height: 44px;
+    border: solid transparent;
+    border-width: 20px 0;
+    border-radius: 2px / 22px;
+    background-clip: padding-box;
   }
 }

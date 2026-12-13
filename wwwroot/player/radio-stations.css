@@ -31,7 +31,9 @@
   .rs-listen,
   .rs-page .back-btn { min-height: 44px; }
   .rs-row .pp-meta { align-items: center; }
-  .rs-home { min-height: 44px; min-width: 44px; margin: -12px 0; }
+  .rs-row .pp-text { overflow: visible; }
+  .rs-row .pp-meta { clip-path: inset(-26px 0 -26px 15px); }
+  .rs-home::after { content: ''; position: absolute; left: 0; bottom: -4px; width: max(100%, 44px); height: 46px; }
 }
 @media (max-width: 640px) {
   .rs-tools-gap { display: none; }
