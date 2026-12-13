@@ -501,6 +501,7 @@ fn share_value(share: &ShareRecord) -> Value {
         "downloadable": share.downloadable,
         "expiresAt": share.expires_utc,
         "visitCount": share.visit_count,
+        "lastVisitedAt": share.last_visited_utc,
         "resourceType": "song",
         "resourceIds": share.entry_ids.join(","),
         "createdAt": share.created_utc,

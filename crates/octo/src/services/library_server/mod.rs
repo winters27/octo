@@ -1910,10 +1910,20 @@ impl LibraryServer {
             None
         } else if let Some(ref live_cid) = resolved_current_id {
             entries.iter().position(|s| s.id == *live_cid).map(|i| i as i64)
+        } else if let Some(index) = rec.current_index.and_then(|index| usize::try_from(index).ok()) {
+            let before = rec.song_ids[..index.min(rec.song_ids.len())].to_vec();
+            match query.get_songs_by_ids(before, scope.clone()).await {
+                Ok(kept) => Some(kept.len().min(entries.len() - 1) as i64),
+                Err(e) => return map_query_error(fmt, e),
+            }
         } else {
-            rec.current_index
-                .filter(|&i| i >= 0)
-                .map(|i| i.min((entries.len() - 1) as i64))
+            None
+        };
+        // The saved place is inside the current song; without that song the next one starts over.
+        let position_ms = if rec.current_id.is_some() && resolved_current_id.is_none() {
+            0
+        } else {
+            rec.position_ms
         };
         let final_current_id = resolved_current_id.or_else(|| {
             remapped_index
@@ -1924,7 +1934,7 @@ impl LibraryServer {
         let view = PlayQueueView {
             current_id: final_current_id,
             current_index: remapped_index,
-            position_ms: rec.position_ms,
+            position_ms,
             username: rec.username,
             changed: rec.changed_utc,
             changed_by: rec.changed_by,
@@ -2108,6 +2118,7 @@ impl LibraryServer {
             created: share.created_utc.clone(),
             expires: share.expires_utc.clone(),
             visit_count: share.visit_count,
+            last_visited: share.last_visited_utc.clone(),
             downloadable: share.downloadable,
             entries,
         })
