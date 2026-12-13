@@ -660,9 +660,9 @@ On a small disk, mind the cover copies: Octo keeps each library cover it has sho
 
 ### How do I back up Octo?
 
-Open **System → Backup & restore** in the admin dashboard to download a passphrase-encrypted `.octobkp` copy of Octo's databases, settings, playlists, listening history, and Family key (your music files and replaceable caches are left out). To restore, inspect and stage an `.octobkp` file from the same page; Octo swaps it in cleanly on the next startup and keeps your previous files in a `before-restore-<date>` folder.
+Open **System → Backup & restore** in the admin dashboard to download a passphrase-encrypted `.octobkp` copy of Octo's own data: settings and saved sign-ins, accounts and Family, playlists Octo holds, imported lists, listening history, the lyrics, covers and song versions people picked, and Octo's own library. Your music files are left out, and so is Navidrome's own data when Octo runs in front of it, undo for library-wide changes, transition profiles (Octo reads them from your music again) and anything Octo can fetch again. To restore, inspect and stage an `.octobkp` file from the same page; Octo swaps it in cleanly on the next startup and keeps your previous files in a `before-restore-<date>` folder.
 
-For file-level backup tools (rsync, Duplicati, Borg, ZFS), Octo also writes consistent automatic SQLite snapshots into `<config>/backups/` (keeping the last 7 by default, plus one automatically before any schema upgrade). Back up `<config>/backups/` instead of copying live `.db` files directly.
+For file-level backup tools (rsync, Duplicati, Borg, ZFS), Octo also writes consistent automatic SQLite snapshots into `<config>/backups/` (keeping the last 7 by default, plus one right after an update changes a database). Snapshots hold the databases only, so back up `<config>/backups/` instead of the live `.db` files, together with the other files in `<config>/`.
 
 ---
 

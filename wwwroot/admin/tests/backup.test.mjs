@@ -116,6 +116,21 @@ test('preview renders facts, env-var warning, collapsible items, and escapes pat
   assert.match(html, /Replace staged restore/);
 });
 
+test('a backup from an older Octo says what it left out, and a new one does not', () => {
+  const preview = { formatVersion: 1, octoVersion: '2026.12.13', files: ['settings.json'], databases: [] };
+  assert.match(B.renderPreview({ ...preview, olderAndPartial: true }), /left out imported lists.*stay as they are/);
+  assert.doesNotMatch(B.renderPreview({ ...preview, olderAndPartial: false }), /older Octo/);
+});
+
+test('the page says what a backup holds, what it leaves out, and that snapshots are databases only', () => {
+  const pane = indexHtml.slice(indexHtml.indexOf('<section data-pane="backup">'), indexHtml.indexOf('<section data-pane="crashes">'));
+  assert.doesNotMatch(pane, /Everything Octo owns/);
+  assert.match(pane, /imported lists and the songs still waiting to download/);
+  assert.match(pane, /Not in the backup[\s\S]*Your music files[\s\S]*Navidrome's own data[\s\S]*Transition profiles/);
+  assert.match(pane, /Snapshots hold the databases only/);
+  assert.doesNotMatch(pane, /before any database/);
+});
+
 test('snapshots renderer shows empty hint and snapshot rows with reason labels', () => {
   assert.match(B.renderSnapshots({ snapshots: [] }), /No snapshots saved yet/);
   const html = B.renderSnapshots({
@@ -124,7 +139,7 @@ test('snapshots renderer shows empty hint and snapshot rows with reason labels',
       { id: '2026-12-05-180000', createdUtc: '2026-12-05T18:00:00Z', reason: 'manual', databaseCount: 0, totalBytes: 0 },
     ],
   });
-  assert.match(html, /Before upgrade/);
+  assert.match(html, /After update/);
   assert.match(html, /Manual/);
   assert.match(html, /2\.00 KB/);
   assert.match(html, /0 databases \(empty\)/);

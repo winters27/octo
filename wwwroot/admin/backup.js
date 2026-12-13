@@ -56,7 +56,7 @@
     switch (reason) {
       case 'manual': return 'Manual';
       case 'pre-migration': return 'Before migration';
-      case 'post-migration': return 'Before upgrade';
+      case 'post-migration': return 'After update';
       case 'scheduled':
       default:
         return 'Scheduled';
@@ -162,7 +162,7 @@
       parts.push(
         '<div class="backup-banner bad" role="alert" data-banner="last-error">'
         + '<div class="backup-banner-head">'
-        + '<span class="backup-banner-title"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg><span>Last snapshot failed</span></span>'
+        + '<span class="backup-banner-title"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg><span>The last backup or snapshot failed</span></span>'
         + '</div>'
         + `<p class="backup-banner-text">${esc(status.lastError)}</p>`
         + '</div>'
@@ -237,6 +237,9 @@
       + `<div class="backup-fact"><dt>Uncompressed size</dt><dd>${esc(formatBytes(preview.totalBytes))}</dd></div>`
       + `<div class="backup-fact"><dt>Family key</dt><dd>${preview.hasFamilyKey ? 'Included' : 'Not included'}</dd></div>`
       + '</dl>'
+      + (preview.olderAndPartial
+        ? '<div class="backup-env-note"><strong>Made by an older Octo.</strong> Its backups left out imported lists, picked lyrics and song versions, what radio learned and the AcoustID link. If this server has any of those, they stay as they are.</div>'
+        : '')
       + envNotice
       + '<details class="backup-disclosure">'
       + `<summary>Show included items (${esc((databases.length) + (files.length))})</summary>`

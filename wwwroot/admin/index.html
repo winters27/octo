@@ -429,7 +429,7 @@
         <header class="page-header">
           <div>
             <h1>Backup &amp; restore</h1>
-            <p>Download a passphrase-encrypted copy of Octo's databases and settings, restore safely on restart, or let Octo keep automatic local snapshots.</p>
+            <p>Download a passphrase-encrypted copy of Octo's own data, restore safely on restart, or let Octo keep automatic local snapshots.</p>
           </div>
           <button type="button" class="btn btn-ghost btn-icon" id="backup-refresh" aria-label="Refresh backup status" title="Refresh">
             <svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg>
@@ -441,7 +441,7 @@
         <div class="set-section">
           <div class="set-head">
             <h3 class="set-title">Encrypted backup</h3>
-            <p class="set-desc">Everything Octo owns in one portable <code>.octobkp</code> file: databases, settings, playlists, listening history, and your Family key. Your music files and replaceable caches are left out.</p>
+            <p class="set-desc">What people made, chose and set up in Octo, and what Octo learned about your library, in one portable <code>.octobkp</code> file. Your music files are not in it.</p>
           </div>
           <form id="backup-download-form" class="set-card" novalidate>
             <div class="backup-card-body">
@@ -470,6 +470,31 @@
                 <button type="submit" class="btn btn-primary" id="backup-dl-submit" disabled>Download encrypted backup</button>
                 <span class="backup-inline-msg" id="backup-dl-msg" role="alert" hidden></span>
               </div>
+              <details class="backup-disclosure" id="backup-contents">
+                <summary>What a backup holds</summary>
+                <div class="backup-disclosure-body">
+                  <div>
+                    <div class="backup-item-group-title">In the backup</div>
+                    <ul class="backup-item-list backup-words">
+                      <li>Settings, accounts and Family, with the keys and sign-ins saved for them</li>
+                      <li>Playlists Octo holds, imported lists and the songs still waiting to download</li>
+                      <li>Listening history, and what radio learned from it</li>
+                      <li>Lyrics, covers and song versions people picked or turned down</li>
+                      <li>Octo's own library with its favorites and ratings, when you use it</li>
+                    </ul>
+                  </div>
+                  <div>
+                    <div class="backup-item-group-title">Not in the backup</div>
+                    <ul class="backup-item-list backup-words">
+                      <li>Your music files</li>
+                      <li>Navidrome's own data: its playlists, favorites and users. Back up Navidrome as well if Octo runs in front of it</li>
+                      <li>Undo for library-wide changes, such as a tidy or a cover upgrade. It only fits the files on this disk</li>
+                      <li>Transition profiles. On a new server Octo reads them from your music again</li>
+                      <li>Saved covers, songs fetched ahead and logs</li>
+                    </ul>
+                  </div>
+                </div>
+              </details>
             </div>
           </form>
         </div>
@@ -516,13 +541,13 @@
         <div class="set-section">
           <div class="set-head">
             <h3 class="set-title">Automatic local snapshots</h3>
-            <p class="set-desc">Consistent SQLite copies written inside Octo's config folder so tools like rsync, Duplicati, or Borg can back them up safely without copying a live database.</p>
+            <p class="set-desc">Consistent SQLite copies written inside Octo's config folder so tools like rsync, Duplicati, or Borg can back them up safely without copying a live database. Snapshots hold the databases only. Settings, imported lists and the rest of Octo's files are in the encrypted backup.</p>
           </div>
           <form data-section="backup" id="backup-settings-form" class="set-card">
             <div class="set-row">
               <div class="set-info">
                 <div class="set-info-t">Take automatic snapshots</div>
-                <div class="set-info-d">Writes verified snapshots into <code>backups/</code> on schedule and automatically before any database schema upgrade.</div>
+                <div class="set-info-d">Writes verified snapshots into <code>backups/</code> on schedule, and once right after an update changes a database.</div>
               </div>
               <label class="switch"><input type="checkbox" id="f-backup-snapshot-enabled" name="Backup.SnapshotEnabled" checked /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
@@ -571,7 +596,7 @@
               <div class="backup-snapshots-empty">Loading snapshots…</div>
             </div>
             <div class="backup-snapshots-foot">
-              Using rsync, Duplicati, Borg, or ZFS? Point your backup job at <code>backups/</code> inside Octo's config folder instead of copying live <code>.db</code> files directly.
+              Using rsync, Duplicati, Borg, or ZFS? Point your backup job at <code>backups/</code> inside Octo's config folder instead of the live <code>.db</code> files, together with the other files in that folder.
             </div>
           </div>
         </div>

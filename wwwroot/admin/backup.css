@@ -404,6 +404,17 @@ section[data-pane="backup"] .page-header > #backup-refresh {
   font-size: var(--t-label);
   color: var(--ink-1);
 }
+.backup-words {
+  gap: var(--s-s);
+}
+.backup-words li {
+  display: block;
+  line-height: 1.5;
+}
+#backup-contents .backup-item-group-title {
+  font-size: var(--t-meta);
+  color: var(--ink);
+}
 .backup-item-path {
   font-family: var(--mono);
   color: var(--ink-1);
