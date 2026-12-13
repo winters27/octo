@@ -110,7 +110,8 @@ impl LibraryServer {
             ),
             Err(_) => (0, 0, None, record.updated_utc.clone(), false),
         };
-        json!({
+        let picture = self.playlist_picture(&record.id).await;
+        let mut value = json!({
             "id": record.id,
             "name": record.name,
             "comment": record.comment,
@@ -127,7 +128,9 @@ impl LibraryServer {
             "uploadedImage": "",
             "createdAt": record.created_utc,
             "updatedAt": changed,
-        })
+        });
+        super::picture_fields(&mut value, &record.id, picture.as_ref());
+        value
     }
 
     async fn native_playlist_list(&self, call: &Call<'_>) -> Reply {

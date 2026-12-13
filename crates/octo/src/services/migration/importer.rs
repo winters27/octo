@@ -15,7 +15,6 @@ use tracing::{info, warn};
 use unicode_normalization::UnicodeNormalization;
 
 use super::added_dates::navidrome_dates;
-use super::artist_pictures;
 use super::binder::reconcile_pending_source_aliases;
 use super::editions;
 use super::library_map;
@@ -24,6 +23,7 @@ use super::passwords::{
     PasswordAction, PasswordChoices, UserPasswordOutcome, check_set_here_passwords, not_carried,
     plan_passwords, stand_in_password, switch_refusal,
 };
+use super::pictures;
 use super::reader::{MigrationError, MigrationOptions, NavidromeSnapshot, read_navidrome_snapshot};
 use super::user_items::{OctoIds, PlainSettings, Written, listening_plays, playlist_files};
 use crate::app::AppState;
@@ -748,17 +748,12 @@ pub async fn run_navidrome_migration_with(
                 let Some(data) = data.parent() else {
                     return Ok(0);
                 };
-                Ok(artist_pictures::carry(
-                    tx,
-                    data,
-                    &snap.artist_pictures,
-                    &picture_ids,
-                )?)
+                Ok(pictures::carry(tx, data, &snap.pictures, &picture_ids)?)
             })
             .await
-            .map_err(|e| MigrationError::Failed(format!("Could not bring the artist pictures: {e}")))?
+            .map_err(|e| MigrationError::Failed(format!("Could not bring the uploaded pictures: {e}")))?
     };
-    not_carried.extend(artist_pictures::unreadable_sentence(pictures_unreadable));
+    not_carried.extend(pictures::unreadable_sentence(pictures_unreadable));
 
     let reconcile_outcome =
         reconcile_pending_source_aliases(&state.own_library, &state.accounts, &state.user_data).await?;

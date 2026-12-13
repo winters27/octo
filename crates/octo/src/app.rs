@@ -5330,6 +5330,8 @@ impl AppState {
         navidrome.subsonic_proxy.set_local_upstream(library_server);
         let backup_registry = Arc::new(BackupRegistry::with_defaults());
         backup_registry.register_dir("artist-images");
+        backup_registry.register_dir("playlist-images");
+        backup_registry.register_dir("station-images");
         {
             let lib = own_library.clone();
             let fallback_path = own_library.db_path();
@@ -6223,6 +6225,8 @@ impl AppState {
         navidrome.subsonic_proxy.set_local_upstream(library_server);
         let backup_registry = Arc::new(BackupRegistry::with_defaults());
         backup_registry.register_dir("artist-images");
+        backup_registry.register_dir("playlist-images");
+        backup_registry.register_dir("station-images");
         {
             let lib = own_library.clone();
             let fallback_path = own_library.db_path();

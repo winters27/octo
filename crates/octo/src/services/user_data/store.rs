@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::error::UserDataError;
 use super::smart::{SmartPlaylistRules, validate_rules};
 use super::utc::{earlier_utc, later_utc, stored_utc};
+use crate::services::manage::item_pictures::{PictureOf, Shown};
 use crate::services::manage::rules::{
     RULES_MAX_BYTES, RuleError, RuleUse, Rules, check_use, validate, words,
 };
@@ -477,6 +478,8 @@ pub struct InternetRadioRecord {
     pub homepage_url: String,
     pub created_utc: String,
     pub updated_utc: String,
+    #[serde(skip)]
+    pub picture: Option<Shown>,
 }
 
 /// Persisted per-player bitrate and format ceiling.
@@ -606,6 +609,40 @@ impl UserDataStore {
 
     pub fn db_path(&self) -> PathBuf {
         self.db_path.clone()
+    }
+
+    /// The folder `userdata.db` is in, where the pictures of playlists and stations are too.
+    pub fn data_dir(&self) -> PathBuf {
+        self.db_path.parent().map(Path::to_path_buf).unwrap_or_default()
+    }
+
+    async fn drop_pictures(&self, kind: PictureOf, ids: Vec<String>) {
+        let data = self.data_dir();
+        let dropped = tokio::task::spawn_blocking(move || {
+            for id in ids {
+                if let Err(error) = kind.remove(&data, &id) {
+                    tracing::warn!("The picture of {id} could not be deleted: {error}");
+                }
+            }
+        });
+        let _ = dropped.await;
+    }
+
+    /// Whose playlist `id` is and whether it is public; None when there is none.
+    pub async fn playlist_owner(&self, id: &str) -> Result<Option<(String, bool)>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(None);
+        }
+        let store = self.ensure_open().await?;
+        let id = id.to_string();
+        Ok(store
+            .read(move |conn| {
+                conn.query_row("SELECT owner, public FROM playlist WHERE id = ?1", [&id], |row| {
+                    Ok((row.get(0)?, row.get::<_, i64>(1)? != 0))
+                })
+                .optional()
+            })
+            .await?)
     }
 
     /// Returns the live `octo_store::Store` if already opened (for `BackupRegistry`).
@@ -1654,10 +1691,14 @@ impl UserDataStore {
     pub async fn delete_playlist_any(&self, id: &str) -> Result<bool, UserDataError> {
         let _changed = self.after_playlists();
         let store = self.ensure_open().await?;
-        let id = id.to_string();
+        let gone = id.to_string();
+        let id = gone.clone();
         let changed = store
             .write(move |tx| Ok(tx.execute("DELETE FROM playlist WHERE id = ?1", [&id])? > 0))
             .await?;
+        if changed {
+            self.drop_pictures(PictureOf::Playlist, vec![gone]).await;
+        }
         Ok(changed)
     }
 
@@ -2161,10 +2202,12 @@ impl UserDataStore {
                     return Ok(Err(UserDataError::Forbidden));
                 }
                 tx.execute("DELETE FROM playlist WHERE id = ?1", [&id])?;
-                Ok(Ok(()))
+                Ok(Ok(id))
             })
             .await;
-        flatten_write_result(outcome)
+        let gone = flatten_write_result(outcome)?;
+        self.drop_pictures(PictureOf::Playlist, vec![gone]).await;
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -2532,7 +2575,7 @@ impl UserDataStore {
         if username.is_empty() {
             return Ok(());
         }
-        store
+        let gone = store
             .write(move |tx| {
                 tx.execute("DELETE FROM annotation WHERE username = ?1", [&username])?;
                 tx.execute("DELETE FROM scrobble_history WHERE username = ?1", [&username])?;
@@ -2540,7 +2583,10 @@ impl UserDataStore {
                     "DELETE FROM playlist_track WHERE playlist_id IN (SELECT id FROM playlist WHERE owner = ?1)",
                     [&username],
                 )?;
-                tx.execute("DELETE FROM playlist WHERE owner = ?1", [&username])?;
+                let gone = tx
+                    .prepare("DELETE FROM playlist WHERE owner = ?1 RETURNING id")?
+                    .query_map([&username], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
                 tx.execute("DELETE FROM play_queue WHERE username = ?1", [&username])?;
                 tx.execute("DELETE FROM bookmark WHERE username = ?1", [&username])?;
                 tx.execute("DELETE FROM share WHERE owner = ?1", [&username])?;
@@ -2548,9 +2594,10 @@ impl UserDataStore {
                 tx.execute("DELETE FROM pending_favorite WHERE username = ?1", [&username])?;
                 tx.execute("DELETE FROM moved_state WHERE owner = ?1", [&username])?;
                 super::wanted_store::purge(tx, &username)?;
-                Ok(())
+                Ok(gone)
             })
             .await?;
+        self.drop_pictures(PictureOf::Playlist, gone).await;
         Ok(())
     }
 
@@ -2581,8 +2628,9 @@ impl UserDataStore {
             return Ok(Vec::new());
         }
         let store = self.ensure_open().await?;
+        let data = self.data_dir();
         let rows = store
-            .read(|conn| {
+            .read(move |conn| {
                 let mut stmt = conn.prepare(
                     "SELECT id, name, stream_url, homepage_url, created_utc, updated_utc
                      FROM internet_radio
@@ -2590,8 +2638,10 @@ impl UserDataStore {
                 )?;
                 let list = stmt
                     .query_map([], |r| {
+                        let id: String = r.get(0)?;
                         Ok(InternetRadioRecord {
-                            id: r.get(0)?,
+                            picture: PictureOf::Station.shown(&data, &id),
+                            id,
                             name: r.get(1)?,
                             stream_url: r.get(2)?,
                             homepage_url: r.get(3)?,
@@ -2640,6 +2690,7 @@ impl UserDataStore {
                     homepage_url,
                     created_utc: now.clone(),
                     updated_utc: now,
+                    picture: None,
                 })
             })
             .await?;
@@ -2693,10 +2744,12 @@ impl UserDataStore {
                 if changed == 0 {
                     return Ok(Err(UserDataError::NotFound));
                 }
-                Ok(Ok(()))
+                Ok(Ok(id))
             })
             .await;
-        flatten_write_result(outcome)
+        let gone = flatten_write_result(outcome)?;
+        self.drop_pictures(PictureOf::Station, vec![gone]).await;
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
