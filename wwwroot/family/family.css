@@ -162,7 +162,8 @@
   }
   .fam-drawer-open .fam-scrim { display: block; opacity: 1; pointer-events: auto; }
   .fam-app .content { padding: var(--s-page) var(--s-xl) 96px; }
-  .page-header > .fam-head-actions { margin-left: 52px; flex-basis: 100%; }
+  .page-header:has(> .fam-head-actions) { flex-wrap: wrap; }
+  .page-header > .fam-head-actions { margin-left: 52px; flex: 1 1 calc(100% - 52px); }
 }
 
 /* ── Cards, rows and type ──────────────────────────────────────────────────────────────── */
@@ -342,6 +343,12 @@
   background: var(--surface);
   box-shadow: var(--shadow-float), inset 0 0 0 1px var(--glass-edge);
   display: grid;
+}
+/* Phone: the More button can be anywhere in its row, so the menu hangs from the row and stays on the screen. */
+@media (max-width: 760px) {
+  .fam-actions:has(> .fam-more) { position: relative; }
+  .fam-actions > .fam-more { position: static; }
+  .fam-actions > .fam-more > .fam-more-menu { left: var(--s-xl); right: auto; max-width: calc(100% - var(--s-xl)); }
 }
 .fam-more-menu button {
   border: 0;

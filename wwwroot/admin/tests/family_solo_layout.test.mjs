@@ -50,3 +50,56 @@ test("a gap above a line inside a card outranks the card's own paragraph spacing
   assert.match(declarations('.info-card p', adminCss)[0], /margin:/);
   assert.match(declarations('.fam-gap, .info-card .fam-gap')[0], /margin-top: var\(--s-l\)/);
 });
+
+// Every rule as [@media, selector, declarations], whatever order its properties came in.
+function rules(source) {
+  const out = [];
+  for (const part of source.matchAll(/(@media[^{]+)\{((?:[^{}]*\{[^{}]*\})*[^{}]*)\}|([^{}@]+)\{([^{}]*)\}/g)) {
+    const [, media, inside, selector, own] = part;
+    const blocks = media ? [...inside.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(m => [m[1], m[2]]) : [[selector, own]];
+    for (const [names, body] of blocks) {
+      const set = Object.fromEntries(body.split(';').map(d => d.split(/:(.*)/s).map(s => s?.trim())).filter(d => d[1]));
+      for (const name of names.split(',')) out.push([media?.trim() ?? '', name.trim(), set]);
+    }
+  }
+  return out;
+}
+
+const asWide = /(^|\s)100(%|vw|dvw|svw)$/;
+
+// What a rule takes sideways when it is as wide as its place and has a side margin as well.
+function tooWide({ width, 'min-width': min, 'flex-basis': basis, flex, margin, 'margin-left': left, 'margin-right': right }) {
+  const full = [width, min, basis, flex].some(value => value && asWide.test(value));
+  const parts = margin ? margin.replace(/calc\((?:[^()]|\([^()]*\))*\)|var\([^()]*\)/g, 'x').split(/\s+/) : [];
+  const sides = [left, right, parts[1] ?? parts[0], parts[3] ?? parts[1] ?? parts[0]];
+  return full && sides.some(side => side && !/^(0(px)?|auto)$/.test(side));
+}
+
+test('nothing on the Family pages is as wide as the page with a margin beside it, so nothing runs off a phone', () => {
+  assert.equal(tooWide({ 'margin-left': '52px', 'flex-basis': '100%' }), true);
+  assert.equal(tooWide({ margin: '0 12px', width: '100%' }), true);
+  assert.equal(tooWide({ 'margin-left': '52px', flex: '1 1 calc(100% - 52px)' }), false);
+  assert.equal(tooWide({ margin: '12px auto 0', width: '100%' }), false);
+  for (const source of [css, lookCss]) {
+    const found = rules(source);
+    assert.ok(found.length > 50, `${found.length} rules read`);
+    for (const [media, selector, set] of found) {
+      const before = media ? found.filter(([at, name]) => !at && name === selector).map(rule => rule[2]) : [];
+      assert.equal(tooWide(Object.assign({}, ...before, set)), false, `${selector} ${media}`);
+    }
+  }
+  const header = rules(css).filter(([media, selector]) => /max-width: 760px/.test(media) && selector.startsWith('.page-header'));
+  assert.deepEqual(header.map(([, selector, set]) => [selector, set['flex-wrap'] ?? set.flex]), [
+    ['.page-header:has(> .fam-head-actions)', 'wrap'],
+    ['.page-header > .fam-head-actions', '1 1 calc(100% - 52px)'],
+  ]);
+});
+
+test("a member's More menu hangs from its row on a phone, never from the button, so it can't open off the side", () => {
+  const phone = Object.fromEntries(rules(css).filter(([media, selector]) => /max-width: 760px/.test(media) && /fam-more/.test(selector))
+    .map(([, selector, set]) => [selector, set]));
+  assert.equal(phone['.fam-actions:has(> .fam-more)'].position, 'relative');
+  assert.equal(phone['.fam-actions > .fam-more'].position, 'static');
+  const menu = phone['.fam-actions > .fam-more > .fam-more-menu'];
+  assert.deepEqual([menu.left, menu.right, menu['max-width']], ['var(--s-xl)', 'auto', 'calc(100% - var(--s-xl))']);
+});
