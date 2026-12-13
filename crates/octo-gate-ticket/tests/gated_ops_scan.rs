@@ -266,6 +266,10 @@ const ALLOWED_NON_ROOTED_MODULES: &[(&str, &str)] = &[
         "uploaded artist pictures and their merge records under the data folder",
     ),
     (
+        "services/manage/item_pictures.rs",
+        "playlist and station pictures under the data folder; every file is named by a valid_id id (no separator, no dot)",
+    ),
+    (
         "services/library_server/artist_info/store.rs",
         "looked-up artist records and fetched pictures under <config>/artist-info; every file is named by kept_file from a valid_id artist id (no separator, no dot), never a link",
     ),

@@ -124,6 +124,18 @@ pub fn store(data: &Path, id: &str, jpeg: &[u8]) -> io::Result<()> {
     write_synced(&image_path(data, id), jpeg)
 }
 
+/// Moves the picture kept under artist id `from` to `to`, unless `to` has one. Blocking.
+pub fn move_to(data: &Path, from: &str, to: &str) -> io::Result<()> {
+    if from == to || !valid_id(from) || !valid_id(to) {
+        return Ok(());
+    }
+    let (source, target) = (image_path(data, from), image_path(data, to));
+    if !source.is_file() || target.exists() {
+        return Ok(());
+    }
+    std::fs::rename(source, target)
+}
+
 /// What a merge run did with its artists' pictures, kept beside a copy of each source picture in
 /// `<data>/edit-runs/<run>/merge-picture/` so Undo can put every picture back.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

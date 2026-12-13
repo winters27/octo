@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use super::merge::{note, noted};
 use super::user_items::OctoIds;
 use crate::services::manage::art::{COVER_MAX_PX, COVER_QUALITY};
-use crate::services::manage::artist_images::{current_version, image_path, store, valid_id};
+use crate::services::manage::artist_images::{current_version, move_to, store, valid_id};
 use crate::services::manage::image_in::to_jpeg;
 use crate::services::manage::item_pictures::PictureOf;
 use crate::services::own_library::card::grouped;
@@ -199,13 +199,7 @@ fn carry_artists(
 /// Blocking.
 pub(super) fn settle(data: &Path, artists: &[(String, String)]) -> std::io::Result<()> {
     for (old, octo) in artists {
-        if old == octo || !valid_id(old) || !valid_id(octo) {
-            continue;
-        }
-        let (from, to) = (image_path(data, old), image_path(data, octo));
-        if from.is_file() && !to.exists() {
-            std::fs::rename(from, to)?;
-        }
+        move_to(data, old, octo)?;
     }
     Ok(())
 }
