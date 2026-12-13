@@ -28,6 +28,8 @@ use crate::http::pipeline::{App, app_routes, build_with};
 use crate::http::static_files::StaticAssets;
 use crate::services::accounts::{CreateUserInput, UserRoles};
 
+mod parity;
+
 struct TestReply {
     status: StatusCode,
     headers: HeaderMap,

@@ -36,13 +36,7 @@ pub struct ArtistPicture {
 impl ArtistPicture {
     /// The file as a cover to serve.
     pub fn target(&self) -> CoverTarget {
-        CoverTarget {
-            audio_path: None,
-            folder_dir: Some(self.dir.clone()),
-            folder_images: vec![self.file.clone()],
-            folder_indexed: true,
-            prefer_embedded: false,
-        }
+        CoverTarget::image(self.dir.join(&self.file))
     }
 
     /// The picture's version, which changes whenever the file does.

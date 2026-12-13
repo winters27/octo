@@ -1194,13 +1194,7 @@ impl LibraryServer {
         if !tokio::fs::try_exists(dir.join(&file)).await.unwrap_or(false) {
             return None;
         }
-        Some(CoverLookup::Target(CoverTarget {
-            audio_path: None,
-            folder_dir: Some(dir.clone()),
-            folder_images: vec![file],
-            folder_indexed: true,
-            prefer_embedded: false,
-        }))
+        Some(CoverLookup::Target(CoverTarget::image(dir.join(file))))
     }
 
     /// The zip of playlist `id`, read with the same rights as `getPlaylist`. `Ok(None)` when no

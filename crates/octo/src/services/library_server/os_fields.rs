@@ -7,7 +7,7 @@
 //! that supports a field; XML leaves an empty one out, as Navidrome's encoder does. A legacy client
 //! (DSub) gets none of them on songs or albums and a minimal one (SubMusic) none on songs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use octo_core::soulseek::row_facts::ServeShape;
 use octo_subsonic::subsonic_response_builder::SUBSONIC_NAMESPACE;
@@ -30,10 +30,39 @@ const SONG_TAGS: &[&str] = &[
     "movementname",
     "movement",
     "movementtotal",
+    "subtitle",
+    "albumversion",
+    "genre",
 ];
 
 /// The album tags an album row reads.
-const ALBUM_TAGS: &[&str] = &["releasetype", "recordlabel", "mood", "grouping", "albumversion"];
+const ALBUM_TAGS: &[&str] = &[
+    "releasetype",
+    "recordlabel",
+    "mood",
+    "grouping",
+    "albumversion",
+    "genre",
+];
+
+/// The genres of a song or album as its files spell them, else as its genre rows do. Two
+/// spellings of one genre are one.
+pub fn own_genres(
+    tags: &BTreeMap<String, Vec<String>>,
+    rows: Option<Vec<String>>,
+    first: &str,
+) -> Vec<String> {
+    let mut genres = match tags.get("genre") {
+        Some(own) => own.clone(),
+        None => rows.unwrap_or_default(),
+    };
+    if genres.is_empty() && !first.is_empty() {
+        genres.push(first.to_string());
+    }
+    let mut seen = HashSet::new();
+    genres.retain(|name| seen.insert(name.to_lowercase()));
+    genres
+}
 
 /// One artist credited on a song or album, as the row reads it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -51,6 +80,18 @@ pub struct SongOs {
     pub credits: Vec<Credit>,
     /// The stored tags a song row reads.
     pub tags: BTreeMap<String, Vec<String>>,
+    pub shown: Shown,
+    /// What everyone here rated it on average, when anyone did.
+    pub average_rating: Option<f64>,
+    /// Where the caller's bookmark is, 0 without one.
+    pub bookmark_ms: i64,
+}
+
+/// Which names carry their subtitle or version, by the library's Navidrome settings.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Shown {
+    pub subtitles: bool,
+    pub album_versions: bool,
 }
 
 /// What an album row's OpenSubsonic fields are read from beyond its plain columns.
@@ -62,6 +103,60 @@ pub struct AlbumOs {
     pub tags: BTreeMap<String, Vec<String>>,
     /// Disc subtitles by disc number.
     pub discs: BTreeMap<i64, String>,
+    pub shown: Shown,
+    /// What everyone here rated it on average, when anyone did.
+    pub average_rating: Option<f64>,
+}
+
+/// `name` with `suffix` after it, in brackets of its own or in round ones, as Navidrome writes a
+/// subtitle and an album version.
+fn with_suffix(name: &str, suffix: &str) -> String {
+    let suffix = suffix.trim();
+    if suffix.is_empty() {
+        return name.to_string();
+    }
+    let bracketed = [('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')]
+        .iter()
+        .any(|(open, close)| suffix.starts_with(*open) && suffix.ends_with(*close));
+    if bracketed {
+        format!("{name} {suffix}")
+    } else {
+        format!("{name} ({suffix})")
+    }
+}
+
+fn first<'a>(tags: &'a BTreeMap<String, Vec<String>>, name: &str) -> &'a str {
+    tag(tags, name).first().map_or("", String::as_str)
+}
+
+/// A song's title as a Subsonic app shows it: with its subtitle.
+pub fn full_title(song: &SongItem) -> String {
+    let subtitle = if song.os.shown.subtitles {
+        first(&song.os.tags, "subtitle")
+    } else {
+        ""
+    };
+    with_suffix(&song.title, subtitle)
+}
+
+/// A song's album as a Subsonic app shows it: with its version.
+pub fn full_album(song: &SongItem) -> String {
+    let version = if song.os.shown.album_versions && !song.album.is_empty() {
+        first(&song.os.tags, "albumversion")
+    } else {
+        ""
+    };
+    with_suffix(&song.album, version)
+}
+
+/// An album's name as a Subsonic app shows it: with its version.
+pub fn full_name(album: &AlbumItem) -> String {
+    let version = if album.os.shown.album_versions {
+        first(&album.os.tags, "albumversion")
+    } else {
+        ""
+    };
+    with_suffix(&album.name, version)
 }
 
 /// A song's stored tags (JSON text) cut to the ones a song row reads; none when unreadable.
@@ -197,6 +292,15 @@ fn song_artists(song: &SongItem) -> Vec<Credit> {
         id: song.artist_id.clone(),
         name: song.artist.clone(),
     }]
+}
+
+/// The ids of the artists credited on a song, the main one first.
+pub fn singer_ids(song: &SongItem) -> Vec<String> {
+    song_artists(song)
+        .into_iter()
+        .map(|credit| credit.id)
+        .filter(|id| !id.is_empty())
+        .collect()
 }
 
 /// Every credit but the artists and album artists, as `contributors` lists them.

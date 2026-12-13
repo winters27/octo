@@ -825,7 +825,7 @@ impl LibraryServer {
         };
         let visible: HashSet<String> = artists.iter().map(|a| a.id.clone()).collect();
         artists.truncate(count);
-        self.enrich_artists(principal, &mut artists).await;
+        self.enrich_artists(principal, artists.iter_mut().collect()).await;
         let mut view: Vec<SimilarView> = artists.into_iter().map(SimilarView::InLibrary).collect();
         if not_present && view.len() < count {
             let room = count - view.len();
