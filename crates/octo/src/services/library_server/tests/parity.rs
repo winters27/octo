@@ -319,7 +319,7 @@ async fn albums_show_the_year_they_first_came_out_and_are_found_under_it() {
     };
     let old = ("Geogaddi".to_string(), 1975);
     let new = ("Endless Summer".to_string(), 2016);
-    assert_eq!(years(1970, 1980).await, [old.clone()]);
+    assert_eq!(years(1970, 1980).await, std::slice::from_ref(&old));
     assert_eq!(years(1970, 2020).await, [old.clone(), new.clone()]);
     assert_eq!(years(2020, 1970).await, [new, old]);
     assert!(
