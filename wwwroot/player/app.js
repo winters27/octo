@@ -10302,8 +10302,10 @@
       }
     });
 
-    if ($('auth-where') && window.location?.host) {
-      $('auth-where').textContent = `Sign in to the music at ${window.location.host}`;
+    if ($('auth-where')) {
+      const name = window.location?.hostname || '';
+      const readable = /^[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}$/i.test(name);
+      $('auth-where').textContent = readable ? `Sign in to the music at ${name}` : 'Sign in to your music';
     }
 
     function fillSignInFromLink() {
