@@ -8,6 +8,7 @@ use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
@@ -215,6 +216,7 @@ pub(crate) struct TestHost {
     script: Mutex<VecDeque<LockStep>>,
     writes: Arc<AtomicU64>,
     before_rename: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    before_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     link_error: Mutex<Option<ErrorKind>>,
     read_delay_ms: AtomicU64,
     read_gate: Mutex<Option<Arc<Gate>>>,
@@ -245,6 +247,7 @@ impl TestHost {
             script: Mutex::new(VecDeque::new()),
             writes: Arc::new(AtomicU64::new(0)),
             before_rename: Mutex::new(None),
+            before_commit: Mutex::new(None),
             link_error: Mutex::new(None),
             read_delay_ms: AtomicU64::new(0),
             read_gate: Mutex::new(None),
@@ -274,6 +277,20 @@ impl TestHost {
     /// Runs `hook` once, right before the next rename.
     pub(crate) fn on_rename(&self, hook: impl FnOnce() + Send + 'static) {
         *self.before_rename.lock() = Some(Box::new(hook));
+    }
+
+    /// Stops the next write between its last lease check and its commit: the first channel hears it arrive, the
+    /// second lets it go on. The stop counts on the boot clock, as a stopped process's pause does.
+    pub(crate) fn pause_next_commit(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (inside_tx, inside_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let boot = Arc::clone(&self.boot);
+        *self.before_commit.lock() = Some(Box::new(move || {
+            let _ = inside_tx.send(());
+            let _ = go_rx.recv();
+            boot.fetch_add(60_000, Ordering::SeqCst);
+        }));
+        (inside_rx, go_tx)
     }
 
     pub(crate) fn fail_link(&self, kind: ErrorKind) {
@@ -454,6 +471,13 @@ impl StoreHost for TestHost {
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
             Some("database or disk is full".to_string()),
         ))
+    }
+
+    fn before_commit(&self) {
+        let hook = self.before_commit.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
 

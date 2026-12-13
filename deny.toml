@@ -1,5 +1,5 @@
 # cargo-deny: what the dependency tree may hold. CI runs `cargo deny check` through
-# .github/workflows/rust.yml; locally, `cargo install cargo-deny --locked` and run the same.
+# .github/workflows/ci.yml; locally, `cargo install cargo-deny --locked` and run the same.
 
 [graph]
 # Octo ships only as a Linux image, for amd64 and arm64. Leaving the other platforms out keeps
@@ -8,12 +8,11 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 all-features = true
 
 [advisories]
-# The RustSec database. CI reports advisories without failing on them (see rust.yml); act on
-# them by updating the dependency, or, when it does not apply, by an `ignore` entry with a reason.
+# The RustSec database. CI reports advisories without failing on them (see ci.yml): one published
+# overnight would otherwise turn every pull request red and hold back a release. A red advisories
+# job still means work: update the dependency, or, when the advisory does not apply, add an
+# `ignore` entry with a reason.
 ignore = [
-    # Both are unmaintained, not vulnerable, and come in only through the crates PLAN chose.
-    { id = "RUSTSEC-2024-0436", reason = "paste: a compile-time macro helper inside lofty (tags); goes when lofty drops it" },
-    { id = "RUSTSEC-2026-0192", reason = "ttf-parser: read by fontdb under cosmic-text (cover text); goes when cosmic-text moves to skrifa" },
     # Unmaintained, not vulnerable, and Octo's own date and time type: no maintained release
     # exists, so it goes when Octo moves its dates to jiff or time.
     { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained with no successor release; goes when Octo's dates move to jiff or time" },

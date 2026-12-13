@@ -285,6 +285,7 @@ fn run<T>(
     let result = f(&mut ctx).and_then(|value| ctx.check_lease().map(|()| value));
     match result {
         Ok(value) => {
+            shared.host.before_commit();
             ctx.tx.commit()?;
             // A commit a take-over may have overtaken can sit in a generation no server reads again; the check after
             // it answers `LeaseLost` instead of Ok. A close that began meanwhile leaves the commit where it belongs.

@@ -277,8 +277,11 @@ impl<'c> NdTables<'c> {
                 let cells: rusqlite::Result<Vec<Value>> = (0..cols.len())
                     .map(|at| {
                         sql_row.get_ref(at).map(|cell| match cell {
+                            ValueRef::Null => Value::Null,
+                            ValueRef::Integer(number) => Value::Integer(number),
+                            ValueRef::Real(number) => Value::Real(number),
                             ValueRef::Text(raw) => Value::Text(String::from_utf8_lossy(raw).into_owned()),
-                            other => Value::from(other),
+                            ValueRef::Blob(raw) => Value::Blob(raw.to_vec()),
                         })
                     })
                     .collect();

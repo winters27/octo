@@ -24,7 +24,6 @@ uuid.workspace = true
 nix.workspace = true
 
 [dev-dependencies]
-rusqlite = { workspace = true, features = ["hooks"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

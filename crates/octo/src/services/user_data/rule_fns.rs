@@ -146,7 +146,7 @@ pub fn library_open_options() -> OpenOptions {
 }
 
 /// The fold rule matching uses: trimmed, then lower case by Unicode's rules. NULL stays NULL.
-fn fold(ctx: &Context<'_>) -> rusqlite::Result<Option<String>> {
+fn fold(ctx: &mut Context<'_>) -> rusqlite::Result<Option<String>> {
     Ok(match ctx.get_raw(0) {
         ValueRef::Null => None,
         ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
@@ -163,7 +163,7 @@ fn fold(ctx: &Context<'_>) -> rusqlite::Result<Option<String>> {
     })
 }
 
-fn ann(ctx: &Context<'_>) -> rusqlite::Result<Value> {
+fn ann(ctx: &mut Context<'_>) -> rusqlite::Result<Value> {
     let kind: String = ctx.get(0)?;
     let id: Option<String> = ctx.get(1)?;
     let field: String = ctx.get(2)?;
@@ -210,7 +210,7 @@ fn field_value(row: Option<&AnnRow>, field: &str) -> rusqlite::Result<Value> {
 }
 
 /// `octo_in_set(n, id)`: 1 when `id` is in set `n` of this thread's [`SetScope`], else 0.
-fn in_set(ctx: &Context<'_>) -> rusqlite::Result<i64> {
+fn in_set(ctx: &mut Context<'_>) -> rusqlite::Result<i64> {
     let index: i64 = ctx.get(0)?;
     let id: Option<String> = ctx.get(1)?;
     SETS.with(|slot| {
@@ -240,7 +240,7 @@ pub fn shuffle_key(row: i64, seed: u32) -> i64 {
 }
 
 /// `octo_shuffle(row, seed)`: [`shuffle_key`] of the row for the seed.
-fn shuffle(ctx: &Context<'_>) -> rusqlite::Result<i64> {
+fn shuffle(ctx: &mut Context<'_>) -> rusqlite::Result<i64> {
     let row: i64 = ctx.get(0)?;
     let seed: i64 = ctx.get(1)?;
     let seed = u32::try_from(seed)

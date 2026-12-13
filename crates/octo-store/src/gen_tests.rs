@@ -4,8 +4,6 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::sync::mpsc;
 
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
@@ -199,6 +197,19 @@ fn generation_names_parse_and_leave_other_files_alone() {
     );
 }
 
+/// Writes the row `late` in the background; the caller stops it at its commit.
+fn spawn_late_write(rt: &Runtime, store: &Store) -> tokio::task::JoinHandle<Result<(), StoreError>> {
+    let store = store.clone();
+    rt.spawn(async move {
+        store
+            .write(|ctx| {
+                ctx.execute("INSERT INTO t (id) VALUES ('late')", [])?;
+                Ok(())
+            })
+            .await
+    })
+}
+
 #[test]
 fn a_paused_owners_late_commit_answers_lease_lost_and_misses_the_new_generation() {
     let rt = rt();
@@ -206,30 +217,9 @@ fn a_paused_owners_late_commit_answers_lease_lost_and_misses_the_new_generation(
     let a = TestHost::new("host-a", 101, NFS_NOLOCK);
     let sa = open_with_owner(&rt, &a, dir.path());
     insert(&rt, &sa, "before").unwrap();
-    // A's writer stops inside its commit, after the lease check before it.
-    let (inside_tx, inside_rx) = mpsc::channel();
-    let (go_tx, go_rx) = mpsc::channel::<()>();
-    let boot = Arc::clone(&a.boot);
-    let late = rt.spawn({
-        let sa = sa.clone();
-        async move {
-            sa.write(move |ctx| {
-                ctx.execute("INSERT INTO t (id) VALUES ('late')", [])?;
-                let mut pause = Some((inside_tx, go_rx, boot));
-                ctx.commit_hook(Some(move || {
-                    if let Some((inside, go, boot)) = pause.take() {
-                        let _ = inside.send(());
-                        let _ = go.recv();
-                        // The pause counts on the boot clock, as a stopped process's pause does.
-                        boot.fetch_add(60_000, Ordering::SeqCst);
-                    }
-                    false
-                }));
-                Ok(())
-            })
-            .await
-        }
-    });
+    // A's writer stops at its commit, after the lease check before it.
+    let (inside_rx, go_tx) = a.pause_next_commit();
+    let late = spawn_late_write(&rt, &sa);
     inside_rx.recv_timeout(LIMIT).unwrap();
     // B takes the store over, copies A's generation and writes in the copy.
     let b = TestHost::new("host-b", 202, NFS_NOLOCK);
@@ -278,29 +268,9 @@ fn a_local_owner_file_server_stopped_mid_commit_is_fenced_by_a_new_generation_wh
     let sa = open_with_owner(&rt, &a, dir.path());
     assert_eq!(sa.status().lock, LockKind::OwnerFileOnly);
     insert(&rt, &sa, "before").unwrap();
-    // A's writer stops inside its commit, after the lease check before it.
-    let (inside_tx, inside_rx) = mpsc::channel();
-    let (go_tx, go_rx) = mpsc::channel::<()>();
-    let boot = Arc::clone(&a.boot);
-    let late = rt.spawn({
-        let sa = sa.clone();
-        async move {
-            sa.write(move |ctx| {
-                ctx.execute("INSERT INTO t (id) VALUES ('late')", [])?;
-                let mut pause = Some((inside_tx, go_rx, boot));
-                ctx.commit_hook(Some(move || {
-                    if let Some((inside, go, boot)) = pause.take() {
-                        let _ = inside.send(());
-                        let _ = go.recv();
-                        boot.fetch_add(60_000, Ordering::SeqCst);
-                    }
-                    false
-                }));
-                Ok(())
-            })
-            .await
-        }
-    });
+    // A's writer stops at its commit, after the lease check before it.
+    let (inside_rx, go_tx) = a.pause_next_commit();
+    let late = spawn_late_write(&rt, &sa);
     inside_rx.recv_timeout(LIMIT).unwrap();
     // B's lock works on the same folder, but A never held it: B takes A's owner file over and copies first.
     let b = TestHost::new("host-b", 202, LOCAL);

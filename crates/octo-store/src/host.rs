@@ -80,6 +80,9 @@ pub trait StoreHost: Send + Sync + 'static {
     fn copy_step_fault(&self, _step: u32) -> Option<rusqlite::Error> {
         None
     }
+    /// Called between a write's last lease check and its commit, so a test can stop a server there; a real host does
+    /// nothing.
+    fn before_commit(&self) {}
 }
 
 /// The size and change time of a real file; None when it is not there. The file is opened first and its metadata
