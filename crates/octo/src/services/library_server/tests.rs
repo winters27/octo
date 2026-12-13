@@ -2034,6 +2034,53 @@ async fn get_playlists_summarizes_manual_local_and_external_playlists_matching_d
     harness.shutdown().await;
 }
 
+#[tokio::test]
+async fn get_scan_status_counts_the_songs_of_every_library() {
+    let harness = OctoHarness::start().await;
+    let app = &harness.app;
+    let uri = format!("/rest/getScanStatus?{OWNER_AUTH}&f=json");
+    let alone = get(app, &uri).await.envelope()["scanStatus"]["count"]
+        .as_u64()
+        .expect("a count");
+
+    let store = harness
+        .state
+        .own_library
+        .live_store()
+        .expect("live library.db store");
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO library (lib, name, root, created_utc) VALUES (2, 'Second', x'2f', 0)",
+                [],
+            )?;
+            for i in 0..2 {
+                tx.execute(
+                    "INSERT INTO song (
+                        id, id_source, lib, rel_path, last_rel_path,
+                        birth_utc, created_utc, created_source, updated_utc,
+                        title, album, artist, album_artist, year, duration, genre, order_title
+                     ) VALUES (
+                        ?1, 'minted', 2, ?2, ?2,
+                        1700000000000, 1700000000000, 'first-sight', 1700000000000,
+                        'Elsewhere', 'Second Album', 'Second Artist', 'Second Artist', 2020, 180.0, 'Rock', 'elsewhere'
+                     )",
+                    rusqlite::params![format!("second-song-{i}"), format!("second/s-{i}.mp3").as_bytes()],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("seed a second library");
+
+    let both = get(app, &uri).await.envelope()["scanStatus"]["count"]
+        .as_u64()
+        .expect("a count");
+    assert_eq!(both, alone + 2);
+
+    harness.shutdown().await;
+}
+
 #[test]
 fn a_search_reads_songs_past_the_first_hundred_thousand() {
     let ask = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {

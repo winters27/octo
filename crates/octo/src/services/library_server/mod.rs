@@ -46,6 +46,7 @@ use indexmap::IndexMap;
 use octo_core::settings::SettingsStore;
 use tracing::warn;
 
+use crate::controllers::admin::libraries::MAIN_LIBRARY_ID;
 use crate::services::accounts::{
     AccountAuthOutcome, AccountService, CreateUserInput, Principal, UpdateUserInput, UserRoles,
     decode_subsonic_password, extract_bearer_header,
@@ -2432,7 +2433,13 @@ impl LibraryServer {
     async fn handle_scan_status(&self, scope: &LibraryScope, fmt: &WireFormat) -> RenderedReply {
         let state = self.own_library.state().get();
         let scanning = state.pass.is_some();
-        let count = state.live_present_count();
+        let elsewhere = match self.own_library.live_store() {
+            Some(store) => crate::services::own_library::libraries::songs_outside(&store, MAIN_LIBRARY_ID)
+                .await
+                .unwrap_or(0),
+            None => 0,
+        };
+        let count = state.live_present_count() + elsewhere;
         let last_scan = state.last_pass.as_ref().map(|p| format_ms_utc(p.ended_ms));
         let folder_count = match self.query_engine() {
             Some(q) => q
