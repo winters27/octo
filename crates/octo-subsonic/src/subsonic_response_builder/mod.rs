@@ -1095,22 +1095,38 @@ impl SubsonicResponseBuilder {
 
     /// Creates a Subsonic response containing an artist with albums.
     pub fn create_artist_response(&self, format: &str, artist: &Artist, albums: &[Album]) -> SubsonicReply {
+        self.create_artist_page_response(format, artist, albums, false)
+    }
+
+    /// [`Self::create_artist_response`], saying (`octoAlbumsPending`) when more of the artist's
+    /// albums are still being looked up, so a client may ask again in a moment.
+    pub fn create_artist_page_response(
+        &self,
+        format: &str,
+        artist: &Artist,
+        albums: &[Album],
+        more_coming: bool,
+    ) -> SubsonicReply {
         if format == "json" {
+            let mut page = json!({
+                "id": artist.id,
+                "name": artist.name,
+                "coverArt": artist.id,
+                "albumCount": albums.len(),
+                "artistImageUrl": artist.image_url,
+                "album": albums.iter().map(|a| Value::Object(self.convert_album_to_json(a))).collect::<Vec<_>>(),
+            });
+            if more_coming {
+                page["octoAlbumsPending"] = true.into();
+            }
             return self.create_json_response(json!({
                 "status": "ok",
                 "version": SUBSONIC_VERSION,
-                "artist": {
-                    "id": artist.id,
-                    "name": artist.name,
-                    "coverArt": artist.id,
-                    "albumCount": albums.len(),
-                    "artistImageUrl": artist.image_url,
-                    "album": albums.iter().map(|a| Value::Object(self.convert_album_to_json(a))).collect::<Vec<_>>(),
-                }
+                "artist": page,
             }));
         }
 
-        let element = subsonic_element("artist")
+        let mut element = subsonic_element("artist")
             .attr("id", &artist.id)
             .attr("name", &artist.name)
             .attr("coverArt", &artist.id)
@@ -1120,6 +1136,9 @@ impl SubsonicResponseBuilder {
                     .iter()
                     .map(|a| self.convert_album_to_xml(a, Some(SUBSONIC_NAMESPACE))),
             );
+        if more_coming {
+            element = element.attr("octoAlbumsPending", true);
+        }
         SubsonicReply::xml(&envelope("ok").child(element))
     }
 

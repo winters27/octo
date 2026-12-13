@@ -214,6 +214,8 @@ struct Inner {
     in_flight_artists: InFlight<Searched<Vec<ArtistHit>>>,
     in_flight_counts: InFlight<Option<i32>>,
     in_flight_albums: InFlight<AlbumLookup>,
+    /// Artists' whole album lists on their way (`deezer_metadata_service_complete.rs`).
+    whole_lists: InFlight<Vec<AlbumHit>>,
 
     /// Calls running, by lane and address: a caller asking for what another is already
     /// asking joins it instead of spending a second request of the budget.
@@ -258,6 +260,7 @@ impl DeezerMetadataService {
                 in_flight_artists: InFlight::new(),
                 in_flight_counts: InFlight::new(),
                 in_flight_albums: InFlight::new(),
+                whole_lists: InFlight::new(),
                 in_flight_calls: InFlight::new(),
                 in_flight_charts: InFlight::new(),
                 unanswered: std::sync::atomic::AtomicBool::new(false),
@@ -1212,8 +1215,24 @@ impl DeezerMetadataService {
             }
         }
 
+        self.put(
+            generation,
+            total_key(deezer_artist_id),
+            Cached::Number(total),
+            POSITIVE_TTL,
+        );
+        if partial {
+            self.put(
+                generation,
+                short_key(deezer_artist_id, pages),
+                Cached::Number(None),
+                PARTIAL_TTL,
+            );
+        }
+
         // Said out loud, because a page that stops short otherwise looks like a whole career.
-        if let Some(all) = total
+        if pages > 1
+            && let Some(all) = total
             && all >= 0
             && all as usize > listed
         {
@@ -2966,6 +2985,11 @@ pub use charts::CHART_LIMIT;
 // The searches a person waits on, raced against Apple's catalog when Deezer goes quiet.
 #[path = "deezer_metadata_service_race.rs"]
 mod race;
+// An artist's whole album list, put together behind their page.
+#[path = "deezer_metadata_service_complete.rs"]
+mod complete;
+pub use complete::WholeList;
+use complete::{short_key, total_key};
 
 #[cfg(test)]
 #[path = "deezer_metadata_service_tests.rs"]

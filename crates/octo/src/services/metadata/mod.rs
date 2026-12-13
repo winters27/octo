@@ -6,6 +6,7 @@
 pub mod album_fill_ins;
 #[cfg(test)]
 mod album_fill_ins_tests;
+pub mod artist_releases;
 pub mod deezer_metadata_service;
 pub mod deezer_race;
 pub mod deezer_rate_limit_handler;
@@ -20,7 +21,9 @@ pub mod outside_wait;
 pub(crate) mod race_rig;
 
 pub use album_fill_ins::{AlbumFillIns, FillIn};
-pub use deezer_metadata_service::{DeezerExplicitCatalog, DeezerMetadataService, DeezerPublishedTempo};
+pub use deezer_metadata_service::{
+    DeezerExplicitCatalog, DeezerMetadataService, DeezerPublishedTempo, WholeList,
+};
 pub use deezer_race::{Raced, Searched};
 pub use deezer_rate_limit_handler::{AskFor, DeezerRateLimitHandler};
 pub use deezer_rate_limiter::DeezerRateLimiter;

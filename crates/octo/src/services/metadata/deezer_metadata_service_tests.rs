@@ -1116,12 +1116,14 @@ async fn get_artist_albums_async_says_so_when_the_catalog_has_more_than_the_list
     let (logs, _guard) = LogCapture::start();
 
     assert_eq!(h.service.get_artist_albums("9", "Long Career").await.len(), 1);
+    assert!(logs.at(Level::WARN).is_empty());
+    h.service.get_artist_albums_on("9", "Long Career", true, 2).await;
 
     let warnings = logs.at(Level::WARN);
     assert_eq!(
         warnings
             .iter()
-            .filter(|w| w.contains("has 250 releases; the page lists the first 1"))
+            .filter(|w| w.contains("has 250 releases; the page lists the first 2"))
             .count(),
         1
     );

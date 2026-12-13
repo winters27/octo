@@ -2,6 +2,10 @@
 //! words. The service itself (HTTP, caches, matching) is
 //! `octo::services::metadata::deezer_metadata_service`.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 use crate::common::dotnet;
 
 /// What a track search tells about one song.
@@ -220,6 +224,20 @@ pub fn release_types(record_type: Option<&str>) -> &'static [&'static str] {
     }
 }
 
+/// [`release_types`], with "live" added for a record whose title says it is a concert: the catalog
+/// files one as an album.
+pub fn titled_release_types(record_type: Option<&str>, title: &str) -> Vec<&'static str> {
+    let mut types = release_types(record_type).to_vec();
+    if !types.is_empty() && types != ["single"] && LIVE_TITLE.is_match(title) {
+        types.push("live");
+    }
+    types
+}
+
+static LIVE_TITLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)[(\[][^()\[\]]*\blive\b[^()\[\]]*[)\]]|\blive\s+at\b").expect("a valid pattern")
+});
+
 /// The catalog's record type in one spelling: lowercase, "compile" for either
 /// word for a compilation.
 pub fn normalized_record_type(record_type: Option<&str>) -> Option<String> {
@@ -246,6 +264,23 @@ pub fn release_rank(record_type: Option<&str>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_concert_is_a_live_release_and_a_title_that_only_says_live_is_not() {
+        let types = |kind: &str, title: &str| titled_release_types(Some(kind), title).join(",");
+        assert_eq!(types("album", "At San Quentin (Live)"), "album,live");
+        assert_eq!(
+            types("album", "Faces From the Masquerade (Live at Brooklyn Steel)"),
+            "album,live"
+        );
+        assert_eq!(types("album", "Live at the Paramount"), "album,live");
+        assert_eq!(types("ep", "Sessions [Live in London]"), "ep,live");
+        assert_eq!(types("album", "Live Through This"), "album");
+        assert_eq!(types("album", "Live from the Underground"), "album");
+        assert_eq!(types("album", "Alive at Last"), "album");
+        assert_eq!(types("single", "Creep (Live)"), "single");
+        assert_eq!(types("mixtape", "Odd One (Live)"), "");
+    }
 
     #[test]
     fn release_types_are_navidromes_lowercase_words() {

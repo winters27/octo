@@ -6,7 +6,7 @@
 //! [`HeartQuestions`] asks a heart's questions of MusicBrainz and Deezer and keeps their answers
 //! as the compact rows `octo_core::fingerprint::heart_release` picks a release from.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -44,11 +44,33 @@ use crate::services::framework::{HttpAnswer, MemoryCache};
 use crate::services::metadata::deezer_metadata_service::{DeezerAsked, DeezerMetadataService};
 
 /// What MusicBrainz knows about an artist id for resolving their catalog page: a direct Deezer
-/// artist id from `url-rels` when linked, plus their release-group titles.
+/// artist id from `url-rels` when linked, plus their release-group titles. The Apple artist id is
+/// given only when MusicBrainz links one: an artist with pages under several names has several.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArtistCatalogLinks {
     pub deezer_artist_id: Option<String>,
+    pub apple_artist_id: Option<u64>,
+    /// Whether the Deezer artist is the only one linked, so it is the Apple artist's own.
+    pub one_deezer_artist: bool,
     pub release_titles: Vec<String>,
+}
+
+/// Extracts an Apple artist id from a MusicBrainz URL relation resource, such as
+/// `https://music.apple.com/us/artist/fame-on-fire/932599553` or
+/// `https://itunes.apple.com/us/artist/id932599553`.
+pub fn apple_artist_id_from_url(raw: &str) -> Option<u64> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    if !matches!(
+        parsed.host_str()?.to_ascii_lowercase().as_str(),
+        "music.apple.com" | "itunes.apple.com"
+    ) {
+        return None;
+    }
+    let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if !segments.contains(&"artist") {
+        return None;
+    }
+    segments.last()?.trim_start_matches("id").parse().ok()
 }
 
 /// Extracts a Deezer numeric artist id from a MusicBrainz URL relation resource, such as
@@ -72,15 +94,22 @@ pub fn deezer_artist_id_from_url(raw: &str) -> Option<String> {
 /// Parses an artist lookup (`inc=url-rels+release-groups`) into a direct Deezer artist id and
 /// release-group titles for namesake disambiguation.
 pub fn parse_artist_catalog_links(doc: &Value) -> ArtistCatalogLinks {
-    let deezer_artist_id = doc.get("relations").and_then(Value::as_array).and_then(|rels| {
-        rels.iter().find_map(|rel| {
-            if rel.get("ended").and_then(Value::as_bool) == Some(true) {
-                return None;
-            }
-            let resource = rel.get("url")?.get("resource")?.as_str()?;
-            deezer_artist_id_from_url(resource)
-        })
-    });
+    let links: Vec<&str> = doc
+        .get("relations")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|rel| rel.get("ended").and_then(Value::as_bool) != Some(true))
+        .filter_map(|rel| rel.get("url")?.get("resource")?.as_str())
+        .collect();
+    let deezer_artists: Vec<String> = links
+        .iter()
+        .filter_map(|link| deezer_artist_id_from_url(link))
+        .collect();
+    let apple_artists: HashSet<u64> = links
+        .iter()
+        .filter_map(|link| apple_artist_id_from_url(link))
+        .collect();
     let release_titles = doc
         .get("release-groups")
         .and_then(Value::as_array)
@@ -95,7 +124,12 @@ pub fn parse_artist_catalog_links(doc: &Value) -> ArtistCatalogLinks {
         })
         .unwrap_or_default();
     ArtistCatalogLinks {
-        deezer_artist_id,
+        one_deezer_artist: deezer_artists.iter().collect::<HashSet<_>>().len() == 1,
+        deezer_artist_id: deezer_artists.into_iter().next(),
+        apple_artist_id: match apple_artists.len() {
+            1 => apple_artists.into_iter().next(),
+            _ => None,
+        },
         release_titles,
     }
 }

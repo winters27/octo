@@ -138,6 +138,22 @@ impl Respond for FakeDeezer {
             _ if path.starts_with("/search/artist") && q.contains("Mija") => json(
                 r#"{"data":[{"id":500,"name":"Mija","nb_fan":90000,"picture_xl":"https://cdn/wrong-mija.jpg"}]}"#,
             ),
+            _ if path.starts_with("/search/artist") && q.contains("Long Career") => {
+                json(r#"{"data":[{"id":600,"name":"Long Career","nb_fan":9}]}"#)
+            }
+            _ if path.starts_with("/artist/600/albums") && query.contains_key("index") => json(
+                r#"{"total":101,"data":[{"id":6100,"title":"Past The First Page","record_type":"album","release_date":"1990-02-03","nb_tracks":9}]}"#,
+            )
+            .set_delay(std::time::Duration::from_millis(300)),
+            _ if path.starts_with("/artist/600/albums") => {
+                let rows: Vec<Value> = (0..100)
+                    .map(|at| {
+                        serde_json::json!({"id": 6000 + at, "title": format!("Record {at}"), "record_type": "album",
+                            "release_date": "2001-02-03", "nb_tracks": 9})
+                    })
+                    .collect();
+                json(&serde_json::json!({ "total": 101, "data": rows }).to_string())
+            }
             _ if path.starts_with("/artist/500/albums") => json(
                 r#"{"data":[{"id":5001,"title":"Wrong Artist Album","record_type":"album","release_date":"2020-01-01"}]}"#,
             ),
@@ -270,6 +286,11 @@ impl Respond for FakeNavidrome {
         if path.ends_with("/rest/getArtist") && query.get("id").map(String::as_str) == Some("ar-mb-nomatch") {
             return json(
                 r#"{"subsonic-response":{"status":"ok","version":"1.16.1","artist":{"id":"ar-mb-nomatch","name":"Mija","musicBrainzId":"22222222-2222-3333-4444-555555555555","albumCount":1,"album":[{"id":"al-mb-2","name":"Bootleg Tape","artist":"Mija","songCount":3}]}}}"#,
+            );
+        }
+        if path.ends_with("/rest/getArtist") && query.get("id").map(String::as_str) == Some("ar-long") {
+            return json(
+                r#"{"subsonic-response":{"status":"ok","version":"1.16.1","artist":{"id":"ar-long","name":"Long Career","albumCount":1,"album":[{"id":"al-long","name":"Record 1","artist":"Long Career","songCount":9}]}}}"#,
             );
         }
         if path.ends_with("/rest/getArtist") {
@@ -837,6 +858,39 @@ async fn get_artist_an_outside_artists_page_lists_their_albums() {
     );
     for album in artist["album"].as_array().expect("albums") {
         assert_eq!(album["artistId"], id.as_str());
+    }
+}
+
+#[tokio::test]
+async fn get_artist_says_more_albums_are_coming_until_the_page_has_them_all() {
+    for library_artist in [true, false] {
+        let fixture = Merged::new().await;
+        let id = if library_artist {
+            "ar-long".to_string()
+        } else {
+            fixture.state.external_id_registry.register(SoulseekRouting {
+                kind: RoutingKind::Artist,
+                artist: Some("Long Career".into()),
+                ..Default::default()
+            })
+        };
+        let uri = format!("/rest/getArtist.view?{AUTH}&f=json&id={id}");
+
+        let first = fixture.json(&uri).await["subsonic-response"]["artist"].clone();
+        assert_eq!(first["albumCount"], 100);
+        assert_eq!(first["octoAlbumsPending"], true);
+
+        let mut page = first;
+        for _ in 0..500 {
+            if page["octoAlbumsPending"] != true {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            page = fixture.json(&uri).await["subsonic-response"]["artist"].clone();
+        }
+        assert!(page.get("octoAlbumsPending").is_none());
+        assert_eq!(page["albumCount"], 101);
+        assert!(names(&page["album"], "name").contains(&"Past The First Page".to_string()));
     }
 }
 

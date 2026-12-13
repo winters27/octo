@@ -192,6 +192,11 @@ impl DeezerRateLimitHandler {
         let _ = self.stand_in.set(stand_in);
     }
 
+    /// Apple's catalog, when it is wired.
+    pub(crate) fn stand_in(&self) -> Option<&Arc<DeezerStandIn>> {
+        self.stand_in.get()
+    }
+
     /// The reach, when a stand-in is wired.
     pub fn reach(&self) -> Option<&Arc<DeezerReach>> {
         self.stand_in.get().map(|stand_in| stand_in.reach())

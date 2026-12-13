@@ -195,3 +195,109 @@ async fn an_apple_artist_settles_while_apple_answers_the_searches() {
         Some(apple_coded(HANS_ZIMMER))
     );
 }
+
+/// An artist page lists what Deezer has without waiting for a slow Apple, and says more is
+/// coming; asked again, it lists the album Deezer lacks, which opens with its songs.
+#[tokio::test]
+async fn an_artist_page_answers_at_once_and_gains_the_album_deezer_lacks() {
+    use crate::services::metadata::race_rig::ok;
+    use serde_json::json;
+    use wiremock::Mock;
+    use wiremock::matchers::{path, query_param};
+
+    let rig = Rig::quick().await;
+    rig.deezer_answers(
+        "/search/artist",
+        r#"{"data":[{"id":7046191,"name":"Fame on Fire","nb_fan":13274}]}"#,
+        Duration::ZERO,
+    )
+    .await;
+    rig.deezer_answers(
+        "/artist/7046191/albums",
+        r#"{"total":1,"data":[{"id":1,"title":"LEVELS","record_type":"album","release_date":"2020-09-25","nb_tracks":11}]}"#,
+        Duration::ZERO,
+    )
+    .await;
+    let artist = json!({"wrapperType": "artist", "artistId": 9, "artistName": "Fame on Fire"});
+    let album = |id: u64, name: &str, tracks: i32, day: &str| {
+        json!({"wrapperType": "collection", "collectionId": id, "collectionName": name, "artistId": 9,
+            "artistName": "Fame on Fire", "trackCount": tracks, "releaseDate": format!("{day}T07:00:00Z"),
+            "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/c.png/100x100bb.jpg"})
+    };
+    let covers = album(12, "2020 Covers - EP", 4, "2020-01-21");
+    let song = |at: i32, title: &str| {
+        json!({"wrapperType": "track", "kind": "song", "trackId": 500 + at, "collectionId": 12,
+            "collectionName": "2020 Covers - EP", "trackName": title, "artistId": 9,
+            "artistName": "Fame on Fire", "trackNumber": at, "discNumber": 1, "trackTimeMillis": 200_000})
+    };
+    Mock::given(path("/search"))
+        .respond_with(
+            ok(json!({"resultCount": 1, "results": [artist]}).to_string())
+                .set_delay(Duration::from_millis(300)),
+        )
+        .mount(&rig.apple)
+        .await;
+    Mock::given(path("/lookup"))
+        .and(query_param("entity", "album"))
+        .respond_with(ok(json!({"resultCount": 3, "results": [
+            artist, album(11, "LEVELS", 11, "2020-09-25"), covers,
+        ]})
+        .to_string()))
+        .mount(&rig.apple)
+        .await;
+    Mock::given(path("/lookup"))
+        .and(query_param("entity", "song"))
+        .respond_with(ok(json!({"resultCount": 3, "results": [
+            covers, song(1, "Circles"), song(2, "Roxanne"),
+        ]})
+        .to_string()))
+        .mount(&rig.apple)
+        .await;
+    let (service, registry) = service_over(&rig);
+    let id = registry.register(SoulseekRouting {
+        kind: RoutingKind::Artist,
+        artist: Some("Fame on Fire".into()),
+        ..Default::default()
+    });
+    let ask = ArtistPageOf::Named {
+        provider: PROVIDER,
+        id: &id,
+        library_titles: None,
+        strict: false,
+    };
+    let titles = |page: &ArtistPage| {
+        page.albums
+            .iter()
+            .map(|album| album.title.clone())
+            .collect::<Vec<_>>()
+    };
+
+    let first = service.get_artist_page(ask).await;
+    assert_eq!(titles(&first), ["LEVELS"]);
+    assert!(first.more_coming);
+
+    let mut page = first;
+    for _ in 0..500 {
+        if !page.more_coming {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        page = service.get_artist_page(ask).await;
+    }
+    assert_eq!(titles(&page), ["LEVELS", "2020 Covers"]);
+    let added = &page.albums[1];
+    assert_eq!(added.release_types, ["ep"]);
+    assert_eq!((added.year, added.song_count), (Some(2020), Some(4)));
+
+    let opened = service
+        .get_album(PROVIDER, &added.id)
+        .await
+        .expect("the album opens");
+    let songs: Vec<&str> = opened.songs.iter().map(|song| song.title.as_str()).collect();
+    assert_eq!(songs, ["Circles", "Roxanne"]);
+    let song = service
+        .get_song(PROVIDER, &opened.songs[0].id)
+        .await
+        .expect("its song plays and downloads by its own id");
+    assert_eq!(song.album, "2020 Covers");
+}

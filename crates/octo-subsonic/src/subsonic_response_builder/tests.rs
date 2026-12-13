@@ -287,6 +287,34 @@ fn create_artist_response_json_format_returns_artist_data() {
 }
 
 #[test]
+fn an_artist_page_says_when_more_albums_are_coming() {
+    let artist = Artist {
+        id: "artist123".into(),
+        name: "Test Artist".into(),
+        ..Default::default()
+    };
+    let page =
+        |format: &str, more| builder().create_artist_page_response(format, &artist, &two_albums(), more);
+
+    let json = json_of(&page("json", true));
+    assert_eq!(json["subsonic-response"]["artist"]["octoAlbumsPending"], true);
+    let root = xml_of(&page("xml", true));
+    assert_eq!(
+        child(&root, "artist").attribute("octoAlbumsPending"),
+        Some("true")
+    );
+
+    let json = json_of(&page("json", false));
+    assert!(
+        json["subsonic-response"]["artist"]
+            .get("octoAlbumsPending")
+            .is_none()
+    );
+    let root = xml_of(&page("xml", false));
+    assert_eq!(child(&root, "artist").attribute("octoAlbumsPending"), None);
+}
+
+#[test]
 fn create_artist_response_xml_format_returns_artist_data() {
     let artist = Artist {
         id: "artist123".into(),

@@ -2539,6 +2539,34 @@ fn deezer_artist_id_from_url_extracts_standard_and_localized_links() {
     );
 }
 
+#[test]
+fn an_artist_with_several_apple_or_deezer_pages_links_no_pair() {
+    let links = |urls: &[&str]| {
+        let relations: Vec<Value> = urls
+            .iter()
+            .map(|url| serde_json::json!({ "url": { "resource": url } }))
+            .collect();
+        parse_artist_catalog_links(&serde_json::json!({ "relations": relations }))
+    };
+    let ye = links(&[
+        "https://www.deezer.com/artist/230",
+        "https://www.deezer.com/artist/4099199",
+        "https://itunes.apple.com/us/artist/id2715720",
+        "https://music.apple.com/us/artist/1714710847",
+    ]);
+    assert_eq!(ye.deezer_artist_id.as_deref(), Some("230"));
+    assert!(!ye.one_deezer_artist);
+    assert_eq!(ye.apple_artist_id, None);
+
+    let one = links(&[
+        "https://www.deezer.com/artist/7046191",
+        "https://music.apple.com/us/album/932599553",
+        "https://itunes.apple.com/us/artist/id932599553",
+    ]);
+    assert!(one.one_deezer_artist);
+    assert_eq!(one.apple_artist_id, Some(932_599_553));
+}
+
 #[tokio::test]
 async fn artist_catalog_links_reads_deezer_relation_and_release_groups_and_caches() {
     let body = r#"{
@@ -2546,7 +2574,9 @@ async fn artist_catalog_links_reads_deezer_relation_and_release_groups_and_cache
         "relations": [
             {"ended": true, "url": {"resource": "https://www.deezer.com/artist/999"}},
             {"ended": false, "url": {"resource": "https://mija.bandcamp.com"}},
-            {"ended": false, "url": {"resource": "https://www.deezer.com/en/artist/777"}}
+            {"ended": false, "url": {"resource": "https://www.deezer.com/en/artist/777"}},
+            {"ended": false, "url": {"resource": "https://itunes.apple.com/us/artist/id555"}},
+            {"ended": false, "url": {"resource": "https://music.apple.com/gb/artist/mija/555"}}
         ],
         "release-groups": [
             {"title": "Desert Trash"},
@@ -2571,6 +2601,8 @@ async fn artist_catalog_links_reads_deezer_relation_and_release_groups_and_cache
         first,
         ArtistCatalogLinks {
             deezer_artist_id: Some("777".into()),
+            apple_artist_id: Some(555),
+            one_deezer_artist: true,
             release_titles: vec!["Desert Trash".into(), "Just Enough".into()],
         }
     );

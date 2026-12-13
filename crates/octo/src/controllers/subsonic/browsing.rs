@@ -10,6 +10,7 @@ use octo_core::common::dotnet::{self, is_blank};
 use octo_core::common::playlist_id_helper;
 use octo_core::common::{AlbumFillIn, LibraryTrack, SongIdentity};
 use octo_core::fingerprint::heart_gate::AlbumContext;
+use octo_core::metadata::apple_as_deezer::code_apple_id;
 use octo_core::models::domain::{Album, Song};
 use serde_json::Value;
 use tracing::{debug, error};
@@ -19,7 +20,7 @@ use super::caller_checks::{SubsonicCall, as_json, file, listener_name};
 use crate::app::AppState;
 use crate::http::error::{AppError, AppResult};
 use crate::http::routes::RouteSet;
-use crate::services::i_music_metadata_service::IMusicMetadataService;
+use crate::services::i_music_metadata_service::{ArtistPage, ArtistPageOf, IMusicMetadataService};
 use crate::services::metadata::album_fill_ins;
 use crate::services::metadata::{AlbumFillIns, FillIn, Reach};
 use crate::services::soulseek::next_up_lists::ListKind;
@@ -237,7 +238,15 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
                 .into_response());
         };
 
-        let mut albums = metadata.get_artist_albums(&provider, &external_id).await;
+        let page = metadata
+            .get_artist_page(ArtistPageOf::Named {
+                provider: &provider,
+                id: &external_id,
+                library_titles: None,
+                strict: false,
+            })
+            .await;
+        let mut albums = page.albums;
 
         // Fill artist info for each album (Deezer API doesn't include it in artist/albums endpoint)
         for album in &mut albums {
@@ -254,7 +263,7 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
         let albums = settle_artist_albums(&state, albums, &[], scope.clone()).await;
 
         return Ok(builder
-            .create_artist_response(&format, &artist, &albums)
+            .create_artist_page_response(&format, &artist, &albums, page.more_coming)
             .into_response());
     }
 
@@ -322,14 +331,23 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
         None
     };
 
-    let mut deezer_albums: Vec<Album> = if !shows_outside {
-        Vec::new()
+    if let Some(links) = mb_links.as_ref().filter(|links| links.one_deezer_artist)
+        && let (Some(deezer_id), Some(apple_id)) = (&links.deezer_artist_id, links.apple_artist_id)
+    {
+        metadata.link_catalog_artists(deezer_id, apple_id);
+    }
+
+    let mut outside: ArtistPage = if !shows_outside {
+        ArtistPage::default()
     } else if let Some(deezer_id) = mb_links
         .as_ref()
         .and_then(|links| links.deezer_artist_id.as_deref())
     {
         metadata
-            .get_artist_albums_by_catalog_id(&artist_name, deezer_id)
+            .get_artist_page(ArtistPageOf::Catalog {
+                name: &artist_name,
+                catalog_id: deezer_id,
+            })
             .await
     } else {
         // The first hit is not reliably this artist: a bigger act whose name contains this one
@@ -349,20 +367,44 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
                 let mut known_titles = local_album_titles.clone();
                 known_titles.extend(links.release_titles.iter().cloned());
                 metadata
-                    .get_artist_albums_for_library_strict(provider, external_id, &known_titles)
+                    .get_artist_page(ArtistPageOf::Named {
+                        provider,
+                        id: external_id,
+                        library_titles: Some(&known_titles),
+                        strict: true,
+                    })
                     .await
             } else {
                 // The provider must come from the artist found, as for albums: a hardcoded
                 // "deezer" never matches the metadata service's name, so this was always empty.
                 // The library's own albums go along, to tell two artists of one name apart.
                 metadata
-                    .get_artist_albums_for_library(provider, external_id, Some(&local_album_titles))
+                    .get_artist_page(ArtistPageOf::Named {
+                        provider,
+                        id: external_id,
+                        library_titles: Some(&local_album_titles),
+                        strict: false,
+                    })
                     .await
             }
         } else {
-            Vec::new()
+            ArtistPage::default()
         }
     };
+    if outside.albums.is_empty()
+        && shows_outside
+        && let Some(links) = mb_links.as_ref().filter(|links| links.deezer_artist_id.is_none())
+        && let Some(apple_id) = links.apple_artist_id
+    {
+        outside = metadata
+            .get_artist_page(ArtistPageOf::Catalog {
+                name: &artist_name,
+                catalog_id: &code_apple_id(apple_id).to_string(),
+            })
+            .await;
+    }
+    let more_coming = outside.more_coming;
+    let mut deezer_albums = outside.albums;
 
     // Fill artist info for each album (Deezer API doesn't include it in artist/albums endpoint)
     // Use local artist ID and name so albums link back to the local artist
@@ -398,6 +440,9 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
         let count = merged_albums.len();
         artist_dict.insert("album".into(), Value::Array(merged_albums));
         artist_dict.insert("albumCount".into(), count.into());
+        if more_coming {
+            artist_dict.insert("octoAlbumsPending".into(), true.into());
+        }
     }
 
     Ok(builder
