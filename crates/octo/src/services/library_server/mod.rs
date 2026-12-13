@@ -61,6 +61,7 @@ use crate::services::manage::service::{ManageClock, SystemClock};
 use crate::services::manage::smart::{SmartRead, duration_of, matching};
 use crate::services::outside_music::OUTSIDE_OFF;
 use crate::services::own_library::service::OwnLibraryService;
+use crate::services::playlist_files;
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::subsonic::subsonic_proxy_service::{
     LocalUpstream, RawRelayResult, RelayError, RelayResponse,
@@ -91,10 +92,11 @@ fn has_ended(seconds: i64, playing: &NowPlayingSnapshot) -> bool {
     seconds > 0 && playing.minutes_ago.saturating_mul(60) > seconds + 5
 }
 
-/// Whether `principal` cannot change a playlist's songs: its rules pick them, or it is someone
-/// else's.
-fn is_readonly(pl: &PlaylistRecord, principal: &Principal) -> bool {
+/// Whether `principal` cannot change a playlist's songs: its rules pick them, a file in the music
+/// folder does, or it is someone else's.
+fn is_readonly(pl: &PlaylistRecord, from_file: bool, principal: &Principal) -> bool {
     pl.is_smart()
+        || from_file
         || !principal
             .username()
             .is_some_and(|name| name.eq_ignore_ascii_case(&pl.owner))
@@ -1422,6 +1424,14 @@ impl LibraryServer {
     // Playlists (manual & smart)
     // -------------------------------------------------------------------------
 
+    /// Whether a playlist changes only when its file in the music folder does.
+    async fn is_from_file(&self, pl: &PlaylistRecord) -> bool {
+        matches!(
+            playlist_files::store::file_of(self.user_data.store(), &pl.id).await,
+            Ok(Some((_, true)))
+        )
+    }
+
     async fn hydrate_playlist(
         &self,
         pl: &PlaylistRecord,
@@ -1527,13 +1537,15 @@ impl LibraryServer {
             .first()
             .map(|s| s.cover_art.clone())
             .unwrap_or_else(|| format!("pl-{}", pl.id));
+        let from_file = self.is_from_file(pl).await;
         let view = PlaylistView {
             id: pl.id.clone(),
             name: pl.name.clone(),
             comment: pl.comment.clone(),
             owner: pl.owner.clone(),
             public: pl.public,
-            readonly: is_readonly(pl, principal),
+            readonly: is_readonly(pl, from_file, principal),
+            from_file,
             song_count: songs.len(),
             duration,
             created: pl.created_utc.clone(),
@@ -1633,13 +1645,15 @@ impl LibraryServer {
             } else {
                 (0, 0, format!("pl-{}", pl.id))
             };
+        let from_file = self.is_from_file(pl).await;
         Ok(PlaylistView {
             id: pl.id.clone(),
             name: pl.name.clone(),
             comment: pl.comment.clone(),
             owner: pl.owner.clone(),
             public: pl.public,
-            readonly: is_readonly(pl, principal),
+            readonly: is_readonly(pl, from_file, principal),
+            from_file,
             song_count,
             duration,
             created: pl.created_utc.clone(),
@@ -1736,13 +1750,15 @@ impl LibraryServer {
                 (count, total_dur, first_cover.unwrap_or_else(fallback_cover))
             }
         };
+        let from_file = self.is_from_file(pl).await;
         Ok(PlaylistView {
             id: pl.id.clone(),
             name: pl.name.clone(),
             comment: pl.comment.clone(),
             owner: pl.owner.clone(),
             public: pl.public,
-            readonly: is_readonly(pl, principal),
+            readonly: is_readonly(pl, from_file, principal),
+            from_file,
             song_count,
             duration,
             created: pl.created_utc.clone(),

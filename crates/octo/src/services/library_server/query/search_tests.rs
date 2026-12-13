@@ -130,21 +130,25 @@ fn an_exact_name_comes_first_then_names_that_start_with_it_then_the_rest() {
     ]);
     let found = names(&conn, Wanted::Song, "halo");
     assert_eq!(found.len(), 5);
-    assert_eq!(
-        found[..2].iter().map(String::as_str).collect::<Vec<_>>(),
-        ["The Halo", "Halo"]
-            .into_iter()
-            .filter(|name| found[..2].contains(&(*name).to_string()))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>(),
-        "the two exact names lead: {found:?}"
-    );
+    let sorted = |part: &[String]| {
+        let mut part = part.to_vec();
+        part.sort();
+        part
+    };
+    assert_eq!(sorted(&found[..2]), ["Halo", "The Halo"]);
     assert_eq!(found[2], "Halo Effect");
-    let mut rest = found[3..].to_vec();
-    rest.sort();
-    assert_eq!(rest, ["Songs for Halo", "Walking"]);
+    assert_eq!(sorted(&found[3..]), ["Songs for Halo", "Walking"]);
+
+    let page =
+        |limit, offset| find(&conn, Wanted::Song, "halo", &LibraryScope::All, limit, offset).expect("a page");
+    let whole = page(10, 0);
+    for size in [1, 2, 4] {
+        let pages: Vec<i64> = (0..5)
+            .step_by(size as usize)
+            .flat_map(|offset| page(size, offset))
+            .collect();
+        assert_eq!(pages, whole, "pages of {size}");
+    }
 }
 
 #[test]

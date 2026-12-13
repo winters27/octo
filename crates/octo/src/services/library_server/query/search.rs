@@ -287,6 +287,8 @@ fn exact(conn: &Connection, table: &Table, text: &str, start: &str) -> rusqlite:
         .collect())
 }
 
+/// One page of the names that start with the words, then of every other row holding them. The
+/// rest is ranked only when a page reaches it, so a letter or two stay quick in a large library.
 fn ranked(
     conn: &Connection,
     wanted: Wanted,
@@ -305,21 +307,29 @@ fn ranked(
         &format!("{fts}.lib"),
         &format!("{fts}.rowid"),
     )?;
-    let sql = format!(
-        "SELECT {fts}.rowid FROM {fts} WHERE {fts} MATCH ?1{held}
-         ORDER BY CASE WHEN {fts}.rowid IN (SELECT value FROM json_each(?2)) THEN 0
-                       WHEN {fts}.rowid IN (SELECT rowid FROM {fts} WHERE {fts} MATCH ?3) THEN 1
-                       ELSE 2 END,
-                  bm25({fts}, {}), {fts}.rowid
-         LIMIT ?4 OFFSET ?5",
-        table.weights
-    );
     let exact = serde_json::to_string(&exact).unwrap_or_else(|_| "[]".to_string());
-    conn.prepare_cached(&sql)?
-        .query_map(params![matched.all, exact, matched.start, limit, offset], |row| {
-            row.get(0)
-        })?
+    let best_of = |words: &str, limit: i64, offset: i64| -> rusqlite::Result<Vec<i64>> {
+        conn.prepare_cached(&format!(
+            "SELECT {fts}.rowid FROM {fts} WHERE {fts} MATCH ?1{held}
+             ORDER BY {fts}.rowid IN (SELECT value FROM json_each(?2)) DESC,
+                      bm25({fts}, {}), {fts}.rowid
+             LIMIT ?3 OFFSET ?4",
+            table.weights
+        ))?
+        .query_map(params![words, exact, limit, offset], |row| row.get(0))?
         .collect()
+    };
+    let starting = format!("({}) AND ({})", matched.start, matched.all);
+    let mut keys = best_of(&starting, limit, offset)?;
+    let left = limit - i64::try_from(keys.len()).unwrap_or(limit);
+    if left > 0 {
+        let before: i64 = conn
+            .prepare_cached(&format!("SELECT COUNT(*) FROM {fts} WHERE {fts} MATCH ?1{held}"))?
+            .query_row([&starting], |row| row.get(0))?;
+        let rest = format!("({}) NOT ({})", matched.all, matched.start);
+        keys.extend(best_of(&rest, left, (offset - before).max(0))?);
+    }
+    Ok(keys)
 }
 
 /// Rows whose names hold every word anywhere, read from the search table once it is filled.

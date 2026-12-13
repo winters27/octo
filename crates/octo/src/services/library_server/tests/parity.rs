@@ -201,6 +201,40 @@ async fn a_playlist_says_who_cannot_change_it_and_a_smart_one_when_its_songs_cha
 }
 
 #[tokio::test]
+async fn a_playlist_kept_in_step_by_its_file_says_it_cannot_be_changed() {
+    let harness = OctoHarness::start().await;
+    let app = &harness.app;
+    let list = harness
+        .state
+        .user_data
+        .create_manual_playlist("owner", "From a file", "", true, Vec::new())
+        .await
+        .expect("a playlist");
+    let readonly = async || {
+        let shown = ask(app, OWNER_AUTH, "getPlaylist", &format!("&id={}", list.id)).await;
+        shown["playlist"]["readonly"].as_bool()
+    };
+    assert_eq!(readonly().await, Some(false));
+    let id = list.id.clone();
+    harness
+        .state
+        .user_data
+        .live_store()
+        .expect("open")
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO playlist_file (path, playlist_id, updated_utc) VALUES ('1:From a file.m3u', ?1, '')",
+                [id],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the file's row");
+    assert_eq!(readonly().await, Some(true));
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn the_song_removed_is_the_one_at_the_place_the_person_saw() {
     let harness = OctoHarness::start().await;
     let app = &harness.app;
@@ -323,6 +357,23 @@ async fn names_carry_their_subtitle_and_version_unless_the_library_turned_that_o
     let song = ask(app, OWNER_AUTH, "getSong", &format!("&id={id}")).await;
     assert_eq!(song["song"]["title"], "Sunset");
     assert_eq!(song["song"]["album"], "Endless Summer");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn compilations_come_after_the_artists_when_albums_go_by_artist() {
+    let harness = OctoHarness::start().await;
+    let app = &harness.app;
+    write(
+        &harness,
+        "UPDATE album SET compilation = 1 WHERE name = 'Geogaddi'",
+    )
+    .await;
+    let list = ask(app, OWNER_AUTH, "getAlbumList2", "&type=alphabeticalByArtist").await;
+    assert_eq!(
+        names(&list["albumList2"]["album"], "artist"),
+        ["The Midnight", "Boards of Canada"]
+    );
     harness.shutdown().await;
 }
 

@@ -100,9 +100,15 @@ impl LibraryServer {
         } else {
             self.summarize_manual_playlist(record, principal, scope).await
         };
-        let (song_count, duration, rules, changed) = match summary {
-            Ok(view) => (view.song_count, view.duration, view.smart_rules, view.changed),
-            Err(_) => (0, 0, None, record.updated_utc.clone()),
+        let (song_count, duration, rules, changed, from_file) = match summary {
+            Ok(view) => (
+                view.song_count,
+                view.duration,
+                view.smart_rules,
+                view.changed,
+                view.from_file,
+            ),
+            Err(_) => (0, 0, None, record.updated_utc.clone(), false),
         };
         json!({
             "id": record.id,
@@ -115,7 +121,7 @@ impl LibraryServer {
             "ownerId": owner_ids.get(&record.owner.to_ascii_lowercase()).cloned().unwrap_or_default(),
             "public": record.public,
             "path": "",
-            "sync": false,
+            "sync": from_file,
             "rules": rules,
             "evaluatedAt": if record.is_smart() { json!(changed) } else { Value::Null },
             "uploadedImage": "",

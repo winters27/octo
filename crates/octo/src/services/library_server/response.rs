@@ -35,8 +35,11 @@ pub struct PlaylistView {
     pub comment: String,
     pub owner: String,
     pub public: bool,
-    /// Whether the caller cannot change its songs: a smart playlist, or someone else's.
+    /// Whether the caller cannot change its songs: a smart playlist, one a file keeps in step, or
+    /// someone else's.
     pub readonly: bool,
+    /// Whether a file in the music folder decides its songs.
+    pub from_file: bool,
     pub song_count: usize,
     pub duration: i64,
     pub created: String,
