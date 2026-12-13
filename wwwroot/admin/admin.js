@@ -1945,7 +1945,7 @@ async function loadSettings() {
   renderLibraryActions(currentSettings?.LibraryActions?.Actions);
   renderLibraryActionUsers(currentSettings?.LibraryActions?.AllowedUsers);
   syncLibraryActionsNotice();
-  renderListenBrainzTokens(currentSettings?.ListenBrainz?.UserTokens);
+  renderListenBrainzTokens(currentSettings?.ListenBrainz?.UserTokens, currentSettings?.ListenBrainz?.UserUrls);
   renderNewShareMirror();
   syncLbReach();
   fillLastFmKeyWords();
@@ -2361,7 +2361,7 @@ function revertForm(form) {
     'radio-discovery-json': value => renderRadioDiscovery(JSON.parse(value || '[]')),
     'genre-mappings-json': value => renderGenreMappings(JSON.parse(value || '[]')),
     'library-actions-json': value => renderLibraryActions(JSON.parse(value || '[]')),
-    'f-lb-user-tokens': value => renderListenBrainzTokens(JSON.parse(value || '{}')),
+    'f-lb-user-tokens': value => renderListenBrainzTokens(JSON.parse(value || '{}'), JSON.parse(document.getElementById('f-lb-user-urls')?.value || '{}')),
   };
   Object.entries(redraw).forEach(([id, draw]) => {
     const field = form.querySelector(`#${id}`);
@@ -8104,7 +8104,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) lfmC
 // ────────────────────────────────────────────────────────────────
 // ListenBrainz: the main token, a token for each listener, and the radio reach
 // ────────────────────────────────────────────────────────────────
-const LB_CHECK_WORDS = "Couldn't reach ListenBrainz to check. Try again in a moment.";
+const LB_CHECK_WORDS = "Couldn't check the token. Try again in a moment.";
 // Names of the people who have used Octo, from the last read of the listeners.
 let lbListeners = [];
 
@@ -8112,8 +8112,7 @@ let lbListeners = [];
 function lbCheckLine(answer) {
   if (!answer?.configured) return ['warn', 'No token saved or typed.'];
   if (answer.valid) return ['ok', `Valid, for ${answer.userName}.`];
-  const why = peopleText(answer.detail);
-  return ['bad', why ? `ListenBrainz doesn't accept this token: ${why}` : "ListenBrainz doesn't accept this token."];
+  return ['bad', peopleText(answer.detail) || "This token wasn't accepted."];
 }
 
 function showLbCheck(el, entry) {
@@ -8124,9 +8123,9 @@ function showLbCheck(el, entry) {
   el.textContent = entry[1];
 }
 
-// Asks ListenBrainz about what is typed, saved or not. A box that still holds the saved token's
-// placeholder sends no token, so the server checks the saved one.
-async function checkListenBrainzToken(user, typed, line, button) {
+// Asks the token's server about what is typed, saved or not. A box that still holds the saved
+// token's placeholder sends no token, so the server checks the saved one.
+async function checkListenBrainzToken(user, typed, url, line, button) {
   const placeholder = currentSettings?._meta?.SecretPlaceholder;
   const token = !typed || typed === placeholder ? null : typed;
   showLbCheck(line, ['warn', 'Checking…']);
@@ -8135,7 +8134,7 @@ async function checkListenBrainzToken(user, typed, line, button) {
     const r = await api('/api/admin/listenbrainz/validate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(user ? { user, token } : { token }),
+      body: JSON.stringify(user ? { user, token, url } : { token, url }),
     });
     if (!r.ok) throw await failure(r, LB_CHECK_WORDS);
     showLbCheck(line, lbCheckLine(await r.json()));
@@ -8146,7 +8145,49 @@ async function checkListenBrainzToken(user, typed, line, button) {
   }
 }
 
-function lbRowElement(name, value) {
+// A listener's server: a quiet button while their token is ListenBrainz's, the address box once
+// they have one of their own.
+function lbServerElement(name, url) {
+  const holder = document.createElement('div');
+  holder.className = 'lb-token-server';
+  if (!url) {
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.className = 'link-btn';
+    open.textContent = 'Use another server';
+    open.dataset.lbElsewhere = name;
+    open.setAttribute('aria-label', `Use another server for ${name}`);
+    holder.append(open);
+    return holder;
+  }
+  holder.append(lbAddressInput(name, url));
+  return holder;
+}
+
+function lbAddressInput(name, url) {
+  const input = document.createElement('input');
+  input.className = 'set-input';
+  input.type = 'url';
+  input.inputMode = 'url';
+  input.autocomplete = 'off';
+  input.spellcheck = false;
+  input.placeholder = 'Server address, blank for ListenBrainz';
+  input.value = url;
+  input.dataset.lbUrl = name;
+  input.setAttribute('aria-label', `Server address for ${name}, blank for ListenBrainz`);
+  return input;
+}
+
+function openListenBrainzAddress(button) {
+  const holder = button.closest('.lb-token-server');
+  const input = lbAddressInput(button.dataset.lbElsewhere, document.getElementById('f-lb-url')?.value.trim() ?? '');
+  holder.replaceChildren(input);
+  input.focus();
+  input.select();
+  syncListenBrainzTokensInput();
+}
+
+function lbRowElement(name, value, url) {
   const row = document.createElement('div');
   row.className = 'lb-token-row';
   row.dataset.lbRow = name;
@@ -8173,7 +8214,7 @@ function lbRowElement(name, value) {
   result.className = 'lfm-check';
   result.hidden = true;
   result.setAttribute('role', 'status');
-  row.append(label, ctrl, result);
+  row.append(label, ctrl, lbServerElement(name, url || ''), result);
   return row;
 }
 
@@ -8188,15 +8229,17 @@ function lbEmptyLine() {
 
 // The full redraw: a row for each saved name, in saved order, then an empty row for each listener
 // not among them. Only the settings load and Undo draw this way; the field is left as it is.
-function renderListenBrainzTokens(saved) {
+function renderListenBrainzTokens(saved, savedUrls) {
   const list = document.getElementById('lb-token-list');
   if (!list) return;
   const tokens = saved && typeof saved === 'object' ? saved : {};
+  const urls = new Map(Object.entries(savedUrls && typeof savedUrls === 'object' ? savedUrls : {})
+    .map(([name, url]) => [name.toLowerCase(), url]));
   const names = Object.keys(tokens);
   lbListeners.forEach(name => {
     if (!names.some(known => known.toLowerCase() === name.toLowerCase())) names.push(name);
   });
-  list.replaceChildren(...names.map(name => lbRowElement(name, tokens[name])));
+  list.replaceChildren(...names.map(name => lbRowElement(name, tokens[name], urls.get(name.toLowerCase()))));
   lbEmptyLine();
   syncDependents();
 }
@@ -8244,16 +8287,26 @@ async function loadListenBrainzListeners() {
   } catch { /* the rows stay as they are */ }
 }
 
-// The hidden field holds the rows that have a value, so a cleared row is left out and its token
-// is removed on Save. A value that is still the saved placeholder passes through as it is.
+function lbRowValue(row, selector) {
+  return row?.querySelector(selector)?.value.trim() ?? '';
+}
+
+// The hidden fields hold the rows that have a token, so a cleared row is left out and its token
+// and address are removed on Save. A value that is still the saved placeholder passes through as
+// it is.
 function syncListenBrainzTokensInput() {
   const field = document.getElementById('f-lb-user-tokens');
   if (!field) return;
   const tokens = {};
+  const urls = {};
   lbRows().forEach(row => {
-    const value = row.querySelector('input')?.value.trim() ?? '';
-    if (value) tokens[row.dataset.lbRow] = value;
+    const token = lbRowValue(row, '[data-lb-user]');
+    const url = lbRowValue(row, '[data-lb-url]');
+    if (token) tokens[row.dataset.lbRow] = token;
+    if (token && url) urls[row.dataset.lbRow] = url;
   });
+  const addresses = document.getElementById('f-lb-user-urls');
+  if (addresses) addresses.value = JSON.stringify(urls);
   field.value = JSON.stringify(tokens);
   field.dispatchEvent(new Event('input', { bubbles: true }));
 }
@@ -8268,17 +8321,21 @@ function addListenBrainzListener() {
   field.value = '';
 }
 
-// While no main token is saved, the artist and genre reach has nothing to use.
+// While no main token of ListenBrainz's own is saved, the artist and genre reach has nothing to use.
 function syncLbReach() {
   const select = document.querySelector('select[name="RadioSources.ListenBrainzRadioMode"]');
-  holdControl(select, !currentSettings?.ListenBrainz?.Token, 'Needs the main ListenBrainz token, on the ListenBrainz page.');
+  const saved = currentSettings?.ListenBrainz;
+  holdControl(select, !saved?.Token || Boolean(saved.Url), saved?.Url
+    ? 'Needs a main token from ListenBrainz itself. Yours is from another server.'
+    : 'Needs the main ListenBrainz token, on the ListenBrainz page.');
 }
 
 document.getElementById('lb-token-check-main')?.addEventListener('click', event => {
-  checkListenBrainzToken('', document.getElementById('f-lb-token')?.value.trim() ?? '', document.getElementById('lb-token-check'), event.currentTarget);
+  checkListenBrainzToken('', document.getElementById('f-lb-token')?.value.trim() ?? '', document.getElementById('f-lb-url')?.value.trim() ?? '', document.getElementById('lb-token-check'), event.currentTarget);
 });
 document.getElementById('lb-token-rows')?.addEventListener('input', event => {
   const input = event.target;
+  if (input?.dataset?.lbUrl) syncListenBrainzTokensInput();
   // The Add box has no data-lb-user: typing a name there changes no token.
   if (!input?.dataset?.lbUser) return;
   const check = input.closest('.lb-token-row')?.querySelector('[data-lb-check]');
@@ -8290,10 +8347,12 @@ document.getElementById('lb-token-rows')?.addEventListener('focusin', event => {
   if (input?.dataset?.lbUser && input.value === currentSettings?._meta?.SecretPlaceholder) input.select();
 });
 document.getElementById('lb-token-rows')?.addEventListener('click', event => {
+  const elsewhere = event.target.closest?.('[data-lb-elsewhere]');
+  if (elsewhere) { openListenBrainzAddress(elsewhere); return; }
   const button = event.target.closest?.('[data-lb-check]');
   if (!button) return;
   const row = button.closest('.lb-token-row');
-  checkListenBrainzToken(button.dataset.lbCheck, row?.querySelector('input')?.value.trim() ?? '', row?.querySelector('.lfm-check'), button);
+  checkListenBrainzToken(button.dataset.lbCheck, lbRowValue(row, '[data-lb-user]'), lbRowValue(row, '[data-lb-url]'), row?.querySelector('.lfm-check'), button);
 });
 document.getElementById('lb-token-add')?.addEventListener('click', addListenBrainzListener);
 document.getElementById('lb-token-new-user')?.addEventListener('keydown', event => {

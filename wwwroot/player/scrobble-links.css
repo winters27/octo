@@ -7,6 +7,9 @@ html[data-theme="daylight"] .sl-logo { --lb-purple: #353070; }
 .sl-note-warn { color: var(--bad-ink); }
 .sl-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 0 0 auto; }
 .sl-host .btn { flex-shrink: 0; text-decoration: none; }
+.sl-server { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; min-width: 0; }
+.sl-server .settings-note { margin-top: 0; }
+.sl-server .settings-select { min-width: 0; max-width: 100%; text-overflow: ellipsis; }
 .sl-token-form { display: flex; align-items: flex-end; gap: 10px; }
 .sl-token-field { flex: 1 1 auto; min-width: 0; }
 .sl-token-form .btn { flex: 0 0 auto; min-height: 42px; }
@@ -24,6 +27,7 @@ html[data-theme="daylight"] .sl-logo { --lb-purple: #353070; }
 }
 .sl-where:hover { color: var(--ink); }
 @media (max-width: 560px) {
+  .sl-server { flex-direction: column; align-items: stretch; }
   .sl-token-form { flex-wrap: wrap; }
   .sl-token-field { flex-basis: 100%; }
   .sl-token-form .btn { flex: 1 1 0; }

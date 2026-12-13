@@ -35,6 +35,8 @@ function page(answer = () => reply({})) {
   const addButton = el('button', 'lb-token-add');
   rows.append(empty, list, el('div', '', newUser, addButton));
   const field = doc.add(el('textarea', 'f-lb-user-tokens'));
+  const urlField = doc.add(el('textarea', 'f-lb-user-urls'));
+  const mainUrl = doc.add(el('input', 'f-lb-url'));
   const mainToken = doc.add(el('input', 'f-lb-token'));
   const mainCheck = doc.add(el('button', 'lb-token-check-main'));
   const mainLine = doc.add(el('div', 'lb-token-check'));
@@ -70,7 +72,7 @@ function page(answer = () => reply({})) {
     input.fire('input');
   };
   return {
-    context, run, calls, inputEvents, list, empty, field, newUser, addButton, mainToken, mainCheck, mainLine,
+    context, run, calls, inputEvents, list, empty, field, urlField, newUser, addButton, mainUrl, mainToken, mainCheck, mainLine,
     rowNames, rowFor, inputOf, checkOf, type,
   };
 }
@@ -133,7 +135,7 @@ test('each row Check sends no token for the saved placeholder, the typed one oth
 
   p.checkOf('maya').fire('click');
   await flush();
-  assert.deepEqual(p.calls[0].body, { user: 'maya', token: null });
+  assert.deepEqual(p.calls[0].body, { user: 'maya', token: null, url: '' });
   const line = p.rowFor('maya').querySelector('.lfm-check');
   assert.equal(line.textContent, 'Valid, for maya.');
   assert.equal(line.hidden, false);
@@ -142,12 +144,12 @@ test('each row Check sends no token for the saved placeholder, the typed one oth
   p.type('maya', 'typed-token');
   p.checkOf('maya').fire('click');
   await flush();
-  assert.deepEqual(p.calls[1].body, { user: 'maya', token: 'typed-token' });
-  assert.equal(line.textContent, "ListenBrainz doesn't accept this token: Invalid token.");
+  assert.deepEqual(p.calls[1].body, { user: 'maya', token: 'typed-token', url: '' });
+  assert.equal(line.textContent, 'Invalid token.');
 
   p.checkOf('maya').fire('click');
   await flush();
-  assert.equal(line.textContent, "ListenBrainz doesn't accept this token.", 'engine text is never shown');
+  assert.equal(line.textContent, "This token wasn't accepted.", 'engine text is never shown');
 
   p.type('sam', 'abc');
   assert.equal(p.checkOf('sam').disabled, false, 'typing makes the row checkable');
@@ -165,13 +167,42 @@ test('the Check beside the main token checks what is typed and names no listener
   p.mainToken.value = PLACEHOLDER;
   p.mainCheck.fire('click');
   await flush();
-  assert.deepEqual(p.calls[0].body, { token: null });
+  assert.deepEqual(p.calls[0].body, { token: null, url: '' });
   assert.equal(p.mainLine.textContent, 'Valid, for brandon.');
 
   p.mainToken.value = ' typed ';
+  p.mainUrl.value = ' http://koito.lan:4110 ';
   p.mainCheck.fire('click');
   await flush();
-  assert.deepEqual(p.calls[1].body, { token: 'typed' });
+  assert.deepEqual(p.calls[1].body, { token: 'typed', url: 'http://koito.lan:4110' });
+});
+
+test('a listener can have a server of their own, kept beside their token and gone with it', async () => {
+  const p = page(() => reply({ configured: true, valid: true, userName: 'sam' }));
+  p.mainUrl.value = 'http://koito.lan:4110';
+  p.run(`renderListenBrainzTokens({ maya: '${PLACEHOLDER}', sam: 'tok' }, { Maya: 'https://maloja.example' })`);
+  const addressOf = name => p.rowFor(name).querySelector('[data-lb-url]');
+  assert.equal(addressOf('maya').value, 'https://maloja.example');
+  assert.equal(addressOf('sam'), null, 'a ListenBrainz listener shows no address box');
+
+  p.rowFor('sam').querySelector('[data-lb-elsewhere]').fire('click');
+  assert.equal(addressOf('sam').value, 'http://koito.lan:4110', "it starts from the household's server");
+  assert.equal(addressOf('sam').focusCount, 1);
+  assert.deepEqual(JSON.parse(p.urlField.value), { maya: 'https://maloja.example', sam: 'http://koito.lan:4110' });
+
+  p.checkOf('sam').fire('click');
+  await flush();
+  assert.deepEqual(p.calls[0].body, { user: 'sam', token: 'tok', url: 'http://koito.lan:4110' });
+
+  addressOf('sam').value = '';
+  const events = p.inputEvents.length;
+  addressOf('sam').fire('input');
+  assert.equal(p.inputEvents.length, events + 1, 'an address edit tells the card it changed');
+  assert.deepEqual(JSON.parse(p.urlField.value), { maya: 'https://maloja.example' });
+
+  p.type('maya', '');
+  assert.deepEqual(JSON.parse(p.urlField.value), {});
+  assert.deepEqual(JSON.parse(p.field.value), { sam: 'tok' });
 });
 
 test('a check that cannot reach the server says so in words, with the button back', async () => {

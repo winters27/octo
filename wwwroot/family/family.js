@@ -1261,7 +1261,7 @@
 
   function listenBrainzCard() {
     var body = el('div', { class: 'fam-form' }, el('p', { class: 'fam-quiet' }, 'Loading'));
-    var node = card('ListenBrainz', 'Send what you play to your own ListenBrainz account.', null, body);
+    var node = card('ListenBrainz', 'Send what you play to an account of your own.', null, body);
     var load = async function () {
       var reply = await api('GET', '/me/listenbrainz');
       F.clear(body);
@@ -1270,8 +1270,10 @@
       if (info.trouble && info.trouble.message) {
         body.appendChild(el('p', { class: 'field-error', role: 'alert' }, info.trouble.message));
       }
+      var servers = info.servers && info.servers.length > 1 ? info.servers : [];
+      var linkedTo = info.server || 'ListenBrainz';
       if (info.configured) {
-        body.appendChild(el('p', null, 'Your ListenBrainz token is saved.'));
+        body.appendChild(el('p', null, 'Your ' + linkedTo + ' token is saved.'));
       }
       if (!info.enabled) {
         body.appendChild(el('p', { class: 'fam-quiet' }, 'ListenBrainz sending is off on this server right now, so plays are not being sent. Ask whoever runs it to turn it back on.'));
@@ -1283,16 +1285,28 @@
         type: 'password',
         autocomplete: 'new-password',
         spellcheck: 'false',
-        placeholder: info.configured ? 'Paste a new token to replace it' : 'Your ListenBrainz user token',
         'aria-label': 'ListenBrainz user token'
       });
+      var help = el('p', { class: 'fam-help' });
+      var pick = el('select', { class: 'set-input', 'aria-label': 'Where your token is from', onchange: describe },
+        servers.map(function (name) { return el('option', { value: name }, name); }));
+      if (servers.length) pick.value = linkedTo;
+      var picked = function () { return servers.length ? pick.value : 'ListenBrainz'; };
+      function describe() {
+        var own = picked() !== 'ListenBrainz';
+        input.setAttribute('aria-label', own ? 'API key from ' + picked() : 'ListenBrainz user token');
+        input.placeholder = info.configured && picked() === linkedTo ? 'Paste a new token to replace it' : (own ? 'Your API key' : 'Your ListenBrainz user token');
+        help.textContent = (own ? 'Make an API key in ' + picked() + "'s own settings." : 'Find your user token under Settings on listenbrainz.org.')
+          + ' Octo checks it before saving and never shares it with other members.';
+      }
+      describe();
       var status = el('p', { class: 'inline-note', role: 'status', hidden: true });
       var saveBtn = el('button', { class: 'btn btn-primary', type: 'button', onclick: async function () {
         var token = input.value.trim();
         if (!token) {
           status.hidden = false;
           status.className = 'inline-note error';
-          status.textContent = 'Paste your ListenBrainz user token first.';
+          status.textContent = picked() === 'ListenBrainz' ? 'Paste your ListenBrainz user token first.' : 'Paste your API key from ' + picked() + ' first.';
           input.focus();
           return;
         }
@@ -1300,7 +1314,7 @@
         status.hidden = false;
         status.className = 'inline-note busy';
         status.textContent = 'Checking and saving';
-        var r = await api('PUT', '/me/listenbrainz', { token: token });
+        var r = await api('PUT', '/me/listenbrainz', servers.length ? { token: token, server: picked() } : { token: token });
         saveBtn.disabled = false;
         if (!r.ok) {
           status.className = 'inline-note error';
@@ -1325,11 +1339,11 @@
             return;
           }
           status.className = 'inline-note ' + (r.data.valid ? 'ok' : 'error');
-          status.textContent = r.data.detail || (r.data.valid ? 'Valid token.' : 'ListenBrainz did not accept this token.');
+          status.textContent = r.data.detail || (r.data.valid ? 'Valid token.' : linkedTo + ' did not accept this token.');
           if (r.data.valid && info.trouble) load();
         } }, 'Check');
         var disconnectBtn = el('button', { class: 'btn btn-ghost', type: 'button', onclick: async function () {
-          if (!confirmIn('Disconnect ListenBrainz? What you play stops being sent.')) return;
+          if (!confirmIn('Disconnect ' + linkedTo + '? What you play stops being sent.')) return;
           var r = await api('DELETE', '/me/listenbrainz', {});
           if (!r.ok) return F.toast(F.errorOf(r), true);
           F.toast('Disconnected');
@@ -1338,10 +1352,11 @@
         actions.appendChild(checkBtn);
         actions.appendChild(disconnectBtn);
       }
+      if (servers.length) body.appendChild(el('label', { class: 'fam-label' }, 'Your listens go to', pick));
       body.appendChild(el('div', { class: 'set-inline' }, input));
       body.appendChild(actions);
       body.appendChild(status);
-      body.appendChild(el('p', { class: 'fam-help' }, 'Find your user token under Settings on listenbrainz.org. Octo checks it before saving and never shares it with other members.'));
+      body.appendChild(help);
     };
     load();
     return node;

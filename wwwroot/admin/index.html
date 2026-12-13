@@ -2758,7 +2758,7 @@
         <header class="page-header">
           <div>
             <h1>ListenBrainz</h1>
-            <p>Sends what you play to ListenBrainz, and lets radio use ListenBrainz for artist and genre stations.</p>
+            <p>Sends what you play to ListenBrainz or to a listen server of your own, and lets radio use ListenBrainz for artist and genre stations.</p>
           </div>
         </header>
 
@@ -2784,9 +2784,16 @@
             </div>
             <div class="set-row stack">
               <div class="set-info">
+                <div class="set-info-t">Server address</div>
+                <div class="set-info-d">Leave blank for ListenBrainz. For a Koito or Maloja server of your own, type its address, such as <code>http://192.168.1.5:4110</code>.</div>
+              </div>
+              <input class="set-input" id="f-lb-url" name="ListenBrainz.Url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="ListenBrainz" aria-label="Server address" />
+            </div>
+            <div class="set-row stack">
+              <div class="set-info">
                 <div class="set-info-t">Token</div>
-                <div class="set-info-d">From <a href="https://listenbrainz.org/settings/" target="_blank" rel="noopener">listenbrainz.org/settings</a>. Used for every listener without a token of their own, and by radio's artist and genre stations.</div>
-                <div class="set-info-more">Check tests what is typed here, saved or not.</div>
+                <div class="set-info-d">From <a href="https://listenbrainz.org/settings/" target="_blank" rel="noopener">listenbrainz.org/settings</a>, or an API key from your own server's settings. Used for every listener without a token of their own. One from ListenBrainz also feeds radio's artist and genre stations.</div>
+                <div class="set-info-more">Check tests the address and token typed here, saved or not.</div>
               </div>
               <div class="set-inline">
                 <input class="set-input" id="f-lb-token" name="ListenBrainz.Token" type="password" autocomplete="new-password" />
@@ -2804,6 +2811,7 @@
                   <button class="btn" id="lb-token-add" type="button">Add</button>
                 </div>
               </div>
+              <textarea id="f-lb-user-urls" name="ListenBrainz.UserUrls" data-json="true" data-json-empty="{}" hidden></textarea>
               <textarea id="f-lb-user-tokens" name="ListenBrainz.UserTokens" data-json="true" data-json-empty="{}" hidden></textarea>
             </details>
           </form>

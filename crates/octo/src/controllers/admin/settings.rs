@@ -693,7 +693,7 @@ pub fn render(
                 Node::Bool(listen_brainz.submit_library_plays),
             ),
             ("UserTokens", mask_tokens(&listen_brainz.user_tokens)),
-            ("Url", n_str(listen_brainz.url.trim())),
+            ("Url", n_str(listen_brainz.home_url().unwrap_or(""))),
             (
                 "UserUrls",
                 Node::Object(

@@ -5546,6 +5546,8 @@ textarea.set-input.layout-template {
 }
 .lb-token-name { color: var(--ink); font-size: var(--t-table); overflow-wrap: anywhere; }
 .lb-token-ctrl { min-width: 0; }
+.lb-token-server { grid-column: 2; min-width: 0; font-size: var(--t-meta); }
+.lb-token-server .set-input { width: 100%; }
 .lb-token-row > .lfm-check { grid-column: 1 / -1; }
 .lb-token-add { display: flex; gap: var(--s-m); }
 .lb-token-add .set-input { flex: 1 1 auto; min-width: 0; }
@@ -5553,6 +5555,7 @@ textarea.set-input.layout-template {
 .lb-token-rows > .radio-empty { padding: var(--s-l) var(--s-xl); }
 @media (max-width: 760px) {
   .lb-token-row { grid-template-columns: minmax(0, 1fr); }
+  .lb-token-server { grid-column: 1; }
 }
 
 /* Your lists: what each switch does, listed under the section's line. */

@@ -33,18 +33,27 @@
     lastSent: play => `Last sent: ${play.artist}, ${play.title}`,
     lastFmOff: 'Sending plays to Last.fm is switched off on this server right now. Your link is kept.',
     listenBrainzNote: 'Paste your user token from your ListenBrainz settings. Octo checks it with ListenBrainz before keeping it.',
-    listenBrainzLinked: account => (account ? `Sending listens to ${account}.` : 'Sending your listens to ListenBrainz.'),
-    listenBrainzShared: 'Your plays go to the ListenBrainz account your admin set for this server. Link your own to send them to yours.',
-    listenBrainzInvalid: 'ListenBrainz no longer accepts your token. Paste a new one to keep sending listens.',
-    listenBrainzOff: 'Sending listens to ListenBrainz is switched off on this server right now. Your link is kept.',
+    listenBrainzChoice: 'Link your own account and Octo sends what you play there.',
+    listenBrainzLinked: (account, server) => {
+      if (server !== 'ListenBrainz') return `Sending your listens to ${account ? `${account} on ` : ''}${server}.`;
+      return account ? `Sending listens to ${account}.` : 'Sending your listens to ListenBrainz.';
+    },
+    listenBrainzShared: server => `Your plays go to the ${server} account your admin set for this server. Link your own to send them to yours.`,
+    listenBrainzInvalid: server => `${server} no longer accepts your token. Paste a new one to keep sending listens.`,
+    listenBrainzOff: 'Sending listens is switched off on this server right now. Your link is kept.',
+    serverLabel: 'Your listens go to',
     tokenLabel: 'ListenBrainz user token',
     tokenPlaceholder: 'Paste your user token',
+    otherTokenLabel: server => `API key from ${server}`,
+    otherTokenPlaceholder: 'Paste your API key',
+    otherTokenWhere: server => `Make an API key in ${server}'s own settings, then paste it here. Octo checks it before keeping it.`,
+    tokenFirst: server => (server === 'ListenBrainz' ? 'Paste your ListenBrainz user token first.' : `Paste your API key from ${server} first.`),
     tokenWhere: 'Find your token',
     linkToken: 'Link',
     replaceToken: 'Replace token',
     keepToken: 'Cancel',
     checking: 'Checking…',
-    lbDone: account => (account ? `Linked to ListenBrainz as ${account}.` : 'Linked to ListenBrainz.'),
+    lbDone: (account, server) => (account ? `Linked to ${server} as ${account}.` : `Linked to ${server}.`),
     noAnswer: "Octo didn't answer. Check your connection and try again.",
     openDashboard: 'Open the dashboard',
     openLastFmPage: 'Last.fm page',
@@ -108,20 +117,32 @@
     return { state: 'unlinked', chip: null, notes, action: 'link', actionLabel: WORDS.link };
   }
 
+  function listenServers(lb) {
+    return Array.isArray(lb?.servers) && lb.servers.length > 1 ? lb.servers : [];
+  }
+
+  function pickedServer(lb, ui) {
+    const servers = listenServers(lb);
+    if (servers.includes(ui.lbServer)) return ui.lbServer;
+    return (lb?.linked && lb.server) || 'ListenBrainz';
+  }
+
   function listenBrainzView(links) {
     const lb = links?.listenBrainz || {};
+    const server = lb.server || 'ListenBrainz';
     const notes = [];
     if (lb.linked) {
       if (lb.valid === false) {
-        notes.push({ text: WORDS.listenBrainzInvalid, tone: 'warn' });
+        notes.push({ text: lb.detail && server !== 'ListenBrainz' ? lb.detail : WORDS.listenBrainzInvalid(server), tone: 'warn' });
       } else {
-        notes.push({ text: WORDS.listenBrainzLinked(lb.account), tone: 'plain' });
+        notes.push({ text: WORDS.listenBrainzLinked(lb.account, server), tone: 'plain' });
       }
       if (lb.trouble && lb.trouble.message && lb.valid !== false) notes.push({ text: lb.trouble.message, tone: 'warn' });
       if (lb.sending === false) notes.push({ text: WORDS.listenBrainzOff, tone: 'plain' });
       return { state: lb.valid === false ? 'invalid' : 'linked', chip: lb.valid === false ? null : WORDS.linked, notes, action: 'unlink', formLabel: WORDS.replaceToken };
     }
-    notes.push({ text: lb.sharedToken ? WORDS.listenBrainzShared : WORDS.listenBrainzNote, tone: 'plain' });
+    const note = listenServers(lb).length ? WORDS.listenBrainzChoice : WORDS.listenBrainzNote;
+    notes.push({ text: lb.sharedToken ? WORDS.listenBrainzShared(server) : note, tone: 'plain' });
     return { state: 'unlinked', chip: null, notes, action: null, formLabel: WORDS.linkToken };
   }
 
@@ -161,10 +182,25 @@
       </div>`;
   }
 
-  function listenBrainzRows(view, ui, tokenPage) {
-    const where = /^https:\/\//i.test(String(tokenPage || ''))
+  function whereHtml(server, tokenPage) {
+    if (server !== 'ListenBrainz') return `<div class="settings-note">${esc(WORDS.otherTokenWhere(server))}</div>`;
+    return /^https:\/\//i.test(String(tokenPage || ''))
       ? `<a class="sl-where" href="${esc(tokenPage)}" target="_blank" rel="noopener noreferrer">${esc(WORDS.tokenWhere)}</a>`
       : '';
+  }
+
+  function serverPickHtml(lb, server, off) {
+    const servers = listenServers(lb);
+    if (!servers.length) return '';
+    const options = servers.map(name => `<option value="${esc(name)}"${name === server ? ' selected' : ''}>${esc(name)}</option>`).join('');
+    return `
+        <label class="sl-server">
+          <span class="settings-note">${esc(WORDS.serverLabel)}</span>
+          <select class="settings-select" data-sl-lb-server${off}>${options}</select>
+        </label>`;
+  }
+
+  function listenBrainzRows(view, ui, lb) {
     const off = ui.busy ? ' disabled' : '';
     const linked = view.state === 'linked';
     const formOpen = !linked || ui.lbReplacing;
@@ -181,27 +217,29 @@
           ${notesHtml(view.notes)}
         </div>
         ${unlink}
-      </div>${formOpen ? tokenFormHtml(view, ui, where, linked) : ''}`;
+      </div>${formOpen ? tokenFormHtml(view, ui, lb, linked) : ''}`;
   }
 
-  function tokenFormHtml(view, ui, where, linked) {
+  function tokenFormHtml(view, ui, lb, linked) {
     const off = ui.busy ? ' disabled' : '';
+    const server = pickedServer(lb, ui);
+    const own = server !== 'ListenBrainz';
     const error = ui.lbError ? `<div class="auth-error sl-error" role="alert">${esc(ui.lbError)}</div>` : '';
     const keep = linked
       ? `<button type="button" class="btn btn-ghost btn-sm" data-sl-lb-keep${off}>${esc(WORDS.keepToken)}</button>`
       : '';
     return `
-      <div class="settings-row settings-row-stack">
+      <div class="settings-row settings-row-stack">${serverPickHtml(lb, server, off)}
         <form class="sl-token-form" data-sl-lb-form autocomplete="off">
           <label class="field sl-token-field">
-            <span>${esc(WORDS.tokenLabel)}</span>
-            <input type="password" name="token" data-sl-lb-token autocomplete="off" spellcheck="false" placeholder="${esc(WORDS.tokenPlaceholder)}"${off} />
+            <span>${esc(own ? WORDS.otherTokenLabel(server) : WORDS.tokenLabel)}</span>
+            <input type="password" name="token" data-sl-lb-token autocomplete="off" spellcheck="false" placeholder="${esc(own ? WORDS.otherTokenPlaceholder : WORDS.tokenPlaceholder)}"${off} />
           </label>
           ${keep}
           <button type="submit" class="btn btn-primary btn-sm" data-sl-lb-submit${off}>${esc(ui.lbChecking ? WORDS.checking : view.formLabel)}</button>
         </form>
         ${error}
-        ${where}
+        ${whereHtml(server, lb?.tokenPage)}
       </div>`;
   }
 
@@ -224,7 +262,7 @@
     return `
       ${off}
       <div class="settings-card">${lastFmRow(lastFmView(links, ui), ui)}</div>
-      <div class="settings-card">${listenBrainzRows(listenBrainzView(links), ui, links?.listenBrainz?.tokenPage)}</div>`;
+      <div class="settings-card">${listenBrainzRows(listenBrainzView(links), ui, links?.listenBrainz)}</div>`;
   }
 
   function render() {
@@ -242,7 +280,7 @@
     const win = deps.window || root;
     const toast = typeof deps.toast === 'function' ? deps.toast : () => {};
     const timers = deps.timers || { set: (fn, ms) => setTimeout(fn, ms), clear: id => clearTimeout(id) };
-    const ui = { state: 'loading', busy: false, waiting: false, blockedUrl: null, lbError: '', lbChecking: false, lbReplacing: false, owner: deps.owner === true, adminHref: deps.adminHref };
+    const ui = { state: 'loading', busy: false, waiting: false, blockedUrl: null, lbError: '', lbChecking: false, lbReplacing: false, lbServer: '', owner: deps.owner === true, adminHref: deps.adminHref };
     let links = null;
     let tab = null;
     let pollTimer = null;
@@ -385,8 +423,9 @@
 
     async function linkListenBrainz(token) {
       const value = String(token || '').trim();
+      const server = pickedServer(links?.listenBrainz, ui);
       if (!value) {
-        ui.lbError = 'Paste your ListenBrainz user token first.';
+        ui.lbError = WORDS.tokenFirst(server);
         paint();
         host.querySelector('[data-sl-lb-token]')?.focus?.();
         return;
@@ -396,11 +435,13 @@
       ui.lbError = '';
       paint();
       try {
-        const env = await client.post('linkListenBrainz', { token: value });
+        const choice = listenServers(links?.listenBrainz).length ? { server } : {};
+        const env = await client.post('linkListenBrainz', { token: value, ...choice });
         ui.busy = false;
         ui.lbChecking = false;
         ui.lbReplacing = false;
-        toast(WORDS.lbDone(env.scrobbleLink?.account), 'info');
+        ui.lbServer = '';
+        toast(WORDS.lbDone(env.scrobbleLink?.account, server), 'info');
         paint({ keepToken: false });
         await load({ verify: true });
       } catch (err) {
@@ -419,6 +460,7 @@
     function showTokenForm(open) {
       ui.lbReplacing = open;
       ui.lbError = '';
+      ui.lbServer = '';
       paint();
       host.querySelector(open ? '[data-sl-lb-token]' : '[data-sl-lb-replace]')?.focus?.();
     }
@@ -461,6 +503,14 @@
         paint();
         load({ verify: true });
       }
+    });
+    host.addEventListener('change', ev => {
+      const pick = ev.target?.closest?.('[data-sl-lb-server]');
+      if (!pick) return;
+      ui.lbServer = pick.value;
+      ui.lbError = '';
+      paint();
+      host.querySelector('[data-sl-lb-server]')?.focus?.();
     });
     host.addEventListener('submit', ev => {
       const form = ev.target?.closest?.('[data-sl-lb-form]');

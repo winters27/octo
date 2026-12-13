@@ -135,6 +135,45 @@ test('a refused ListenBrainz token shows its reason inline and is not cleared aw
   assert.ok(!host.innerHTML.includes('lee-bad'), host.innerHTML);
 });
 
+test("a household with its own listen server offers it by name, and the token goes with the one picked", async () => {
+  const { api, win } = load();
+  const alone = api.contentHtml(links(), { state: 'ready' });
+  assert.ok(!alone.includes('data-sl-lb-server'), 'with only ListenBrainz there is nothing to pick');
+
+  const home = links({ listenBrainz: { server: 'ListenBrainz', servers: ['ListenBrainz', 'koito.lan:4110'] } });
+  const host = fakeHost();
+  const posts = [];
+  const toasts = [];
+  const client = {
+    call: async () => ({ scrobbleLinks: home }),
+    post: async (name, params) => { posts.push([name, { ...params }]); return { scrobbleLink: { account: 'admin' } }; },
+  };
+  const view = api.mount(fakePane(host), { client, window: win, toast: m => toasts.push(m), requireConnected: false });
+  await view.ready;
+  assert.ok(host.innerHTML.includes('<option value="ListenBrainz" selected>'), host.innerHTML);
+  assert.ok(host.innerHTML.includes('Find your token'), host.innerHTML);
+
+  host.handlers.change({ target: { closest: () => ({ value: 'koito.lan:4110' }) } });
+  assert.ok(host.innerHTML.includes('<option value="koito.lan:4110" selected>'), host.innerHTML);
+  assert.ok(host.innerHTML.includes('API key from koito.lan:4110'), host.innerHTML);
+  assert.ok(!host.innerHTML.includes('Find your token'), host.innerHTML);
+
+  host.handlers.submit({ preventDefault() {}, target: { closest: () => ({ querySelector: () => ({ value: 'key' }) }) } });
+  await settle();
+  assert.deepEqual(posts, [['linkListenBrainz', { token: 'key', server: 'koito.lan:4110' }]]);
+  assert.deepEqual(toasts, ['Linked to koito.lan:4110 as admin.']);
+});
+
+test('a link to a server of ones own names it, and says in its words why it stopped', () => {
+  const { api } = load();
+  const on = extra => api.listenBrainzView(links({ listenBrainz: { linked: true, server: 'koito.lan:4110', ...extra } })).notes.map(note => note.text);
+  assert.deepEqual([...on({ valid: true, account: 'admin' })], ['Sending your listens to admin on koito.lan:4110.']);
+  const down = 'Could not connect to koito.lan:4110: the connection was refused.';
+  assert.deepEqual([...on({ valid: false, detail: down })], [down]);
+  const shared = api.listenBrainzView(links({ listenBrainz: { sharedToken: true, server: 'koito.lan:4110' } }));
+  assert.ok(shared.notes[0].text.includes('koito.lan:4110 account your admin set'), shared.notes[0].text);
+});
+
 test('Link Last.fm opens the tab on the click, sends it to last.fm, and finishes once linked', async () => {
   const tab = { location: { href: 'about:blank' }, closed: false, close() { this.closed = true; } };
   const opened = [];
