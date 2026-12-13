@@ -834,7 +834,7 @@ fn pass(kind: PassKind, phase: PassPhase, listed: u64, to_read: u64, read: u64) 
 fn own_library_changed(change: impl FnOnce(&mut LibraryState)) -> SetupRow {
     let mut library = own_library(4_200);
     change(&mut library);
-    own_library_row(&library)
+    own_library_row(&library, 0)
 }
 
 /// A whole pass that ended proven.
@@ -866,21 +866,27 @@ fn the_octo_mode_music_server_row_reads_octos_own_library() {
     };
 
     check(
-        own_library_row(&own_library(0)),
+        own_library_row(&own_library(0), 0),
         "ok",
         "Octo serves your library to your apps itself, over OpenSubsonic. Your music folder has no songs yet.",
         scan,
     );
     check(
-        own_library_row(&own_library(1)),
+        own_library_row(&own_library(1), 0),
         "ok",
         "Octo serves your 1 song to your apps itself, over OpenSubsonic.",
         scan,
     );
     check(
-        own_library_row(&own_library(4_200)),
+        own_library_row(&own_library(4_200), 0),
         "ok",
         "Octo serves your 4,200 songs to your apps itself, over OpenSubsonic.",
+        scan,
+    );
+    check(
+        own_library_row(&own_library(4_200), 180),
+        "ok",
+        "Octo serves your 4,380 songs to your apps itself, over OpenSubsonic.",
         scan,
     );
 
@@ -888,7 +894,7 @@ fn the_octo_mode_music_server_row_reads_octos_own_library() {
         let mut library = own_library(0);
         library.mounted = Mounted::Unknown;
         library.pass = Some(now);
-        own_library_row(&library)
+        own_library_row(&library, 0)
     };
     check(
         first(pass(PassKind::Whole, PassPhase::Listing, 512, 0, 0)),

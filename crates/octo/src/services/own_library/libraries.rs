@@ -110,6 +110,19 @@ pub async fn ids(store: &Store) -> Result<Vec<i64>, StoreError> {
         .await
 }
 
+/// How many present songs are in every library but `main`.
+pub async fn songs_outside(store: &Store, main: i64) -> Result<u64, StoreError> {
+    store
+        .read(move |conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM song WHERE lib <> ?1 AND missing_since IS NULL",
+                params![main],
+                |row| row.get(0),
+            )
+        })
+        .await
+}
+
 /// Gives library `id` the name `name`. False when there is no such library.
 pub async fn rename(store: &Store, id: i64, name: String) -> Result<bool, StoreError> {
     store

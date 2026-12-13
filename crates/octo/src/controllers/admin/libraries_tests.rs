@@ -400,6 +400,10 @@ async fn an_added_library_is_scanned_scoped_per_person_renamed_and_removed_witho
         "{}",
         refused.body
     );
+    assert_eq!(
+        refused.body["field"], "path",
+        "the dialog goes back to the folder"
+    );
 
     let id = h.add_books(false).await;
     assert_eq!(id, 2);
@@ -408,6 +412,16 @@ async fn an_added_library_is_scanned_scoped_per_person_renamed_and_removed_witho
         vec![1],
         "Only admins for now leaves Sam as he was"
     );
+    let counted = call(app, Method::GET, "/api/admin/library-scan", None).await;
+    assert_eq!(
+        (
+            &counted.body["library"]["songs"],
+            &counted.body["library"]["albums"]
+        ),
+        (&json!(2), &json!(2)),
+        "songs and albums are both counted over every library"
+    );
+
     assert_eq!(
         folder_ids(&rest(app, OWNER, "getMusicFolders?x=1").await),
         vec![1, 2],

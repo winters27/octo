@@ -24,6 +24,7 @@ use tracing::{debug, info, warn};
 
 use super::json_body::bind_body;
 use super::json_body::{FromBody, Shape, text_record};
+use super::libraries::MAIN_LIBRARY_ID;
 use super::plumbing::{camel_case_value, cover_reply, object_result, ok};
 use super::request_binding::query;
 use crate::app::AppState;
@@ -45,6 +46,7 @@ use crate::services::lidarr::{CANNOT_SEE, NO_INDEXER_SEARCHES};
 use crate::services::metadata::Reach;
 use crate::services::own_library::card::grouped;
 use crate::services::own_library::kinds::{PassKind, PassPhase};
+use crate::services::own_library::libraries;
 use crate::services::own_library::state::{Breaker, LibraryState, Mounted, PassNow, StoreState};
 use crate::services::soulseek::soulseek_client::SoulseekBuilt;
 use crate::services::soulseek::soulseek_link::{ISoulseekLink, SoulseekLinkState, SoulseekServerReading};
@@ -468,7 +470,7 @@ fn octo_library_scan_detail(pass: &PassNow, songs: u64) -> String {
 async fn probe_navidrome(state: &AppState) -> ServiceProbe {
     if state.settings.startup_mode().is_octo() {
         let lib_state = state.own_library.state().get();
-        let songs = lib_state.live_present_count();
+        let songs = lib_state.live_present_count() + songs_elsewhere(state).await;
         let detail = if let Some(pass) = &lib_state.pass {
             octo_library_scan_detail(pass, songs)
         } else {
@@ -1133,7 +1135,7 @@ pub async fn get_status(
     body["install"] = json!(facts.install.as_str());
     body["version"] = json!(octo_core::VERSION);
     // The setup checklist reads the cards above; the heart sources read the walk hearts take now.
-    let setup = setup_json(&state, &body["services"], &folder);
+    let setup = setup_json(&state, &body["services"], &folder, songs_elsewhere(&state).await);
     body["setup"] = setup;
     body["heartSources"] = heart_sources(&state);
     // How many crash groups are new, for the dashboard's badge; left out when the store cannot
@@ -1144,8 +1146,20 @@ pub async fn get_status(
     json_ok(&body)
 }
 
-/// Octo's own library and its scan as the status names them. `scanRead` counts reads as they
-/// finish, ahead of the committed `songs`, so a scan can be followed song by song.
+/// How many songs are in the libraries besides the music folder, whose own count the library state
+/// holds.
+async fn songs_elsewhere(state: &AppState) -> u64 {
+    match state.own_library.live_store() {
+        Some(store) => libraries::songs_outside(&store, MAIN_LIBRARY_ID)
+            .await
+            .unwrap_or(0),
+        None => 0,
+    }
+}
+
+/// Octo's own library and its scan as the status names them. The counts cover every library, the
+/// scan the music folder. `scanRead` counts reads as they finish, ahead of the committed `songs`,
+/// so a scan can be followed song by song.
 async fn own_library_json(state: &AppState) -> serde_json::Value {
     let lib_cell = state.own_library.state();
     let lib_state = lib_cell.get();
@@ -1158,7 +1172,7 @@ async fn own_library_json(state: &AppState) -> serde_json::Value {
         None => (0, 0),
     };
     json!({
-        "songs": lib_state.live_present_count(),
+        "songs": lib_state.live_present_count() + songs_elsewhere(state).await,
         "albums": albums,
         "artists": artists,
         "scanning": pass.is_some(),
@@ -1869,7 +1883,8 @@ pub(super) fn music_server_row(services: &serde_json::Value) -> SetupRow {
 /// The Octo mode music server row: Octo's own library serves the apps, so the row reads the
 /// library's state instead of a Navidrome card. Its button opens Your Octo library while the
 /// library serves or scans, and Octo's own library card on the Status page while it needs a hand.
-pub(super) fn own_library_row(library: &LibraryState) -> SetupRow {
+/// `elsewhere` is how many songs the other libraries hold.
+pub(super) fn own_library_row(library: &LibraryState, elsewhere: u64) -> SetupRow {
     let row =
         |state, text: String, tab| SetupRow::new("musicServer", "Your music library", true, state, text, tab);
     let on_the_card = |state, text: &str| row(state, text.to_string(), OWN_LIBRARY_CARD_TAB);
@@ -1883,7 +1898,7 @@ pub(super) fn own_library_row(library: &LibraryState) -> SetupRow {
     if let Breaker::Open { .. } = library.breaker {
         return on_the_card(SetupState::Warn, OWN_LIBRARY_FOLDER_SILENT);
     }
-    let serving = serving_words(library.live_present_count());
+    let serving = serving_words(library.live_present_count() + elsewhere);
     if let Some(pass) = &library.pass {
         if library.last_pass.is_none() && pass.kind == PassKind::Whole {
             let progress = if pass.to_read > 0 {
@@ -2148,7 +2163,12 @@ pub(super) fn notifications_row(ntfy_url: &str, discord_webhook_url: &str) -> Se
 
 /// The setup checklist from the cards (`services`) and the library folder's facts. In Octo mode
 /// the music server row reads Octo's own library, never the Navidrome card.
-fn setup_json(state: &AppState, services: &serde_json::Value, folder: &FolderRow) -> serde_json::Value {
+fn setup_json(
+    state: &AppState,
+    services: &serde_json::Value,
+    folder: &FolderRow,
+    elsewhere: u64,
+) -> serde_json::Value {
     let settings = state.settings.current();
     let coordinator = &state.heart_acquisition_coordinator;
     let in_use = sources_in_use(
@@ -2156,7 +2176,7 @@ fn setup_json(state: &AppState, services: &serde_json::Value, folder: &FolderRow
         &coordinator.enabled_steps(true),
     );
     let music_server = if state.settings.startup_mode().is_octo() {
-        own_library_row(&state.own_library.state().get())
+        own_library_row(&state.own_library.state().get(), elsewhere)
     } else {
         music_server_row(services)
     };
