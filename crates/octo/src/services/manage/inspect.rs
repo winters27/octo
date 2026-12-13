@@ -345,7 +345,7 @@ fn chunk_id3_major(file: &mut std::fs::File, big_endian: bool) -> Option<u8> {
 /// Where the song's lyrics come from: `embedded`, `sidecar` (a lyrics file beside it) or `folder`
 /// (the album's lyrics folder). `None` when it has none.
 pub fn lyrics_source(conn: &Connection, song: &SongFacts) -> rusqlite::Result<Option<&'static str>> {
-    if !song.lyrics.trim().is_empty() {
+    if !matches!(song.lyrics.trim(), "" | "[]") {
         return Ok(Some("embedded"));
     }
     let stem = song.stem().to_lowercase();

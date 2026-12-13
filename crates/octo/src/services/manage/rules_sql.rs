@@ -741,7 +741,7 @@ fn text_column(field: &Field) -> Option<&'static str> {
         Field::AlbumComment => "s.mbz_album_comment",
         Field::CatalogNumber => "s.catalog_num",
         Field::DiscSubtitle => "s.disc_subtitle",
-        Field::Lyrics => "s.lyrics",
+        Field::Lyrics => LYRICS_TEXT,
         Field::Codec => "s.codec",
         Field::MbzAlbumId => "s.mbz_album_id",
         Field::MbzAlbumArtistId => "s.mbz_album_artist_id",
@@ -1073,6 +1073,15 @@ fn as_f64(value: &SqlValue) -> f64 {
     }
 }
 
+/// Whether the song's tags hold lyrics: the `lyrics` column is a JSON list, `[]` without any.
+const TAG_LYRICS: &str = "(s.lyrics NOT IN ('', '[]'))";
+
+/// The words of the song's tag lyrics, a line each, out of the `lyrics` column's JSON list.
+const LYRICS_TEXT: &str = "(CASE WHEN s.lyrics IN ('', '[]') THEN '' \
+     WHEN json_valid(s.lyrics) THEN COALESCE((SELECT group_concat(json_extract(l.value, '$.value'), char(10)) \
+         FROM json_each(s.lyrics) e, json_each(e.value, '$.line') l), '') \
+     ELSE s.lyrics END)";
+
 /// The song's file name without its extension, from its path, as the lyrics scan names stems.
 fn file_stem_sql() -> String {
     let path = "CAST(s.rel_path AS TEXT)";
@@ -1116,11 +1125,14 @@ fn bool_rule(kind: ListKind, field: &Field, op: Op, value: &Value, out: &mut Sql
                  WHERE f.fk = s.folder_fk AND f.lyrics IS NOT NULL AND j.value = {stem})"
             );
             if yes {
-                out.push("s.lyrics <> '' OR ");
+                out.push(TAG_LYRICS);
+                out.push(" OR ");
                 out.push(&listed);
             } else {
+                out.push("NOT ");
+                out.push(TAG_LYRICS);
                 out.push(
-                    "s.lyrics = '' AND EXISTS (SELECT 1 FROM folder f \
+                    " AND EXISTS (SELECT 1 FROM folder f \
                      WHERE f.fk = s.folder_fk AND f.lyrics IS NOT NULL) AND NOT ",
                 );
                 out.push(&listed);
