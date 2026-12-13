@@ -2418,6 +2418,7 @@ struct Stores {
     prefetch_store: Arc<PrefetchStore>,
     preview_copies: Arc<PreviewCopies>,
     converted_copies: Arc<ConvertedCopies>,
+    library_conversions: Arc<ConvertedCopies>,
     heard_samples: Arc<HeardSamples>,
     directory_browser: Arc<DirectoryBrowser>,
     browse_sessions: Arc<BrowseSessionStore>,
@@ -2494,6 +2495,12 @@ impl Stores {
             config_dir.join("preview-copies").join("converted"),
             Clock::system(),
             move || converted_settings.current().prefetch.effective_min_free_bytes(),
+        );
+        let library_settings = settings.clone();
+        let library_conversions = ConvertedCopies::for_library(
+            config_dir.join("preview-copies").join("library"),
+            Clock::system(),
+            move || library_settings.current().prefetch.effective_min_free_bytes(),
         );
         let cover_settings = settings.clone();
         let local_cover_cache = Arc::new(LocalCoverCache::new(
@@ -2581,6 +2588,7 @@ impl Stores {
             prefetch_store,
             preview_copies,
             converted_copies,
+            library_conversions,
             heard_samples,
             directory_browser: Arc::new(DirectoryBrowser::new()),
             browse_sessions: Arc::new(BrowseSessionStore::new(Some(
@@ -5339,6 +5347,7 @@ impl AppState {
             Arc::clone(&stores.external_id_registry),
         );
         library_server.set_artist_images(crate::services::manage::artist_images::images_dir(&config_dir));
+        library_server.set_converted_copies(Arc::clone(&stores.library_conversions));
         follow_own_library(&radio.song_radio, &own_library);
         {
             use crate::services::library_server::artist_info::{ArtistInfoParts, ArtistInfoService};
@@ -6236,6 +6245,7 @@ impl AppState {
             Arc::clone(&stores.external_id_registry),
         );
         library_server.set_artist_images(crate::services::manage::artist_images::images_dir(&config_dir));
+        library_server.set_converted_copies(Arc::clone(&stores.library_conversions));
         follow_own_library(&radio.song_radio, &own_library);
         if let Some(hosts) = overrides.artist_info_hosts.clone() {
             use crate::services::library_server::artist_info::{ArtistInfoParts, ArtistInfoService};

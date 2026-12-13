@@ -1,6 +1,7 @@
 //! On-the-fly ffmpeg audio transcoding, per-player bitrate cap resolution, and OpenSubsonic
 //! `getTranscodeDecision` / `getTranscodeStream` handling for Octo's own library server.
 
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
@@ -334,28 +335,12 @@ pub async fn stream_transcoded(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .args([
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-probesize",
-            "131072",
-            "-analyzeduration",
-            "200000",
-            "-threads",
-            "2",
-            "-fflags",
-            "+nobuffer",
-        ]);
-
-    if time_offset > 0 {
-        cmd.args(["-ss", &time_offset.to_string()]);
-    }
-
-    cmd.arg("-i").arg(&safe_input_path).args(["-map", "0:a:0", "-vn"]);
-    cmd.args(format.ffmpeg_output_args(bit_rate));
-    cmd.arg("pipe:1");
+        .args(conversion_args(
+            format,
+            bit_rate,
+            time_offset,
+            safe_input_path.as_os_str(),
+        ));
 
     // ffmpeg opens the file by its path and reads it for as long as it runs: the shared side is
     // taken before it starts and held by the body until the stream ends.
@@ -375,8 +360,12 @@ pub async fn stream_transcoded(
         _counted: counted,
     };
 
-    let mut response = Response::new(Body::from_stream(stream));
-    *response.status_mut() = StatusCode::OK;
+    Ok(live_response(Body::from_stream(stream), format, bit_rate))
+}
+
+/// A conversion sent as it is made: no length and no ranges.
+pub(super) fn live_response(body: Body, format: TranscodeFormat, bit_rate: i32) -> Response {
+    let mut response = Response::new(body);
     let out = response.headers_mut();
     out.insert(
         header::CONTENT_TYPE,
@@ -388,10 +377,61 @@ pub async fn stream_transcoded(
         HeaderValue::from_static("no-store, no-transform"),
     );
     insert_transcode_telemetry_headers(out, format, bit_rate);
-    Ok(response)
+    response
 }
 
-fn safe_ffmpeg_input_path(path: &Path) -> std::path::PathBuf {
+/// ffmpeg's arguments for `input` made into `format`, from `time_offset` seconds in. The same ask
+/// always writes the same bytes (`bitexact`), so a copy kept on disk carries on from a stream that
+/// was made live. Never add `-fflags nobuffer`: with it ffmpeg throws away the frames it read while
+/// looking at the file, and every song loses its first 0.1 to 0.3 seconds.
+pub(super) fn conversion_args(
+    format: TranscodeFormat,
+    bit_rate: i32,
+    time_offset: u64,
+    input: &OsStr,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "fatal",
+        "-probesize",
+        "131072",
+        "-analyzeduration",
+        "200000",
+        "-threads",
+        "2",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    if time_offset > 0 {
+        args.extend(["-ss".into(), time_offset.to_string().into()]);
+    }
+    args.extend(["-i".into(), input.to_os_string()]);
+    args.extend(
+        [
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-fflags",
+            "+bitexact",
+            "-flags:a",
+            "+bitexact",
+        ]
+        .map(OsString::from),
+    );
+    args.extend(
+        format
+            .ffmpeg_output_args(bit_rate)
+            .into_iter()
+            .map(OsString::from),
+    );
+    args.push("pipe:1".into());
+    args
+}
+
+pub(super) fn safe_ffmpeg_input_path(path: &Path) -> std::path::PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
@@ -401,7 +441,7 @@ fn safe_ffmpeg_input_path(path: &Path) -> std::path::PathBuf {
     std::path::Path::new(".").join(path)
 }
 
-fn insert_transcode_telemetry_headers(
+pub(super) fn insert_transcode_telemetry_headers(
     out: &mut axum::http::HeaderMap,
     format: TranscodeFormat,
     bit_rate: i32,

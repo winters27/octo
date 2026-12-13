@@ -654,7 +654,7 @@ async fn answer_build(
     clippy::disallowed_types,
     reason = "a network fetch's or encoder's progress, never a root's result"
 )]
-async fn completed(rx: &mut watch::Receiver<BuildState>, until: Instant) -> Option<bool> {
+pub(crate) async fn completed(rx: &mut watch::Receiver<BuildState>, until: Instant) -> Option<bool> {
     #[allow(
         clippy::disallowed_methods,
         reason = "a network fetch's or encoder's progress, never a root's result"
@@ -673,7 +673,7 @@ async fn completed(rx: &mut watch::Receiver<BuildState>, until: Instant) -> Opti
     clippy::disallowed_types,
     reason = "a network fetch's or encoder's progress, never a root's result"
 )]
-async fn first_output(rx: &mut watch::Receiver<BuildState>, until: Instant) -> Option<bool> {
+pub(crate) async fn first_output(rx: &mut watch::Receiver<BuildState>, until: Instant) -> Option<bool> {
     #[allow(
         clippy::disallowed_methods,
         reason = "a network fetch's or encoder's progress, never a root's result"
@@ -1623,7 +1623,7 @@ fn bounded_first_range(range: Option<&str>) -> bool {
 }
 
 /// Whether a Range starts past the first byte.
-fn later_byte(range: Option<&str>) -> bool {
+pub(crate) fn later_byte(range: Option<&str>) -> bool {
     range.is_some_and(|range| !range.trim().is_empty()) && !from_start(range)
 }
 

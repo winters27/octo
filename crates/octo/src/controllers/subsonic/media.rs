@@ -186,21 +186,12 @@ async fn serve_stream(
         // Navidrome took the sign-in, so a play of a library song moves the listener's next-up
         // songs on, and the songs fetched ahead along its queue too.
         if response.status().is_success() {
-            let seconds = state
-                .library_index
-                .song(&id)
-                .filter(|song| song.duration > 0)
-                .and_then(|song| i32::try_from(song.duration).ok())
-                .or_else(|| {
-                    response
-                        .headers()
-                        .get("x-content-duration")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.trim().parse::<f64>().ok())
-                        .filter(|&d| d.is_finite() && d > 0.0)
-                        .map(|d| d.round() as i32)
-                });
-            set_duration_headers(response.headers_mut(), seconds);
+            set_library_duration_headers(response.headers_mut(), || {
+                state
+                    .library_index
+                    .song(&id)
+                    .and_then(|song| i32::try_from(song.duration).ok())
+            });
             play_started(&state, &call, caller.as_ref(), address, &id, player_stream, start);
         }
         return Ok(response);
@@ -1769,6 +1760,29 @@ pub(super) fn whole_preview_of(
     })
 }
 
+/// The duration headers of a library song's answer. Octo's own server (`X-Octo-Stream-Mode`) says
+/// what it measured, or nothing when it does not know, so nothing is added to its answer.
+/// Navidrome's `X-Content-Duration` is kept to the millisecond; the listed whole seconds stand in
+/// only where Navidrome says nothing.
+fn set_library_duration_headers(headers: &mut HeaderMap, listed: impl FnOnce() -> Option<i32>) {
+    if headers.contains_key("x-octo-stream-mode") {
+        return;
+    }
+    let said = headers
+        .get("x-content-duration")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.trim().parse::<f64>().ok())
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0);
+    let Some(seconds) = said else {
+        return set_duration_headers(headers, listed());
+    };
+    let ms_name = HeaderName::from_static("x-octo-duration-ms");
+    if !headers.contains_key(&ms_name) {
+        headers.insert(ms_name, HeaderValue::from((seconds * 1_000.0).round() as u64));
+    }
+    set_duration_headers(headers, Some(seconds.round() as i32));
+}
+
 /// Adds truthful duration headers (`X-Octo-Duration-Ms`, `X-Content-Duration`, `X-Octo-Seconds`)
 /// when a positive track duration in seconds is known, without overwriting upstream values.
 pub(super) fn set_duration_headers(headers: &mut HeaderMap, seconds: Option<i32>) {
@@ -3004,6 +3018,31 @@ mod tests {
             lossless_failure_words(""),
             "Could not fetch a lossless copy: no source had it"
         );
+    }
+
+    #[test]
+    fn a_library_answer_keeps_the_length_its_server_measured() {
+        let with = |pairs: &[(&'static str, &'static str)]| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in pairs {
+                headers.insert(*name, HeaderValue::from_static(value));
+            }
+            set_library_duration_headers(&mut headers, || Some(216));
+            headers
+        };
+        let navidrome = with(&[("x-content-duration", "215.432")]);
+        assert_eq!(navidrome["x-octo-duration-ms"], "215432");
+        assert_eq!(navidrome["x-content-duration"], "215.432");
+        assert_eq!(navidrome["x-octo-seconds"], "215");
+        let silent = with(&[]);
+        assert_eq!(silent["x-octo-duration-ms"], "216000");
+        let own = with(&[("x-octo-stream-mode", "transcode")]);
+        assert!(own.get("x-octo-duration-ms").is_none());
+        let measured = with(&[
+            ("x-octo-stream-mode", "transcode"),
+            ("x-octo-duration-ms", "214900"),
+        ]);
+        assert_eq!(measured["x-octo-duration-ms"], "214900");
     }
 
     #[test]

@@ -1384,6 +1384,11 @@ async fn octo_mode_serves_user_data_shares_smart_playlists_and_transcoding() {
         ext_names.contains(&"transcoding"),
         "Octo mode must advertise transcoding extension: {ext_names:?}"
     );
+    let exts_xml = get(app, "/rest/getOpenSubsonicExtensions?f=xml").await;
+    assert!(
+        ext_names.contains(&"transcodeOffset") && exts_xml.text().contains("name=\"transcodeOffset\""),
+        "stream takes timeOffset here, so Octo mode lists transcodeOffset: {ext_names:?}"
+    );
 
     // Configure per-player bitrate cap via Admin API for client "mobile".
     let cap_put = send_json(
@@ -1457,6 +1462,23 @@ async fn octo_mode_serves_user_data_shares_smart_playlists_and_transcoding() {
         assert_eq!(direct_tc.header("content-type"), Some("audio/mpeg"));
         assert_eq!(direct_tc.header("accept-ranges"), Some("none"));
         assert!(!direct_tc.body.is_empty());
+        let song_ms = direct_tc
+            .header("x-octo-duration-ms")
+            .expect("the song's length")
+            .to_string();
+        assert!(
+            (500..=530).contains(&song_ms.parse::<u64>().expect("ms")),
+            "{song_ms}"
+        );
+
+        let from_start = get(
+            app,
+            &format!("/rest/stream?{OWNER_AUTH}&id={sunset_id}&format=mp3&maxBitRate=64&timeOffset=0.4"),
+        )
+        .await;
+        assert_eq!(from_start.status, StatusCode::OK);
+        assert_eq!(from_start.body, direct_tc.body);
+        assert_eq!(from_start.header("x-octo-duration-ms"), Some(song_ms.as_str()));
     }
 
     // Clean up player cap & playlists.

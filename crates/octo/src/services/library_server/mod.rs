@@ -8,6 +8,7 @@
 //! external Navidrome URL.
 
 pub mod artist_info;
+mod conversions;
 pub mod cover;
 pub mod folder_scope;
 mod from_library;
@@ -21,9 +22,12 @@ pub mod query;
 pub mod response;
 mod shuffles;
 mod smart_changes;
+mod song_length;
 pub mod transcode;
 mod zip_download;
 
+#[cfg(test)]
+mod conversions_tests;
 #[cfg(test)]
 mod folder_scope_tests;
 #[cfg(test)]
@@ -63,6 +67,7 @@ use crate::services::manage::smart::{SmartRead, duration_of, matching};
 use crate::services::outside_music::OUTSIDE_OFF;
 use crate::services::own_library::service::OwnLibraryService;
 use crate::services::playlist_files;
+use crate::services::prefetch::converted_copies::ConvertedCopies;
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::subsonic::subsonic_proxy_service::{
     LocalUpstream, RawRelayResult, RelayError, RelayResponse,
@@ -72,6 +77,7 @@ use crate::services::user_data::{
     UserDataError, UserDataService, format_utc,
 };
 
+use self::conversions::{ConversionAsk, Conversions};
 use self::query::{
     AlbumItem, AlbumListQuery, AlbumListSort, ArtistItem, LibraryQuery, LibraryScope, QueryError,
     RandomSongsQuery, ReplayGainItem, SearchQuery, SongItem, format_ms_utc,
@@ -144,6 +150,7 @@ pub struct LibraryServer {
     zip_slots: zip_download::ZipSlots,
     artist_info: std::sync::OnceLock<Arc<artist_info::ArtistInfoService>>,
     shuffles: shuffles::Shuffles,
+    conversions: Conversions,
 }
 
 impl LibraryServer {
@@ -163,6 +170,7 @@ impl LibraryServer {
             zip_slots: zip_download::ZipSlots::default(),
             artist_info: std::sync::OnceLock::new(),
             shuffles: shuffles::Shuffles::default(),
+            conversions: Conversions::default(),
         })
     }
 
@@ -185,7 +193,14 @@ impl LibraryServer {
             zip_slots: zip_download::ZipSlots::default(),
             artist_info: std::sync::OnceLock::new(),
             shuffles: shuffles::Shuffles::default(),
+            conversions: Conversions::default(),
         })
+    }
+
+    /// Where conversions of library songs are kept, so a second play, a seek by bytes and a cast
+    /// read a whole file. Set once at start-up; without it every conversion is made as it plays.
+    pub fn set_converted_copies(&self, copies: Arc<ConvertedCopies>) {
+        self.conversions.keep_in(copies);
     }
 
     /// Where Octo keeps uploaded artist pictures (`<data>/artist-images`): `ar-` covers serve
@@ -3047,10 +3062,7 @@ impl LibraryServer {
         if !is_download {
             let req_format = param_non_empty(params, "format");
             let req_max_bit_rate = parse_i64(params, "maxBitRate").and_then(|v| i32::try_from(v).ok());
-            let time_offset = parse_i64(params, "timeOffset")
-                .filter(|&v| v > 0)
-                .map(|v| v as u64)
-                .unwrap_or(0);
+            let time_offset = start_seconds(params, "timeOffset").unwrap_or(0);
             let user_max_bit_rate = principal.as_user().map_or(0, |u| u.roles.max_bit_rate);
             let client_name = param_non_empty(params, "c").unwrap_or("");
             let player_cap = match principal.username() {
@@ -3072,15 +3084,15 @@ impl LibraryServer {
                 user_max_bit_rate,
                 player_cap.as_ref(),
             ) {
-                return match transcode::stream_transcoded(
-                    &resolved.path,
+                let ask = ConversionAsk {
+                    path: &resolved.path,
                     format,
                     bit_rate,
                     time_offset,
+                    headers,
                     is_head,
-                )
-                .await
-                {
+                };
+                return match self.conversions.serve(ask).await {
                     Ok(resp) => resp,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         response::error(&fmt, 70, "Media file or transcoder not found").into_response()
@@ -3195,13 +3207,19 @@ impl LibraryServer {
         } else {
             chosen_format.default_kbps()
         };
-        let offset = parse_i64(params, "offset")
-            .or_else(|| parse_i64(params, "timeOffset"))
-            .filter(|&v| v > 0)
-            .map(|v| v as u64)
+        let time_offset = start_seconds(params, "offset")
+            .or_else(|| start_seconds(params, "timeOffset"))
             .unwrap_or(0);
 
-        match transcode::stream_transcoded(&resolved.path, chosen_format, bit_rate, offset, false).await {
+        let ask = ConversionAsk {
+            path: &resolved.path,
+            format: chosen_format,
+            bit_rate,
+            time_offset,
+            headers,
+            is_head: false,
+        };
+        match self.conversions.serve(ask).await {
             Ok(resp) => resp,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 response::error(&fmt, 70, "Media file or transcoder not found").into_response()
@@ -3539,6 +3557,13 @@ fn param_id_list(params: &[(String, String)], key: &str) -> Vec<String> {
 
 fn parse_i64(params: &[(String, String)], key: &str) -> Option<i64> {
     param_non_empty(params, key)?.parse::<i64>().ok()
+}
+
+/// The place in a song an answer starts from, in whole seconds; None when it is the beginning. A
+/// client may send a fraction.
+fn start_seconds(params: &[(String, String)], key: &str) -> Option<u64> {
+    let seconds = param_non_empty(params, key)?.trim().parse::<f64>().ok()?;
+    (seconds.is_finite() && seconds >= 1.0).then_some(seconds as u64)
 }
 
 /// What a `search` (version 1) or `search3` asks for.

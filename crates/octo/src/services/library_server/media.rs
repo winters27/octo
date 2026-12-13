@@ -133,6 +133,55 @@ pub async fn serve_library_file(
     Ok(response)
 }
 
+/// A finished conversion from its open file, with its exact length and one byte range. `etag`
+/// names the source it was made from, so a client holding part of it never carries on with
+/// another file's bytes.
+pub(super) async fn serve_finished_copy(
+    mut file: tokio::fs::File,
+    length: u64,
+    etag: &str,
+    content_type: &'static str,
+    headers: &HeaderMap,
+    is_head: bool,
+) -> std::io::Result<Response> {
+    let range = headers
+        .get(header::RANGE)
+        .filter(|_| if_range_allows(headers, etag, None))
+        .and_then(|value| value.to_str().ok())
+        .map_or(RangeOutcome::Whole, |value| parse_range(value, length));
+    let (from, count, content_range) = match range {
+        RangeOutcome::Whole => (0, length, None),
+        RangeOutcome::Partial(from, to) => (from, to - from + 1, Some(format!("bytes {from}-{to}/{length}"))),
+        RangeOutcome::Unsatisfiable => return Ok(range_not_satisfiable(length, content_type, etag, None)),
+    };
+    let body = if is_head {
+        Body::empty()
+    } else {
+        file.seek(SeekFrom::Start(from)).await?;
+        Body::from_stream(ReaderStream::with_capacity(
+            file.take(count),
+            DIRECT_STREAM_BUFFER_BYTES,
+        ))
+    };
+    let mut response = Response::new(body);
+    let out = response.headers_mut();
+    out.insert(header::CONTENT_LENGTH, HeaderValue::from(count));
+    out.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    out.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    out.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    if let Ok(etag) = HeaderValue::from_str(etag) {
+        out.insert(header::ETAG, etag);
+    }
+    if let Some(range) = content_range.and_then(|range| HeaderValue::from_str(&range).ok()) {
+        out.insert(header::CONTENT_RANGE, range);
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+    }
+    Ok(response)
+}
+
 /// Opens a direct local disk audio stream for in-process consumers such as Continuous Radio.
 pub async fn open_library_audio_stream(resolved: &ResolvedSongFile) -> std::io::Result<DirectStreamInfo> {
     let (audio_stream, length) = open_guarded_stream(&resolved.path).await?;

@@ -411,6 +411,7 @@ fn timings() -> Timings {
         seek_input: Duration::from_millis(2000),
         recent_use: Duration::from_secs(3600),
         unused_for: chrono::Duration::hours(24),
+        sweep_each_build: false,
     }
 }
 
