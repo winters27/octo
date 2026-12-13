@@ -6627,21 +6627,56 @@
             <div class="detail-info">
               <div class="detail-eyebrow">Artist</div>
               <h1>${esc(artist.name)}</h1>
-              <div class="detail-meta"><span class="meta-chip">${albums.length} ${albums.length === 1 ? 'album' : 'albums'}</span></div>
+              <div class="detail-meta"><span class="meta-chip" id="artist-album-count">${artistAlbumCount(albums)}</span></div>
               ${artistEditAction}
             </div>
           </section>
           <section class="shelf">
             <div class="shelf-head"><h2>Albums</h2></div>
             ${albums.length
-              ? `<div class="album-grid">${albums.map(albumCardHtml).join('')}</div>`
+              ? `<div class="album-grid" id="artist-album-grid">${albums.map(albumCardHtml).join('')}</div>`
               : stateCard('No albums for this artist', 'Their songs may sit on compilations instead.', { icon: 'pi-disc' })}
           </section>`;
         if (typeof animateStage === 'function') animateStage();
+        if (artist.octoAlbumsPending) followArtistAlbums(artistId, nonce, 1);
       } catch (err) {
         if (err?.aborted || nonce !== ui.viewNonce) return;
         setError(err, () => showArtistDetail(artistId, { updateHash: false }));
       }
+    }
+
+    const ARTIST_ALBUM_TRIES = 8;
+    const ARTIST_ALBUM_GAP_MS = 1500;
+
+    function artistAlbumCount(albums) {
+      return `${albums.length} ${albums.length === 1 ? 'album' : 'albums'}`;
+    }
+
+    function followArtistAlbums(artistId, nonce, tries) {
+      setTimeout(async () => {
+        if (nonce !== ui.viewNonce) return;
+        let artist = null;
+        try {
+          artist = await client.getArtist(artistId);
+        } catch {
+          return;
+        }
+        if (nonce !== ui.viewNonce || !artist) return;
+        showMoreArtistAlbums(artist);
+        if (artist.octoAlbumsPending && tries < ARTIST_ALBUM_TRIES) {
+          followArtistAlbums(artistId, nonce, tries + 1);
+        }
+      }, ARTIST_ALBUM_GAP_MS * Math.min(tries, 3));
+    }
+
+    function showMoreArtistAlbums(artist) {
+      const ids = list => (list || []).map(album => album.id).join('|');
+      const albums = artist.album || [];
+      const grid = $('artist-album-grid');
+      if (!grid || ids(albums) === ids(ui.detailArtist?.album)) return;
+      ui.detailArtist = artist;
+      grid.innerHTML = albums.map(albumCardHtml).join('');
+      $('artist-album-count').textContent = artistAlbumCount(albums);
     }
 
     async function showPlaylists({ updateHash = true } = {}) {

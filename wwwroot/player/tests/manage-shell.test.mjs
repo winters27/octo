@@ -2637,7 +2637,7 @@ test('Album Detail, Artist Detail, and track rows expose direct Octo edit trigge
       }),
     },
   };
-  const { showAlbumDetail, showArtistDetail } = runApp(['pageMoreHtml', 'detailHeartIcon', 'detailHeartHtml', 'trackRowHtml', 'showAlbumDetail', 'showArtistDetail'], scope);
+  const { showAlbumDetail, showArtistDetail } = runApp(['pageMoreHtml', 'detailHeartIcon', 'detailHeartHtml', 'trackRowHtml', 'showAlbumDetail', 'artistAlbumCount', 'showArtistDetail'], scope);
 
   await showAlbumDetail('al-1', { updateHash: false });
   assert.match(stage.innerHTML, /data-edit-album-tags="al-1"/);
@@ -2654,6 +2654,45 @@ test('Album Detail, Artist Detail, and track rows expose direct Octo edit trigge
 
   await showArtistDetail('ar-dp', { updateHash: false });
   assert.doesNotMatch(stage.innerHTML, /data-edit-artist-pic/);
+});
+
+test('an artist page asks again while more albums are coming, and adds them where they belong', async () => {
+  const grid = { innerHTML: '' };
+  const count = { textContent: '' };
+  const timers = [];
+  const album = id => ({ id, name: id });
+  const answers = [
+    { id: 'ar-1', album: [album('levels')], octoAlbumsPending: true },
+    { id: 'ar-1', album: [album('levels'), album('2020-covers')] },
+  ];
+  const asked = [];
+  const ui = { viewNonce: 4, detailArtist: { id: 'ar-1', album: [album('levels')] } };
+  const scope = {
+    ui,
+    ARTIST_ALBUM_TRIES: 8,
+    ARTIST_ALBUM_GAP_MS: 1500,
+    setTimeout: (run, ms) => timers.push({ run, ms }),
+    albumCardHtml: a => `[${a.id}]`,
+    $: id => ({ 'artist-album-grid': grid, 'artist-album-count': count })[id] || null,
+    client: { getArtist: async id => { asked.push(id); return answers.shift(); } },
+  };
+  const { followArtistAlbums } = runApp(['artistAlbumCount', 'showMoreArtistAlbums', 'followArtistAlbums'], scope);
+
+  followArtistAlbums('ar-1', 4, 1);
+  await timers.shift().run();
+  assert.equal(grid.innerHTML, '', 'the same albums leave the page as it is');
+  assert.equal(timers.length, 1);
+
+  await timers.shift().run();
+  assert.equal(grid.innerHTML, '[levels][2020-covers]');
+  assert.equal(count.textContent, '2 albums');
+  assert.equal(ui.detailArtist.album.length, 2);
+  assert.equal(timers.length, 0, 'a whole list is not asked for again');
+
+  followArtistAlbums('ar-1', 4, 1);
+  ui.viewNonce = 5;
+  await timers.shift().run();
+  assert.deepEqual(asked, ['ar-1', 'ar-1'], 'a page that was left asks nothing');
 });
 
 test('sidebar Trash item and dismissible Octo power-tools banner activate in Octo manage mode and hide cleanly on dismiss or sign-out', () => {
