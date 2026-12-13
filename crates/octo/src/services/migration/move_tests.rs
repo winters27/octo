@@ -748,7 +748,7 @@ async fn a_second_move_follows_navidrome_where_octo_was_left_alone() {
         .await
         .expect("unstar in Octo");
     user_data
-        .record_scrobble("mara", &both, None, None, Some("2026-12-20T10:00:00Z"))
+        .record_scrobble("mara", &both, None, &[], Some("2026-12-20T10:00:00Z"))
         .await
         .expect("play in Octo");
     user_data
@@ -1163,6 +1163,43 @@ async fn a_heart_stays_on_its_own_edition_of_two_albums_with_one_name() {
         album_of(&kit, "mara", &old)
             .await
             .is_none_or(|row| !row.starred && row.rating == 0)
+    );
+    kit.end().await;
+}
+
+#[tokio::test]
+async fn a_hearted_album_never_lands_on_another_artists_album_of_that_name() {
+    let mut kit = Kit::new("0.65.0");
+    write_tagged_mp3(
+        &kit.music().join("Someone Else/Homogenic/01 - Other.mp3"),
+        "Other",
+        "Someone Else",
+        "Homogenic",
+        2001,
+    );
+    kit.run().await;
+    kit.start_the_library().await;
+    kit.reconcile().await;
+
+    let theirs = kit
+        .ask_library("SELECT id FROM album WHERE name = 'Homogenic'")
+        .await;
+    let theirs = theirs[0][0].clone().expect("id");
+    assert!(
+        album_of(&kit, "theo", &theirs).await.is_none(),
+        "theo hearted the one by Björk"
+    );
+    let waiting = kit
+        .ask(
+            "SELECT a.starred FROM annotation a JOIN pending_source_alias p
+                 ON p.source_id = a.item_id AND p.item_type = 'album' AND p.bound_id IS NULL
+             WHERE a.username = 'theo' AND p.title = 'Homogenic'",
+        )
+        .await;
+    assert_eq!(
+        waiting,
+        [[Some("1".to_string())]],
+        "the heart waits for its album"
     );
     kit.end().await;
 }

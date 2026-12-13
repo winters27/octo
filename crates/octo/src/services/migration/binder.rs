@@ -1105,7 +1105,20 @@ fn match_album(
             return Some(slot);
         }
     }
-    by_norm_name.get(&norm_name).and_then(pick)
+    let no_one_artist = |artist: &str| {
+        let artist = normalize_name(artist);
+        artist.is_empty() || artist == normalize_name("Various Artists")
+    };
+    let slots = by_norm_name.get(&norm_name)?;
+    if no_one_artist(&alias.artist) {
+        return pick(slots);
+    }
+    let unnamed: Vec<usize> = slots
+        .iter()
+        .copied()
+        .filter(|&slot| no_one_artist(&live_albums[slot].album_artist))
+        .collect();
+    pick(&unnamed)
 }
 
 fn artist_allowed_for_alias(artist: &LiveArtistRow, source_lib: i64, policy: &LibraryAccessPolicy) -> bool {
