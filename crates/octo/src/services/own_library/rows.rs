@@ -14,6 +14,7 @@ use octo_library::read::{AlbumSong, DeriveInput, ErrorClass, RawRead, ReadError}
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
+use super::cover;
 use super::cover_v;
 use super::error::LibraryError;
 use super::facts_sql::{
@@ -43,6 +44,7 @@ pub struct NewSong<'a> {
     pub id_source: IdOrigin,
     /// The pass that inserts the row; `None` for ingest.
     pub created_pass: Option<i64>,
+    /// When the song counts as added: now, or when its file was made on a first scan.
     pub now_ms: i64,
     pub taint: TaintWrite,
 }
@@ -107,6 +109,72 @@ fn file_values(file: &ReadFile, folder_fk: i64) -> Vec<Value> {
         // Navidrome's `updated_at` follows the file's modification time.
         Value::Integer(ms(file.stat.mtime_ns)),
     ]
+}
+
+/// When a file was made, for a song the library's first scan finds: its birth time, else its
+/// modification time, never after `now_ms`; `now_ms` when the disk gives neither.
+pub fn file_made_ms(stat: &FsStat, now_ms: i64) -> i64 {
+    [stat.birth_ns, Some(stat.mtime_ns)]
+        .into_iter()
+        .flatten()
+        .map(ms)
+        .find(|made| *made > 0)
+        .map_or(now_ms, |made| made.min(now_ms))
+}
+
+/// Whether no pass before `pass` put a song in the library: `pass` is its first scan, also when
+/// it goes on after a stop or when earlier ones found an empty folder.
+pub fn holds_no_earlier_pass(conn: &Connection, lib: i64, pass: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM song WHERE lib = ?1 AND created_pass IS NOT NULL
+             AND created_pass != ?2)",
+        params![lib, pass],
+        |row| row.get(0),
+    )
+}
+
+/// The songs a first scan inserted at its end take their files' times, as its batches gave
+/// theirs, and their albums and artists follow.
+pub fn date_pass_by_files(conn: &Connection, lib: i64, pass: i64) -> Result<(), LibraryError> {
+    let songs: Vec<(i64, i64)> = conn
+        .prepare(
+            "SELECT sk, CASE WHEN created_source = 'birth' AND birth_utc > 0 THEN birth_utc
+                             ELSE mtime_ns / 1000000 END AS made
+             FROM song WHERE lib = ?1 AND created_pass = ?2
+               AND created_source IN ('birth', 'first-sight') AND made > 0 AND made < created_utc",
+        )?
+        .query_map(params![lib, pass], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (sk, made) in &songs {
+        conn.prepare_cached("UPDATE song SET created_utc = ?1 WHERE sk = ?2")?
+            .execute(params![made, sk])?;
+    }
+    let keys: Vec<i64> = songs.into_iter().map(|(sk, _)| sk).collect();
+    date_albums_by_songs(conn, &keys)
+}
+
+/// The albums and artists of `songs` count as added no later than their oldest song. A date
+/// brought from Navidrome stays.
+pub fn date_albums_by_songs(conn: &Connection, songs: &[i64]) -> Result<(), LibraryError> {
+    for ak in albums_of(conn, songs)? {
+        conn.prepare_cached(
+            "UPDATE album SET created_utc = oldest.at
+             FROM (SELECT MIN(created_utc) AS at FROM song WHERE album_fk = ?1) AS oldest
+             WHERE album.ak = ?1 AND album.created_source NOT IN ('adopted', 'imported')
+               AND album.created_utc > oldest.at",
+        )?
+        .execute([ak])?;
+    }
+    for sk in songs {
+        conn.prepare_cached(
+            "UPDATE artist SET created_utc = s.created_utc
+             FROM (SELECT created_utc FROM song WHERE sk = ?1) AS s
+             WHERE artist.rk IN (SELECT rk FROM song_artist WHERE sk = ?1)
+               AND artist.created_utc > s.created_utc",
+        )?
+        .execute([sk])?;
+    }
+    Ok(())
 }
 
 fn library_of(conn: &Connection, lib: i64) -> Result<LibraryRow, LibraryError> {
@@ -207,23 +275,25 @@ fn write_song_cover(conn: &Connection, sk: i64, file: &ReadFile, folder_fk: i64)
     Ok(())
 }
 
-/// The folder takes its sidecar version as the listing read it; its present songs without
-/// pictures follow it, its present songs with pictures and no version are versioned by their
-/// stored stat, and the albums of those songs are versioned again.
+/// The folder takes its sidecar version as the listing read it; its present songs with pictures
+/// and no version are versioned by their stored stat, and the albums that can show the folder's
+/// images, with their songs without pictures, are versioned again.
 fn set_folder_cover(conn: &Connection, fk: i64, sidecar: &SidecarSeen) -> Result<(), LibraryError> {
-    let mut changed = 0;
-    if let SidecarSeen::Read(version) = sidecar {
-        changed += conn
-            .prepare_cached("UPDATE folder SET cover_v = ?1 WHERE fk = ?2 AND cover_v IS NOT ?1")?
-            .execute(params![version, fk])?;
-    }
-    let version = folder_cover(conn, fk)?;
-    changed += conn
+    let moved = match sidecar {
+        SidecarSeen::Read(version) => {
+            conn.prepare_cached("UPDATE folder SET cover_v = ?1 WHERE fk = ?2 AND cover_v IS NOT ?1")?
+                .execute(params![version, fk])?
+                > 0
+        }
+        SidecarSeen::Unread => false,
+    };
+    let empty: bool = conn
         .prepare_cached(
-            "UPDATE song SET cover_v = ?1 WHERE folder_fk = ?2 AND rel_path IS NOT NULL
-               AND has_cover_art IS NOT 1 AND cover_v IS NOT ?1",
+            "SELECT EXISTS (SELECT 1 FROM song s JOIN folder f ON f.fk = s.folder_fk
+                 WHERE s.folder_fk = ?1 AND s.rel_path IS NOT NULL AND s.cover_v IS NULL
+                   AND f.cover_v IS NOT NULL)",
         )?
-        .execute(params![version, fk])?;
+        .query_row([fk], |row| row.get(0))?;
     let unversioned: Vec<(i64, i64, i64)> = conn
         .prepare_cached(
             "SELECT sk, size, mtime_ns FROM song WHERE folder_fk = ?1 AND rel_path IS NOT NULL
@@ -236,37 +306,75 @@ fn set_folder_cover(conn: &Connection, fk: i64, sidecar: &SidecarSeen) -> Result
         conn.prepare_cached("UPDATE song SET cover_v = ?1 WHERE sk = ?2")?
             .execute(params![version, sk])?;
     }
-    if changed + unversioned.len() == 0 {
+    if !moved && !empty && unversioned.is_empty() {
         return Ok(());
     }
-    let albums: Vec<i64> = conn
+    let mut albums: BTreeSet<i64> = conn
         .prepare_cached(
             "SELECT DISTINCT album_fk FROM song WHERE folder_fk = ?1 AND rel_path IS NOT NULL
                AND album_fk IS NOT NULL",
         )?
         .query_map([fk], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    albums.extend(cover::albums_in_children(conn, fk)?);
     for ak in albums {
         set_album_cover(conn, ak)?;
     }
     Ok(())
 }
 
-/// The album's version over the distinct versions of its present songs and of their folders.
-fn set_album_cover(conn: &Connection, ak: i64) -> Result<(), LibraryError> {
-    let parts: Vec<Option<String>> = conn
+/// The album's version over the distinct versions of its present songs' pictures and of the
+/// folders whose images it can show. Its songs without a picture take their folder's when that
+/// shows a front image, else the album's.
+pub fn set_album_cover(conn: &Connection, ak: i64) -> Result<(), LibraryError> {
+    let folders = cover::album_folders(conn, ak)?;
+    let mut parts: Vec<Option<String>> = conn
         .prepare_cached(
-            "SELECT cover_v FROM song WHERE album_fk = ?1 AND rel_path IS NOT NULL
-             UNION
-             SELECT f.cover_v FROM folder f JOIN song s ON s.folder_fk = f.fk
-              WHERE s.album_fk = ?1 AND s.rel_path IS NOT NULL",
+            "SELECT DISTINCT cover_v FROM song
+             WHERE album_fk = ?1 AND rel_path IS NOT NULL AND has_cover_art = 1",
         )?
         .query_map([ak], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    parts.extend(folders.iter().map(|folder| folder.version.clone()));
     let version = cover_v::album(parts.iter().flatten().map(String::as_str));
     conn.prepare_cached("UPDATE album SET cover_v = ?1 WHERE ak = ?2 AND cover_v IS NOT ?1")?
         .execute(params![version, ak])?;
+    for folder in &folders {
+        let shown = if folder.has_front() {
+            &folder.version
+        } else {
+            &version
+        };
+        conn.prepare_cached(
+            "UPDATE song SET cover_v = ?1 WHERE album_fk = ?2 AND folder_fk = ?3 AND rel_path IS NOT NULL
+               AND has_cover_art IS NOT 1 AND cover_v IS NOT ?1",
+        )?
+        .execute(params![shown, ak, folder.fk])?;
+    }
     Ok(())
+}
+
+/// A folder a song left: once none is in it, the images above it can become those of the album
+/// left beside it.
+fn left_folder(conn: &Connection, from: Option<i64>, to: i64) -> Result<(), LibraryError> {
+    let Some(from) = from.filter(|from| *from != to) else {
+        return Ok(());
+    };
+    let held: bool = conn
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM song WHERE folder_fk = ?1 AND rel_path IS NOT NULL)")?
+        .query_row([from], |row| row.get(0))?;
+    if !held {
+        for ak in cover::albums_around(conn, &BTreeSet::from([from]))? {
+            set_album_cover(conn, ak)?;
+        }
+    }
+    Ok(())
+}
+
+fn folder_of_song(conn: &Connection, sk: i64) -> Result<Option<i64>, LibraryError> {
+    Ok(conn
+        .prepare_cached("SELECT folder_fk FROM song WHERE sk = ?1")?
+        .query_row([sk], |row| row.get(0))?)
 }
 
 /// Folders of a library the listing did not reach, under the listed scope, go missing.
@@ -362,6 +470,7 @@ pub fn take_file(
     let lib = lib_of_song(conn, sk)?;
     let library = library_of(conn, lib)?;
     let folder_fk = folder_of(conn, &library, &file.path)?;
+    let was_in = folder_of_song(conn, sk)?;
     let mut values = file_values(file, folder_fk);
     values.extend(song_fact_values(&file.facts));
     let mut assignments = format!(
@@ -381,6 +490,7 @@ pub fn take_file(
         return Err(LibraryError::Changed);
     }
     write_song_cover(conn, sk, file, folder_fk)?;
+    left_folder(conn, was_in, folder_fk)?;
     write_links(conn, sk, &file.facts, now_ms)
 }
 
@@ -406,6 +516,7 @@ pub fn move_row(
         .ok_or(LibraryError::Changed)?;
     let library = library_of(conn, lib)?;
     let folder_fk = folder_of(conn, &library, to)?;
+    let was_in = folder_of_song(conn, sk)?;
     conn.execute(
         "UPDATE song SET rel_path = ?1, last_rel_path = ?1, folder_fk = ?2, dev = ?3, ino = ?4,
              size = ?5, mtime_ns = ?6, ctime_ns = ?7, missing_since = NULL, missing_kind = NULL,
@@ -422,6 +533,7 @@ pub fn move_row(
             sk
         ],
     )?;
+    left_folder(conn, was_in, folder_fk)?;
     let read = raw
         .as_deref()
         .and_then(|raw| RawRead::from_stored(raw, raw_lyrics.as_deref()));
@@ -786,13 +898,25 @@ pub fn ensure_artist(conn: &Connection, credit: &ArtistCredit, now_ms: i64) -> R
     Ok(conn.last_insert_rowid())
 }
 
+/// The genre row of a name in any spelling. A spelling other than the row's asks for the genres to
+/// be named again ([`super::upkeep::name_genres`]).
 pub fn ensure_genre(conn: &Connection, name: &str) -> Result<i64, LibraryError> {
     let id = ids::tag_id("genre", name);
     conn.execute(
         "INSERT INTO genre (id, name) VALUES (?1, ?2) ON CONFLICT(id) DO NOTHING",
         params![id, name],
     )?;
-    Ok(conn.query_row("SELECT gk FROM genre WHERE id = ?1", [id], |row| row.get(0))?)
+    let (gk, shown): (i64, String) =
+        conn.query_row("SELECT gk, name FROM genre WHERE id = ?1", [id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+    if shown != name {
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, '1') ON CONFLICT(key) DO NOTHING",
+            [super::upkeep::GENRES_UNNAMED],
+        )?;
+    }
+    Ok(gk)
 }
 
 /// A song's facts with its links, as Navidrome's album derivation reads them.
@@ -916,6 +1040,19 @@ pub fn refresh_albums_without_artist_prune(
     }
     for ak in &touched {
         refresh_album(conn, readers, &library, *ak, now_ms)?;
+    }
+    let mut folders = BTreeSet::new();
+    for ak in &touched {
+        folders.extend(
+            conn.prepare_cached(
+                "SELECT DISTINCT folder_fk FROM song WHERE album_fk = ?1 AND folder_fk IS NOT NULL",
+            )?
+            .query_map([ak], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+    }
+    for ak in cover::albums_around(conn, &folders)?.difference(&touched) {
+        set_album_cover(conn, *ak)?;
     }
     Ok(())
 }

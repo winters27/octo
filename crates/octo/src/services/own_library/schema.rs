@@ -1,9 +1,11 @@
 //! The library store's schema. A migration's text never changes once released; a later version
 //! adds its own migration.
 
+use std::sync::LazyLock;
+
 use octo_store::{Migration, Schema};
 
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 pub const MIN_READER_VERSION: u32 = 1;
 
 /// Version 1. Times are milliseconds since the Unix epoch, file times nanoseconds, paths the raw
@@ -592,37 +594,249 @@ pub const SCHEMA_V6: &str = r#"
 ALTER TABLE library ADD COLUMN admins_only INTEGER NOT NULL DEFAULT 0 CHECK (admins_only IN (0, 1));
 "#;
 
+/// What the `joined` search column writes in place of a character: nothing for the punctuation
+/// inside names, so "acdc" finds AC/DC and "dont" finds Don't; plain letters for the ones
+/// SQLite's tokenizer does not fold.
+pub const JOINED_LETTERS: &[(&str, &str)] = &[
+    ("''", ""),
+    ("\u{2019}", ""),
+    ("\u{2018}", ""),
+    ("\u{2bc}", ""),
+    ("`", ""),
+    ("\u{b4}", ""),
+    (".", ""),
+    ("-", ""),
+    ("\u{2010}", ""),
+    ("\u{2011}", ""),
+    ("\u{2013}", ""),
+    ("\u{2014}", ""),
+    ("/", ""),
+    ("\\", ""),
+    ("*", ""),
+    ("&", ""),
+    ("+", ""),
+    ("_", ""),
+    ("~", ""),
+    ("\u{b7}", ""),
+    (",", ""),
+    ("$", "s"),
+    ("!", "i"),
+    ("\u{f8}", "o"),
+    ("\u{d8}", "o"),
+    ("\u{e6}", "ae"),
+    ("\u{c6}", "ae"),
+    ("\u{153}", "oe"),
+    ("\u{152}", "oe"),
+    ("\u{df}", "ss"),
+    ("\u{111}", "d"),
+    ("\u{110}", "d"),
+    ("\u{f0}", "d"),
+    ("\u{d0}", "d"),
+    ("\u{142}", "l"),
+    ("\u{141}", "l"),
+    ("\u{fe}", "th"),
+    ("\u{de}", "th"),
+    ("\u{131}", "i"),
+];
+
+/// The SQL of `text` with [`JOINED_LETTERS`] written into it.
+fn joined_sql(text: &str) -> String {
+    JOINED_LETTERS.iter().fold(text.to_owned(), |sql, (from, to)| {
+        format!("replace({sql}, '{from}', '{to}')")
+    })
+}
+
+/// A tag's first value out of `row`'s `tags` column, or nothing.
+fn first_tag_sql(row: &str, tag: &str) -> String {
+    format!("coalesce(CASE WHEN json_valid({row}.tags) THEN json_extract({row}.tags, '$.{tag}[0]') END, '')")
+}
+
+/// One of the three search tables: where its rows come from and what they hold.
+pub struct SearchTable {
+    /// The table searched for; its search table is `<content>_fts`.
+    pub content: &'static str,
+    pub key: &'static str,
+    /// The names a search reads, in the order they weigh in a ranking.
+    names: &'static [&'static str],
+    /// The other columns a row's search text and place are made from.
+    others: &'static str,
+    /// The sort names, versions and subtitles of a row.
+    extra: fn(&str) -> String,
+    /// Whether a person can find the row.
+    present: fn(&str) -> String,
+    lib: fn(&str) -> String,
+}
+
+/// Songs, albums and artists, in the order the search tables fill.
+pub const SEARCH_TABLES: &[SearchTable] = &[
+    SearchTable {
+        content: "artist",
+        key: "rk",
+        names: &["name"],
+        others: "sort_artist_name, missing_since",
+        extra: |row| format!("{row}.sort_artist_name"),
+        present: |row| format!("{row}.missing_since IS NULL"),
+        lib: |_| "0".to_owned(),
+    },
+    SearchTable {
+        content: "album",
+        key: "ak",
+        names: &["name", "album_artist"],
+        others: "sort_album_name, sort_album_artist_name, tags, missing_since, lib",
+        extra: |row| {
+            format!(
+                "trim({row}.sort_album_name || ' ' || {row}.sort_album_artist_name || ' ' || {})",
+                first_tag_sql(row, "albumversion")
+            )
+        },
+        present: |row| format!("{row}.missing_since IS NULL"),
+        lib: |row| format!("{row}.lib"),
+    },
+    SearchTable {
+        content: "song",
+        key: "sk",
+        names: &["title", "album", "artist", "album_artist"],
+        others: "sort_title, sort_album_name, sort_artist_name, sort_album_artist_name, disc_subtitle, tags, \
+                 rel_path, outside_root, lib",
+        extra: |row| {
+            format!(
+                "trim({row}.sort_title || ' ' || {row}.sort_album_name || ' ' || {row}.sort_artist_name \
+                 || ' ' || {row}.sort_album_artist_name || ' ' || {row}.disc_subtitle || ' ' || {} || ' ' || {})",
+                first_tag_sql(row, "subtitle"),
+                first_tag_sql(row, "albumversion")
+            )
+        },
+        present: |row| format!("{row}.rel_path IS NOT NULL AND {row}.outside_root = 0"),
+        lib: |row| format!("{row}.lib"),
+    },
+];
+
+impl SearchTable {
+    fn columns(&self) -> String {
+        format!("{}, extra, joined, lib", self.names.join(", "))
+    }
+
+    fn values(&self, row: &str) -> String {
+        let names: Vec<String> = self.names.iter().map(|name| format!("{row}.{name}")).collect();
+        let extra = (self.extra)(row);
+        let all = format!("{} || ' ' || {extra}", names.join(" || ' ' || "));
+        format!(
+            "{}, {extra}, {}, {}",
+            names.join(", "),
+            joined_sql(&all),
+            (self.lib)(row)
+        )
+    }
+
+    /// The rows of `content` past key `?1` up to `?2`, written again into the search table.
+    pub fn fill_sql(&self) -> String {
+        format!(
+            "INSERT OR REPLACE INTO {table}_fts (rowid, {columns})
+             SELECT r.{key}, {values} FROM {table} r
+             WHERE r.{key} > ?1 AND r.{key} <= ?2 AND {present}",
+            table = self.content,
+            key = self.key,
+            columns = self.columns(),
+            values = self.values("r"),
+            present = (self.present)("r"),
+        )
+    }
+
+    fn create_sql(&self) -> String {
+        let (table, key, columns) = (self.content, self.key, self.columns());
+        let write = format!(
+            "INSERT INTO {table}_fts (rowid, {columns}) SELECT NEW.{key}, {} WHERE {};",
+            self.values("NEW"),
+            (self.present)("NEW")
+        );
+        let changed: Vec<String> = self
+            .names
+            .iter()
+            .map(|name| format!("OLD.{name} IS NOT NEW.{name}"))
+            .chain([
+                format!("({}) IS NOT ({})", (self.present)("OLD"), (self.present)("NEW")),
+                format!("{} IS NOT {}", (self.lib)("OLD"), (self.lib)("NEW")),
+                format!("{} IS NOT {}", (self.extra)("OLD"), (self.extra)("NEW")),
+            ])
+            .collect();
+        format!(
+            "CREATE VIRTUAL TABLE {table}_fts USING fts5(
+                 {names}, extra, joined, lib UNINDEXED,
+                 tokenize = 'unicode61 remove_diacritics 2', prefix = '1 2 3'
+             );
+             CREATE TRIGGER {table}_fts_insert AFTER INSERT ON {table} BEGIN {write} END;
+             CREATE TRIGGER {table}_fts_delete AFTER DELETE ON {table} BEGIN
+                 DELETE FROM {table}_fts WHERE rowid = OLD.{key};
+             END;
+             CREATE TRIGGER {table}_fts_update AFTER UPDATE OF {names}, {others} ON {table}
+             WHEN {changed} BEGIN
+                 DELETE FROM {table}_fts WHERE rowid = OLD.{key};
+                 {write}
+             END;",
+            names = self.names.join(", "),
+            others = self.others,
+            changed = changed.join(" OR "),
+        )
+    }
+}
+
+/// The meta key the search tables are whole under; a library with rows fills them in the
+/// background after it opens.
+pub const SEARCH_FILLED: &str = "search_filled";
+
+/// Version 7: search over songs, albums and artists that reads names without their accents and
+/// punctuation; the present songs and the albums' change times by index, so a list picks its page
+/// before it reads whole rows; and what each smart playlist held when it last changed.
+pub static SCHEMA_V7: LazyLock<String> = LazyLock::new(|| {
+    let search: Vec<String> = SEARCH_TABLES.iter().map(SearchTable::create_sql).collect();
+    format!(
+        "DROP TRIGGER song_fts_insert;
+         DROP TRIGGER song_fts_delete;
+         DROP TRIGGER song_fts_update;
+         DROP TABLE song_fts;
+         {search}
+         INSERT INTO meta (key, value) SELECT '{SEARCH_FILLED}', '1'
+         WHERE NOT EXISTS (SELECT 1 FROM song) AND NOT EXISTS (SELECT 1 FROM album)
+           AND NOT EXISTS (SELECT 1 FROM artist);
+
+         CREATE INDEX song_present ON song(sk, lib, album_fk, year, genre, missing_since, outside_root)
+             WHERE missing_since IS NULL AND outside_root = 0;
+         CREATE INDEX album_changed ON album(lib, updated_utc);
+         CREATE INDEX album_gone ON album(lib, missing_since);
+
+         CREATE TABLE smart_playlist_seen (
+             playlist_id TEXT NOT NULL,
+             viewer TEXT NOT NULL,
+             held TEXT NOT NULL,
+             changed_utc INTEGER NOT NULL,
+             PRIMARY KEY (playlist_id, viewer)
+         ) STRICT, WITHOUT ROWID;",
+        search = search.join("\n")
+    )
+});
+
+static MIGRATIONS: LazyLock<Vec<Migration>> = LazyLock::new(|| {
+    let texts = [
+        SCHEMA_V1,
+        SCHEMA_V2,
+        SCHEMA_V3,
+        SCHEMA_V4,
+        SCHEMA_V5,
+        SCHEMA_V6,
+        SCHEMA_V7.as_str(),
+    ];
+    (1..)
+        .zip(texts)
+        .map(|(to_version, sql)| Migration { to_version, sql })
+        .collect()
+});
+
 /// The schema the store opens the library database with.
 pub fn schema() -> Schema {
     Schema {
         version: SCHEMA_VERSION,
         min_reader_version: MIN_READER_VERSION,
-        migrations: &[
-            Migration {
-                to_version: 1,
-                sql: SCHEMA_V1,
-            },
-            Migration {
-                to_version: 2,
-                sql: SCHEMA_V2,
-            },
-            Migration {
-                to_version: 3,
-                sql: SCHEMA_V3,
-            },
-            Migration {
-                to_version: 4,
-                sql: SCHEMA_V4,
-            },
-            Migration {
-                to_version: 5,
-                sql: SCHEMA_V5,
-            },
-            Migration {
-                to_version: 6,
-                sql: SCHEMA_V6,
-            },
-        ],
+        migrations: &MIGRATIONS,
     }
 }
 

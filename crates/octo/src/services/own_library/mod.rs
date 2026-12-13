@@ -6,6 +6,7 @@ pub mod album_rule;
 pub mod card;
 pub mod carry;
 pub mod clock;
+pub mod cover;
 pub mod cover_v;
 pub mod disk_fs;
 pub mod drain;
@@ -50,6 +51,7 @@ pub mod state;
 #[cfg(test)]
 pub mod test_kit;
 pub mod timer;
+pub mod upkeep;
 pub mod walk;
 pub mod watcher;
 pub mod witness_copy;
