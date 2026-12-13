@@ -1561,6 +1561,7 @@ mod tests {
                 session_id: preview.session_id,
                 target_username: Some("brandon".to_string()),
                 source_username: None,
+                people: Vec::new(),
                 selected_playlist_ids: None,
                 merge_playlists: true,
                 keep_highest_play_count: true,

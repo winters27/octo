@@ -46,6 +46,7 @@ fn star(kind: AnnotationKind, rating: i32) -> SourceAnnotation {
         play_count: 0,
         last_played_utc: None,
         kind,
+        ..Default::default()
     }
 }
 
@@ -240,7 +241,7 @@ async fn album_and_artist_stars_are_written_with_their_kinds_and_unmatched_ones_
 
     assert_eq!(
         item_stars_note(&refs, &found).as_deref(),
-        Some("Starred but not in your library, so not carried over: 1 album.")
+        Some("Starred but not in your library yet: 1 album. The star shows as soon as Octo has the music.")
     );
     let all_found = vec![vec!["a".to_string()]; 4];
     assert_eq!(item_stars_note(&refs, &all_found), None);
@@ -439,6 +440,15 @@ async fn a_move_carries_album_and_artist_stars_through_inspect_and_run() {
         })))
         .mount(&server)
         .await;
+    for (method_name, list) in [("search3", "searchResult3"), ("getAlbumList2", "albumList2")] {
+        Mock::given(method("GET"))
+            .and(path(format!("/rest/{method_name}.view")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "subsonic-response": {"status": "ok", list: {}}
+            })))
+            .mount(&server)
+            .await;
+    }
 
     let preview = inspect_universal(
         &state,
@@ -464,6 +474,7 @@ async fn a_move_carries_album_and_artist_stars_through_inspect_and_run() {
             session_id: preview.session_id,
             target_username: Some("brandon".to_string()),
             source_username: None,
+            people: Vec::new(),
             selected_playlist_ids: None,
             merge_playlists: true,
             keep_highest_play_count: true,
@@ -484,7 +495,10 @@ async fn a_move_carries_album_and_artist_stars_through_inspect_and_run() {
     );
     assert_eq!(
         report.notes,
-        vec!["Starred but not in your library, so not carried over: 1 album.".to_string()]
+        vec![
+            "Starred but not in your library yet: 1 album. The star shows as soon as Octo has the music."
+                .to_string()
+        ]
     );
 
     let song = state

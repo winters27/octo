@@ -124,7 +124,7 @@ impl SourceKind {
                 "b-mig-plex",
                 "#E5A00D",
                 "#F5B72F",
-                vec!["Users", "Playlists", "Ratings & plays"],
+                vec!["Each person", "Playlists", "Ratings & plays"],
                 vec!["api", "db"],
             ),
             SourceKind::Jellyfin => (
@@ -132,7 +132,7 @@ impl SourceKind {
                 "b-mig-jellyfin",
                 "#00A4DC",
                 "#38BDF8",
-                vec!["Users", "Playlists", "Favorites & plays"],
+                vec!["Each person", "Playlists", "Favorites & plays"],
                 vec!["api", "db"],
             ),
             SourceKind::Emby => (
@@ -140,7 +140,7 @@ impl SourceKind {
                 "b-mig-emby",
                 "#52B54B",
                 "#6AD063",
-                vec!["Users", "Playlists", "Favorites & plays"],
+                vec!["Each person", "Playlists", "Favorites & plays"],
                 vec!["api", "db"],
             ),
             SourceKind::OpenSubsonic => (
@@ -334,9 +334,22 @@ pub struct SourceTrack {
     pub duration_secs: Option<i32>,
     pub track_number: Option<i32>,
     pub year: Option<i32>,
+    /// When the source added the song, in Unix milliseconds.
+    pub added_ms: Option<i64>,
+    /// The source's ids of the album and album artist the song sits under.
+    pub album_source_id: Option<String>,
+    pub artist_source_id: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+/// An album or artist of the source, by its id there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceItem {
+    pub source_id: String,
+    pub kind: AnnotationKind,
+    pub added_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct SourcePlaylist {
     pub source_playlist_id: String,
     pub owner_username: Option<String>,
@@ -345,9 +358,11 @@ pub struct SourcePlaylist {
     pub public: bool,
     pub smart_rules: Option<SmartPlaylistRules>,
     pub track_indices: Vec<usize>,
+    /// The people who see a playlist whose owner the source doesn't tell.
+    pub visible_to: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SourceAnnotation {
     pub username: Option<String>,
     /// The song's index in the bundle's tracks; 0 and unused for album and artist stars.
@@ -358,11 +373,14 @@ pub struct SourceAnnotation {
     pub play_count: i64,
     pub last_played_utc: Option<String>,
     pub kind: AnnotationKind,
+    /// The source's id of what is marked; for a song, only when several songs share the mark.
+    pub source_item_id: Option<String>,
 }
 
 /// What a source annotation marks: a song of the bundle, or an album or artist matched by name.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum AnnotationKind {
+    #[default]
     Song,
     Album {
         title: String,
@@ -382,6 +400,22 @@ pub struct SourcePlayEvent {
 }
 
 #[derive(Debug, Clone)]
+pub struct SourceBookmark {
+    pub username: Option<String>,
+    pub track_idx: usize,
+    pub position_ms: i64,
+    pub comment: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SourceQueue {
+    pub username: Option<String>,
+    pub track_indices: Vec<usize>,
+    pub current: Option<usize>,
+    pub position_ms: i64,
+}
+
+#[derive(Debug, Clone)]
 pub struct SourceRadio {
     pub name: String,
     pub stream_url: String,
@@ -398,6 +432,9 @@ pub struct MigrationBundle {
     pub playlists: Vec<SourcePlaylist>,
     pub annotations: Vec<SourceAnnotation>,
     pub play_events: Vec<SourcePlayEvent>,
+    pub items: Vec<SourceItem>,
+    pub bookmarks: Vec<SourceBookmark>,
+    pub queues: Vec<SourceQueue>,
     pub radios: Vec<SourceRadio>,
     pub warnings: Vec<String>,
 }
@@ -479,6 +516,17 @@ pub struct AmbiguousPreviewRow {
     pub candidates: Vec<MatchCandidate>,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourcePersonView {
+    pub name: String,
+    pub playlists: usize,
+    pub favorites: usize,
+    pub played: usize,
+    /// The Octo account of the same name, when there is one.
+    pub target_username: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UniversalInspectResponse {
@@ -493,12 +541,22 @@ pub struct UniversalInspectResponse {
     pub play_events_count: usize,
     pub radios_count: usize,
     pub source_users: Vec<String>,
+    /// What each person of the source holds, for choosing whose Octo account it goes to.
+    pub people: Vec<SourcePersonView>,
     pub ambiguous_samples: Vec<AmbiguousPreviewRow>,
     pub warnings: Vec<String>,
     pub rollback_notes: Vec<String>,
     pub trickle_per_hour: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub music_files: Option<MusicFilesPreflight>,
+}
+
+/// One person of the source and the Octo account their things go to.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonMove {
+    pub source_username: String,
+    pub target_username: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -509,6 +567,9 @@ pub struct UniversalRunRequest {
     /// Optional source server user filter when migrating from multi-user Plex/Jellyfin/Emby.
     #[serde(default)]
     pub source_username: Option<String>,
+    /// Everyone to bring over in this run. When empty, only `source_username` is brought.
+    #[serde(default)]
+    pub people: Vec<PersonMove>,
     #[serde(default)]
     pub selected_playlist_ids: Option<Vec<String>>,
     #[serde(default = "default_true")]
@@ -563,6 +624,11 @@ pub struct UniversalRunReport {
     pub pending_favorites_saved: usize,
     pub play_events_imported: usize,
     pub radios_imported: usize,
+    pub bookmarks_imported: usize,
+    pub play_queues_imported: usize,
+    /// Songs and albums given the date the source added them.
+    pub songs_dated: usize,
+    pub albums_dated: usize,
     pub unmatched_count: usize,
     pub switched_to_octo_mode: bool,
     pub item_errors: Vec<MigrationItemErrorView>,
