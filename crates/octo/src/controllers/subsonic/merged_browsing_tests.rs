@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::http::StatusCode;
 use octo_core::settings::AppSettings;
@@ -39,10 +40,15 @@ fn xml(body: &str) -> ResponseTemplate {
 struct FakeDeezer {
     /// Every path the catalog was asked for.
     calls: Arc<Mutex<Vec<String>>>,
+    /// While set, the catalog answers nothing until it is cleared.
+    held: Arc<AtomicBool>,
 }
 
 impl Respond for FakeDeezer {
     fn respond(&self, request: &MockRequest) -> ResponseTemplate {
+        while self.held.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         let path = request.url.path().to_string();
         let query = query_of(request);
         let q = query.get("q").cloned().unwrap_or_default();
@@ -367,6 +373,26 @@ impl Merged {
         answer
     }
 
+    /// `getAlbum`'s reply in either format once its fill-in has come, asking again while the
+    /// page says it is still coming.
+    async fn album_reply(&self, uri: &str) -> Reply {
+        let mut reply = self.get(uri).await;
+        for _ in 0..500 {
+            if !reply.text().contains("octoFillInPending") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            reply = self.get(uri).await;
+        }
+        reply
+    }
+
+    async fn album_xml(&self, uri: &str) -> XElement {
+        let reply = self.album_reply(uri).await;
+        XElement::parse(&reply.text())
+            .unwrap_or_else(|e| panic!("{uri} is not XML ({e:?}): {}", reply.text()))
+    }
+
     async fn xml(&self, uri: &str) -> XElement {
         let reply = self.get(uri).await;
         XElement::parse(&reply.text())
@@ -399,11 +425,13 @@ async fn get_album_xml_carries_the_same_merged_songs_as_json() {
     let fixture = Merged::new().await;
 
     let json = fixture
-        .json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-1"))
+        .album_json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-1"))
         .await;
     let json_songs = names(&json["subsonic-response"]["album"]["song"], "title");
 
-    let response = fixture.get(&format!("/rest/getAlbum.view?{AUTH}&id=al-1")).await;
+    let response = fixture
+        .album_reply(&format!("/rest/getAlbum.view?{AUTH}&id=al-1"))
+        .await;
     assert_eq!(response.media_type().as_deref(), Some("application/xml"));
     let xml = XElement::parse(&response.text()).expect("XML");
     let album = child(&xml, "album");
@@ -421,10 +449,38 @@ async fn get_album_xml_carries_the_same_merged_songs_as_json() {
 }
 
 #[tokio::test]
+async fn get_album_waits_for_a_catalog_that_answers_late() {
+    let fixture = Merged::new().await;
+    let uri = format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-1");
+    fixture.deezer.held.store(true, Ordering::SeqCst);
+
+    let early = fixture.json(&uri).await;
+    assert_eq!(early["subsonic-response"]["album"]["octoFillInPending"], true);
+    assert_eq!(
+        early["subsonic-response"]["album"]["song"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    fixture.deezer.held.store(false, Ordering::SeqCst);
+    let full = fixture.album_json(&uri).await;
+    assert_eq!(
+        names(&full["subsonic-response"]["album"]["song"], "title"),
+        ["One", "Two", "Three", "Four"]
+    );
+    let xml = fixture
+        .album_xml(&format!("/rest/getAlbum.view?{AUTH}&id=al-1"))
+        .await;
+    assert_eq!(children(child(&xml, "album"), "song").len(), 4);
+}
+
+#[tokio::test]
 async fn get_album_keeps_a_complete_multidisc_album_in_disc_and_track_order() {
     let fixture = Merged::new().await;
     let json = fixture
-        .json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-md-full"))
+        .album_json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-md-full"))
         .await;
     let album = &json["subsonic-response"]["album"];
     assert_eq!(
@@ -463,7 +519,7 @@ async fn get_album_keeps_a_complete_multidisc_album_in_disc_and_track_order() {
 async fn get_album_places_an_external_song_on_its_disc_in_json_and_xml() {
     let fixture = Merged::new().await;
     let uri = format!("/rest/getAlbum.view?{AUTH}&id=al-md-partial");
-    let json = fixture.json(&format!("{uri}&f=json")).await;
+    let json = fixture.album_json(&format!("{uri}&f=json")).await;
     let album = &json["subsonic-response"]["album"];
     let songs = album["song"].as_array().unwrap();
     let ids = names(&album["song"], "id");
@@ -483,7 +539,7 @@ async fn get_album_places_an_external_song_on_its_disc_in_json_and_xml() {
     assert_eq!(songs[5]["discNumber"], 2);
     assert_eq!(songs[5]["track"], 1);
 
-    let xml = fixture.xml(&uri).await;
+    let xml = fixture.album_xml(&uri).await;
     let album = child(&xml, "album");
     let songs = children(album, "song");
     let xml_ids: Vec<_> = songs.iter().map(|song| song.attribute("id").unwrap()).collect();
@@ -496,7 +552,7 @@ async fn get_album_places_an_external_song_on_its_disc_in_json_and_xml() {
 
 async fn numbering_songs(fixture: &Merged) -> HashMap<String, Value> {
     let json = fixture
-        .json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-num"))
+        .album_json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-num"))
         .await;
     json["subsonic-response"]["album"]["song"]
         .as_array()
@@ -517,7 +573,7 @@ async fn get_album_numbers_an_owned_song_without_a_track_as_the_album_does_in_js
     assert_eq!(songs["n-echo"]["discNumber"], 2);
 
     let xml = fixture
-        .xml(&format!("/rest/getAlbum.view?{AUTH}&id=al-num"))
+        .album_xml(&format!("/rest/getAlbum.view?{AUTH}&id=al-num"))
         .await;
     let rows = children(child(&xml, "album"), "song");
     let row = |id: &str| {
@@ -546,7 +602,7 @@ async fn get_album_keeps_the_number_an_owned_song_has_when_the_catalog_disagrees
 async fn get_album_puts_an_unpaired_unnumbered_song_after_the_numbered_ones_of_its_disc() {
     let fixture = Merged::new().await;
     let json = fixture
-        .json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-num"))
+        .album_json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-num"))
         .await;
     let ids = names(&json["subsonic-response"]["album"]["song"], "id");
     assert_eq!(ids[0], "n-alpha");
@@ -604,7 +660,7 @@ async fn get_album_marks_the_songs_the_library_does_not_hold() {
     let fixture = Merged::new().await;
 
     let json = fixture
-        .json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-1"))
+        .album_json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-1"))
         .await;
     let songs: HashMap<String, Value> = json["subsonic-response"]["album"]["song"]
         .as_array()
@@ -643,7 +699,7 @@ async fn get_album_marks_the_songs_the_library_does_not_hold() {
     // An app that hides songs without a size (Amperfy) is given one for each outside song,
     // and the library's sizes are left as they are.
     let amperfy = fixture
-        .xml(&format!("/rest/getAlbum.view?{AUTH}&id=al-1&c=Amperfy"))
+        .album_xml(&format!("/rest/getAlbum.view?{AUTH}&id=al-1&c=Amperfy"))
         .await;
     for song in children(child(&amperfy, "album"), "song") {
         match song.attribute("title") {
@@ -657,7 +713,9 @@ async fn get_album_marks_the_songs_the_library_does_not_hold() {
     }
 
     // XML says the same.
-    let xml = fixture.xml(&format!("/rest/getAlbum.view?{AUTH}&id=al-1")).await;
+    let xml = fixture
+        .album_xml(&format!("/rest/getAlbum.view?{AUTH}&id=al-1"))
+        .await;
     let rows: HashMap<String, &XElement> = children(child(&xml, "album"), "song")
         .into_iter()
         .map(|s| (s.attribute("title").unwrap_or_default().to_string(), s))
@@ -690,7 +748,9 @@ async fn get_album_marks_the_songs_the_library_does_not_hold() {
 async fn get_album_xml_writes_lists_and_objects_the_open_subsonic_way() {
     let fixture = Merged::new().await;
 
-    let xml = fixture.xml(&format!("/rest/getAlbum.view?{AUTH}&id=al-1")).await;
+    let xml = fixture
+        .album_xml(&format!("/rest/getAlbum.view?{AUTH}&id=al-1"))
+        .await;
     let album = child(&xml, "album");
     let songs = children(album, "song");
     let one = songs
