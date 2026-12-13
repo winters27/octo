@@ -35,3 +35,27 @@ pub fn to_string_without_nulls<T: serde::Serialize + ?Sized>(value: &T) -> Strin
         Err(_) => written,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::dom;
+
+    fn folded(layers: usize) -> String {
+        let mut nested = "1".to_string();
+        for _ in 0..layers {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        nested
+    }
+
+    #[test]
+    fn json_folded_to_hide_its_depth_is_read_without_running_out_of_stack() {
+        let sent = folded(400);
+        let _ = serde_json::from_str::<serde_json::Value>(&sent);
+        let _ = serde_json::from_slice::<serde_json::Value>(sent.as_bytes());
+        let _ = dom::Node::parse(&sent);
+    }
+}

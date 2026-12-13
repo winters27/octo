@@ -60,7 +60,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "str
 rusqlite = { version = "0.37", features = ["bundled", "functions"] }
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "raw_value"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "float_roundtrip", "raw_value"] }
 serde_repr = "0.1"
 sha2 = "0.11"
 similar = "2.7"
