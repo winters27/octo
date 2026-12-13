@@ -24,10 +24,10 @@ use crate::http::routes::RouteSet;
 use crate::services::admin::{AdminCaller, AdminCallerKind};
 use crate::services::migration::{
     ConnectionProbeRequest, MigrationError, MigrationOptions, PasswordChoices, SourceKind,
-    SourcesCatalogResponse, UniversalInspectRequest, UniversalRunRequest, detect_local_sources,
-    get_unmatched_csv, inspect_navidrome_move, inspect_universal, probe_connection,
+    SourcesCatalogResponse, UniversalInspectRequest, UniversalRunRequest, Unmatched, UnmatchedSong,
+    detect_local_sources, get_unmatched_csv, inspect_navidrome_move, inspect_universal, probe_connection,
     reconcile_pending_source_aliases, reconcile_unbound_tracks, run_navidrome_migration_with,
-    run_universal_migration,
+    run_universal_migration, unmatched, unmatched_songs_csv,
 };
 
 const MAX_INSPECT_BODY_BYTES: usize = 90 * 1024 * 1024;
@@ -77,6 +77,10 @@ pub fn routes() -> RouteSet {
         .route("/api/admin/migration/universal/run", post(run_universal_route))
         .route("/api/admin/migration/progress", get(migration_progress))
         .route("/api/admin/migration/reconcile", post(reconcile_hybrid))
+        .route(
+            "/api/admin/migration/unmatched.csv",
+            get(download_unmatched_songs),
+        )
         .route(
             "/api/admin/migration/jobs/{jobId}/unmatched.csv",
             get(download_unmatched_csv),
@@ -286,6 +290,38 @@ async fn run_universal_route(
 struct MigrationProgressPayload {
     hybrid: crate::services::user_data::HybridProgress,
     jobs: Vec<crate::services::user_data::MigrationJobRecord>,
+    /// What a Navidrome move brought that Octo's library has no match for: the first songs, and
+    /// how many there are of each.
+    unmatched: UnmatchedPayload,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UnmatchedPayload {
+    /// Octo still has to look for some of them, so the counts can change.
+    looking: bool,
+    song_count: usize,
+    wanted_count: usize,
+    missing_there_count: usize,
+    album_count: usize,
+    artist_count: usize,
+    songs: Vec<UnmatchedSong>,
+}
+
+const UNMATCHED_SONGS_SHOWN: usize = 50;
+
+impl From<Unmatched> for UnmatchedPayload {
+    fn from(found: Unmatched) -> Self {
+        UnmatchedPayload {
+            looking: found.looking,
+            song_count: found.songs.len(),
+            wanted_count: found.songs.iter().filter(|song| song.wanted).count(),
+            missing_there_count: found.songs.iter().filter(|song| song.missing_there).count(),
+            album_count: found.albums,
+            artist_count: found.artists,
+            songs: found.songs.into_iter().take(UNMATCHED_SONGS_SHOWN).collect(),
+        }
+    }
 }
 
 async fn migration_progress(
@@ -297,7 +333,41 @@ async fn migration_progress(
     }
     let hybrid = state.user_data.hybrid_progress().await.unwrap_or_default();
     let jobs = state.user_data.list_migration_jobs(10).await.unwrap_or_default();
-    ok(&MigrationProgressPayload { hybrid, jobs })
+    match unmatched(&state.user_data).await {
+        Ok(found) => ok(&MigrationProgressPayload {
+            hybrid,
+            jobs,
+            unmatched: found.into(),
+        }),
+        Err(err) => migration_error(&err),
+    }
+}
+
+async fn download_unmatched_songs(
+    State(state): State<AppState>,
+    caller: Option<Extension<AdminCaller>>,
+) -> Response {
+    if let Some(resp) = refuse_recovery(caller.as_ref()) {
+        return resp;
+    }
+    match unmatched(&state.user_data).await {
+        Ok(found) => csv_download(
+            unmatched_songs_csv(&found.songs),
+            "attachment; filename=\"octo-songs-without-a-match.csv\"",
+        ),
+        Err(err) => migration_error(&err),
+    }
+}
+
+fn csv_download(csv: String, disposition: &'static str) -> Response {
+    let mut resp = (StatusCode::OK, csv).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert(header::CONTENT_DISPOSITION, HeaderValue::from_static(disposition));
+    resp
 }
 
 #[derive(Serialize)]
@@ -349,14 +419,5 @@ async fn download_unmatched_csv(
             "No unmatched track list found for that migration job.",
         );
     };
-    let mut resp = (StatusCode::OK, csv).into_response();
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/csv; charset=utf-8"),
-    );
-    resp.headers_mut().insert(
-        header::CONTENT_DISPOSITION,
-        HeaderValue::from_static("attachment; filename=\"octo-unmatched-tracks.csv\""),
-    );
-    resp
+    csv_download(csv, "attachment; filename=\"octo-unmatched-tracks.csv\"")
 }

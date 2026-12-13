@@ -465,6 +465,42 @@ fn the_radio_history_is_copied_in_once_without_the_starter_seeds() {
 }
 
 #[test]
+fn plays_from_another_server_are_added_once_and_only_within_the_days_kept() {
+    let f = Fixture::new();
+    let play = |id: &str, title: &str, at: DateTime<Utc>| Play {
+        song_id: id.to_string(),
+        artist: "Sigur Rós".to_string(),
+        title: title.to_string(),
+        played_at: at,
+        source: "backfill".to_string(),
+        ..Default::default()
+    };
+    let day = TimeDelta::days(1);
+    let plays = vec![
+        play("new", "Hoppípolla", start() - day),
+        play("old", "Starálfur", start() - day * 3),
+        play("ancient", "Glósóli", start() - day * 400),
+        play("nameless", " ", start() - day),
+    ];
+    assert_eq!(f.log.import("Winters", plays.clone()), 2);
+    let kept = |log: &ListeningLog| -> Vec<String> {
+        log.plays_of("winters")
+            .into_iter()
+            .map(|play| play.song_id)
+            .collect()
+    };
+    assert_eq!(kept(&f.log), ["old", "new"]);
+    assert_eq!(f.log.import("winters", plays), 0);
+    let renamed = play("octo-id", "Starálfur", start() - day * 3 + TimeDelta::seconds(20));
+    assert_eq!(
+        f.reopened().import("winters", vec![renamed]),
+        0,
+        "the same play by another id"
+    );
+    assert_eq!(kept(&f.reopened()), ["old", "new"]);
+}
+
+#[test]
 fn genre_answers_are_kept_including_none() {
     let f = Fixture::new();
     assert_eq!(f.log.artist_genre("Drake"), None);

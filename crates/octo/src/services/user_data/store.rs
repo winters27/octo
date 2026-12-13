@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use super::error::UserDataError;
 use super::smart::{SmartPlaylistRules, validate_rules};
+use super::utc::{earlier_utc, later_utc, stored_utc};
 use crate::services::manage::rules::{
     RULES_MAX_BYTES, RuleError, RuleUse, Rules, check_use, validate, words,
 };
@@ -241,14 +242,31 @@ const MIGRATIONS: &[Migration] = &[
         sql: "
         ALTER TABLE pending_source_alias ADD COLUMN added_ms INTEGER;
         ALTER TABLE pending_source_alias ADD COLUMN birth_ms INTEGER;
+        ALTER TABLE pending_source_alias ADD COLUMN missing_there INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE pending_source_alias ADD COLUMN in_album TEXT;
+        ALTER TABLE pending_source_alias ADD COLUMN by_artist TEXT;
         CREATE INDEX idx_pending_source_alias_dates ON pending_source_alias(item_type)
             WHERE added_ms IS NOT NULL OR birth_ms IS NOT NULL;
+
+        CREATE TABLE moved_state (
+            source_kind TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            owner TEXT NOT NULL DEFAULT '' COLLATE NOCASE,
+            source_id TEXT NOT NULL,
+            theirs TEXT NOT NULL,
+            ours TEXT NOT NULL,
+            PRIMARY KEY (source_kind, kind, owner, source_id)
+        ) WITHOUT ROWID;
     ",
+    },
+    Migration {
+        to_version: 9,
+        sql: super::utc::ONE_DATE_FORMAT_SQL,
     },
 ];
 
 pub const USERDATA_SCHEMA: Schema = Schema {
-    version: 8,
+    version: 9,
     min_reader_version: 1,
     migrations: MIGRATIONS,
 };
@@ -891,7 +909,7 @@ impl UserDataStore {
         let song_id = song_id.to_string();
         let album_id = album_id.filter(|s| !s.is_empty()).map(str::to_string);
         let artist_id = artist_id.filter(|s| !s.is_empty()).map(str::to_string);
-        let played_utc = played_utc.to_string();
+        let played_utc = stored_utc(played_utc).unwrap_or_else(|| format_utc(Utc::now()));
         store
             .write(move |tx| {
                 bump_play_count(tx, &username, "song", &song_id, &played_utc)?;
@@ -949,10 +967,10 @@ impl UserDataStore {
                         item_type_str,
                         ann.item_id,
                         if ann.starred { 1i64 } else { 0i64 },
-                        ann.starred_utc,
+                        ann.starred_utc.as_deref().and_then(stored_utc),
                         ann.rating.clamp(0, 5),
                         ann.play_count.max(0),
-                        ann.last_played_utc,
+                        ann.last_played_utc.as_deref().and_then(stored_utc),
                     ])?;
                 }
                 Ok(batch.len())
@@ -1306,61 +1324,24 @@ impl UserDataStore {
                 let mut count = 0usize;
                 for (from_id, to_id) in resolved {
                     let mut stmt = tx.prepare(
-                        "SELECT username, starred, starred_utc, rating, play_count, last_played_utc
+                        "SELECT username, starred, starred_utc, rating, play_count, last_played_utc, rated_utc
                          FROM annotation
                          WHERE item_type = 'album' AND item_id = ?1",
                     )?;
-                    let rows: Vec<(String, i64, Option<String>, i32, i64, Option<String>)> = stmt
-                        .query_map([&from_id], |r| {
-                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
-                        })?
+                    let rows: Vec<(String, AnnotationCells)> = stmt
+                        .query_map([&from_id], |r| Ok((r.get(0)?, AnnotationCells::read(r, 1)?)))?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
                     drop(stmt);
 
-                    for (user, f_star, f_star_utc, f_rating, f_plays, f_played) in rows {
-                        let existing: Option<(i64, Option<String>, i32, i64, Option<String>)> = tx
-                            .query_row(
-                                "SELECT starred, starred_utc, rating, play_count, last_played_utc
-                                 FROM annotation
-                                 WHERE username = ?1 AND item_type = 'album' AND item_id = ?2",
-                                params![&user, &to_id],
-                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                            )
-                            .optional()?;
-
-                        match existing {
-                            Some((t_star, t_star_utc, t_rating, t_plays, t_played)) => {
-                                let starred = if f_star != 0 || t_star != 0 { 1i64 } else { 0i64 };
-                                let starred_utc = min_opt_ts(f_star_utc, t_star_utc);
-                                let rating = f_rating.max(t_rating);
-                                let play_count = f_plays.saturating_add(t_plays);
-                                let last_played_utc = max_opt_ts(f_played, t_played);
-                                tx.execute(
-                                    "UPDATE annotation
-                                     SET starred = ?1, starred_utc = ?2, rating = ?3,
-                                         play_count = ?4, last_played_utc = ?5
-                                     WHERE username = ?6 AND item_type = 'album' AND item_id = ?7",
-                                    params![
-                                        starred,
-                                        starred_utc,
-                                        rating,
-                                        play_count,
-                                        last_played_utc,
-                                        &user,
-                                        &to_id
-                                    ],
-                                )?;
-                            }
-                            None => {
-                                tx.execute(
-                                    "INSERT INTO annotation (
-                                        username, item_type, item_id, starred, starred_utc,
-                                        rating, play_count, last_played_utc
-                                     ) VALUES (?1, 'album', ?2, ?3, ?4, ?5, ?6, ?7)",
-                                    params![&user, &to_id, f_star, f_star_utc, f_rating, f_plays, f_played],
-                                )?;
-                            }
-                        }
+                    for (user, from) in rows {
+                        let joined = match AnnotationCells::of(tx, &user, "album", &to_id)? {
+                            Some(to) => AnnotationCells {
+                                play_count: from.play_count.saturating_add(to.play_count),
+                                ..from.joined(to)
+                            },
+                            None => from,
+                        };
+                        joined.put(tx, &user, "album", &to_id)?;
                         tx.execute(
                             "DELETE FROM annotation
                              WHERE username = ?1 AND item_type = 'album' AND item_id = ?2",
@@ -2561,6 +2542,7 @@ impl UserDataStore {
                 tx.execute("DELETE FROM share WHERE owner = ?1", [&username])?;
                 tx.execute("DELETE FROM player_cap WHERE username = ?1", [&username])?;
                 tx.execute("DELETE FROM pending_favorite WHERE username = ?1", [&username])?;
+                tx.execute("DELETE FROM moved_state WHERE owner = ?1", [&username])?;
                 super::wanted_store::purge(tx, &username)?;
                 Ok(())
             })
@@ -3018,10 +3000,7 @@ impl UserDataStore {
     ) -> Result<(), UserDataError> {
         let rating = rating.clamp(0, 5);
         let play_count = play_count.max(0);
-        let last_played = last_played_utc
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let last_played = last_played_utc.and_then(stored_utc);
         if !starred && rating == 0 && play_count == 0 && last_played.is_none() {
             return Ok(());
         }
@@ -3030,7 +3009,7 @@ impl UserDataStore {
         let ext_id = ext_id.trim().to_string();
         let starred_flag: i64 = if starred { 1 } else { 0 };
         let starred_ts = if starred {
-            starred_utc.map(str::trim).unwrap_or("").to_string()
+            starred_utc.and_then(stored_utc).unwrap_or_default()
         } else {
             String::new()
         };
@@ -3639,29 +3618,12 @@ impl UserDataStore {
         }
         let store = self.ensure_open().await?;
         let username = username.trim().to_string();
-        let batch = events.to_vec();
+        let batch: Vec<(String, String)> = events
+            .iter()
+            .filter_map(|(song_id, played)| Some((song_id.clone(), stored_utc(played)?)))
+            .collect();
         let inserted = store
-            .write(move |tx| {
-                let mut existing: HashSet<(String, String)> = {
-                    let mut stmt =
-                        tx.prepare("SELECT song_id, played_utc FROM scrobble_history WHERE username = ?1")?;
-                    let mapped = stmt.query_map([&username], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })?;
-                    mapped.collect::<rusqlite::Result<HashSet<_>>>()?
-                };
-                let mut stmt = tx.prepare_cached(
-                    "INSERT INTO scrobble_history (username, song_id, played_utc) VALUES (?1, ?2, ?3)",
-                )?;
-                let mut count = 0usize;
-                for (song_id, played_utc) in &batch {
-                    if existing.insert((song_id.clone(), played_utc.clone())) {
-                        stmt.execute(params![username, song_id, played_utc])?;
-                        count += 1;
-                    }
-                }
-                Ok(count)
-            })
+            .write(move |tx| Ok(PlaySet::read(tx, &username)?.add(tx, &batch)?))
             .await?;
         Ok(inserted)
     }
@@ -3886,80 +3848,24 @@ impl UserDataStore {
 
                 for (item_type, old_id, new_id) in &plan.dedup_rekeys {
                     let kind_str = item_type.as_str();
-                    let old_anns: Vec<(String, i64, Option<String>, i32, i64, Option<String>)> = {
+                    let old_anns: Vec<(String, AnnotationCells)> = {
                         let mut stmt = tx.prepare_cached(
-                            "SELECT username, starred, starred_utc, rating, play_count, last_played_utc
+                            "SELECT username, starred, starred_utc, rating, play_count, last_played_utc, rated_utc
                              FROM annotation
                              WHERE item_type = ?1 AND item_id = ?2",
                         )?;
                         let mapped = stmt.query_map(params![kind_str, old_id], |r| {
-                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                            Ok((r.get(0)?, AnnotationCells::read(r, 1)?))
                         })?;
                         mapped.collect::<rusqlite::Result<Vec<_>>>()?
                     };
 
-                    for (user, o_star, o_star_utc, o_rating, o_plays, o_played) in old_anns {
-                        let o_star_utc = o_star_utc.filter(|s| !s.trim().is_empty());
-                        let o_played = o_played.filter(|s| !s.trim().is_empty());
-                        let existing: Option<(i64, Option<String>, i32, i64, Option<String>)> = tx
-                            .query_row(
-                                "SELECT starred, starred_utc, rating, play_count, last_played_utc
-                                 FROM annotation
-                                 WHERE username = ?1 AND item_type = ?2 AND item_id = ?3",
-                                params![&user, kind_str, new_id],
-                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                            )
-                            .optional()?;
-
-                        match existing {
-                            Some((n_star, n_star_utc, n_rating, n_plays, n_played)) => {
-                                let n_star_utc = n_star_utc.filter(|s| !s.trim().is_empty());
-                                let n_played = n_played.filter(|s| !s.trim().is_empty());
-                                let starred = if o_star != 0 || n_star != 0 { 1i64 } else { 0i64 };
-                                let starred_utc = if starred != 0 {
-                                    min_opt_ts(o_star_utc, n_star_utc)
-                                } else {
-                                    None
-                                };
-                                let rating = o_rating.max(n_rating);
-                                let play_count = n_plays.max(o_plays);
-                                let last_played_utc = max_opt_ts(o_played, n_played);
-                                tx.execute(
-                                    "UPDATE annotation
-                                     SET starred = ?1, starred_utc = ?2, rating = ?3,
-                                         play_count = ?4, last_played_utc = ?5
-                                     WHERE username = ?6 AND item_type = ?7 AND item_id = ?8",
-                                    params![
-                                        starred,
-                                        starred_utc,
-                                        rating,
-                                        play_count,
-                                        last_played_utc,
-                                        &user,
-                                        kind_str,
-                                        new_id,
-                                    ],
-                                )?;
-                            }
-                            None => {
-                                tx.execute(
-                                    "INSERT INTO annotation (
-                                         username, item_type, item_id, starred, starred_utc,
-                                         rating, play_count, last_played_utc
-                                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                                    params![
-                                        &user,
-                                        kind_str,
-                                        new_id,
-                                        o_star,
-                                        o_star_utc,
-                                        o_rating,
-                                        o_plays,
-                                        o_played,
-                                    ],
-                                )?;
-                            }
-                        }
+                    for (user, old) in old_anns {
+                        let joined = match AnnotationCells::of(tx, &user, kind_str, new_id)? {
+                            Some(new) => old.joined(new),
+                            None => old,
+                        };
+                        joined.put(tx, &user, kind_str, new_id)?;
                         tx.execute(
                             "DELETE FROM annotation
                              WHERE username = ?1 AND item_type = ?2 AND item_id = ?3",
@@ -3969,12 +3875,6 @@ impl UserDataStore {
                     }
 
                     if *item_type == ItemType::Song {
-                        tx.execute(
-                            "UPDATE playlist
-                             SET updated_utc = ?1
-                             WHERE id IN (SELECT DISTINCT playlist_id FROM playlist_track WHERE song_id = ?2)",
-                            params![&now, old_id],
-                        )?;
                         let deduped = tx.execute(
                             "DELETE FROM playlist_track
                              WHERE song_id = ?1
@@ -4058,7 +3958,7 @@ impl UserDataStore {
                         let entry_ids: Vec<String> =
                             serde_json::from_str(&entry_ids_json).unwrap_or_default();
                         let mut changed = false;
-                        let mut seen = HashSet::with_capacity(entry_ids.len());
+                        let mut landed: HashMap<&str, &str> = HashMap::with_capacity(entry_ids.len());
                         let mut rewritten = Vec::with_capacity(entry_ids.len());
                         for eid in &entry_ids {
                             let target = match plan.any_rekey_map.get(eid.as_str()) {
@@ -4068,7 +3968,7 @@ impl UserDataStore {
                                 }
                                 None => eid.as_str(),
                             };
-                            if seen.insert(target) {
+                            if *landed.entry(target).or_insert(eid) == eid.as_str() {
                                 rewritten.push(target.to_string());
                             }
                         }
@@ -4077,9 +3977,9 @@ impl UserDataStore {
                                 serde_json::to_string(&rewritten).unwrap_or_else(|_| "[]".to_string());
                             tx.execute(
                                 "UPDATE share
-                                 SET entry_ids_json = ?1, updated_utc = ?2
-                                 WHERE id = ?3",
-                                params![rewritten_json, &now, share_id],
+                                 SET entry_ids_json = ?1
+                                 WHERE id = ?2",
+                                params![rewritten_json, share_id],
                             )?;
                             out.shares_rekeyed += 1;
                         }
@@ -4376,9 +4276,9 @@ fn promote_pending_annotation(
     Ok(())
 }
 
-/// Formats a UTC timestamp in canonical RFC 3339 format (`YYYY-MM-DDTHH:MM:SSZ`).
+/// Formats a UTC timestamp the one way this database writes it (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
 pub fn format_utc(dt: DateTime<Utc>) -> String {
-    dt.to_rfc3339_opts(SecondsFormat::Secs, true)
+    dt.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 /// The JSON a smart playlist's widened rules are saved as, after the one checker and the
@@ -4608,21 +4508,135 @@ fn read_share_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShareRecord> {
     })
 }
 
-fn min_opt_ts(a: Option<String>, b: Option<String>) -> Option<String> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(if x <= y { x } else { y }),
-        (Some(x), None) => Some(x),
-        (None, Some(y)) => Some(y),
-        (None, None) => None,
+/// Every dated play kept for one person, so a play already there is not added again. Two dates in
+/// the same second are one play, since other services keep no finer time.
+pub struct PlaySet {
+    username: String,
+    plays: HashSet<(String, String)>,
+}
+
+fn to_the_second(played_utc: &str) -> String {
+    played_utc.get(..19).unwrap_or(played_utc).to_string()
+}
+
+impl PlaySet {
+    pub fn read(conn: &Connection, username: &str) -> rusqlite::Result<PlaySet> {
+        let plays = conn
+            .prepare("SELECT song_id, played_utc FROM scrobble_history WHERE username = ?1")?
+            .query_map([username], |row| {
+                Ok((row.get(0)?, to_the_second(&row.get::<_, String>(1)?)))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(PlaySet {
+            username: username.to_string(),
+            plays,
+        })
+    }
+
+    /// Adds the `(song id, time)` plays that are new, and answers how many were.
+    pub fn add(&mut self, conn: &Connection, plays: &[(String, String)]) -> rusqlite::Result<usize> {
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO scrobble_history (username, song_id, played_utc) VALUES (?1, ?2, ?3)",
+        )?;
+        let mut added = 0;
+        for (song_id, played_utc) in plays {
+            if self.plays.insert((song_id.clone(), to_the_second(played_utc))) {
+                stmt.execute(params![self.username, song_id, played_utc])?;
+                added += 1;
+            }
+        }
+        Ok(added)
     }
 }
 
-fn max_opt_ts(a: Option<String>, b: Option<String>) -> Option<String> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(if x >= y { x } else { y }),
-        (Some(x), None) => Some(x),
-        (None, Some(y)) => Some(y),
-        (None, None) => None,
+/// What one person's `annotation` row says about an item.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnnotationCells {
+    pub starred: bool,
+    pub starred_utc: Option<String>,
+    pub rating: i32,
+    pub rated_utc: Option<String>,
+    pub play_count: i64,
+    pub last_played_utc: Option<String>,
+}
+
+impl AnnotationCells {
+    /// The cells `starred, starred_utc, rating, play_count, last_played_utc, rated_utc` from
+    /// column `at` on.
+    fn read(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Self> {
+        let date = |index: usize| -> rusqlite::Result<Option<String>> {
+            Ok(row
+                .get::<_, Option<String>>(index)?
+                .filter(|text| !text.trim().is_empty()))
+        };
+        Ok(AnnotationCells {
+            starred: row.get::<_, i64>(at)? != 0,
+            starred_utc: date(at + 1)?,
+            rating: row.get(at + 2)?,
+            play_count: row.get(at + 3)?,
+            last_played_utc: date(at + 4)?,
+            rated_utc: date(at + 5)?,
+        })
+    }
+
+    pub fn of(conn: &Connection, user: &str, kind: &str, id: &str) -> rusqlite::Result<Option<Self>> {
+        conn.prepare_cached(
+            "SELECT starred, starred_utc, rating, play_count, last_played_utc, rated_utc
+             FROM annotation
+             WHERE username = ?1 AND item_type = ?2 AND item_id = ?3",
+        )?
+        .query_row(params![user, kind, id], |row| Self::read(row, 0))
+        .optional()
+    }
+
+    pub fn put(&self, conn: &Connection, user: &str, kind: &str, id: &str) -> rusqlite::Result<()> {
+        conn.prepare_cached(
+            "INSERT INTO annotation (
+                 username, item_type, item_id, starred, starred_utc,
+                 rating, play_count, last_played_utc, rated_utc
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(username, item_type, item_id) DO UPDATE SET
+                 starred = excluded.starred,
+                 starred_utc = excluded.starred_utc,
+                 rating = excluded.rating,
+                 play_count = excluded.play_count,
+                 last_played_utc = excluded.last_played_utc,
+                 rated_utc = excluded.rated_utc",
+        )?
+        .execute(params![
+            user,
+            kind,
+            id,
+            i64::from(self.starred),
+            self.starred_utc,
+            self.rating,
+            self.play_count,
+            self.last_played_utc,
+            self.rated_utc,
+        ])?;
+        Ok(())
+    }
+
+    /// Two rows that turned out to be one item's: starred if either was, since the earlier time;
+    /// the higher rating with its date; the higher play count; the later play.
+    pub fn joined(self, other: Self) -> Self {
+        let starred = self.starred || other.starred;
+        let rated_utc = match self.rating.cmp(&other.rating) {
+            std::cmp::Ordering::Greater => self.rated_utc,
+            std::cmp::Ordering::Less => other.rated_utc,
+            std::cmp::Ordering::Equal => later_utc(self.rated_utc, other.rated_utc),
+        };
+        AnnotationCells {
+            starred,
+            starred_utc: starred
+                .then(|| earlier_utc(self.starred_utc, other.starred_utc))
+                .flatten(),
+            rating: self.rating.max(other.rating),
+            rated_utc,
+            play_count: self.play_count.max(other.play_count),
+            last_played_utc: later_utc(self.last_played_utc, other.last_played_utc),
+        }
     }
 }
 
@@ -4822,7 +4836,7 @@ mod retention_tests {
         assert!(!ann.starred);
         assert_eq!(ann.rating, 0);
         assert_eq!(ann.play_count, 19);
-        assert_eq!(ann.last_played_utc.as_deref(), Some("2026-12-10T06:00:00Z"));
+        assert_eq!(ann.last_played_utc.as_deref(), Some("2026-12-10T06:00:00.000Z"));
         store.close().await;
     }
 
@@ -5085,10 +5099,13 @@ mod retention_tests {
             .unwrap()
             .expect("merged song annotation");
         assert!(song_ann.starred);
-        assert_eq!(song_ann.starred_utc.as_deref(), Some("2026-11-01T00:00:00Z"));
+        assert_eq!(song_ann.starred_utc.as_deref(), Some("2026-11-01T00:00:00.000Z"));
         assert_eq!(song_ann.rating, 5);
         assert_eq!(song_ann.play_count, 14);
-        assert_eq!(song_ann.last_played_utc.as_deref(), Some("2026-12-05T00:00:00Z"));
+        assert_eq!(
+            song_ann.last_played_utc.as_deref(),
+            Some("2026-12-05T00:00:00.000Z")
+        );
         assert!(
             store
                 .get_annotation("alice", ItemType::Song, "nd-song-1")
@@ -5113,7 +5130,10 @@ mod retention_tests {
 
         let pl_after = store.get_playlist(&pl.id).await.unwrap().unwrap();
         assert_eq!(pl_after.song_ids, vec!["octo-song-1", "other-song"]);
-        assert_eq!(pl_after.updated_utc, "2026-12-10T12:00:00Z");
+        assert_eq!(
+            pl_after.updated_utc, pl.updated_utc,
+            "finding its songs is not an edit of the playlist"
+        );
         let pl2_after = store.get_playlist(&pl2.id).await.unwrap().unwrap();
         assert_eq!(pl2_after.song_ids, vec!["octo-song-1"]);
 
@@ -5151,6 +5171,35 @@ mod retention_tests {
             14
         );
         store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_play_kept_in_another_format_is_not_added_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = UserDataStore::new(dir.path());
+        let plays = |at: &[&str]| -> Vec<(String, String)> {
+            at.iter().map(|at| ("s1".to_string(), at.to_string())).collect()
+        };
+        let first = plays(&["2025-05-01T10:20:00.532Z", "2025-05-01 11:20"]);
+        assert_eq!(
+            store
+                .insert_scrobble_history_dedup("alice", &first)
+                .await
+                .unwrap(),
+            2
+        );
+        let again = plays(&[
+            "2025-05-01T10:20:00+00:00",
+            "2025-05-01T11:20:00Z",
+            "2025-05-01T10:20:01Z",
+        ]);
+        assert_eq!(
+            store
+                .insert_scrobble_history_dedup("alice", &again)
+                .await
+                .unwrap(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -5310,7 +5359,7 @@ mod retention_tests {
             assert!(ann_c.starred);
             assert_eq!(ann_c.rating, 5);
             assert_eq!(ann_c.play_count, 27);
-            assert_eq!(ann_c.last_played_utc.as_deref(), Some("2026-12-05T00:00:00Z"));
+            assert_eq!(ann_c.last_played_utc.as_deref(), Some("2026-12-05T00:00:00.000Z"));
             assert!(
                 store
                     .get_annotation("alice", ItemType::Song, "id-a")

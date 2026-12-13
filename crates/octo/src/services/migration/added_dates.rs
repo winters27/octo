@@ -85,6 +85,12 @@ pub(super) async fn apply_source_dates(
                         placed.push((dates, key));
                     }
                 }
+                let songs: Vec<i64> = placed
+                    .iter()
+                    .filter(|(dates, _)| dates.item_type == ItemType::Song)
+                    .map(|(_, key)| *key)
+                    .collect();
+                date_around(tx, &songs, &mut changed)?;
                 Ok((placed, changed))
             })
             .await
@@ -111,9 +117,9 @@ pub(super) async fn apply_source_dates(
     })
 }
 
-/// The oldest date known wins, so two old copies of one song, or a later run, never make it look
-/// newer. Dates taken from a Navidrome that is still running are kept. The song's album and
-/// artists count as added no later than the song, unless the album brought a date of its own.
+/// A moved date replaces the one Octo gave the song when it first saw it or took from its file,
+/// older or not. Between two moved dates the older wins, so two old copies of one song, or a
+/// later run, never make it look newer. Dates taken from a Navidrome that is still running stay.
 fn date_song(
     conn: &Connection,
     id: &str,
@@ -124,32 +130,18 @@ fn date_song(
         return Ok(None);
     };
     let added = dates.added_ms.or(dates.birth_ms);
-    let birth = dates.birth_ms.or(dates.added_ms);
     let written = conn
         .prepare_cached(
-            "UPDATE song SET created_utc = min(created_utc, ?2), birth_utc = min(birth_utc, ?3),
+            "UPDATE song SET
+                 created_utc = CASE created_source WHEN 'imported' THEN min(created_utc, ?2) ELSE ?2 END,
+                 birth_utc = CASE created_source WHEN 'imported' THEN min(birth_utc, coalesce(?3, birth_utc))
+                                                 ELSE coalesce(?3, birth_utc) END,
                  created_source = 'imported'
-             WHERE sk = ?1 AND created_source != 'adopted' AND (created_utc > ?2 OR birth_utc > ?3)",
+             WHERE sk = ?1 AND created_source != 'adopted'
+               AND (created_source != 'imported' OR created_utc > ?2 OR birth_utc > ?3)",
         )?
-        .execute(params![song.key, added, birth])?;
-    let on_album = conn
-        .prepare_cached(
-            "UPDATE album SET created_utc = min(album.created_utc, s.created_utc),
-                 birth_utc = min(album.birth_utc, s.birth_utc)
-             FROM (SELECT album_fk, created_utc, birth_utc FROM song WHERE sk = ?1) AS s
-             WHERE album.ak = s.album_fk AND album.created_source NOT IN ('imported', 'adopted')
-               AND (album.created_utc > s.created_utc OR album.birth_utc > s.birth_utc)",
-        )?
-        .execute([song.key])?;
-    let on_artists = conn
-        .prepare_cached(
-            "UPDATE artist SET created_utc = s.created_utc
-             FROM (SELECT created_utc FROM song WHERE sk = ?1) AS s
-             WHERE artist.rk IN (SELECT rk FROM song_artist WHERE sk = ?1)
-               AND artist.created_utc > s.created_utc",
-        )?
-        .execute([song.key])?;
-    *changed |= written + on_album + on_artists > 0;
+        .execute(params![song.key, added, dates.birth_ms])?;
+    *changed |= written > 0;
     Ok(Some(song.key))
 }
 
@@ -165,13 +157,54 @@ fn date_album(
     let added = dates.added_ms.or(dates.birth_ms);
     let written = conn
         .prepare_cached(
-            "UPDATE album SET created_utc = min(created_utc, ?2), created_source = 'imported'
+            "UPDATE album SET
+                 created_utc = CASE created_source WHEN 'imported' THEN min(created_utc, ?2) ELSE ?2 END,
+                 created_source = 'imported'
              WHERE ak = ?1 AND created_source != 'adopted'
-               AND (created_utc > ?2 OR created_source != 'imported')",
+               AND (created_source != 'imported' OR created_utc > ?2)",
         )?
         .execute(params![album.key, added])?;
     *changed |= written > 0;
     Ok(Some(album.key))
+}
+
+/// An album that brought no date of its own counts as added with its oldest moved song, and an
+/// artist with their oldest song.
+fn date_around(conn: &Connection, songs: &[i64], changed: &mut bool) -> rusqlite::Result<()> {
+    let (mut albums, mut artists) = (HashSet::new(), HashSet::new());
+    let mut album_of =
+        conn.prepare_cached("SELECT album_fk FROM song WHERE sk = ?1 AND album_fk IS NOT NULL")?;
+    let mut artists_of = conn.prepare_cached("SELECT rk FROM song_artist WHERE sk = ?1")?;
+    for song in songs {
+        for album in album_of.query_map([song], |row| row.get::<_, i64>(0))? {
+            albums.insert(album?);
+        }
+        for artist in artists_of.query_map([song], |row| row.get::<_, i64>(0))? {
+            artists.insert(artist?);
+        }
+    }
+    let mut date_album = conn.prepare_cached(
+        "UPDATE album SET created_utc = oldest.added,
+             birth_utc = CASE WHEN album.birth_utc IS NULL THEN NULL ELSE oldest.birth END
+         FROM (SELECT min(created_utc) AS added, min(birth_utc) AS birth FROM song
+               WHERE album_fk = ?1 AND created_source IN ('imported', 'adopted')) AS oldest
+         WHERE album.ak = ?1 AND album.created_source NOT IN ('imported', 'adopted')
+           AND oldest.added IS NOT NULL
+           AND (album.created_utc != oldest.added OR album.birth_utc != oldest.birth)",
+    )?;
+    for album in albums {
+        *changed |= date_album.execute([album])? > 0;
+    }
+    let mut date_artist = conn.prepare_cached(
+        "UPDATE artist SET created_utc = oldest.added
+         FROM (SELECT min(song.created_utc) AS added FROM song_artist JOIN song USING (sk)
+               WHERE song_artist.rk = ?1) AS oldest
+         WHERE artist.rk = ?1 AND artist.created_utc != oldest.added",
+    )?;
+    for artist in artists {
+        *changed |= date_artist.execute([artist])? > 0;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

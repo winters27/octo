@@ -7,7 +7,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::super::aes_gcm::DEFAULT_NAVIDROME_KEY;
-use super::super::reader::navidrome_ms;
+use super::super::nd_tables::navidrome_ms;
 use super::super::tests::{build_fixture_navidrome_db, write_tagged_mp3};
 use super::super::{
     MigrationOptions, MigrationReport, reconcile_pending_source_aliases, run_navidrome_migration,
@@ -231,8 +231,27 @@ impl Move {
             .expect("read")
     }
 
-    async fn generations(&self) -> i64 {
-        self.read(|conn| conn.query_row("SELECT sum(generation) FROM song", [], |row| row.get(0)))
+    /// From here on, counts every write of a song's dates. A scan in the background writes songs
+    /// too, but never their dates.
+    async fn count_date_writes(&self) {
+        self.state
+            .own_library
+            .live_store()
+            .expect("library")
+            .write(|tx| {
+                Ok(tx.execute_batch(
+                    "CREATE TABLE date_writes (sk INTEGER NOT NULL) STRICT;
+                     CREATE TRIGGER count_date_writes
+                         AFTER UPDATE OF created_utc, birth_utc, created_source ON song
+                         BEGIN INSERT INTO date_writes VALUES (NEW.sk); END;",
+                )?)
+            })
+            .await
+            .expect("trigger");
+    }
+
+    async fn date_writes(&self) -> i64 {
+        self.read(|conn| conn.query_row("SELECT count(*) FROM date_writes", [], |row| row.get(0)))
             .await
     }
 
@@ -300,10 +319,50 @@ async fn a_move_run_again_brings_the_dates_the_first_one_left_behind() {
     assert_eq!(kit.run().await.songs_dated, SONGS.len());
     kit.assert_navidromes_order().await;
 
-    let before = kit.generations().await;
+    kit.count_date_writes().await;
     assert_eq!(kit.run().await.songs_dated, SONGS.len());
-    assert_eq!(kit.generations().await, before, "a third run writes nothing");
+    assert_eq!(kit.date_writes().await, 0, "a third run writes no dates");
     kit.assert_navidromes_order().await;
+    kit.end().await;
+}
+
+#[tokio::test]
+async fn navidromes_date_replaces_an_older_date_octo_took_from_the_file() {
+    let mut kit = Move::new();
+    kit.navidrome_dates_its_music();
+    kit.scan_the_library().await;
+    kit.state
+        .own_library
+        .live_store()
+        .expect("library")
+        .write(|tx| {
+            Ok(tx.execute_batch(
+                "UPDATE song SET created_utc = 946684800000 + sk, birth_utc = 946684800000 + sk,
+                     created_source = 'birth';
+                 UPDATE album SET created_utc = 946684800000;
+                 UPDATE artist SET created_utc = 946684800000;",
+            )?)
+        })
+        .await
+        .expect("files from the year 2000");
+
+    assert_eq!(kit.run().await.songs_dated, SONGS.len());
+
+    kit.assert_navidromes_order().await;
+    let oldest: Vec<i64> = kit
+        .read(|conn| {
+            conn.prepare(
+                "SELECT min(created_utc) FROM song UNION ALL SELECT min(created_utc) FROM album
+                 UNION ALL SELECT min(created_utc) FROM artist",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect()
+        })
+        .await;
+    assert!(
+        oldest.iter().all(|at| *at > 1_577_836_800_000),
+        "no date from the files is left: {oldest:?}"
+    );
     kit.end().await;
 }
 

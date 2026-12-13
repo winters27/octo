@@ -744,14 +744,9 @@ impl ListeningLog {
                     continue;
                 }
                 let rows = inner.users.entry(key.clone()).or_default();
-                let mut added = 0;
-                for play in plays {
-                    if !matches!(play.source.as_str(), "scrobble" | "internet-radio")
-                        || play.played_at_utc < since
-                        || play.artist.trim().is_empty()
-                        || play.title.trim().is_empty()
-                    {
-                        continue;
+                let past = plays.into_iter().filter_map(|play| {
+                    if !matches!(play.source.as_str(), "scrobble" | "internet-radio") {
+                        return None;
                     }
                     let seconds = i64::from(play.duration.unwrap_or(0).max(0));
                     // A scrobble is dated by the time the app sent, when the play started; the
@@ -761,13 +756,7 @@ impl ListeningLog {
                     } else {
                         play.played_at_utc
                     };
-                    if rows.iter().any(|row| {
-                        row.song_id == play.song_id
-                            && (row.played_at - played_at).abs() <= TimeDelta::minutes(5)
-                    }) {
-                        continue;
-                    }
-                    rows.push(Play {
+                    Some(Play {
                         cover_id: play.song_id.clone(),
                         song_id: play.song_id,
                         artist: play.artist,
@@ -779,13 +768,12 @@ impl ListeningLog {
                         played_at,
                         source: "backfill".to_string(),
                         ..Default::default()
-                    });
-                    added += 1;
-                }
+                    })
+                });
+                let added = add_past(rows, past, since);
                 if added == 0 {
                     continue;
                 }
-                rows.sort_by_key(|row| row.played_at);
                 rewrites.push((key.clone(), lines_of(rows)));
                 inner.untidy.remove(&key);
                 inner
@@ -805,6 +793,38 @@ impl ListeningLog {
             self.send(Op::Rewrite(self.dir.join(META_FILE), text));
         }
         copied
+    }
+
+    /// Adds plays another server kept for one person, within the days kept, while recording is on.
+    /// Returns how many were new. Blocking.
+    pub fn import(&self, user: &str, plays: Vec<Play>) -> usize {
+        let key = user_key(user);
+        if key.is_empty() || !self.recording() {
+            return 0;
+        }
+        self.ensure_loaded(&key);
+        let since = self.now() - self.keep();
+        let (added, text, meta_text) = {
+            let mut inner = self.inner.lock();
+            let rows = inner.users.entry(key.clone()).or_default();
+            let added = add_past(rows, plays.into_iter(), since);
+            if added == 0 {
+                return 0;
+            }
+            let text = lines_of(rows);
+            inner.untidy.remove(&key);
+            inner
+                .meta
+                .names
+                .entry(key.clone())
+                .or_insert_with(|| user.trim().to_string());
+            (added, text, meta_json(&inner.meta))
+        };
+        self.send(Op::Rewrite(self.user_path(&key), text));
+        if let Some(text) = meta_text {
+            self.send(Op::Rewrite(self.dir.join(META_FILE), text));
+        }
+        added
     }
 
     /// Removes plays older than the days kept and folds the heart lines into their plays,
@@ -1159,6 +1179,44 @@ fn settle(pending: Pending, end: DateTime<Utc>, generation: u64) -> Option<Settl
         album: draft.album,
         generation,
     })
+}
+
+/// Adds plays made before they could be recorded to one person's, skipping any from before `since`,
+/// any without an artist or title, and any already there: the same song within five minutes.
+/// Returns how many were added, and leaves the plays in order.
+fn add_past(rows: &mut Vec<Play>, past: impl Iterator<Item = Play>, since: DateTime<Utc>) -> usize {
+    let names = |play: &Play| {
+        [
+            play.song_id.clone(),
+            format!("{}\n{}", play.artist.to_lowercase(), play.title.to_lowercase()),
+        ]
+    };
+    let mut known: HashMap<String, Vec<DateTime<Utc>>> = HashMap::new();
+    for row in rows.iter() {
+        for name in names(row) {
+            known.entry(name).or_default().push(row.played_at);
+        }
+    }
+    let before = rows.len();
+    for play in past {
+        if play.played_at < since || play.artist.trim().is_empty() || play.title.trim().is_empty() {
+            continue;
+        }
+        let names = names(&play);
+        let there = names.iter().filter_map(|name| known.get(name)).flatten();
+        if there
+            .into_iter()
+            .any(|at| (*at - play.played_at).abs() <= TimeDelta::minutes(5))
+        {
+            continue;
+        }
+        for name in names {
+            known.entry(name).or_default().push(play.played_at);
+        }
+        rows.push(play);
+    }
+    rows.sort_by_key(|row| row.played_at);
+    rows.len() - before
 }
 
 /// The plays as lines of a person's file.

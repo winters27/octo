@@ -157,7 +157,10 @@ async fn carry_over_album_moved_merges_annotations_cleanly() {
     assert!(merged.starred_utc.is_some());
     assert_eq!(merged.rating, 5);
     assert_eq!(merged.play_count, 5);
-    assert_eq!(merged.last_played_utc.as_deref(), Some("2026-06-15T12:00:00Z"));
+    assert_eq!(
+        merged.last_played_utc.as_deref(),
+        Some("2026-06-15T12:00:00.000Z")
+    );
 
     assert!(
         svc.get_annotation("alice", ItemType::Album, "al-old")

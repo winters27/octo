@@ -6,6 +6,7 @@ pub mod now_playing;
 pub mod rule_fns;
 pub mod smart;
 pub mod store;
+pub mod utc;
 pub mod wanted_store;
 
 #[cfg(test)]
@@ -29,7 +30,7 @@ pub use store::{AnnColumn, AnnGroup, AnnValue, AnnotationVersion, PlaylistSummar
 pub use store::{
     BindExternalOutcome, BookmarkRecord, ExternalTrackRecord, HybridProgress, InternetRadioRecord, ItemType,
     MigrationJobItemError, MigrationJobRecord, PendingFavoriteRecord, PendingSourceAliasRecord,
-    PlayQueueRecord, PlayerCapRecord, PlaylistRecord, RekeyOutcome, ShareRecord, StagedSourceDates,
+    PlayQueueRecord, PlaySet, PlayerCapRecord, PlaylistRecord, RekeyOutcome, ShareRecord, StagedSourceDates,
     USERDATA_DB, USERDATA_SCHEMA, UpdatePlaylistPatch, UserAnnotation, UserDataStore, format_utc,
 };
 
