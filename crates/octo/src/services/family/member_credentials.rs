@@ -151,7 +151,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn credentials(enabled: bool) -> (MemberCredentials, Arc<FamilyStore>, Arc<FamilyVault>) {
+    pub(crate) fn credentials(enabled: bool) -> (MemberCredentials, Arc<FamilyStore>, Arc<FamilyVault>) {
         let store = Arc::new(FamilyStore::in_memory());
         let vault = Arc::new(FamilyVault::in_memory());
         let settings = Arc::new(SettingsStore::for_tests(AppSettings {

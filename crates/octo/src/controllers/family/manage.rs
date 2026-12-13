@@ -56,6 +56,23 @@ pub async fn members(State(state): State<AppState>, web: Web) -> Response {
     ok(&Value::Array(list))
 }
 
+/// `GET /api/family/accounts`: the accounts the music server has that are not in the family yet.
+pub async fn accounts(State(state): State<AppState>, web: Web) -> Response {
+    if let Err(res) = web.manager(&state).await {
+        return res;
+    }
+    match state.family.accounts_to_bring_in(&state).await {
+        Ok(accounts) => {
+            let list: Vec<Value> = accounts
+                .into_iter()
+                .map(|(username, name)| json!({ "username": username, "name": name }))
+                .collect();
+            ok(&Value::Array(list))
+        }
+        Err(e) => family_error(&e),
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AddMemberBody {

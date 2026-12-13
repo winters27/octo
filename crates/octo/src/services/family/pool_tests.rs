@@ -367,6 +367,8 @@ async fn upgrade_repoints_every_link() {
         .starred
         .lock()
         .insert(("alex".into(), "old-alex".into()));
+    let albums = || world.stars.albums.lock().clone();
+    world.stars.albums.lock().insert(("sam".into(), "old-sam".into()));
     let road_trip = world.playlists.create("Road trip", "sam", chrono::Utc::now());
     world.playlists.add_entries(
         &road_trip.id,
@@ -407,6 +409,11 @@ async fn upgrade_repoints_every_link() {
         "Alex's star follows the song"
     );
     assert!(!world.stars.asked.lock().iter().any(|(user, _)| user == "sam"));
+    assert!(
+        eventually(|| albums().iter().any(|(user, id)| user == "sam" && id == "new-sam")).await,
+        "Sam's album star follows the song to the album it is on now"
+    );
+    assert!(!albums().iter().any(|(user, _)| user == "alex"));
     assert!(
         eventually(|| {
             world.playlists.get(&road_trip.id).expect("there").entries[0]
@@ -3504,4 +3511,71 @@ async fn detach_for_edit_completes_cleanly_even_when_caller_future_is_dropped() 
     assert!(!is_link(&sam_link) && std::fs::read(&sam_link).expect("sam").len() == 20);
     assert!(!Path::new(&pooled).exists());
     assert!(world.pool.store().get(&pooled).is_none());
+}
+
+#[tokio::test]
+async fn navidrome_keeps_an_album_star_for_the_album_the_song_is_on_now() {
+    use crate::services::family::member_credentials::tests::{credentials, member};
+    use wiremock::matchers::{any, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    let ok = |body: serde_json::Value| {
+        let mut envelope = json!({"status": "ok"});
+        envelope
+            .as_object_mut()
+            .expect("an object")
+            .extend(body.as_object().expect("an object").clone());
+        ResponseTemplate::new(200).set_body_json(json!({ "subsonic-response": envelope }))
+    };
+    for (song, album, starred) in [("old", "al-old", true), ("new", "al-new", false)] {
+        Mock::given(path("/rest/getSong"))
+            .and(query_param("id", song))
+            .respond_with(ok(json!({"song": {"id": song, "albumId": album}})))
+            .mount(&server)
+            .await;
+        let mut answer = json!({"album": {"id": album}});
+        if starred {
+            answer["album"]["starred"] = json!("2020-01-01T00:00:00Z");
+        }
+        Mock::given(path("/rest/getAlbum"))
+            .and(query_param("id", album))
+            .respond_with(ok(answer))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(any())
+        .respond_with(ok(json!({})))
+        .mount(&server)
+        .await;
+    let (members, store, vault) = credentials(true);
+    store.upsert_member(member("alex", vault.seal("hidden").expect("sealed")));
+    let mut settings = octo_core::settings::AppSettings::default();
+    settings.subsonic.url = Some(server.uri());
+    let stars = NavidromeMemberStars::new(
+        Arc::new(SettingsStore::for_tests(settings)),
+        reqwest::Client::new(),
+        Arc::new(members),
+    );
+    assert!(stars.album_starred("alex", "old").await);
+    assert!(!stars.album_starred("alex", "new").await);
+    assert!(!stars.album_starred("someone else", "old").await);
+    assert!(
+        stars.star_album_of("alex", "old").await,
+        "already starred, so left as it is"
+    );
+    assert!(stars.star_album_of("alex", "new").await);
+    let given: Vec<String> = server
+        .received_requests()
+        .await
+        .expect("the calls")
+        .iter()
+        .filter(|call| call.url.path() == "/rest/star")
+        .filter_map(|call| {
+            call.url
+                .query_pairs()
+                .find(|(key, _)| key == "albumId")
+                .map(|(_, id)| id.into_owned())
+        })
+        .collect();
+    assert_eq!(given, ["al-new"]);
 }

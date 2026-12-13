@@ -1744,6 +1744,19 @@ async fn navidrome_cannot_see_the_members_folder_is_said_plainly_and_cleaned_up(
 }
 
 #[tokio::test]
+async fn a_manager_sees_the_accounts_that_can_join_as_they_are() {
+    let f = fam().await;
+    let r = f.get("/api/family/accounts", Some(&f.owner_cookie())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        r.json(),
+        json!([{ "username": "bob", "name": f.accounts.users.lock()[3].name() }]),
+        "no admin, and nobody who is in the family"
+    );
+    assert_ne!(f.get("/api/family/accounts", None).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn adopting_an_account_needs_the_choice_and_sets_a_hidden_password() {
     let f = fam().await;
     let r = f

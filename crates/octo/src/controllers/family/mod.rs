@@ -132,6 +132,7 @@ pub fn routes() -> RouteSet {
         )
         .route("/api/family/cover/{id}", get(cover))
         .route("/api/family/me/lastfm/{action}", post(last_fm_action))
+        .route("/api/family/accounts", get(accounts))
         .route("/api/family/members", get(members).post(add_member))
         .route(
             "/api/family/members/{name}",

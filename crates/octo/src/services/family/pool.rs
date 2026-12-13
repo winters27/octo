@@ -412,6 +412,15 @@ pub trait MemberStars: Send + Sync {
     async fn is_starred(&self, user: &str, song_id: &str) -> bool;
     /// Stars library song `song_id` as `user`. True when Navidrome said ok.
     async fn star(&self, user: &str, song_id: &str) -> bool;
+    /// Whether `user` has starred the album library song `song_id` is on, when a move to another
+    /// library would leave that star behind. Octo's own library carries it itself.
+    async fn album_starred(&self, _user: &str, _song_id: &str) -> bool {
+        false
+    }
+    /// Stars the album library song `song_id` is on as `user`; one already starred keeps its day.
+    async fn star_album_of(&self, _user: &str, _song_id: &str) -> bool {
+        true
+    }
 }
 
 /// [`MemberStars`] through Navidrome, signed in as the member with a sign-in made at the
@@ -435,13 +444,21 @@ impl NavidromeMemberStars {
         }
     }
 
-    async fn call(&self, user: &str, endpoint: &str, song_id: &str) -> Option<serde_json::Value> {
+    /// The album a song is on, and whether `user` has starred it.
+    async fn album_of(&self, user: &str, song_id: &str) -> Option<(String, bool)> {
+        let song = self.call(user, "getSong", ("id", song_id)).await?;
+        let album_id = song.pointer("/song/albumId")?.as_str()?;
+        let album = self.call(user, "getAlbum", ("id", album_id)).await?;
+        Some((album_id.to_string(), album.pointer("/album/starred").is_some()))
+    }
+
+    async fn call(&self, user: &str, endpoint: &str, about: (&str, &str)) -> Option<serde_json::Value> {
         let base = self.settings.current().subsonic.url.clone().unwrap_or_default();
         if base.trim().is_empty() {
             return None;
         }
         let credential = self.credentials.fresh(user)?;
-        let parameters = credential.parameters(&[("f", "json"), ("id", song_id)]);
+        let parameters = credential.parameters(&[("f", "json"), about]);
         let url = format!("{}/rest/{endpoint}", base.trim_end_matches('/'));
         let response = self.http.get(&url).query(&parameters).send().await.ok()?;
         let body: serde_json::Value = response.json().await.ok()?;
@@ -453,13 +470,27 @@ impl NavidromeMemberStars {
 #[async_trait]
 impl MemberStars for NavidromeMemberStars {
     async fn is_starred(&self, user: &str, song_id: &str) -> bool {
-        self.call(user, "getSong", song_id)
+        self.call(user, "getSong", ("id", song_id))
             .await
             .is_some_and(|envelope| envelope.pointer("/song/starred").is_some())
     }
 
     async fn star(&self, user: &str, song_id: &str) -> bool {
-        self.call(user, "star", song_id).await.is_some()
+        self.call(user, "star", ("id", song_id)).await.is_some()
+    }
+
+    async fn album_starred(&self, user: &str, song_id: &str) -> bool {
+        self.album_of(user, song_id)
+            .await
+            .is_some_and(|(_, starred)| starred)
+    }
+
+    async fn star_album_of(&self, user: &str, song_id: &str) -> bool {
+        match self.album_of(user, song_id).await {
+            Some((_, true)) => true,
+            Some((album_id, false)) => self.call(user, "star", ("albumId", &album_id)).await.is_some(),
+            None => false,
+        }
     }
 }
 
@@ -594,6 +625,7 @@ struct Remap {
     user: String,
     old_id: Option<String>,
     starred: bool,
+    album_starred: bool,
     new_path: String,
     scope: String,
 }
@@ -616,6 +648,7 @@ struct StarBefore {
     user: String,
     old_id: Option<String>,
     starred: bool,
+    album_starred: bool,
 }
 
 /// What a finished Navidrome scan showed of a file in a member's library.
@@ -3200,14 +3233,18 @@ impl FamilyPool {
                 continue;
             };
             let old_id = self.index.find_by_path(&link).map(|s| s.id);
-            let starred = match &old_id {
-                Some(id) => self.stars.is_starred(user, id).await,
-                None => false,
+            let (starred, album_starred) = match &old_id {
+                Some(id) => (
+                    self.stars.is_starred(user, id).await,
+                    self.stars.album_starred(user, id).await,
+                ),
+                None => (false, false),
             };
             read.push(StarBefore {
                 user: user.clone(),
                 old_id,
                 starred,
+                album_starred,
             });
         }
         read
@@ -3335,6 +3372,7 @@ impl FamilyPool {
                         user: before.user,
                         old_id: before.old_id,
                         starred: before.starred,
+                        album_starred: before.album_starred,
                         new_path: new_link,
                     });
                 }
@@ -3793,6 +3831,7 @@ impl FamilyPool {
                 user: before.user,
                 old_id: before.old_id,
                 starred: before.starred,
+                album_starred: before.album_starred,
                 new_path: target.clone(),
                 scope: "Shared".to_string(),
             })
@@ -4839,6 +4878,12 @@ impl FamilyPool {
             for remap in remaps.iter().filter(|r| r.new_path == path) {
                 if remap.starred && !self.stars.star(&remap.user, &song.id).await {
                     warn!("FAMILY could not star {path} again for {}", remap.user);
+                }
+                if remap.album_starred && !self.stars.star_album_of(&remap.user, &song.id).await {
+                    warn!(
+                        "FAMILY could not star the album of {path} again for {}",
+                        remap.user
+                    );
                 }
                 if let Some(old) = &remap.old_id {
                     self.playlists.remap_library_id(old, &song.id, &remap.scope);

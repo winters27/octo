@@ -1027,6 +1027,29 @@ impl FamilyService {
         }
     }
 
+    /// The accounts the music server has that could join the family as they are, with the likes,
+    /// ratings and playlists already on them: their usernames and names.
+    pub async fn accounts_to_bring_in(&self, state: &AppState) -> FamilyResult<Vec<(String, String)>> {
+        let users = self.hooks(state).accounts.users().await?;
+        let mut accounts: Vec<(String, String)> = users
+            .iter()
+            .filter(|user| !user.is_admin())
+            .map(|user| {
+                (
+                    user.user_name().trim().to_lowercase(),
+                    user.name().trim().to_string(),
+                )
+            })
+            .filter(|(username, _)| {
+                valid_username(username)
+                    && state.family_store.member(username).is_none()
+                    && !state.family_store.is_owner(username)
+            })
+            .collect();
+        accounts.sort();
+        Ok(accounts)
+    }
+
     /// Adds a member: their Navidrome account with a hidden password, their folder and their
     /// own library, and the libraries they see. Answers the member and their invite link.
     pub async fn add_member(
@@ -1413,6 +1436,7 @@ impl FamilyService {
             state.browse_sessions.revoke_user(&member.username);
             state.last_fm_radio_stream_sessions.revoke_user(&member.username);
             state.generated_playlists.forget_person(&member.username);
+            state.imports.forget_likes_of(&member.username);
             state.listen_brainz.clear_trouble(&member.username);
             if let Err(err) = crate::controllers::family::account::save_member_listen_brainz_token(
                 state,

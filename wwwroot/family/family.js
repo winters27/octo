@@ -1608,6 +1608,27 @@
   }
   // ── end Picked libraries
 
+  // ── Account picker
+  // Who joins: someone new, or someone the server already has an account for, whose favorites stay
+  // theirs. Nothing when every account is in the family.
+  function accountPicker(accounts, onPick) {
+    if (!accounts.length) return null;
+    var asNew = 'Someone new starts with no favorites of their own.';
+    var asTheyAre = 'Their favorites, ratings and playlists stay with them. Apps already signed in to this account will have to sign in again.';
+    var help = el('span', { class: 'fam-help', 'aria-live': 'polite' }, asNew);
+    var options = [el('option', { value: '' }, 'Someone new')].concat(accounts.map(function (account) {
+      var name = account.name && account.name.toLowerCase() !== account.username ? account.name + ' (' + account.username + ')' : account.username;
+      return el('option', { value: account.username }, name);
+    }));
+    var select = el('select', { class: 'set-input', id: 'new-account', onchange: function () {
+      var picked = accounts.filter(function (account) { return account.username === select.value; })[0] || null;
+      help.textContent = picked ? asTheyAre : asNew;
+      onPick(picked);
+    } }, options);
+    return el('label', { class: 'fam-label', for: 'new-account' }, 'Account on this server', select, help);
+  }
+  // ── end Account picker
+
   async function addMemberSheet() {
     var preset = 'Listener';
     var username = el('input', { class: 'set-input', id: 'new-username', autocapitalize: 'none', spellcheck: 'false', autocomplete: 'off', placeholder: 'alex', required: true });
@@ -1617,9 +1638,26 @@
     if (session.role === 'Owner') presets.push(['CoAdmin', 'Co-admin']);
     var away = switchControl(true, 'Allow listening away from home');
     var error = el('p', { class: 'field-error', role: 'alert' });
-    var libraries = await librariesPicker('All');
+    var loaded = await Promise.all([librariesPicker('All'), api('GET', '/accounts')]);
+    var libraries = loaded[0];
+    var accounts = loaded[1].ok && Array.isArray(loaded[1].data) ? loaded[1].data : [];
     var adopt = false;
     var submit = el('button', { class: 'btn btn-primary', type: 'submit', form: 'add-member' }, 'Add');
+    var bringIn = function (on) {
+      adopt = on;
+      submit.textContent = on ? 'Bring them into the family' : 'Add';
+    };
+    username.addEventListener('input', function () { bringIn(false); });
+    var usernameRules = 'Lowercase letters, numbers, dots, dashes or underscores.';
+    var usernameHelp = el('span', { class: 'fam-help' }, usernameRules);
+    var who = accountPicker(accounts, function (account) {
+      error.textContent = '';
+      username.value = account ? account.username : '';
+      username.readOnly = !!account;
+      usernameHelp.textContent = account ? 'Stays as it is.' : usernameRules;
+      displayName.value = account && account.name !== account.username ? account.name : '';
+      bringIn(!!account);
+    });
     var form = el('form', { class: 'fam-form', id: 'add-member', onsubmit: async function (e) {
       e.preventDefault();
       error.textContent = '';
@@ -1635,18 +1673,16 @@
       submit.disabled = false;
       if (!r.ok) {
         error.textContent = F.errorOf(r);
-        if (r.status === 409 && /already has a Navidrome account/.test(F.errorOf(r))) {
-          adopt = true;
-          submit.textContent = 'Bring them into the family';
-        }
+        if (r.status === 409 && /already has a Navidrome account/.test(F.errorOf(r))) bringIn(true);
         return;
       }
       inviteDialog(r.data.member, r.data);
       refreshFamily();
     } },
+    who,
     el('div', { class: 'set-grid2' },
       el('label', { class: 'fam-label', for: 'new-name' }, 'Name', displayName, el('span', { class: 'fam-help' }, 'How the family sees them.')),
-      el('label', { class: 'fam-label', for: 'new-username' }, 'Username', username, el('span', { class: 'fam-help' }, 'Lowercase letters, numbers, dots, dashes or underscores.'))),
+      el('label', { class: 'fam-label', for: 'new-username' }, 'Username', username, usernameHelp)),
     el('div', { class: 'fam-label' }, 'What they can do', segmented(presets, preset, function (v) { preset = v; presetHelp.textContent = presetWords(v); }, 'Plan'), presetHelp),
     rowsCard([setRow('Allow listening away from home', 'On by default. Off keeps their links and apps to your home network.', away.node)]),
     el('div', { class: 'fam-label' }, 'Shared music they see', libraries),

@@ -199,6 +199,8 @@ impl ILocalLibraryService for RecordingLibrary {
 pub(crate) struct RecordingStars {
     pub starred: Mutex<HashSet<(String, String)>>,
     pub asked: Mutex<Vec<(String, String)>>,
+    /// Whose album is starred, by a song on it.
+    pub albums: Mutex<HashSet<(String, String)>>,
     pub delay: Mutex<Duration>,
 }
 
@@ -219,6 +221,17 @@ impl MemberStars for RecordingStars {
         self.starred
             .lock()
             .insert((user.to_string(), song_id.to_string()));
+        true
+    }
+
+    async fn album_starred(&self, user: &str, song_id: &str) -> bool {
+        self.albums
+            .lock()
+            .contains(&(user.to_string(), song_id.to_string()))
+    }
+
+    async fn star_album_of(&self, user: &str, song_id: &str) -> bool {
+        self.albums.lock().insert((user.to_string(), song_id.to_string()));
         true
     }
 }
