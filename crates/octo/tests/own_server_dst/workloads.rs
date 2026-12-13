@@ -518,7 +518,7 @@ pub async fn run_multi_db_crash_and_scope(seed: u64, steps: usize) {
                         _ => {
                             cluster
                                 .user_data
-                                .record_scrobble(&uname, &sid, None, None, None)
+                                .record_scrobble(&uname, &sid, None, &[], None)
                                 .await
                                 .unwrap_or_else(|e| trace.fail(format!("record_scrobble: {e}")));
                             entry.play_count += 1;
@@ -879,7 +879,7 @@ pub async fn run_backup_corrupt_wipe_restore(seed: u64) {
         .unwrap();
     cluster
         .user_data
-        .record_scrobble("owner", "song-init-0", None, None, None)
+        .record_scrobble("owner", "song-init-0", None, &[], None)
         .await
         .unwrap();
     model.annotations.insert(
@@ -1258,7 +1258,7 @@ pub async fn run_navidrome_migration_crash_and_idempotency(seed: u64) {
     // Bump play_count higher in Octo, then re-run migration TWICE to prove idempotency & MAX(play_count)!
     state
         .user_data
-        .record_scrobble(&fx.admin_username, "nd-s-1", None, None, None)
+        .record_scrobble(&fx.admin_username, "nd-s-1", None, &[], None)
         .await
         .unwrap();
     let users_before = state.accounts.list_users().await.unwrap().len();
@@ -1460,7 +1460,7 @@ pub async fn run_concurrent_busy_storm_and_live_backup(seed: u64) {
             ud_c.set_rating("owner", ItemType::Song, &sid, ((i % 5) + 1) as i32)
                 .await
                 .expect("storm rate");
-            ud_c.record_scrobble("owner", &sid, None, None, None)
+            ud_c.record_scrobble("owner", &sid, None, &[], None)
                 .await
                 .expect("storm scrobble");
             if i.is_multiple_of(6) {

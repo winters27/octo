@@ -6,6 +6,7 @@ pub mod now_playing;
 pub mod rule_fns;
 pub mod smart;
 pub mod store;
+pub mod utc;
 pub mod wanted_store;
 
 #[cfg(test)]
@@ -29,8 +30,8 @@ pub use store::{AnnColumn, AnnGroup, AnnValue, AnnotationVersion, PlaylistSummar
 pub use store::{
     BindExternalOutcome, BookmarkRecord, ExternalTrackRecord, HybridProgress, InternetRadioRecord, ItemType,
     MigrationJobItemError, MigrationJobRecord, PendingFavoriteRecord, PendingSourceAliasRecord,
-    PlayQueueRecord, PlayerCapRecord, PlaylistRecord, RekeyOutcome, ShareRecord, USERDATA_DB,
-    USERDATA_SCHEMA, UpdatePlaylistPatch, UserAnnotation, UserDataStore, format_utc,
+    PlayQueueRecord, PlaySet, PlayerCapRecord, PlaylistRecord, RekeyOutcome, ShareRecord, StagedSourceDates,
+    USERDATA_DB, USERDATA_SCHEMA, UpdatePlaylistPatch, UserAnnotation, UserDataStore, format_utc,
 };
 
 /// Leaves the album holds a removed person's release requests kept, as
@@ -204,19 +205,20 @@ impl UserDataService {
         self.store.set_rating(username, item_type, item_id, rating).await
     }
 
+    /// Counts one play of a song, its album and each artist credited on it.
     pub async fn record_scrobble(
         &self,
         username: &str,
         song_id: &str,
         album_id: Option<&str>,
-        artist_id: Option<&str>,
+        artist_ids: &[String],
         played_utc: Option<&str>,
     ) -> Result<(), UserDataError> {
         let ts = played_utc
             .map(str::to_string)
             .unwrap_or_else(|| self.now_utc_str());
         self.store
-            .record_scrobble(username, song_id, album_id, artist_id, &ts)
+            .record_scrobble(username, song_id, album_id, artist_ids, &ts)
             .await
     }
 
@@ -740,6 +742,18 @@ impl UserDataService {
         aliases: &[PendingSourceAliasRecord],
     ) -> Result<usize, UserDataError> {
         self.store.upsert_pending_source_aliases(aliases).await
+    }
+
+    pub async fn stage_source_dates(&self, dates: &[StagedSourceDates]) -> Result<usize, UserDataError> {
+        self.store.stage_source_dates(dates).await
+    }
+
+    pub async fn list_bound_source_dates(&self) -> Result<Vec<(StagedSourceDates, String)>, UserDataError> {
+        self.store.list_bound_source_dates().await
+    }
+
+    pub async fn clear_source_dates(&self, dates: &[StagedSourceDates]) -> Result<(), UserDataError> {
+        self.store.clear_source_dates(dates).await
     }
 
     pub async fn list_unbound_source_aliases(&self) -> Result<Vec<PendingSourceAliasRecord>, UserDataError> {

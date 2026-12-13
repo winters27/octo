@@ -19,7 +19,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
-use chrono::{SecondsFormat, Utc};
+use chrono::Utc;
 use octo_core::settings::SettingsStore;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -34,7 +34,7 @@ use crate::services::accounts::AccountService;
 use crate::services::manage::rules::RULES_MAX_BYTES;
 use crate::services::own_library::service::OwnLibraryService;
 use crate::services::own_library::skips::AUDIO_0_65_0;
-use crate::services::user_data::UserDataService;
+use crate::services::user_data::{UserDataService, format_utc};
 
 /// What one step did, for the log and for tests.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -157,7 +157,7 @@ fn folder_abs(library: &Library, rel: &octo_library::LibPath) -> String {
 }
 
 fn now_utc() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+    format_utc(Utc::now())
 }
 
 /// What every import of one step shares.

@@ -1231,11 +1231,17 @@ impl LibraryServer {
                 .and_then(DateTime::<Utc>::from_timestamp_millis)
                 .map(format_utc);
             let album_id = song.as_ref().map(|s| s.album_id.as_str());
-            let artist_id = song.as_ref().map(|s| s.artist_id.as_str());
+            let artist_ids: Vec<String> = song.as_ref().map(|s| s.artist_id.clone()).into_iter().collect();
 
             if let Err(e) = self
                 .user_data
-                .record_scrobble(username, canonical_id, album_id, artist_id, played_utc.as_deref())
+                .record_scrobble(
+                    username,
+                    canonical_id,
+                    album_id,
+                    &artist_ids,
+                    played_utc.as_deref(),
+                )
                 .await
             {
                 return map_user_data_error(fmt, e);

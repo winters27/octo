@@ -1231,6 +1231,115 @@
   font-weight: 400;
 }
 
+.mig-group[hidden],
+.mig-pl-row[hidden] {
+  display: none;
+}
+
+.mig-people {
+  margin-block: var(--s-m);
+}
+
+.mig-people-card {
+  border-radius: var(--r-control);
+  background: var(--inset);
+  box-shadow: inset 0 0 0 1px var(--hairline);
+}
+
+.mig-people-sides,
+.mig-person {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 16px minmax(180px, 260px);
+  align-items: center;
+  column-gap: var(--s-l);
+  padding: var(--s-m) var(--s-xl);
+}
+
+.mig-people-sides {
+  padding-top: var(--s-l);
+  font-size: var(--t-label);
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.mig-people-sides > span:first-child {
+  grid-column: 1 / 3;
+  display: flex;
+  align-items: center;
+  gap: var(--s-s);
+}
+
+.mig-people-logo {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.mig-people-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.mig-person {
+  border-top: 1px solid var(--hairline);
+}
+
+.mig-person-who {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mig-person-name {
+  font-size: var(--t-table);
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.mig-person-counts {
+  font-size: var(--t-label);
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.mig-person-arrow {
+  width: 16px;
+  height: 16px;
+  color: var(--accent);
+}
+
+.mig-person-to {
+  display: none;
+  font-size: var(--t-label);
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.mig-person.is-off .mig-person-name {
+  color: var(--ink-1);
+  font-weight: 500;
+}
+
+.mig-person.is-off .mig-person-arrow {
+  color: var(--ink-2);
+  opacity: 0.4;
+}
+
+.mig-people-note {
+  margin: 0;
+  font-size: var(--t-meta);
+  line-height: 1.5;
+  color: var(--ink-1);
+}
+
+.mig-people-note.is-warn {
+  color: var(--warn);
+  font-weight: 600;
+}
+
 .mig-review-disclosure {
   border: 1px solid var(--hairline);
   border-radius: 12px;
@@ -1450,6 +1559,26 @@
 .mig-dropzone:focus-within {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
+}
+
+@media (max-width: 680px) {
+  .mig-people-sides > span:last-child,
+  .mig-person-arrow {
+    display: none;
+  }
+  .mig-people-sides,
+  .mig-person {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: var(--s-m);
+    padding-block: var(--s-l);
+  }
+  .mig-people-sides > span:first-child {
+    grid-column: 1;
+  }
+  .mig-person-to {
+    display: block;
+    margin-bottom: calc(-1 * var(--s-s));
+  }
 }
 
 @media (max-width: 860px) {

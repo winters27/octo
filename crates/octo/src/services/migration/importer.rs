@@ -4,30 +4,34 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
+use chrono::{DateTime, TimeDelta, Utc};
 use octo_core::common::Clock;
 use octo_core::json::dom::Node;
-use octo_core::settings::JsonObject;
-use rusqlite::params;
+use octo_core::settings::{JsonObject, LastFmSettings, ListeningSettings};
 use serde::Serialize;
 use tracing::{info, warn};
 use unicode_normalization::UnicodeNormalization;
 
+use super::added_dates::navidrome_dates;
 use super::binder::reconcile_pending_source_aliases;
+use super::editions;
 use super::library_map;
+use super::merge::Moved;
 use super::passwords::{
     PasswordAction, PasswordChoices, UserPasswordOutcome, check_set_here_passwords, not_carried,
     plan_passwords, stand_in_password, switch_refusal,
 };
-use super::reader::{
-    MigrationError, MigrationOptions, NavidromeSnapshot, NdRulesContext, convert_navidrome_smart_rules,
-    nd_capped_line, nd_playlist_refs, read_navidrome_snapshot,
-};
+use super::reader::{MigrationError, MigrationOptions, NavidromeSnapshot, read_navidrome_snapshot};
+use super::user_items::{OctoIds, PlainSettings, Written, listening_plays, playlist_files};
 use crate::app::AppState;
 use crate::services::accounts::{CreateUserInput, UpdateUserInput, UserRoles};
 use crate::services::backup::snapshot::SnapshotReason;
+use crate::services::listening::Play;
+use crate::services::own_library::card::grouped;
 use crate::services::own_library::service::IMPORT_OPEN_WAIT;
-use crate::services::user_data::{ItemType, PendingSourceAliasRecord, PlayQueueRecord};
+use crate::services::user_data::{ItemType, PendingSourceAliasRecord};
 
 /// Detailed result returned after running `import_navidrome_db`.
 #[derive(Debug, Clone, Serialize)]
@@ -41,6 +45,9 @@ pub struct MigrationReport {
     pub users_updated: usize,
     pub aliases_recorded: usize,
     pub pending_aliases_queued: usize,
+    /// Songs in Octo's library that kept the date Navidrome added them. A song Octo finds later
+    /// takes its date then.
+    pub songs_dated: usize,
     pub annotations_imported: usize,
     pub playlists_imported: usize,
     pub smart_playlists_imported: usize,
@@ -50,9 +57,15 @@ pub struct MigrationReport {
     /// Smart playlists Navidrome held more songs in than a smart playlist plays: one line each,
     /// naming the playlist, the 2,000 it plays and the songs Navidrome had.
     pub smart_playlists_capped: Vec<String>,
+    /// Playlists changed or removed in Octo since the last move, left as Octo has them.
+    pub playlists_kept: Vec<String>,
     pub play_queues_imported: usize,
     pub bookmarks_imported: usize,
     pub shares_imported: usize,
+    /// Dated plays added to each person's history.
+    pub plays_imported: usize,
+    /// How many of them their Listening pages list: those within the days it keeps.
+    pub plays_listed: usize,
     pub internet_radios_imported: usize,
     pub player_caps_imported: usize,
     pub last_fm_sessions_imported: usize,
@@ -63,6 +76,10 @@ pub struct MigrationReport {
     /// What the move did with each person's password, by name.
     pub password_outcomes: Vec<UserPasswordOutcome>,
     pub last_fm_users_to_relink: Vec<String>,
+    /// Admins in Navidrome whose Octo account was there before and is not one.
+    pub admins_to_check: Vec<String>,
+    /// What does not come across, or comes across changed, one sentence each.
+    pub not_carried: Vec<String>,
     pub switched_to_octo_mode: bool,
     pub rollback_notes: Vec<String>,
 }
@@ -74,7 +91,7 @@ fn strip_prefix_ascii_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
         .map(|_| &input[prefix.len()..])
 }
 
-fn split_normalized_segments(raw: &str) -> (Vec<String>, Vec<String>, bool) {
+pub(super) fn split_normalized_segments(raw: &str) -> (Vec<String>, Vec<String>, bool) {
     let trimmed = raw.trim();
     let is_file_uri = trimmed
         .get(..7)
@@ -176,10 +193,11 @@ pub async fn run_navidrome_migration_with(
     // Read Navidrome strictly read-only on a blocking thread.
     let path_owned = Path::new(db_path).to_path_buf();
     let key_owned = opts.password_key.clone();
-    let mut snap: NavidromeSnapshot =
+    let snap: NavidromeSnapshot =
         tokio::task::spawn_blocking(move || read_navidrome_snapshot(&path_owned, key_owned.as_deref()))
             .await
             .map_err(|e| MigrationError::Failed(format!("Migration reader task failed: {e}")))??;
+    let snap = Arc::new(snap);
 
     // Open Octo's own stores eagerly before writing.
     state
@@ -246,19 +264,40 @@ pub async fn run_navidrome_migration_with(
 
     let mut libraries_imported = 0usize;
     let mut landings = library_map::Landings::same_ids();
+    let mut library_roots: HashMap<i64, String> = snap
+        .libraries
+        .iter()
+        .map(|library| (library.id.max(1), library.path.clone()))
+        .collect();
+    library_roots.insert(1, state.music_folder.current_string());
+    let library_open = lib_store.is_some();
     if let Some(lib_store) = lib_store {
-        let nd_libs = std::mem::take(&mut snap.libraries);
-        let (added, landed) = lib_store
-            .write(move |tx| Ok(library_map::land(tx, &nd_libs, now_ms)?))
+        let nd_libs = snap.libraries.clone();
+        let (added, landed, roots) = lib_store
+            .write(move |tx| {
+                let (added, landed) = library_map::land(tx, &nd_libs, now_ms)?;
+                let mut root_of = tx.prepare("SELECT root FROM library WHERE lib = ?1")?;
+                let mut roots = HashMap::new();
+                for library in &nd_libs {
+                    let root: Vec<u8> = root_of.query_row([landed.lib(library.id)], |row| row.get(0))?;
+                    roots.insert(library.id.max(1), String::from_utf8_lossy(&root).into_owned());
+                }
+                drop(root_of);
+                Ok((added, landed, roots))
+            })
             .await
             .map_err(|e| MigrationError::Failed(format!("Could not update library.db: {e}")))?;
         libraries_imported = added;
+        library_roots.extend(roots);
         for (navidrome_id, octo_id) in landed.moved() {
             info!(
                 "MIGRATION Navidrome library {navidrome_id} landed on Octo library {octo_id}, the one with its folder"
             );
         }
         landings = landed;
+        if added > 0 && state.settings.startup_mode().is_octo() {
+            state.own_library.sync_secondary_libraries().await;
+        }
     }
 
     let mut album_libs: HashMap<&str, HashSet<i64>> = HashMap::new();
@@ -355,6 +394,17 @@ pub async fn run_navidrome_migration_with(
             created_utc: now_utc.clone(),
         });
     }
+    let ud_store = state
+        .user_data
+        .live_store()
+        .ok_or_else(|| MigrationError::Failed("Octo's user data is not open.".to_string()))?;
+    let moved = {
+        let now = now_utc.clone();
+        ud_store
+            .read(move |conn| Moved::read(conn, &now))
+            .await
+            .map_err(|e| MigrationError::Failed(format!("Could not read the last move: {e}")))?
+    };
     let pending_aliases_queued = if pending_aliases.is_empty() {
         0
     } else {
@@ -364,110 +414,97 @@ pub async fn run_navidrome_migration_with(
             .await
             .map_err(|e| MigrationError::Failed(format!("Could not stage pending source aliases: {e}")))?
     };
+    state
+        .user_data
+        .stage_source_dates(&navidrome_dates(&snap))
+        .await
+        .map_err(|e| MigrationError::Failed(format!("Could not stage the dates music was added: {e}")))?;
+    let missing_songs: Vec<String> = snap
+        .songs
+        .iter()
+        .filter(|song| song.missing)
+        .map(|song| song.id.clone())
+        .collect();
+    let linked = Arc::clone(&snap);
+    let octo_ids = ud_store
+        .write(move |tx| {
+            library_map::note_missing(tx, &missing_songs)?;
+            editions::stage(tx, &linked.songs)?;
+            Ok(OctoIds::read(tx)?)
+        })
+        .await
+        .map_err(|e| MigrationError::Failed(format!("Could not read bound aliases: {e}")))?;
 
-    if let Some(ud_store) = state.user_data.live_store() {
-        let bound_rows: Vec<(String, String, String)> = ud_store
-            .read(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT item_type, source_id, bound_id
-                     FROM pending_source_alias
-                     WHERE source_kind = 'navidrome' AND bound_id IS NOT NULL",
-                )?;
-                let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-                mapped.collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .await
-            .map_err(|e| MigrationError::Failed(format!("Could not read bound aliases: {e}")))?;
-        if !bound_rows.is_empty() {
-            let mut bound_by_type: HashMap<(String, String), String> =
-                HashMap::with_capacity(bound_rows.len());
-            let mut bound_songs: HashMap<String, String> = HashMap::new();
-            let mut bound_any: HashMap<String, String> = HashMap::with_capacity(bound_rows.len());
-            for (kind, old_id, new_id) in bound_rows {
-                if kind == "song" {
-                    bound_songs.insert(old_id.clone(), new_id.clone());
-                }
-                bound_any.insert(old_id.clone(), new_id.clone());
-                bound_by_type.insert((kind, old_id), new_id);
-            }
-            for ann in &mut snap.annotations {
-                if let Some(mapped) = bound_by_type.get(&(ann.item_type.clone(), ann.item_id.clone())) {
-                    ann.item_id = mapped.clone();
-                }
-            }
-            for pl in &mut snap.playlists {
-                for sid in &mut pl.song_ids {
-                    if let Some(mapped) = bound_songs.get(sid.as_str()) {
-                        *sid = mapped.clone();
-                    }
-                }
-            }
-            for q in &mut snap.play_queues {
-                if let Some(cid) = &mut q.current_id
-                    && let Some(mapped) = bound_songs.get(cid.as_str())
-                {
-                    *cid = mapped.clone();
-                }
-                for sid in &mut q.song_ids {
-                    if let Some(mapped) = bound_songs.get(sid.as_str()) {
-                        *sid = mapped.clone();
-                    }
-                }
-            }
-            for bm in &mut snap.bookmarks {
-                if let Some(mapped) = bound_songs.get(bm.song_id.as_str()) {
-                    bm.song_id = mapped.clone();
-                }
-            }
-            for sh in &mut snap.shares {
-                for rid in &mut sh.resource_ids {
-                    if let Some(mapped) = bound_any.get(rid.as_str()) {
-                        *rid = mapped.clone();
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Users & library grants in accounts.db (idempotent by username)
+    // 2. Users & library grants in accounts.db
     let mut grants_by_user_id: HashMap<String, Vec<i64>> = HashMap::new();
     for (uid, lib_id) in &snap.user_libraries {
-        if let Some(octo_lib) = landings.grant(*lib_id) {
-            grants_by_user_id.entry(uid.clone()).or_default().push(octo_lib);
-        }
+        grants_by_user_id.entry(uid.clone()).or_default().push(*lib_id);
     }
+    let all_libraries: Vec<i64> = snap.libraries.iter().map(|library| library.id.max(1)).collect();
+    let access: HashMap<String, Vec<i64>> = snap
+        .users
+        .iter()
+        .map(|user| {
+            let libraries = if !snap.library_access_known || snap.libraries.is_empty() {
+                vec![1]
+            } else if user.is_admin {
+                all_libraries.clone()
+            } else {
+                grants_by_user_id.get(&user.id).cloned().unwrap_or_default()
+            };
+            (user.username.clone(), libraries)
+        })
+        .collect();
+    let plain_settings = PlainSettings::of(&snap, &access);
+    let unchanged = {
+        let settings = plain_settings.clone();
+        ud_store
+            .read(move |conn| settings.unchanged(conn))
+            .await
+            .map_err(|e| MigrationError::Failed(format!("Could not read the last move: {e}")))?
+    };
 
+    let ids_are_free = library_open || !state.own_library.db_path().exists();
     let mut users_created = 0usize;
     let mut users_updated = 0usize;
+    let mut admins_to_check = Vec::new();
     let mut password_outcomes = Vec::with_capacity(planned_passwords.len());
     for (u, planned) in snap.users.iter().zip(planned_passwords) {
-        let grants = grants_by_user_id
-            .get(&u.id)
-            .cloned()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| vec![1]);
+        let grants: Vec<i64> = access[&u.username]
+            .iter()
+            .filter(|id| ids_are_free || **id <= 1)
+            .filter_map(|id| landings.grant(*id))
+            .collect();
         password_outcomes.push(planned.outcome);
 
         match state.accounts.get_user_by_username(&u.username).await {
             Ok(Some(existing)) => {
-                state
-                    .accounts
-                    .update_user_by_id(
-                        &existing.id,
-                        UpdateUserInput {
-                            display_name: (!u.display_name.is_empty()).then(|| u.display_name.clone()),
-                            email: (!u.email.is_empty()).then(|| u.email.clone()),
-                            library_ids: Some(grants),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .map_err(|e| {
-                        MigrationError::Failed(format!(
-                            "Could not update existing account '{}': {e}",
-                            u.username
-                        ))
-                    })?;
+                let leave = unchanged.has("user", &u.username, "") || moved.older_move.is_some();
+                let promote = u.is_admin && !existing.is_admin;
+                if promote && moved.older_move.is_some() {
+                    admins_to_check.push(u.username.clone());
+                }
+                if !leave {
+                    state
+                        .accounts
+                        .update_user_by_id(
+                            &existing.id,
+                            UpdateUserInput {
+                                display_name: (!u.display_name.is_empty()).then(|| u.display_name.clone()),
+                                email: (!u.email.is_empty()).then(|| u.email.clone()),
+                                is_admin: promote.then_some(true),
+                                library_ids: Some(grants),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .map_err(|e| {
+                            MigrationError::Failed(format!(
+                                "Could not update existing account '{}': {e}",
+                                u.username
+                            ))
+                        })?;
+                }
                 if let PasswordAction::Set(password) = &planned.action {
                     state
                         .accounts
@@ -514,195 +551,59 @@ pub async fn run_navidrome_migration_with(
             }
         }
     }
-
-    // 3. Annotations (stars, ratings, play counts) in userdata.db (idempotent upsert)
-    let mut annotations_imported = 0usize;
-    if let Some(ud_store) = state.user_data.live_store() {
-        let anns = std::mem::take(&mut snap.annotations);
-        annotations_imported = ud_store
-            .write(move |tx| {
-                let mut count = 0usize;
-                for ann in &anns {
-                    tx.execute(
-                        "INSERT INTO annotation (
-                            username, item_type, item_id, starred, starred_utc, rating, play_count, last_played_utc
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                         ON CONFLICT(username, item_type, item_id) DO UPDATE SET
-                            starred = MAX(annotation.starred, excluded.starred),
-                            starred_utc = COALESCE(annotation.starred_utc, excluded.starred_utc),
-                            rating = CASE WHEN annotation.rating > 0 THEN annotation.rating ELSE excluded.rating END,
-                            play_count = MAX(annotation.play_count, excluded.play_count),
-                            last_played_utc = COALESCE(annotation.last_played_utc, excluded.last_played_utc)",
-                        params![
-                            ann.username,
-                            ann.item_type,
-                            ann.item_id,
-                            if ann.starred { 1i64 } else { 0i64 },
-                            ann.starred_at,
-                            ann.rating,
-                            ann.play_count,
-                            ann.play_date,
-                        ],
-                    )?;
-                    count += 1;
-                }
-                Ok(count)
-            })
+    {
+        let waiting: Vec<_> = if library_open {
+            Vec::new()
+        } else {
+            snap.libraries.clone()
+        };
+        let access = access.clone();
+        ud_store
+            .write(move |tx| Ok(library_map::leave_for_first_start(tx, &waiting, &access)?))
             .await
-            .map_err(|e| MigrationError::Failed(format!("Could not import annotations: {e}")))?;
-        state.user_data.store().annotations_changed_for_everyone();
+            .map_err(|e| MigrationError::Failed(format!("Could not keep the libraries: {e}")))?;
+        if !library_open {
+            libraries_imported = snap.libraries.iter().filter(|library| library.id > 1).count();
+        }
     }
 
-    // 4. Playlists (manual + smart, idempotent by preserving Navidrome playlist ID)
-    let mut playlists_imported = 0usize;
-    let mut smart_playlists_imported = 0usize;
-    let mut smart_playlists_as_manual: Vec<String> = Vec::new();
-    let mut smart_playlists_capped: Vec<String> = Vec::new();
-    if let Some(ud_store) = state.user_data.live_store() {
-        let pls = std::mem::take(&mut snap.playlists);
-        let refs = nd_playlist_refs(&pls);
-        let now_for_pl = now_utc.clone();
-        let (manual_c, smart_c, manual_names, capped_lines) = ud_store
-            .write(move |tx| {
-                let mut total_c = 0usize;
-                let mut smart_c = 0usize;
-                let mut manual_names: Vec<String> = Vec::new();
-                let mut capped_lines: Vec<String> = Vec::new();
-                for pl in &pls {
-                    // Rules Octo can't read: the playlist comes in as a regular one holding the songs
-                    // Navidrome had in it, and the report names it.
-                    let converted_rules = pl.rules_json.as_deref().and_then(|raw_rules| {
-                        let ctx = NdRulesContext {
-                            playlist_id: &pl.id,
-                            owner_username: &pl.owner_username,
-                            playlists: &refs,
-                        };
-                        convert_navidrome_smart_rules(raw_rules, &ctx).map(|rules| rules.to_string())
-                    });
-                    let came_in_as_manual = pl.rules_json.is_some() && converted_rules.is_none();
-                    let is_smart = converted_rules.is_some();
-                    let inserted = tx.execute(
-                        "INSERT OR IGNORE INTO playlist (id, owner, name, comment, public, rules_json, created_utc, updated_utc)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-                        params![
-                            pl.id,
-                            pl.owner_username,
-                            pl.name,
-                            pl.comment,
-                            if pl.public { 1i64 } else { 0i64 },
-                            converted_rules,
-                            now_for_pl,
-                        ],
-                    )?;
-                    if inserted > 0 {
-                        total_c += 1;
-                        if is_smart {
-                            smart_c += 1;
-                            capped_lines.extend(nd_capped_line(pl));
-                        } else {
-                            if came_in_as_manual {
-                                manual_names.push(pl.name.clone());
-                            }
-                            for (pos, sid) in pl.song_ids.iter().enumerate() {
-                                tx.execute(
-                                    "INSERT OR IGNORE INTO playlist_track (playlist_id, position, song_id, added_utc)
-                                     VALUES (?1, ?2, ?3, ?4)",
-                                    params![pl.id, pos as i64, sid, now_for_pl],
-                                )?;
-                            }
-                        }
-                    }
-                }
-                Ok((total_c, smart_c, manual_names, capped_lines))
-            })
+    let listened = listening_plays(&snap, &octo_ids);
+
+    // 3. Stars, ratings, play counts, playlists, queues, bookmarks and shares in userdata.db
+    let written = {
+        let files = playlist_files(&snap, &library_roots);
+        let (snap, moved) = (Arc::clone(&snap), moved.clone());
+        ud_store
+            .write(move |tx| Ok(Written::write(tx, &snap, &octo_ids, &files, &moved)?))
             .await
-            .map_err(|e| MigrationError::Failed(format!("Could not import playlists: {e}")))?;
-        playlists_imported = manual_c;
-        smart_playlists_imported = smart_c;
-        smart_playlists_as_manual = manual_names;
-        smart_playlists_capped = capped_lines;
+            .map_err(|e| MigrationError::Failed(format!("Could not import the user data: {e}")))?
+    };
+    if written.annotations > 0 {
+        state.user_data.store().annotations_changed_for_everyone();
+    }
+    if !snap.playlists.is_empty() {
         state.user_data.store().playlists_changed();
     }
 
-    // 5. Play queues
-    let mut play_queues_imported = 0usize;
-    for q in &snap.play_queues {
-        let current_index = q
-            .current_id
-            .as_deref()
-            .and_then(|cid| q.song_ids.iter().position(|id| id == cid))
-            .map(|i| i as i64);
-        let record = PlayQueueRecord {
-            username: q.username.clone(),
-            current_id: q.current_id.clone(),
-            current_index,
-            position_ms: q.position_ms,
-            changed_by: if q.changed_by.is_empty() {
-                "Navidrome".to_string()
-            } else {
-                q.changed_by.clone()
-            },
-            changed_utc: now_utc.clone(),
-            song_ids: q.song_ids.clone(),
-        };
-        state.user_data.save_play_queue(record).await.map_err(|e| {
-            MigrationError::Failed(format!("Could not import play queue for '{}': {e}", q.username))
-        })?;
-        play_queues_imported += 1;
-    }
+    let mut not_carried = snap.left_behind();
+    not_carried.extend(plays_not_listed(
+        &listened,
+        &state.settings.current().listening,
+        Utc::now(),
+    ));
+    let plays_listed = {
+        let listening = Arc::clone(&state.listening);
+        tokio::task::spawn_blocking(move || {
+            listened
+                .into_iter()
+                .map(|(user, plays)| listening.import(&user, plays))
+                .sum::<usize>()
+        })
+        .await
+        .map_err(|e| MigrationError::Failed(format!("Could not list the plays on the Listening page: {e}")))?
+    };
 
-    // 6. Bookmarks
-    let mut bookmarks_imported = 0usize;
-    for bm in &snap.bookmarks {
-        state
-            .user_data
-            .upsert_bookmark(&bm.username, &bm.song_id, bm.position_ms, &bm.comment)
-            .await
-            .map_err(|e| {
-                MigrationError::Failed(format!(
-                    "Could not import bookmark for '{}' ({}): {e}",
-                    bm.username, bm.song_id
-                ))
-            })?;
-        bookmarks_imported += 1;
-    }
-
-    // 7. Shares (idempotent by preserving Navidrome share ID)
-    let mut shares_imported = 0usize;
-    if let Some(ud_store) = state.user_data.live_store() {
-        let shares = std::mem::take(&mut snap.shares);
-        let now_for_sh = now_utc.clone();
-        shares_imported = ud_store
-            .write(move |tx| {
-                let mut count = 0usize;
-                for sh in &shares {
-                    let ids_json = serde_json::to_string(&sh.resource_ids).unwrap_or_else(|_| "[]".to_string());
-                    let inserted = tx.execute(
-                        "INSERT OR IGNORE INTO share (
-                            id, owner, description, entry_ids_json, expires_utc, visit_count, created_utc, updated_utc, downloadable
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
-                        params![
-                            sh.id,
-                            sh.username,
-                            sh.description,
-                            ids_json,
-                            sh.expires_at,
-                            sh.visit_count,
-                            now_for_sh,
-                            if sh.downloadable { 1i64 } else { 0i64 },
-                        ],
-                    )?;
-                    if inserted > 0 {
-                        count += 1;
-                    }
-                }
-                Ok(count)
-            })
-            .await
-            .map_err(|e| MigrationError::Failed(format!("Could not import shares: {e}")))?;
-    }
-
-    // 8. Internet radios (idempotent by matching stream_url)
+    // 4. Internet radios (idempotent by matching stream_url)
     let mut internet_radios_imported = 0usize;
     let existing_radios = state
         .user_data
@@ -710,9 +611,10 @@ pub async fn run_navidrome_migration_with(
         .await
         .map_err(|e| MigrationError::Failed(format!("Could not read existing internet radios: {e}")))?;
     for radio in &snap.radios {
-        if existing_radios
-            .iter()
-            .any(|r| r.stream_url.eq_ignore_ascii_case(&radio.stream_url))
+        if unchanged.has("radio", "", &radio.id)
+            || existing_radios
+                .iter()
+                .any(|r| r.stream_url.eq_ignore_ascii_case(&radio.stream_url))
         {
             continue;
         }
@@ -726,9 +628,12 @@ pub async fn run_navidrome_migration_with(
         internet_radios_imported += 1;
     }
 
-    // 9. Per-player bitrate caps
+    // 5. Streaming limits, one per person and app
     let mut player_caps_imported = 0usize;
-    for cap in &snap.player_caps {
+    for (cap, _) in snap.player_caps() {
+        if !cap.limits() || unchanged.has("player", &cap.username, &cap.client.to_lowercase()) {
+            continue;
+        }
         state
             .user_data
             .upsert_player_cap(
@@ -747,24 +652,13 @@ pub async fn run_navidrome_migration_with(
         player_caps_imported += 1;
     }
 
-    // 10. Scrobbler links: ListenBrainz tokens & Last.fm session keys (never overwrite existing Octo links!)
+    // 6. Scrobbler links: ListenBrainz tokens & Last.fm session keys (never overwrite existing Octo links!)
     let mut last_fm_sessions_imported = 0usize;
     let mut last_fm_users_to_relink = Vec::new();
     let mut listen_brainz_tokens_imported = 0usize;
 
     let current_settings = state.settings.current();
-    let has_last_fm_pair = (!current_settings.last_fm.api_key.trim().is_empty()
-        && !current_settings.last_fm.api_secret.trim().is_empty())
-        || (opts
-            .last_fm_api_key
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty())
-            && opts
-                .last_fm_secret
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty()));
+    let last_fm_pair = last_fm_pair_to_use(opts, &current_settings.last_fm);
 
     let mut lfm_patch = JsonObject::new();
     let mut lfm_sessions_obj = JsonObject::new();
@@ -774,10 +668,10 @@ pub async fn run_navidrome_migration_with(
             .user_sessions
             .keys()
             .any(|k| k.eq_ignore_ascii_case(username));
-        if already_in_octo {
+        if already_in_octo || unchanged.has("lastfm", username, "") {
             continue;
         }
-        if has_last_fm_pair {
+        if last_fm_pair.is_some() {
             let mut sess_obj = JsonObject::new();
             sess_obj.insert("SessionKey".to_string(), Node::String(session_key.clone()));
             lfm_sessions_obj.insert(username.clone(), Node::Object(sess_obj));
@@ -786,20 +680,11 @@ pub async fn run_navidrome_migration_with(
             last_fm_users_to_relink.push(username.clone());
         }
     }
-    if !lfm_sessions_obj.is_empty() {
-        if let (Some(api_key), Some(api_secret)) = (
-            opts.last_fm_api_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-            opts.last_fm_secret
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-        ) {
-            lfm_patch.insert("ApiKey".to_string(), Node::String(api_key.to_string()));
-            lfm_patch.insert("ApiSecret".to_string(), Node::String(api_secret.to_string()));
-        }
+    if !lfm_sessions_obj.is_empty()
+        && let Some((api_key, api_secret)) = last_fm_pair
+    {
+        lfm_patch.insert("ApiKey".to_string(), Node::String(api_key));
+        lfm_patch.insert("ApiSecret".to_string(), Node::String(api_secret));
         lfm_patch.insert("UserSessions".to_string(), Node::Object(lfm_sessions_obj));
     }
 
@@ -811,7 +696,7 @@ pub async fn run_navidrome_migration_with(
             .user_tokens
             .keys()
             .any(|k| k.eq_ignore_ascii_case(username));
-        if already_in_octo {
+        if already_in_octo || unchanged.has("listenbrainz", username, "") {
             continue;
         }
         lb_tokens_obj.insert(username.clone(), Node::String(token.clone()));
@@ -850,6 +735,12 @@ pub async fn run_navidrome_migration_with(
         reconcile_pending_source_aliases(&state.own_library, &state.accounts, &state.user_data).await?;
     let aliases_recorded = reconcile_outcome.aliases_written;
 
+    let not_linked = last_fm_users_to_relink.clone();
+    ud_store
+        .write(move |tx| Ok(plain_settings.note(tx, &not_linked)?))
+        .await
+        .map_err(|e| MigrationError::Failed(format!("Could not note what was moved: {e}")))?;
+
     Ok(MigrationReport {
         db_path: db_path.to_string(),
         schema_version: snap.schema_version,
@@ -859,14 +750,18 @@ pub async fn run_navidrome_migration_with(
         users_updated,
         aliases_recorded,
         pending_aliases_queued,
-        annotations_imported,
-        playlists_imported,
-        smart_playlists_imported,
-        smart_playlists_as_manual,
-        smart_playlists_capped,
-        play_queues_imported,
-        bookmarks_imported,
-        shares_imported,
+        songs_dated: reconcile_outcome.songs_dated,
+        annotations_imported: written.annotations,
+        playlists_imported: written.playlists,
+        smart_playlists_imported: written.smart_playlists,
+        smart_playlists_as_manual: written.smart_as_manual,
+        smart_playlists_capped: written.smart_capped,
+        playlists_kept: written.kept_playlists,
+        play_queues_imported: written.play_queues,
+        bookmarks_imported: written.bookmarks,
+        shares_imported: written.shares,
+        plays_imported: written.plays,
+        plays_listed,
         internet_radios_imported,
         player_caps_imported,
         last_fm_sessions_imported,
@@ -874,10 +769,63 @@ pub async fn run_navidrome_migration_with(
         users_needing_password_reset,
         password_outcomes,
         last_fm_users_to_relink,
+        admins_to_check,
+        not_carried,
         switched_to_octo_mode,
         rollback_notes: vec![
             "Your navidrome.db file was read strictly read-only and was not modified.".to_string(),
             "If you later switch Server:Mode back to Navidrome, any new playlists, stars, ratings, shares, or account changes made in Octo will not appear in Navidrome.".to_string(),
         ],
     })
+}
+
+/// Why some moved plays are not on the Listening page, when some are not.
+fn plays_not_listed(
+    listened: &HashMap<String, Vec<Play>>,
+    settings: &ListeningSettings,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    if listened.is_empty() {
+        return None;
+    }
+    if !settings.enabled {
+        return Some(
+            "Listening is turned off, so its page doesn't list the plays Navidrome kept dates for. Play counts came across."
+                .to_string(),
+        );
+    }
+    let days = settings.effective_keep_days();
+    let since = now - TimeDelta::days(days);
+    let older = listened
+        .values()
+        .flatten()
+        .filter(|play| play.played_at < since)
+        .count();
+    (older > 0).then(|| {
+        let (plays, are, they) = if older == 1 {
+            ("play", "is", "It counts")
+        } else {
+            ("plays", "are", "They count")
+        };
+        format!(
+            "{} {plays} from Navidrome {are} older than the {days} days Listening keeps. {they} in play counts, but the Listening page doesn't list {}.",
+            grouped(older as u64),
+            if older == 1 { "it" } else { "them" },
+        )
+    })
+}
+
+/// The Last.fm API key and secret the moved sessions work with: the ones that made them. None when
+/// they were not entered, or when Octo holds other people's sessions made with another key, which
+/// would stop working.
+fn last_fm_pair_to_use(opts: &MigrationOptions, held: &LastFmSettings) -> Option<(String, String)> {
+    let entered = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    };
+    let pair = (entered(&opts.last_fm_api_key)?, entered(&opts.last_fm_secret)?);
+    (held.user_sessions.is_empty() || held.api_key.trim() == pair.0).then_some(pair)
 }

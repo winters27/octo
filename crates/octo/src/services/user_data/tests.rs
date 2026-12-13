@@ -131,7 +131,7 @@ async fn carry_over_album_moved_merges_annotations_cleanly() {
         .await
         .expect("rate old");
     for _ in 0..3 {
-        svc.record_scrobble("alice", "s1", Some("al-old"), None, Some("2026-01-01T00:00:00Z"))
+        svc.record_scrobble("alice", "s1", Some("al-old"), &[], Some("2026-01-01T00:00:00Z"))
             .await
             .expect("scrobble old");
     }
@@ -140,7 +140,7 @@ async fn carry_over_album_moved_merges_annotations_cleanly() {
         .await
         .expect("rate new");
     for _ in 0..2 {
-        svc.record_scrobble("alice", "s2", Some("al-new"), None, Some("2026-06-15T12:00:00Z"))
+        svc.record_scrobble("alice", "s2", Some("al-new"), &[], Some("2026-06-15T12:00:00Z"))
             .await
             .expect("scrobble new");
     }
@@ -157,7 +157,10 @@ async fn carry_over_album_moved_merges_annotations_cleanly() {
     assert!(merged.starred_utc.is_some());
     assert_eq!(merged.rating, 5);
     assert_eq!(merged.play_count, 5);
-    assert_eq!(merged.last_played_utc.as_deref(), Some("2026-06-15T12:00:00Z"));
+    assert_eq!(
+        merged.last_played_utc.as_deref(),
+        Some("2026-06-15T12:00:00.000Z")
+    );
 
     assert!(
         svc.get_annotation("alice", ItemType::Album, "al-old")
@@ -735,4 +738,28 @@ async fn playlist_positions_leave_a_smart_playlist_as_its_rules_make_it() {
         store.playlist_entries(&smart.id).await.expect("reads"),
         Some(Vec::new())
     );
+}
+
+#[tokio::test]
+async fn a_play_counts_once_for_every_artist_on_the_song() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let svc = UserDataService::new(dir.path(), Clock::system());
+    let singers = ["main", "guest", "main", ""].map(str::to_string);
+    svc.record_scrobble("alice", "s1", Some("al"), &singers, Some("2026-06-15T12:00:00Z"))
+        .await
+        .expect("play");
+
+    let played = svc
+        .annotations_map("alice", ItemType::Artist)
+        .await
+        .expect("artists");
+    assert_eq!(played.len(), 2, "no row for an artist without an id");
+    for artist in ["main", "guest"] {
+        assert_eq!(played[artist].play_count, 1, "{artist}");
+        assert_eq!(
+            played[artist].last_played_utc.as_deref(),
+            Some("2026-06-15T12:00:00.000Z"),
+            "{artist}"
+        );
+    }
 }

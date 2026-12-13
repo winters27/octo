@@ -7,6 +7,8 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use unicode_normalization::UnicodeNormalization;
 
+use super::added_dates::apply_source_dates;
+use super::editions::{self, Correction, Links, Votes};
 use super::matcher::{IndexedSong, MigrationLibraryIndex, extract_isrcs_from_tags_json};
 use super::model::{SourceKind, SourceTrack};
 use super::normalizer::{clean_streaming_title, normalize_file_path, path_without_extension};
@@ -35,33 +37,47 @@ fn state_watermark(snap: &LibraryState) -> StateWatermark {
     )
 }
 
-fn is_reconcile_ready(snap: &LibraryState) -> bool {
+pub(super) fn is_reconcile_ready(snap: &LibraryState) -> bool {
     snap.pass.is_none()
         && snap.mounted != Mounted::Unproven
         && (snap.last_pass.is_some() || snap.counts.present > 0)
 }
 
 async fn run_reconcile_pass(
-    own: &OwnLibraryService,
+    own: &Arc<OwnLibraryService>,
     accounts: &AccountService,
     user_data: &UserDataService,
 ) -> bool {
     let mut ok = true;
+    match super::library_map::land_waiting(own, accounts, user_data).await {
+        Ok(added) if added > 0 => {
+            tracing::info!("MIGRATION added {added} libraries moved before Octo's library was on");
+        }
+        Ok(_) => {}
+        Err(e) => {
+            ok = false;
+            tracing::warn!("MIGRATION {e}");
+        }
+    }
     match reconcile_pending_source_aliases(own, accounts, user_data).await {
         Ok(out)
             if out.aliases_written > 0
                 || out.songs_bound > 0
                 || out.albums_bound > 0
-                || out.artists_bound > 0 =>
+                || out.artists_bound > 0
+                || out.songs_dated > 0
+                || out.albums_dated > 0 =>
         {
             tracing::info!(
-                "MIGRATION AUTO-RECONCILE bound {} songs, {} albums, {} artists ({} aliases, {} annotations, {} playlist entries rekeyed)",
+                "MIGRATION AUTO-RECONCILE bound {} songs, {} albums, {} artists ({} aliases, {} annotations, {} playlist entries rekeyed); {} songs and {} albums kept the dates they were added",
                 out.songs_bound,
                 out.albums_bound,
                 out.artists_bound,
                 out.aliases_written,
                 out.rekey.annotations_rekeyed,
                 out.rekey.playlist_entries_rekeyed,
+                out.songs_dated,
+                out.albums_dated,
             );
         }
         Ok(_) => {}
@@ -192,11 +208,19 @@ pub struct SourceAliasReconcileOutcome {
     pub songs_bound: usize,
     pub albums_bound: usize,
     pub artists_bound: usize,
+    /// Albums and artists an earlier move put on the wrong one of two with the same name.
+    pub corrected: usize,
+    /// Songs given the date their old server added them.
+    pub songs_dated: usize,
+    pub albums_dated: usize,
     pub rekey: RekeyOutcome,
 }
 
 struct LibraryAccessPolicy {
     active_user_libs: Vec<HashSet<i64>>,
+    /// Libraries whose own files Octo has yet to look at. Until it has, their songs match no other
+    /// library's: a file at the same place in both is not the same song.
+    unscanned: HashSet<i64>,
 }
 
 impl LibraryAccessPolicy {
@@ -206,12 +230,18 @@ impl LibraryAccessPolicy {
             .filter(|u| !u.disabled)
             .map(|u| u.library_ids.into_iter().collect())
             .collect();
-        Self { active_user_libs }
+        Self {
+            active_user_libs,
+            unscanned: HashSet::new(),
+        }
     }
 
     fn can_bind_library(&self, source_lib: i64, target_lib: i64) -> bool {
         if target_lib == source_lib {
             return true;
+        }
+        if self.unscanned.contains(&source_lib) {
+            return false;
         }
         if self.active_user_libs.is_empty() {
             return true;
@@ -266,9 +296,40 @@ struct MatchPlan {
     songs_bound: usize,
     albums_bound: usize,
     artists_bound: usize,
+    corrections: Vec<Correction>,
 }
 
+/// The album and artist an Octo song is in.
+struct SongHome {
+    album: Option<i64>,
+    artist: String,
+}
+
+struct Homes {
+    /// In the order of the indexed songs.
+    songs: Vec<SongHome>,
+    /// Each album or artist by every id it has had.
+    albums: HashMap<String, i64>,
+    artists: HashMap<String, i64>,
+}
+
+/// Binds the aliases of a move that now have their Octo item, then puts the old server's added
+/// dates on every bound item still waiting for its own.
 pub async fn reconcile_pending_source_aliases(
+    own_library: &OwnLibraryService,
+    accounts: &AccountService,
+    user_data: &UserDataService,
+) -> Result<SourceAliasReconcileOutcome, MigrationError> {
+    let scanned = super::unmatched::scanned_libraries(own_library, user_data).await?;
+    let mut outcome = bind_unbound_aliases(own_library, accounts, user_data).await?;
+    super::unmatched::note_tried(user_data, scanned).await?;
+    let dated = apply_source_dates(own_library, user_data).await?;
+    outcome.songs_dated = dated.songs;
+    outcome.albums_dated = dated.albums;
+    Ok(outcome)
+}
+
+async fn bind_unbound_aliases(
     own_library: &OwnLibraryService,
     accounts: &AccountService,
     user_data: &UserDataService,
@@ -284,25 +345,36 @@ pub async fn reconcile_pending_source_aliases(
         .list_unbound_source_aliases()
         .await
         .map_err(|e| MigrationError::Failed(e.to_string()))?;
-    if unbound.is_empty() {
+    let Some(kept) = user_data.live_store() else {
+        return Ok(SourceAliasReconcileOutcome::default());
+    };
+    let links = kept
+        .read(editions::read)
+        .await
+        .map_err(|e| MigrationError::Failed(format!("Could not read the albums moved songs were in: {e}")))?;
+    if unbound.is_empty() && !links.look_again {
         return Ok(SourceAliasReconcileOutcome::default());
     }
+    let look_again = links.look_again;
 
     let all_users = accounts
         .list_users()
         .await
         .map_err(|e| MigrationError::Failed(format!("Could not verify account list for alias bind: {e}")))?;
-    let policy = LibraryAccessPolicy::from_users(all_users);
+    let mut policy = LibraryAccessPolicy::from_users(all_users);
+    let still_to_come = super::library_map::libraries_still_to_come(user_data).await?;
 
-    let (song_sks, indexed_songs, live_albums, live_artists) = store
+    let (unscanned, song_sks, indexed_songs, live_albums, live_artists, homes) = store
         .read(|conn| {
+            let unscanned = super::unmatched::unscanned_libraries(conn)?;
             let mut song_sks = Vec::new();
             let mut indexed_songs = Vec::new();
+            let mut song_homes = Vec::new();
             {
                 let mut stmt = conn.prepare(
                     "SELECT sk, id, lib, COALESCE(rel_path, last_rel_path), title, artist, album,
                             suffix, bit_rate, CAST(ROUND(duration) AS INTEGER), tags,
-                            mbz_recording_id, mbz_release_track_id
+                            mbz_recording_id, mbz_release_track_id, album_fk, artist_id
                      FROM song
                      WHERE rel_path IS NOT NULL AND outside_root = 0
                      ORDER BY sk ASC",
@@ -344,11 +416,16 @@ pub async fn reconcile_pending_source_aliases(
                             mbz_recording_id: mbz_recording_id.filter(|s| !s.trim().is_empty()),
                             mbz_release_track_id: mbz_release_track_id.filter(|s| !s.trim().is_empty()),
                         },
+                        SongHome {
+                            album: r.get(13)?,
+                            artist: r.get::<_, Option<String>>(14)?.unwrap_or_default(),
+                        },
                     ))
                 })?;
                 for row in mapped {
-                    let (sk, song) = row?;
+                    let (sk, song, home) = row?;
                     song_sks.push(sk);
+                    song_homes.push(home);
                     indexed_songs.push(song);
                 }
             }
@@ -417,7 +494,19 @@ pub async fn reconcile_pending_source_aliases(
                 }
             }
 
-            Ok((song_sks, indexed_songs, live_albums, live_artists))
+            let homes = Homes {
+                songs: song_homes,
+                albums: editions::keys_by_id(conn, ItemType::Album)?,
+                artists: editions::keys_by_id(conn, ItemType::Artist)?,
+            };
+            Ok((
+                unscanned,
+                song_sks,
+                indexed_songs,
+                live_albums,
+                live_artists,
+                homes,
+            ))
         })
         .await
         .map_err(|e| MigrationError::Failed(format!("Could not read library.db for alias bind: {e}")))?;
@@ -425,6 +514,7 @@ pub async fn reconcile_pending_source_aliases(
     if indexed_songs.is_empty() {
         return Ok(SourceAliasReconcileOutcome::default());
     }
+    policy.unscanned = unscanned.into_iter().chain(still_to_come).collect();
 
     let plan = tokio::task::spawn_blocking(move || {
         build_match_plan(
@@ -433,6 +523,8 @@ pub async fn reconcile_pending_source_aliases(
             indexed_songs,
             live_albums,
             live_artists,
+            &links,
+            &homes,
             &policy,
         )
     })
@@ -487,12 +579,32 @@ pub async fn reconcile_pending_source_aliases(
         RekeyOutcome::default()
     };
 
+    if look_again || !plan.corrections.is_empty() {
+        let corrections = plan.corrections.clone();
+        if !corrections.is_empty() {
+            store
+                .write(move |tx| Ok(editions::correct_library(tx, &corrections)?))
+                .await
+                .map_err(|e| MigrationError::Failed(format!("Could not correct moved albums: {e}")))?;
+            own_library.committed();
+        }
+        let corrections = plan.corrections.clone();
+        kept.write(move |tx| Ok(editions::correct_user_data(tx, &corrections)?))
+            .await
+            .map_err(|e| MigrationError::Failed(format!("Could not correct moved albums: {e}")))?;
+        if !plan.corrections.is_empty() {
+            user_data.store().annotations_changed_for_everyone();
+        }
+    }
+
     Ok(SourceAliasReconcileOutcome {
+        corrected: plan.corrections.len(),
         aliases_written,
         songs_bound: plan.songs_bound,
         albums_bound: plan.albums_bound,
         artists_bound: plan.artists_bound,
         rekey,
+        ..Default::default()
     })
 }
 
@@ -502,6 +614,8 @@ fn build_match_plan(
     indexed_songs: Vec<IndexedSong>,
     live_albums: Vec<LiveAlbumRow>,
     live_artists: Vec<LiveArtistRow>,
+    links: &Links,
+    homes: &Homes,
     policy: &LibraryAccessPolicy,
 ) -> MatchPlan {
     let mut song_maps = SongMaps {
@@ -605,46 +719,7 @@ fn build_match_plan(
                     fallback_song_indices.push(idx);
                 }
             }
-            ItemType::Album => {
-                if let Some(slot) = match_album(
-                    alias,
-                    &live_albums,
-                    &album_by_id,
-                    &album_by_norm_name_and_artist,
-                    &album_by_norm_name_and_primary_artist,
-                    &album_by_norm_name,
-                    policy,
-                ) {
-                    let live = &live_albums[slot];
-                    if alias.source_id != live.id && !album_by_id.contains_key(&alias.source_id) {
-                        album_aliases.push((alias.source_id.clone(), live.ak));
-                    }
-                    bindings.push((
-                        alias.source_kind.clone(),
-                        ItemType::Album,
-                        alias.source_id.clone(),
-                        live.id.clone(),
-                    ));
-                    albums_bound += 1;
-                }
-            }
-            ItemType::Artist => {
-                if let Some(slot) =
-                    match_artist(alias, &live_artists, &artist_by_id, &artist_by_norm_name, policy)
-                {
-                    let live = &live_artists[slot];
-                    if alias.source_id != live.id && !artist_by_id.contains_key(&alias.source_id) {
-                        artist_aliases.push((alias.source_id.clone(), live.rk));
-                    }
-                    bindings.push((
-                        alias.source_kind.clone(),
-                        ItemType::Artist,
-                        alias.source_id.clone(),
-                        live.id.clone(),
-                    ));
-                    artists_bound += 1;
-                }
-            }
+            ItemType::Album | ItemType::Artist => {}
         }
     }
 
@@ -707,6 +782,166 @@ fn build_match_plan(
         }
     }
 
+    let landed: HashMap<&str, &SongHome> = {
+        let found: HashMap<&str, &str> = bindings
+            .iter()
+            .filter(|(source, _, _, _)| source == "navidrome")
+            .map(|(_, _, song, octo)| (song.as_str(), octo.as_str()))
+            .collect();
+        links
+            .songs
+            .iter()
+            .filter_map(|link| {
+                let octo = found
+                    .get(link.song.as_str())
+                    .copied()
+                    .or(link.octo_song.as_deref())?;
+                let slot = song_maps.by_id.get(octo)?;
+                Some((link.song.as_str(), &homes.songs[*slot]))
+            })
+            .collect()
+    };
+    let album_slot_of: HashMap<i64, usize> = live_albums
+        .iter()
+        .enumerate()
+        .map(|(slot, album)| (album.ak, slot))
+        .collect();
+    let artist_slot_of: HashMap<i64, usize> = live_artists
+        .iter()
+        .enumerate()
+        .map(|(slot, artist)| (artist.rk, slot))
+        .collect();
+    let album_votes = Votes::count(links.songs.iter().filter_map(|link| {
+        let album = landed.get(link.song.as_str())?.album?;
+        Some((link.album.clone(), *album_slot_of.get(&album)?))
+    }));
+    let artist_votes = Votes::count(links.songs.iter().filter_map(|link| {
+        let home = landed.get(link.song.as_str())?;
+        Some((link.artist.clone(), *artist_by_id.get(&home.artist)?))
+    }));
+
+    for alias in &unbound {
+        match alias.item_type {
+            ItemType::Song => {}
+            ItemType::Album => {
+                let by_songs = album_votes.winner(&alias.source_id, None, |_| true).filter(|_| {
+                    alias.source_kind == "navidrome" && !album_by_id.contains_key(&alias.source_id)
+                });
+                let by_name = || {
+                    match_album(
+                        alias,
+                        &live_albums,
+                        &album_by_id,
+                        &album_by_norm_name_and_artist,
+                        &album_by_norm_name_and_primary_artist,
+                        &album_by_norm_name,
+                        policy,
+                    )
+                    .filter(|slot| live_albums[*slot].id == alias.source_id || !album_votes.taken(*slot))
+                };
+                if let Some(slot) = by_songs.or_else(by_name) {
+                    let live = &live_albums[slot];
+                    if alias.source_id != live.id && !album_by_id.contains_key(&alias.source_id) {
+                        album_aliases.push((alias.source_id.clone(), live.ak));
+                    }
+                    bindings.push((
+                        alias.source_kind.clone(),
+                        ItemType::Album,
+                        alias.source_id.clone(),
+                        live.id.clone(),
+                    ));
+                    albums_bound += 1;
+                }
+            }
+            ItemType::Artist => {
+                if let Some(slot) = match_artist(
+                    alias,
+                    &live_artists,
+                    &artist_by_id,
+                    &artist_by_norm_name,
+                    &artist_votes,
+                    policy,
+                ) {
+                    let live = &live_artists[slot];
+                    if alias.source_id != live.id && !artist_by_id.contains_key(&alias.source_id) {
+                        artist_aliases.push((alias.source_id.clone(), live.rk));
+                    }
+                    bindings.push((
+                        alias.source_kind.clone(),
+                        ItemType::Artist,
+                        alias.source_id.clone(),
+                        live.id.clone(),
+                    ));
+                    artists_bound += 1;
+                }
+            }
+        }
+    }
+
+    let mut corrections = Vec::new();
+    if links.look_again || songs_bound > 0 {
+        for placed in &links.placed {
+            let (from_key, now, right, live_id, key) = match placed.item_type {
+                ItemType::Album => {
+                    if album_by_id.contains_key(&placed.source_id) {
+                        continue;
+                    }
+                    let from_key = homes.albums.get(&placed.octo_id).copied();
+                    let now = from_key.and_then(|key| album_slot_of.get(&key).copied());
+                    let Some(right) = album_votes.winner(&placed.source_id, now, |_| true) else {
+                        continue;
+                    };
+                    (
+                        from_key,
+                        now,
+                        right,
+                        &live_albums[right].id,
+                        live_albums[right].ak,
+                    )
+                }
+                ItemType::Artist => {
+                    if artist_by_id.contains_key(&placed.source_id) {
+                        continue;
+                    }
+                    let from_key = homes.artists.get(&placed.octo_id).copied();
+                    let Some(now) = from_key.and_then(|key| artist_slot_of.get(&key).copied()) else {
+                        continue;
+                    };
+                    let name = normalize_name(&live_artists[now].name);
+                    let Some(right) = artist_votes.winner(&placed.source_id, Some(now), |slot| {
+                        normalize_name(&live_artists[slot].name) == name
+                    }) else {
+                        continue;
+                    };
+                    (
+                        from_key,
+                        Some(now),
+                        right,
+                        &live_artists[right].id,
+                        live_artists[right].rk,
+                    )
+                }
+                ItemType::Song => continue,
+            };
+            if now == Some(right) {
+                continue;
+            }
+            let from = match (placed.item_type, now) {
+                (ItemType::Album, Some(slot)) => live_albums[slot].id.clone(),
+                (ItemType::Artist, Some(slot)) => live_artists[slot].id.clone(),
+                _ => placed.octo_id.clone(),
+            };
+            corrections.push(Correction {
+                item_type: placed.item_type,
+                source_id: placed.source_id.clone(),
+                from,
+                from_key,
+                to: live_id.clone(),
+                to_key: key,
+            });
+        }
+    }
+
     MatchPlan {
         song_aliases,
         album_aliases,
@@ -715,6 +950,7 @@ fn build_match_plan(
         songs_bound,
         albums_bound,
         artists_bound,
+        corrections,
     }
 }
 
@@ -813,7 +1049,6 @@ fn pick_allowed_album_slot(
     slots: &[usize],
     source_lib: i64,
     policy: &LibraryAccessPolicy,
-    require_unique: bool,
 ) -> Option<usize> {
     let exact: Vec<usize> = slots
         .iter()
@@ -821,27 +1056,14 @@ fn pick_allowed_album_slot(
         .filter(|&slot| live_albums[slot].lib == source_lib)
         .collect();
     if !exact.is_empty() {
-        if require_unique {
-            return (exact.len() == 1).then_some(exact[0]);
-        }
-        return Some(exact[0]);
+        return (exact.len() == 1).then_some(exact[0]);
     }
     let allowed: Vec<usize> = slots
         .iter()
         .copied()
         .filter(|&slot| policy.can_bind_library(source_lib, live_albums[slot].lib))
         .collect();
-    if allowed.is_empty() {
-        return None;
-    }
-    if require_unique {
-        return (allowed.len() == 1).then_some(allowed[0]);
-    }
-    let first_lib = live_albums[allowed[0]].lib;
-    allowed
-        .iter()
-        .all(|&slot| live_albums[slot].lib == first_lib)
-        .then_some(allowed[0])
+    (allowed.len() == 1).then(|| allowed[0])
 }
 
 fn match_album(
@@ -853,6 +1075,7 @@ fn match_album(
     by_norm_name: &HashMap<String, Vec<usize>>,
     policy: &LibraryAccessPolicy,
 ) -> Option<usize> {
+    let pick = |slots: &Vec<usize>| pick_allowed_album_slot(live_albums, slots, alias.library_id, policy);
     if let Some(&slot) = by_id.get(&alias.source_id)
         && policy.can_bind_library(alias.library_id, live_albums[slot].lib)
     {
@@ -870,21 +1093,32 @@ fn match_album(
     let norm_artist = normalize_name(&alias.artist);
     if !norm_artist.is_empty() {
         if let Some(slots) = by_norm_name_and_artist.get(&(norm_name.clone(), norm_artist))
-            && let Some(slot) = pick_allowed_album_slot(live_albums, slots, alias.library_id, policy, false)
+            && let Some(slot) = pick(slots)
         {
             return Some(slot);
         }
         let primary = primary_artist_token(&alias.artist);
         if !primary.is_empty()
             && let Some(slots) = by_norm_name_and_primary_artist.get(&(norm_name.clone(), primary))
-            && let Some(slot) = pick_allowed_album_slot(live_albums, slots, alias.library_id, policy, true)
+            && let Some(slot) = pick(slots)
         {
             return Some(slot);
         }
     }
-    by_norm_name
-        .get(&norm_name)
-        .and_then(|slots| pick_allowed_album_slot(live_albums, slots, alias.library_id, policy, true))
+    let no_one_artist = |artist: &str| {
+        let artist = normalize_name(artist);
+        artist.is_empty() || artist == normalize_name("Various Artists")
+    };
+    let slots = by_norm_name.get(&norm_name)?;
+    if no_one_artist(&alias.artist) {
+        return pick(slots);
+    }
+    let unnamed: Vec<usize> = slots
+        .iter()
+        .copied()
+        .filter(|&slot| no_one_artist(&live_albums[slot].album_artist))
+        .collect();
+    pick(&unnamed)
 }
 
 fn artist_allowed_for_alias(artist: &LiveArtistRow, source_lib: i64, policy: &LibraryAccessPolicy) -> bool {
@@ -903,6 +1137,7 @@ fn match_artist(
     live_artists: &[LiveArtistRow],
     by_id: &HashMap<String, usize>,
     by_norm_name: &HashMap<String, Vec<usize>>,
+    votes: &Votes<usize>,
     policy: &LibraryAccessPolicy,
 ) -> Option<usize> {
     if let Some(&slot) = by_id.get(&alias.source_id)
@@ -919,12 +1154,16 @@ fn match_artist(
     if norm_name.is_empty() {
         return None;
     }
-    by_norm_name.get(&norm_name).and_then(|slots| {
-        slots
-            .iter()
-            .copied()
-            .find(|&slot| artist_allowed_for_alias(&live_artists[slot], alias.library_id, policy))
-    })
+    let allowed: Vec<usize> = by_norm_name
+        .get(&norm_name)?
+        .iter()
+        .copied()
+        .filter(|&slot| artist_allowed_for_alias(&live_artists[slot], alias.library_id, policy))
+        .collect();
+    match allowed[..] {
+        [only] => Some(only),
+        _ => votes.winner(&alias.source_id, None, |slot| allowed.contains(&slot)),
+    }
 }
 
 fn is_lossless(suffix: &str) -> bool {

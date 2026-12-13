@@ -564,7 +564,7 @@ async fn memory_soak_dst_suite() {
                     .expect("set_rating");
                 user_data
                     .store()
-                    .record_scrobble(&user, song_id, None, None, &now_str)
+                    .record_scrobble(&user, song_id, None, &[], &now_str)
                     .await
                     .expect("record_scrobble");
             }

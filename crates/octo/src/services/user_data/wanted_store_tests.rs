@@ -60,8 +60,8 @@ async fn v4_creates_the_wanted_tables() {
     ] {
         assert!(names.iter().any(|n| n == table), "{table} exists");
     }
-    assert_eq!(USERDATA_SCHEMA.version, 7);
-    assert_eq!(USERDATA_SCHEMA.migrations.last().map(|m| m.to_version), Some(7));
+    assert_eq!(USERDATA_SCHEMA.version, 9);
+    assert_eq!(USERDATA_SCHEMA.migrations.last().map(|m| m.to_version), Some(9));
 }
 
 #[tokio::test]

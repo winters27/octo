@@ -402,6 +402,12 @@ pub fn octo_field(name: &str) -> Option<String> {
     tag_name.then(|| format!("tag:{lower}"))
 }
 
+/// One Navidrome condition on a field, as an Octo rule (or the group that stands for it). `op` is
+/// in lower case.
+pub fn rule(op: &str, field_name: &str, value: &Value) -> Result<Value, NspError> {
+    field_rule(op, field_name, value).map(Node::value)
+}
+
 fn field_rule(op: &str, field_name: &str, value: &Value) -> Result<Node, NspError> {
     let lower = field_name.trim().to_ascii_lowercase();
     if lower == "missing" {

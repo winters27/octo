@@ -1231,7 +1231,8 @@ impl OwnLibraryService {
         info!("Octo's own library closed its database ({closed:?})");
     }
 
-    fn committed(&self) {
+    /// Counts a commit, so whatever is kept by the library's commits is read again.
+    pub(crate) fn committed(&self) {
         self.state.update(|state| state.commits += 1);
     }
 

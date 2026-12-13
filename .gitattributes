@@ -10,3 +10,5 @@ docs/library-health-words.json text eol=lf
 crates/octo-core/src/common/details_scrub/*.txt text eol=lf
 # octo-library's test files (audio, the oracle, goldens) are compared byte for byte.
 crates/octo-library/testdata/** -text
+# The Navidrome test databases are compressed SQLite files.
+crates/octo/testdata/navidrome/*.gz binary

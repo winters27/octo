@@ -1,20 +1,26 @@
 //! Navidrome-to-Octo read-only migration engine: inspects `navidrome.db`, decrypts Navidrome
 //! AES-256-GCM passwords with default or custom `PasswordEncryptionKey`, transfers users,
-//! libraries, ID aliases, annotations, playlists, smart rules, queues, bookmarks, shares,
-//! internet radio, per-player caps, and scrobbler links idempotently into Octo's own stores.
+//! libraries, ID aliases, added dates, annotations, playlists, smart rules, queues, bookmarks,
+//! shares, internet radio, per-player caps, and scrobbler links idempotently into Octo's own stores.
 
+pub mod added_dates;
 pub mod aes_gcm;
 pub mod binder;
+mod editions;
 pub mod importer;
 pub mod library_map;
 pub mod matcher;
+mod merge;
 pub mod model;
+mod nd_tables;
 pub mod normalizer;
 pub mod passwords;
 pub mod preflight;
 pub mod reader;
 pub mod sources;
 pub mod universal;
+mod unmatched;
+mod user_items;
 
 pub use binder::{
     SourceAliasReconcileOutcome, drive_migration_reconciler_loop, reconcile_pending_source_aliases,
@@ -39,6 +45,10 @@ pub use universal::{
     get_unmatched_csv, inspect_universal, reconcile_unbound_tracks, reconcile_unbound_tracks_with,
     run_universal_migration,
 };
+pub use unmatched::{Unmatched, UnmatchedSong, unmatched, unmatched_songs_csv};
+
+#[cfg(test)]
+mod move_tests;
 
 #[cfg(test)]
 mod tests {
@@ -53,7 +63,7 @@ mod tests {
     use crate::app::{AppState, TestServices};
     use crate::services::own_library::service::opening_kit::{Ending, LOCK_FAILED, OpeningKit};
 
-    fn build_fixture_navidrome_db(path: &Path, goose_version: i64, password_key: &str) {
+    pub(super) fn build_fixture_navidrome_db(path: &Path, goose_version: i64, password_key: &str) {
         let conn = Connection::open(path).expect("create fixture navidrome.db");
         conn.execute_batch(
             "
@@ -423,7 +433,7 @@ mod tests {
             comment: String::new(),
             public,
             rules_json: rules.map(str::to_string),
-            song_ids: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -475,7 +485,8 @@ mod tests {
         // A field with no Octo column, an unknown operator or sort, an offset, a broken range.
         assert!(convert(r#"{"all":[{"is":{"filepath":"a"}}]}"#).is_none());
         assert!(convert(r#"{"all":[{"matches":{"title":"a"}}]}"#).is_none());
-        assert!(convert(r#"{"all":[],"sort":"bitrate"}"#).is_none());
+        assert!(convert(r#"{"all":[],"sort":"nosuchfield"}"#).is_none());
+        assert!(convert(r#"{"all":[{"is":{"album_id":"a"}}]}"#).is_none());
         assert!(convert(r#"{"all":[],"offset":10}"#).is_none());
         assert!(convert(r#"{"all":[{"inTheRange":{"year":[1990]}}]}"#).is_none());
         // A value only Octo's own rule checker refuses: a year in words.
@@ -843,7 +854,7 @@ mod tests {
         let _ = runner.await;
     }
 
-    fn write_tagged_mp3(song_path: &Path, title: &str, artist: &str, album: &str, year: u32) {
+    pub(super) fn write_tagged_mp3(song_path: &Path, title: &str, artist: &str, album: &str, year: u32) {
         std::fs::create_dir_all(song_path.parent().expect("album dir")).expect("create album dir");
         let mut bytes = vec![0u8; 417 * 20];
         for frame in 0..20 {
@@ -1632,7 +1643,7 @@ mod tests {
         assert!(ann.starred);
         assert_eq!(ann.rating, 5);
         assert_eq!(ann.play_count, 23);
-        assert_eq!(ann.last_played_utc.as_deref(), Some("2026-12-01T00:00:00Z"));
+        assert_eq!(ann.last_played_utc.as_deref(), Some("2026-12-01T00:00:00.000Z"));
 
         stop.cancel();
         let _ = runner.await;
