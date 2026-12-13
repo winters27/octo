@@ -1763,7 +1763,10 @@ async fn without_a_key_discovery_walks_to_new_artists_and_an_artist_station_play
     let discovery = of_kind(LastFmRadioStationKind::Discovery);
     assert!(discovery.tracks.len() >= 5);
     assert!(
-        discovery.tracks.iter().all(|track| track.artist.starts_with("New ")),
+        discovery
+            .tracks
+            .iter()
+            .all(|track| track.artist.starts_with("New ")),
         "{:?}",
         discovery.tracks
     );

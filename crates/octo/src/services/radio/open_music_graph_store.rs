@@ -528,19 +528,14 @@ impl MountedGraph {
         )?;
         let mut genres = ArtistGenres::default();
         let mut genre = 0u32;
-        self.read_rows(
-            header.tags_off,
-            u64::from(header.tag_count),
-            TAG_ROW_LEN,
-            |raw| {
-                let start = le_u32(raw, 16) as usize;
-                let end = start.saturating_add(le_u32(raw, 20) as usize);
-                for artist in listed.get(start..end).unwrap_or_default() {
-                    genres.add(*artist, genre);
-                }
-                genre += 1;
-            },
-        )?;
+        self.read_rows(header.tags_off, u64::from(header.tag_count), TAG_ROW_LEN, |raw| {
+            let start = le_u32(raw, 16) as usize;
+            let end = start.saturating_add(le_u32(raw, 20) as usize);
+            for artist in listed.get(start..end).unwrap_or_default() {
+                genres.add(*artist, genre);
+            }
+            genre += 1;
+        })?;
         Some(genres)
     }
 

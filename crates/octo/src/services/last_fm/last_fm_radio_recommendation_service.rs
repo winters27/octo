@@ -13,18 +13,18 @@ use futures::future::{BoxFuture, Shared};
 use indexmap::IndexMap;
 use octo_core::common::{Clock, dotnet};
 use octo_core::json::element::ElementResult;
-use octo_core::last_fm::{SimilarArtist, SimilarTrack};
 use octo_core::last_fm::last_fm_radio_recommendation_service::{
     ARTIST_RADIO_NEIGHBOURS, Candidate, FRONTIER_ARTIST_CAP, FRONTIER_ARTISTS, FRONTIER_FEWEST_SONGS,
     FRONTIER_NEIGHBOURS, FRONTIER_SEEDS, FRONTIER_TRACKS_EACH, FrontierScores, HEARTED_SEED_AFFINITY,
     IgnoreCaseKeys, NEIGHBOUR_ARTIST_AFFINITY, Randomizer, SECOND_STEP_SEEDS, SECOND_STEP_WEIGHT,
-    SEED_RECENCY_DECAY, SEEDS_AT_ONCE, TagScores, artist_cap, artist_key, blocked_tracks, create, default_randomizer,
-    definition_version, discount_known, is_learned, key, known_artists, ranked, score_artists,
-    score_local_tags, seed_score, shape, shape_walk, shape_with_reserve, still_unavailable,
+    SEED_RECENCY_DECAY, SEEDS_AT_ONCE, TagScores, artist_cap, artist_key, blocked_tracks, create,
+    default_randomizer, definition_version, discount_known, is_learned, key, known_artists, ranked,
+    score_artists, score_local_tags, seed_score, shape, shape_walk, shape_with_reserve, still_unavailable,
     suppress_station_overlap, title, to_candidate, unknown_neighbours_first,
 };
 use octo_core::last_fm::last_fm_radio_seed_normalizer as seed_normalizer;
 use octo_core::last_fm::last_fm_radio_state_store::user_key;
+use octo_core::last_fm::{SimilarArtist, SimilarTrack};
 use octo_core::library::generated_playlist_service::dotnet_ticks;
 use octo_core::models::domain::Song;
 use octo_core::models::radio::{
@@ -1391,10 +1391,7 @@ impl LastFmRadioRecommendationService {
         let mut result = Vec::new();
         // The build's budget running out keeps what was found so far: the artist's own top
         // tracks alone still make a station.
-        let Ok(own) = self
-            .artist_songs(artist, 50.min(candidate_target), budget)
-            .await
-        else {
+        let Ok(own) = self.artist_songs(artist, 50.min(candidate_target), budget).await else {
             return Ok(result);
         };
         result.extend(ranked(own, &format!("artist:{artist}"), 1.0));
@@ -1529,9 +1526,10 @@ impl LastFmRadioRecommendationService {
         if answer.as_ref().is_ok_and(|songs| !songs.is_empty()) || budget.caller.is_cancelled() {
             return answer;
         }
-        let own = self.sources.as_ref().map(|sources| {
-            sources.artist_songs(artist, usize::try_from(count).unwrap_or_default())
-        });
+        let own = self
+            .sources
+            .as_ref()
+            .map(|sources| sources.artist_songs(artist, usize::try_from(count).unwrap_or_default()));
         own.filter(|songs| !songs.is_empty()).map_or(answer, Ok)
     }
 
@@ -1548,9 +1546,10 @@ impl LastFmRadioRecommendationService {
         if named || budget.caller.is_cancelled() {
             return answer;
         }
-        let own = self.sources.as_ref().map(|sources| {
-            sources.similar_artists(artist, usize::try_from(count).unwrap_or_default())
-        });
+        let own = self
+            .sources
+            .as_ref()
+            .map(|sources| sources.similar_artists(artist, usize::try_from(count).unwrap_or_default()));
         own.filter(|similar| !similar.is_empty())
             .map_or(answer, |similar| Ok(Ok(similar)))
     }
@@ -1563,7 +1562,9 @@ impl LastFmRadioRecommendationService {
         };
         let name = artist_key(artist);
         let tagged = plays.iter().any(|play| {
-            play.genre.as_deref().is_some_and(|genre| !dotnet::is_blank(genre))
+            play.genre
+                .as_deref()
+                .is_some_and(|genre| !dotnet::is_blank(genre))
                 && dotnet::eq_ignore_case(&artist_key(&play.artist), &name)
         });
         if tagged {

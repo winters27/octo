@@ -10,9 +10,9 @@ use crate::app::{AppState, TestServices};
 use crate::controllers::admin::lastfm::{
     ARTIST_MIX_NOTE, RADIO_ARTIST_GENRE_NOTE, RADIO_DISCOVERY_NOTE, RADIO_TAG_NOTE,
 };
-use crate::services::radio::open_music_graph_store::test_support::sample_graph_bytes;
 use crate::controllers::admin::system;
 use crate::services::last_fm::last_fm_key::KeyVerdict;
+use crate::services::radio::open_music_graph_store::test_support::sample_graph_bytes;
 
 /// A contract fixture from `wwwroot/admin/tests/fixtures/contract/`.
 fn assert_fixture(actual: &Value, name: &str) {

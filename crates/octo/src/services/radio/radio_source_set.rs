@@ -252,7 +252,9 @@ impl RadioSourceSet {
         let weights = self.weights(None, false);
         self.available()
             .iter()
-            .filter(|source| source.local() && weights.get(source.provider()).is_none_or(|weight| *weight > 0.0))
+            .filter(|source| {
+                source.local() && weights.get(source.provider()).is_none_or(|weight| *weight > 0.0)
+            })
             .map(|source| ask(source.as_ref()))
             .find(|found| !found.is_empty())
             .unwrap_or_default()
