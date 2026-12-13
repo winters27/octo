@@ -20,6 +20,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
 use crate::services::common::music_folder::MusicFolder;
+use crate::services::soulseek::soulseek_download_service::is_shared_incoming_folder;
 
 #[cfg(any(not(unix), test))]
 pub(crate) mod portable;
@@ -3065,9 +3066,13 @@ pub fn remove_file<A: GateAccess + ?Sized>(access: &A, path: impl AsRef<Path>) -
     Ok(())
 }
 
-/// Removes an empty directory through its pass's handle.
+/// Removes an empty directory through its pass's handle. A folder downloads share is refused as
+/// `NotEmpty` ([`is_shared_incoming_folder`]).
 pub fn remove_dir<A: GateAccess + ?Sized>(access: &A, path: impl AsRef<Path>) -> Result<(), GatedFsError> {
     let loc = resolve_location(access, path.as_ref())?;
+    if is_shared_incoming_folder(path.as_ref()) {
+        return Err(loc.map_err("remove_dir", OpError::from_errno(OsErrno::NotEmpty)));
+    }
     access
         .file_ops()
         .rmdir_at(loc.as_op_path())
@@ -3262,7 +3267,8 @@ pub fn read_link<A: GateAccess + ?Sized>(
 /// Reverts a create receipt through the receipt's own `RootDir` handle without checking
 /// `lease_epoch`:
 /// - `File` and `Link`: `unlink`
-/// - `Folder`: `rmdir` (only when empty; leaves non-empty folders with `NotEmpty`)
+/// - `Folder`: `rmdir` (only when empty; leaves non-empty folders, and those downloads share, with
+///   `NotEmpty`)
 /// - `JobFolder`: recursive `remove_dir_all`
 pub fn undo_create(made: &Made) -> Result<(), GatedFsError> {
     let op_path = made.location.as_op_path();
@@ -3271,6 +3277,9 @@ pub fn undo_create(made: &Made) -> Result<(), GatedFsError> {
             .ops
             .unlink_at(op_path)
             .map_err(|err| made.location.map_err("undo_create_file", err)),
+        MadeKind::Folder if is_shared_incoming_folder(&made.full_path()) => Err(made
+            .location
+            .map_err("undo_create_folder", OpError::from_errno(OsErrno::NotEmpty))),
         MadeKind::Folder => made
             .ops
             .rmdir_at(op_path)
@@ -3626,6 +3635,17 @@ where
 /// Creates directory levels for an allowlisted unrooted folder.
 pub fn unrooted_create_dir_all(path: impl AsRef<Path>) -> Result<(), GatedFsError> {
     unrooted_sync(path, |p| fs::create_dir_all(p))
+}
+
+/// Removes an allowlisted unrooted empty folder, refusing the ones downloads share as [`remove_dir`]
+/// does.
+pub fn unrooted_remove_dir(path: impl AsRef<Path>) -> Result<(), GatedFsError> {
+    unrooted_sync(path, |p| {
+        if is_shared_incoming_folder(p) {
+            return Err(io::ErrorKind::DirectoryNotEmpty.into());
+        }
+        fs::remove_dir(p)
+    })
 }
 
 /// Writes `contents` to an allowlisted unrooted file path.

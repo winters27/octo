@@ -715,7 +715,7 @@ impl Inner {
                         break;
                     }
                     let _allow_cur = UNROOTED.allow(&cur);
-                    if gated_fs::unrooted_sync(&cur, |p| std::fs::remove_dir(p)).is_err() {
+                    if gated_fs::unrooted_remove_dir(&cur).is_err() {
                         break;
                     }
                     let Some(next) = cur.parent() else {
@@ -780,10 +780,9 @@ impl Inner {
         !kept.is_empty()
     }
 
-    /// The album's hold folder goes once it is empty, and the folder of hold folders with its last.
+    /// The album's hold folder goes once it is empty.
     async fn drop_hold_folder(&self, foreign_album_id: &str) {
         let folder = self.hold_folder(foreign_album_id);
-        let parent = folder.parent().map(Path::to_path_buf);
         if let Some(target) = self.gate_parts.gate.root_of(&folder) {
             let gate = Arc::clone(&self.gate_parts.gate);
             let _ = self
@@ -798,13 +797,8 @@ impl Inner {
                             &mut (),
                             |_locks, passes, ()| {
                                 let folder = folder.clone();
-                                let parent = parent.clone();
                                 Box::pin(async move {
-                                    if gated_fs::remove_dir(passes, &folder).is_ok()
-                                        && let Some(parent) = &parent
-                                    {
-                                        let _ = gated_fs::remove_dir(passes, parent);
-                                    }
+                                    let _ = gated_fs::remove_dir(passes, &folder);
                                     Ok(())
                                 })
                             },
@@ -815,14 +809,7 @@ impl Inner {
             return;
         }
         let _allow_folder = UNROOTED.allow(&folder);
-        let _allow_parent = parent.as_ref().map(|p| UNROOTED.allow(p));
-        if gated_fs::unrooted(&folder, |dir| std::fs::remove_dir(dir))
-            .await
-            .is_ok()
-            && let Some(parent) = parent
-        {
-            let _ = gated_fs::unrooted(&parent, |p| std::fs::remove_dir(p)).await;
-        }
+        let _ = gated_fs::unrooted(&folder, |dir| std::fs::remove_dir(dir)).await;
     }
 
     /// After a restart: a hold folder no pending entry names is left from a pick that is over, so
@@ -917,7 +904,6 @@ impl Inner {
                                             }
                                         }
                                     }
-                                    let _ = gated_fs::remove_dir(passes, &root);
                                     Ok(())
                                 })
                             },
@@ -944,7 +930,6 @@ impl Inner {
                     }
                 }
             }
-            let _ = std::fs::remove_dir(root_p);
             Ok(())
         })
         .await;

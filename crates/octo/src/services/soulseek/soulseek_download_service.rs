@@ -106,6 +106,33 @@ use octo_core::lidarr::lidarr_track_fetcher::LidarrStep;
 /// library-action quarantine.
 pub const INCOMING_FOLDER_NAME: &str = ".octo-incoming";
 
+/// The folders inside the incoming folder that every download of a kind shares.
+const SHARED_INCOMING_FOLDERS: [&str; 7] = [
+    "held",
+    "lidarr",
+    "lidarr-held",
+    "prefetch",
+    "replacing",
+    "slskd",
+    "spotiflac",
+];
+
+/// Whether `path` is the incoming folder or one of the folders inside it that downloads share.
+/// They stay while empty: a download running beside the one that just finished has made sure of
+/// them and is about to write there. The folders of one download inside them go as usual.
+pub(crate) fn is_shared_incoming_folder(path: &Path) -> bool {
+    let is_incoming = |folder: &Path| {
+        folder
+            .file_name()
+            .is_some_and(|name| name == INCOMING_FOLDER_NAME)
+    };
+    is_incoming(path)
+        || (path.parent().is_some_and(is_incoming)
+            && path
+                .file_name()
+                .is_some_and(|name| SHARED_INCOMING_FOLDERS.iter().any(|shared| name == *shared)))
+}
+
 /// slskd's default name for the folder a transfer is written into before it is moved.
 pub const DEFAULT_INCOMPLETE_FOLDER_NAME: &str = "incomplete";
 
@@ -5787,7 +5814,7 @@ pub(super) fn remove_dir_with_pass(passes: Option<&PassSet>, path: &str) -> Resu
         Some(passes) => gated_fs::remove_dir(passes, Path::new(path)),
         None => {
             let _allow = UNROOTED.allow(Path::new(path));
-            gated_fs::unrooted_sync(Path::new(path), |p| std::fs::remove_dir(p))
+            gated_fs::unrooted_remove_dir(Path::new(path))
         }
     }
 }

@@ -1225,6 +1225,51 @@ fn receipts_and_undo_create_enforce_folder_and_job_folder_rules() {
     assert!(!job_path.exists());
 }
 
+/// The incoming folder and the folders in it that downloads share stay while empty, however they
+/// are removed; a download's own folder inside them goes.
+#[test]
+fn folders_downloads_share_stay_and_a_downloads_own_folder_goes() {
+    let tmp = tempdir().expect("tempdir");
+    let music = tmp.path().join("music");
+    fs::create_dir_all(&music).expect("music");
+    let roots = Roots::new(&music, None);
+    let ops: Arc<dyn FileOps> = Arc::new(RealFileOps);
+    let passes = PassSet::new(
+        [make_pass(
+            Target::MusicRoot,
+            &music,
+            Arc::new(AtomicU64::new(1)),
+            &roots,
+            ops,
+            None,
+        )],
+        roots,
+    );
+    for shared in [
+        "",
+        "held",
+        "lidarr",
+        "lidarr-held",
+        "prefetch",
+        "replacing",
+        "slskd",
+        "spotiflac",
+    ] {
+        let folder = music.join(".octo-incoming").join(shared);
+        let own = folder.join("one-download");
+        let made = gated_fs::create_dir_all(&passes, &own).expect("made");
+
+        gated_fs::remove_dir(&passes, &own).expect("its own folder goes");
+        let refused = gated_fs::remove_dir(&passes, &folder).expect_err("a shared folder stays");
+        assert!(refused.as_root_file().expect("RootFileError").is_not_empty());
+        for receipt in made.iter().rev().skip(1) {
+            gated_fs::undo_create(receipt).expect_err("a shared folder stays when its maker fails");
+        }
+        assert!(folder.is_dir(), "{}", folder.display());
+        assert!(!own.exists(), "{}", own.display());
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn intermediate_and_final_symlinks_cannot_escape_proven_root() {

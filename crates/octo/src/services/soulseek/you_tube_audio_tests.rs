@@ -184,6 +184,87 @@ async fn opus_and_m4a_keep_youtubes_audio_packets_and_mp3_encodes_them() {
     assert!(left.is_empty(), "no fetched stream is left behind: {left:?}");
 }
 
+/// A shim that answers only after another download beside this one was placed and tidied up the
+/// empty folders it left.
+struct ShimBesideAPlacement {
+    shim: FakeShim,
+    music: String,
+    incoming: String,
+    passes: Option<PassSet>,
+}
+
+#[async_trait]
+impl PreviewSource for ShimBesideAPlacement {
+    async fn open_whole(&self, video_id: &str) -> Result<WholePreview, Failure> {
+        self.shim.open_whole(video_id).await
+    }
+
+    async fn open_heard(&self, video_id: &str, itag: Option<u32>) -> Result<WholePreview, Failure> {
+        match &self.passes {
+            Some(passes) => BaseDownloadService::try_remove_empty_parents_with_access(
+                passes,
+                Some(&self.incoming),
+                &self.music,
+            ),
+            None => BaseDownloadService::try_remove_empty_parents(Some(&self.incoming), &self.music),
+        }
+        self.shim.open_heard(video_id, itag).await
+    }
+}
+
+/// Downloads run side by side: one placed while another waits for YouTube's answer tidies up its
+/// own folders, and the waiting one still lands in the incoming folder they share.
+#[tokio::test]
+async fn a_download_placed_while_youtube_answers_leaves_the_other_its_folder() {
+    use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
+    use crate::services::gate::test_kit::TestGate;
+
+    let streams_dir = tempfile::tempdir().expect("a temp dir");
+    let pool = tempfile::tempdir().expect("a pool");
+    for gated in [true, false] {
+        let music = tempfile::tempdir().expect("a music folder");
+        let test_gate = gated.then(|| TestGate::new(music.path(), pool.path()));
+        let passes = match &test_gate {
+            Some(test_gate) => {
+                let mut unlocked = test_gate.mint_unlocked();
+                match test_gate
+                    .gate
+                    .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+                    .await
+                {
+                    PointOneOutcome::Pass(pass) => Some(pass.into_passes()),
+                    other => panic!("expected pass, got {other:?}"),
+                }
+            }
+            None => None,
+        };
+        let root = music.path().to_string_lossy().into_owned();
+        let incoming = combine(&root, INCOMING_FOLDER_NAME);
+        let source = ShimBesideAPlacement {
+            shim: shim(streams_dir.path()),
+            music: root,
+            incoming: incoming.clone(),
+            passes: passes.as_ref().map(PassSet::for_child),
+        };
+
+        let saved = fetch_with_pass(
+            &source,
+            "vid",
+            YouTubeDownloadFormat::Opus,
+            &incoming,
+            STALL,
+            passes.as_ref(),
+            &mut |_, _| {},
+        )
+        .await;
+
+        let Ok(YouTubeAudio::Saved(path)) = saved else {
+            panic!("gated {gated}: the download landed: {saved:?}");
+        };
+        assert!(Path::new(&path).is_file(), "gated {gated}: {path}");
+    }
+}
+
 #[tokio::test]
 async fn a_format_youtube_lacks_falls_to_the_other_stream_kept_as_it_comes() {
     let dir = tempfile::tempdir().expect("a temp dir");

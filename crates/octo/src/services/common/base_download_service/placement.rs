@@ -2339,7 +2339,7 @@ impl BaseDownloadService {
                 Err(_) => break,
             };
             let _allow = crate::services::gate::UNROOTED.allow(Path::new(&current));
-            if !empty || gated_fs::unrooted_sync(Path::new(&current), |p| std::fs::remove_dir(p)).is_err() {
+            if !empty || gated_fs::unrooted_remove_dir(Path::new(&current)).is_err() {
                 break;
             }
             current = get_directory_name(&current).unwrap_or_default();
