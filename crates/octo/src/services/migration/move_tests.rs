@@ -20,6 +20,8 @@ use super::{
 };
 use crate::app::{AppState, TestServices};
 use crate::services::accounts::{CreateUserInput, UserRoles};
+use crate::services::own_library::kinds::{PassKind, PassPhase};
+use crate::services::own_library::state::PassNow;
 use crate::services::playlist_files;
 use crate::services::user_data::{ItemType, PlayQueueRecord, USERDATA_SCHEMA, UserAnnotation, format_utc};
 
@@ -201,21 +203,41 @@ impl Kit {
         panic!("library 2 never held its {songs} songs");
     }
 
+    /// Reconciles as the background worker does: once more when a scan began meanwhile.
     async fn reconcile(&self) {
-        library_map::land_waiting(
-            &self.state.own_library,
-            &self.state.accounts,
-            &self.state.user_data,
+        for _ in 0..20 {
+            let before = self.quiet_library().await;
+            library_map::land_waiting(
+                &self.state.own_library,
+                &self.state.accounts,
+                &self.state.user_data,
+            )
+            .await
+            .expect("libraries");
+            reconcile_pending_source_aliases(
+                &self.state.own_library,
+                &self.state.accounts,
+                &self.state.user_data,
+            )
+            .await
+            .expect("reconcile");
+            let now = self.state.own_library.state().get();
+            if now.pass.is_none() && now.last_pass.as_ref().map(|pass| pass.pass) == before {
+                return;
+            }
+        }
+        panic!("the library never stopped scanning");
+    }
+
+    async fn quiet_library(&self) -> Option<i64> {
+        let state = self.state.own_library.state();
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            state.wait_for(|state| state.pass.is_none()),
         )
         .await
-        .expect("libraries");
-        reconcile_pending_source_aliases(
-            &self.state.own_library,
-            &self.state.accounts,
-            &self.state.user_data,
-        )
-        .await
-        .expect("reconcile");
+        .expect("a quiet library");
+        state.get().last_pass.as_ref().map(|pass| pass.pass)
     }
 
     async fn ask(&self, sql: &'static str) -> Vec<Row> {
@@ -1275,6 +1297,83 @@ async fn songs_without_a_match_are_listed_after_the_first_scan() {
     kit.reconcile().await;
     let after = super::unmatched(&kit.state.user_data).await.expect("read");
     assert!(lists_it(&after), "and then it is");
+    kit.end().await;
+}
+
+#[tokio::test]
+async fn a_scan_that_stops_unfinished_does_not_leave_a_move_looking_forever() {
+    let mut kit = Kit::new("0.65.0");
+    kit.put_the_music_there();
+    kit.run().await;
+    kit.start_the_library().await;
+    kit.reconcile().await;
+
+    let state = kit.state.own_library.state();
+    let debounce = Duration::from_millis(300);
+    let stop = CancellationToken::new();
+    let worker = tokio::spawn(super::drive_migration_reconciler_loop(
+        kit.state.own_library.clone(),
+        kit.state.accounts.clone(),
+        kit.state.user_data.clone(),
+        std::sync::Arc::default(),
+        stop.clone(),
+        debounce,
+    ));
+    let seen = || {
+        let now = state.get();
+        (
+            now.last_pass.map(|pass| pass.pass),
+            now.counts.present,
+            now.commits,
+        )
+    };
+    let mut settled = seen();
+    loop {
+        tokio::time::sleep(debounce * 4).await;
+        let now = seen();
+        if now == settled && state.get().pass.is_none() {
+            break;
+        }
+        settled = now;
+    }
+    let looking = async || {
+        super::unmatched(&kit.state.user_data)
+            .await
+            .expect("read")
+            .looking
+    };
+    kit.tell("DELETE FROM moved_state WHERE kind = 'tried';").await;
+    assert!(looking().await);
+
+    state.update(|now| now.commits += 1);
+    let woken = seen();
+    tokio::time::sleep(debounce / 3).await;
+    state.update(|now| {
+        now.pass = Some(PassNow {
+            lib: 1,
+            pass: 1,
+            kind: PassKind::Whole,
+            phase: PassPhase::Listing,
+            started_ms: 0,
+            listed: 0,
+            to_read: 0,
+            read: 0,
+        });
+    });
+    tokio::time::sleep(debounce * 4).await;
+    assert!(looking().await, "a scan was open when Octo looked");
+    assert_eq!(seen(), woken, "nothing but the scan's end can wake Octo");
+    state.update(|now| now.pass = None);
+
+    for _ in 0..60 {
+        if !looking().await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!looking().await, "Octo looked again once the scan was gone");
+    stop.cancel();
+    worker.await.expect("worker");
     kit.end().await;
 }
 

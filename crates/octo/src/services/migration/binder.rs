@@ -123,6 +123,7 @@ pub async fn drive_migration_reconciler_loop(
     if own_library.live_store().is_some()
         && is_reconcile_ready(&initial_snap)
         && run_reconcile_pass(&own_library, &accounts, &user_data).await
+        && is_reconcile_ready(&own_library.state().get())
     {
         last_watermark = Some(state_watermark(&initial_snap));
     }
@@ -195,7 +196,11 @@ pub async fn drive_migration_reconciler_loop(
         }
 
         let succeeded = run_reconcile_pass(&own_library, &accounts, &user_data).await;
-        if succeeded && let ReconcilerWake::State(wm) = wake {
+        let quiet = is_reconcile_ready(&own_library.state().get());
+        if succeeded
+            && quiet
+            && let ReconcilerWake::State(wm) = wake
+        {
             last_watermark = Some(wm);
         }
     }
