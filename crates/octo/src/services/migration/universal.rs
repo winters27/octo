@@ -3,6 +3,13 @@
 //! `OwnServerUpgradeBinder` (tenant-scoped in-place upgrade from streaming `external_track`
 //! rows to owned local `library.db` songs).
 
+mod carry;
+#[cfg(test)]
+mod move_tests;
+mod playlists;
+mod plays;
+mod waiting;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -14,29 +21,30 @@ use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
+use carry::{Carrier, Matched, Person};
+use plays::{SongPlaces, roll_up_plays};
+
 use super::matcher::MigrationLibraryIndex;
 use super::model::{
     AmbiguousPreviewRow, AnnotationKind, MatchSummary, MatchTier, MigrationBundle, MigrationItemErrorView,
-    PlaylistPreviewRow, SourceAnnotation, SourceKind, SourceTrack, TrackMatch, UniversalInspectRequest,
-    UniversalInspectResponse, UniversalRunReport, UniversalRunRequest,
+    PlaylistPreviewRow, SourceAnnotation, SourceKind, SourcePersonView, SourceTrack, TrackMatch,
+    UniversalInspectRequest, UniversalInspectResponse, UniversalRunReport, UniversalRunRequest,
 };
 use super::normalizer::normalize_file_path;
 use super::preflight::{
     PreflightInput, PreflightLibraryRoot, PreflightSampleTrack, probe_music_files_preflight,
 };
 use super::reader::MigrationError;
-use super::sources::extract_bundle;
+use super::sources::{READ_WHILE_RUNNING, extract_bundle};
 use crate::app::AppState;
 use crate::services::accounts::AccountService;
 use crate::services::backup::snapshot::SnapshotReason;
 use crate::services::imports::{ImportKeys, ImportTrack};
-use crate::services::library_server::routing_for_external_track;
 use crate::services::own_library::id_authority::{IdKind, live_key};
 use crate::services::own_library::service::{IMPORT_OPEN_WAIT, OwnLibraryService};
 use crate::services::own_library::state::Mounted;
 use crate::services::user_data::{
-    ExternalTrackRecord, ItemType, MigrationJobItemError, MigrationJobRecord, UpdatePlaylistPatch,
-    UserAnnotation, UserDataService,
+    ItemType, MigrationJobItemError, MigrationJobRecord, UserAnnotation, UserDataService,
 };
 
 const SESSION_TTL: Duration = Duration::from_secs(30 * 60);
@@ -50,7 +58,8 @@ struct StoredSession {
     bundle: MigrationBundle,
     matches: Vec<TrackMatch>,
     summary: MatchSummary,
-    inspected_for_user: String,
+    /// The libraries the matches were made in.
+    libraries: Option<Vec<i64>>,
     prefix_from: Option<String>,
     prefix_to: String,
 }
@@ -315,6 +324,7 @@ pub async fn inspect_universal(
         play_events_count: bundle.play_events.len(),
         radios_count: bundle.radios.len(),
         source_users: bundle.source_users.clone(),
+        people: people_in(&state.accounts, &bundle).await?,
         ambiguous_samples,
         warnings: bundle.warnings.clone(),
         rollback_notes: vec![
@@ -340,7 +350,7 @@ pub async fn inspect_universal(
             bundle,
             matches,
             summary,
-            inspected_for_user: target_user,
+            libraries: allowed_libs,
             prefix_from,
             prefix_to,
         },
@@ -374,9 +384,7 @@ pub async fn run_universal_migration(
         .await
         .map_err(|e| MigrationError::Failed(format!("Could not open userdata.db: {e}")))?;
 
-    let target_user = resolve_target_username(state, req.target_username.as_deref()).await;
-    let allowed_libs = allowed_libraries_for_user(&state.accounts, &target_user).await?;
-    let allowed_index = Arc::new(library_index(state, allowed_libs.as_deref()).await?);
+    let people = people_to_move(state, req, &session.bundle).await?;
 
     let started_utc = state.user_data.now_utc_str();
     let job_id = format!("job-{}", uuid::Uuid::new_v4().simple());
@@ -397,520 +405,40 @@ pub async fn run_universal_migration(
     SESSIONS.lock().remove(&session_key);
 
     let bundle = session.bundle;
-    let matches = if target_user.eq_ignore_ascii_case(&session.inspected_for_user) {
-        session.matches
-    } else {
-        let idx_ref = Arc::clone(&allowed_index);
-        let tracks_clone = bundle.tracks.clone();
-        let roots_clone = bundle.source_roots.clone();
-        let source_kind = bundle.source_kind;
-        let prefix_from = session.prefix_from.clone();
-        let prefix_to = session.prefix_to.clone();
-        let (rematched, _) = tokio::task::spawn_blocking(move || {
-            let pfx = prefix_from.as_deref().map(|f| (f, prefix_to.as_str()));
-            idx_ref.match_all(&tracks_clone, source_kind, &roots_clone, pfx)
-        })
-        .await
-        .map_err(|e| MigrationError::Failed(format!("Track re-matching task failed: {e}")))?;
-        rematched
-    };
-    let mut item_errors: Vec<MigrationJobItemError> = Vec::new();
-    let mut notes: Vec<String> = Vec::new();
-
-    // Multi-user household isolation: if the source server exposed multiple accounts, scope
-    // playlists, favorites, and play history strictly to the selected source user rather than
-    // merging every household member's private data into one Octo account.
-    let source_user_filter: Option<String> = if let Some(explicit) = req
-        .source_username
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(explicit.to_string())
-    } else if bundle.source_users.len() > 1 {
-        let picked = bundle
-            .source_users
-            .iter()
-            .find(|u| u.eq_ignore_ascii_case(&target_user))
-            .cloned()
-            .unwrap_or_else(|| bundle.source_users[0].clone());
-        notes.push(format!(
-            "Multi-user source detected ({} users): imported items belonging to '{picked}'. Select another source user to import their profile separately.",
-            bundle.source_users.len()
-        ));
-        Some(picked)
-    } else {
-        None
-    };
-
-    let user_matches_filter = |owner: Option<&str>| -> bool {
-        match (&source_user_filter, owner) {
-            (Some(want), Some(actual)) => actual.eq_ignore_ascii_case(want),
-            (Some(_), None) => true, // Unowned/shared server items remain eligible.
-            (None, _) => true,
-        }
-    };
-
-    let selected_set: Option<HashSet<&str>> = req
-        .selected_playlist_ids
-        .as_ref()
-        .map(|list| list.iter().map(String::as_str).collect());
-
-    let selected_playlists: Vec<&super::model::SourcePlaylist> = bundle
-        .playlists
+    let mut known = vec![Matched {
+        libraries: session.libraries,
+        matches: Arc::new(session.matches),
+    }];
+    let mut carrier = Carrier::new(
+        state,
+        &bundle,
+        req,
+        (session.prefix_from, session.prefix_to),
+        started_utc.clone(),
+        people.len() > 1,
+    );
+    let missing_words = bundle
+        .warnings
         .iter()
-        .filter(|pl| {
-            user_matches_filter(pl.owner_username.as_deref())
-                && selected_set
-                    .as_ref()
-                    .is_none_or(|sel| sel.contains(pl.source_playlist_id.as_str()))
-        })
-        .collect();
-
-    let filtered_annotations: Vec<&super::model::SourceAnnotation> = bundle
-        .annotations
-        .iter()
-        .filter(|ann| {
-            matches!(ann.kind, AnnotationKind::Song) && user_matches_filter(ann.username.as_deref())
-        })
-        .collect();
-
-    let filtered_play_events: Vec<&super::model::SourcePlayEvent> = bundle
-        .play_events
-        .iter()
-        .filter(|ev| user_matches_filter(ev.username.as_deref()))
-        .collect();
-
-    // Only create streaming external_track rows and TrickleQueue acquisitions for tracks actually
-    // referenced by selected playlists or imported favorites/annotations (never unchecked playlists).
-    let mut referenced_indices: HashSet<usize> = HashSet::new();
-    for pl in &selected_playlists {
-        for &idx in &pl.track_indices {
-            referenced_indices.insert(idx);
+        .filter(|words| !words.ends_with(READ_WHILE_RUNNING));
+    carrier.notes.extend(missing_words.cloned());
+    carrier.notes.extend(people_left_out(&bundle, &people));
+    for person in &people {
+        if let Err(e) = carrier.carry(person, &mut known).await {
+            let label = format!("What belongs to {}", person.target);
+            carrier.fail("person", &person.target, label, e);
         }
     }
-    for ann in &filtered_annotations {
-        if ann.starred || ann.rating > 0 || ann.play_count > 0 {
-            referenced_indices.insert(ann.track_idx);
-        }
-    }
-    for ev in &filtered_play_events {
-        referenced_indices.insert(ev.track_idx);
-    }
-
-    // Resolve each referenced track index to either an owned local song ID (verified against
-    // target_user's LibraryScope + outside_root = 0) OR a durable `external_track` ID.
-    let library_song_count = allowed_index.len();
-    let stage_unbound =
-        req.hybrid_stream_unmatched || (bundle.source_kind.descriptor().is_server && library_song_count == 0);
-    let source_roots_json = (!bundle.source_roots.is_empty())
-        .then(|| serde_json::to_string(&bundle.source_roots).ok())
-        .flatten();
-    let mut resolved_ids: HashMap<usize, (String, bool)> = HashMap::new();
-    let mut external_records: Vec<ExternalTrackRecord> = Vec::new();
-    let mut unmatched_tracks: Vec<&SourceTrack> = Vec::new();
-    let mut owned_matched = 0usize;
-
-    for m in &matches {
-        if !referenced_indices.contains(&m.track_idx) {
-            continue;
-        }
-        let Some(tr) = bundle.tracks.get(m.track_idx) else {
-            continue;
-        };
-        if let Some(override_id) = req
-            .track_overrides
-            .get(&m.track_idx)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
-            if allowed_index.contains_song_id(override_id) {
-                resolved_ids.insert(m.track_idx, (override_id.to_string(), true));
-                owned_matched += 1;
-                continue;
-            }
-            item_errors.push(MigrationJobItemError {
-                phase: "overrides".to_string(),
-                item_key: override_id.to_string(),
-                item_label: format!("{} - {}", tr.artist, tr.title),
-                error_message: format!(
-                    "Manual match target '{override_id}' is not in {target_user}'s accessible library."
-                ),
-            });
-            continue;
-        }
-        if let Some(local_id) = &m.matched_song_id
-            && allowed_index.contains_song_id(local_id)
-        {
-            resolved_ids.insert(m.track_idx, (local_id.clone(), true));
-            owned_matched += 1;
-            continue;
-        }
-
-        unmatched_tracks.push(tr);
-        if stage_unbound {
-            let track_key = import_key_for_source_track(tr);
-            let mut rec = ExternalTrackRecord {
-                ext_id: String::new(),
-                track_key,
-                title: tr.title.clone(),
-                artist: tr.artist.clone(),
-                album: tr.album.clone().unwrap_or_default(),
-                duration_secs: tr.duration_secs,
-                isrc: tr.isrc.clone(),
-                spotify_uri: tr.spotify_uri.clone(),
-                youtube_video_id: tr.youtube_video_id.clone(),
-                source_kind: bundle.source_kind.id().to_string(),
-                bound_song_id: None,
-                bound_utc: None,
-                created_utc: started_utc.clone(),
-                source_path: tr.file_path.clone(),
-                source_roots_json: source_roots_json.clone(),
-                path_prefix_from: session.prefix_from.clone(),
-                path_prefix_to: session.prefix_from.as_ref().map(|_| session.prefix_to.clone()),
-            };
-            let ext_id = state
-                .external_id_registry
-                .register(routing_for_external_track(&rec));
-            rec.ext_id = ext_id.clone();
-            external_records.push(rec);
-            resolved_ids.insert(m.track_idx, (ext_id, false));
-        }
-    }
-
-    let streaming_hybrid_tracks = if !external_records.is_empty() {
-        match state.user_data.upsert_external_tracks(&external_records).await {
-            Ok(n) => n,
-            Err(e) => {
-                item_errors.push(MigrationJobItemError {
-                    phase: "external_tracks".to_string(),
-                    item_key: "batch".to_string(),
-                    item_label: format!("{} hybrid streaming tracks", external_records.len()),
-                    error_message: e.to_string(),
-                });
-                0
-            }
-        }
-    } else {
-        0
-    };
-
-    // Commit annotations (stars, ratings, play counts) atomically in one batch tx + durable
-    // pending favorites for hybrid tracks. Update `existing_ann` in-memory as we go so multiple
-    // source annotations mapping to the same local song accumulate cleanly!
-    let mut pending_favorites_saved = 0usize;
-    let mut existing_ann = state
-        .user_data
-        .annotations_map(&target_user, ItemType::Song)
-        .await
-        .unwrap_or_default();
-    let mut dirty_annotations: HashMap<String, UserAnnotation> = HashMap::new();
-
-    for ann in &filtered_annotations {
-        let Some((song_id, is_owned)) = resolved_ids.get(&ann.track_idx) else {
-            continue;
-        };
-        if !*is_owned {
-            if ann.starred || ann.rating > 0 || ann.play_count > 0 {
-                match state
-                    .user_data
-                    .upsert_pending_annotation(
-                        &target_user,
-                        song_id,
-                        ann.starred,
-                        ann.rating,
-                        ann.play_count,
-                        ann.starred_utc.as_deref(),
-                        ann.last_played_utc.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(()) => {
-                        if ann.starred || ann.rating > 0 {
-                            pending_favorites_saved += 1;
-                        }
-                    }
-                    Err(e) => item_errors.push(MigrationJobItemError {
-                        phase: "pending_favorites".to_string(),
-                        item_key: song_id.clone(),
-                        item_label: bundle
-                            .tracks
-                            .get(ann.track_idx)
-                            .map(|t| format!("{} - {}", t.artist, t.title))
-                            .unwrap_or_else(|| song_id.clone()),
-                        error_message: e.to_string(),
-                    }),
-                }
-            }
-            continue;
-        }
-
-        let prev = existing_ann.get(song_id);
-        let merged_starred = ann.starred || prev.is_some_and(|p| p.starred);
-        let merged_rating = if req.keep_existing_ratings && prev.is_some_and(|p| p.rating > 0) {
-            prev.map(|p| p.rating).unwrap_or(ann.rating)
-        } else if ann.rating > 0 {
-            ann.rating
-        } else {
-            prev.map(|p| p.rating).unwrap_or(0)
-        };
-        let merged_plays = if req.keep_highest_play_count {
-            ann.play_count.max(prev.map(|p| p.play_count).unwrap_or(0))
-        } else {
-            ann.play_count
-                .saturating_add(prev.map(|p| p.play_count).unwrap_or(0))
-        };
-        let merged_starred_utc = if merged_starred {
-            ann.starred_utc
-                .clone()
-                .or_else(|| prev.and_then(|p| p.starred_utc.clone()))
-                .or_else(|| Some(started_utc.clone()))
-        } else {
-            None
-        };
-        let merged_last_played = match (
-            ann.last_played_utc.as_deref(),
-            prev.and_then(|p| p.last_played_utc.as_deref()),
-        ) {
-            (Some(a), Some(b)) => Some(if a >= b { a.to_string() } else { b.to_string() }),
-            (Some(a), None) => Some(a.to_string()),
-            (None, Some(b)) => Some(b.to_string()),
-            (None, None) => None,
-        };
-
-        let merged = UserAnnotation {
-            item_id: song_id.clone(),
-            starred: merged_starred,
-            starred_utc: merged_starred_utc,
-            rating: merged_rating,
-            play_count: merged_plays,
-            last_played_utc: merged_last_played,
-        };
-        existing_ann.insert(song_id.clone(), merged.clone());
-        dirty_annotations.insert(song_id.clone(), merged);
-    }
-
-    let annotations_imported = if !dirty_annotations.is_empty() {
-        let batch: Vec<UserAnnotation> = dirty_annotations.into_values().collect();
-        match state
-            .user_data
-            .upsert_annotations_batch(&target_user, ItemType::Song, &batch)
-            .await
-        {
-            Ok(n) => n,
-            Err(e) => {
-                item_errors.push(MigrationJobItemError {
-                    phase: "annotations".to_string(),
-                    item_key: "batch".to_string(),
-                    item_label: format!("{} song annotations", batch.len()),
-                    error_message: e.to_string(),
-                });
-                0
-            }
-        }
-    } else {
-        0
-    };
-
-    // Album and artist stars: matched against the live library the target user can see, written
-    // with their own kinds; the ones not in the library are counted in the job's notes.
-    let item_stars: Vec<&SourceAnnotation> = bundle
-        .annotations
-        .iter()
-        .filter(|ann| {
-            !matches!(ann.kind, AnnotationKind::Song) && user_matches_filter(ann.username.as_deref())
-        })
-        .collect();
-    let item_stars_imported = if item_stars.is_empty() {
-        0
-    } else {
-        let kinds: Vec<AnnotationKind> = item_stars.iter().map(|ann| ann.kind.clone()).collect();
-        let found = match state.own_library.live_store() {
-            Some(store) => {
-                let scope = allowed_libs.clone();
-                store
-                    .read(move |conn| match_item_stars(conn, &kinds, scope.as_deref()))
-                    .await
-                    .map_err(|e| e.to_string())
-            }
-            None => Ok(vec![Vec::new(); item_stars.len()]),
-        };
-        match found {
-            Ok(found) => {
-                if let Some(note) = item_stars_note(&item_stars, &found) {
-                    notes.push(note);
-                }
-                commit_item_stars(
-                    &state.user_data,
-                    &target_user,
-                    &item_stars,
-                    &found,
-                    req.keep_existing_ratings,
-                    &started_utc,
-                    &mut item_errors,
-                )
-                .await
-            }
-            Err(e) => {
-                item_errors.push(MigrationJobItemError {
-                    phase: "item_stars".to_string(),
-                    item_key: "library".to_string(),
-                    item_label: format!("{} album and artist stars", item_stars.len()),
-                    error_message: e,
-                });
-                0
-            }
-        }
-    };
-    let annotations_imported = annotations_imported + item_stars_imported;
-
-    // Commit deduplicated timestamped play events into `scrobble_history`.
-    let play_pairs: Vec<(String, String)> = filtered_play_events
-        .iter()
-        .filter_map(|ev| {
-            let (song_id, is_owned) = resolved_ids.get(&ev.track_idx)?;
-            if *is_owned {
-                Some((song_id.clone(), ev.played_utc.clone()))
-            } else {
-                None
-            }
-        })
-        .collect();
-    let play_events_imported = if !play_pairs.is_empty() {
-        match state
-            .user_data
-            .insert_scrobble_history_dedup(&target_user, &play_pairs)
-            .await
-        {
-            Ok(n) => n,
-            Err(e) => {
-                item_errors.push(MigrationJobItemError {
-                    phase: "scrobble_history".to_string(),
-                    item_key: "batch".to_string(),
-                    item_label: format!("{} play history events", play_pairs.len()),
-                    error_message: e.to_string(),
-                });
-                0
-            }
-        }
-    } else {
-        0
-    };
-
-    // Commit selected playlists (merge with dedup OR disambiguated copy).
-    let mut existing_playlists = state
-        .user_data
-        .list_visible_playlists(&target_user, Some(&target_user))
-        .await
-        .unwrap_or_default();
-    let mut used_playlist_names: HashSet<String> = existing_playlists
-        .iter()
-        .map(|p| p.name.to_ascii_lowercase())
-        .collect();
-
-    let mut playlists_imported = 0usize;
-    let mut playlists_merged = 0usize;
-    let mut smart_playlists_imported = 0usize;
-
-    for pl in &selected_playlists {
-        if let Some(rules) = &pl.smart_rules {
-            let final_name = disambiguate_playlist_name(
-                &pl.name,
-                bundle.source_kind.display_name(),
-                &mut used_playlist_names,
-            );
-            match state
-                .user_data
-                .create_smart_playlist(&target_user, &final_name, &pl.comment, pl.public, rules)
-                .await
-            {
-                Ok(_) => smart_playlists_imported += 1,
-                Err(e) => item_errors.push(MigrationJobItemError {
-                    phase: "smart_playlists".to_string(),
-                    item_key: pl.source_playlist_id.clone(),
-                    item_label: final_name,
-                    error_message: e.to_string(),
-                }),
-            }
-            continue;
-        }
-
-        let song_ids: Vec<String> = pl
-            .track_indices
-            .iter()
-            .filter_map(|i| resolved_ids.get(i).map(|(id, _)| id.clone()))
-            .collect();
-        if song_ids.is_empty() {
-            continue;
-        }
-
-        let existing_idx = existing_playlists
-            .iter()
-            .position(|e| e.name.eq_ignore_ascii_case(&pl.name) && !e.is_smart());
-
-        if req.merge_playlists
-            && let Some(eidx) = existing_idx
-        {
-            let existing = &existing_playlists[eidx];
-            let mut have: HashSet<String> = existing.song_ids.iter().cloned().collect();
-            let mut to_add: Vec<String> = Vec::new();
-            for id in song_ids {
-                if have.insert(id.clone()) {
-                    to_add.push(id);
-                }
-            }
-            if !to_add.is_empty() {
-                match state
-                    .user_data
-                    .update_playlist(
-                        &existing.id,
-                        &target_user,
-                        true,
-                        UpdatePlaylistPatch {
-                            add_song_ids: to_add,
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                {
-                    Ok(updated) => {
-                        existing_playlists[eidx] = updated;
-                        playlists_merged += 1;
-                    }
-                    Err(e) => item_errors.push(MigrationJobItemError {
-                        phase: "playlists".to_string(),
-                        item_key: pl.source_playlist_id.clone(),
-                        item_label: pl.name.clone(),
-                        error_message: e.to_string(),
-                    }),
-                }
-            } else {
-                playlists_merged += 1;
-            }
-        } else {
-            let final_name = disambiguate_playlist_name(
-                &pl.name,
-                bundle.source_kind.display_name(),
-                &mut used_playlist_names,
-            );
-            match state
-                .user_data
-                .create_manual_playlist(&target_user, &final_name, &pl.comment, pl.public, song_ids)
-                .await
-            {
-                Ok(created) => {
-                    existing_playlists.push(created);
-                    playlists_imported += 1;
-                }
-                Err(e) => item_errors.push(MigrationJobItemError {
-                    phase: "playlists".to_string(),
-                    item_key: pl.source_playlist_id.clone(),
-                    item_label: final_name,
-                    error_message: e.to_string(),
-                }),
-            }
-        }
-    }
+    carrier.settle().await;
+    let Carrier {
+        counts,
+        mut notes,
+        mut item_errors,
+        owned,
+        missing,
+        ..
+    } = carrier;
+    let owned_matched = owned.len();
 
     // Commit internet radios (deduplicated by stream URL).
     let mut radios_imported = 0usize;
@@ -943,44 +471,8 @@ pub async fn run_universal_migration(
         }
     }
 
-    // Optional 1-click background Diff-Curation into TrickleQueue (offloaded via spawn_blocking).
-    let queued_to_acquire = if req.acquire_missing && !unmatched_tracks.is_empty() {
-        let import_tracks: Vec<ImportTrack> = unmatched_tracks
-            .iter()
-            .map(|tr| ImportTrack {
-                key: import_key_for_source_track(tr),
-                title: tr.title.clone(),
-                artist: tr.artist.clone(),
-                album: tr.album.clone(),
-                seconds: tr.duration_secs,
-                isrc: tr.isrc.clone(),
-                ..Default::default()
-            })
-            .collect();
-        let imports = Arc::clone(&state.imports);
-        let owner = target_user.clone();
-        let missing = import_tracks.len();
-        let queued =
-            tokio::task::spawn_blocking(move || imports.enqueue_migration_tracks(&owner, &import_tracks))
-                .await
-                .unwrap_or(Ok(0));
-        match queued {
-            Ok(added) => {
-                if added > 0 {
-                    notes.push(format!(
-                        "Queued {added} missing tracks for gentle background acquisition; each playlist entry and favorite will upgrade in place to owned FLAC as files arrive."
-                    ));
-                }
-                added
-            }
-            Err(refused) => {
-                notes.push(format!(
-                    "{} The {missing} missing tracks were not queued to download.",
-                    refused.words()
-                ));
-                0
-            }
-        }
+    let queued_to_acquire = if req.acquire_missing {
+        queue_missing(state, &bundle, &missing, &mut notes).await
     } else {
         0
     };
@@ -1004,8 +496,9 @@ pub async fn run_universal_migration(
     }
 
     // Build and cache RFC 4180 unmatched CSV (neutralizing spreadsheet formula injection).
-    if !unmatched_tracks.is_empty() {
-        let csv = build_unmatched_csv(&unmatched_tracks);
+    if !missing.is_empty() {
+        let tracks: Vec<&SourceTrack> = missing.iter().map(|(idx, _)| &bundle.tracks[*idx]).collect();
+        let csv = build_unmatched_csv(&tracks);
         store_unmatched_csv(job_id.clone(), csv);
     }
 
@@ -1021,18 +514,26 @@ pub async fn run_universal_migration(
         source_label: bundle.source_label.clone(),
         status: status.to_string(),
         pre_snapshot_taken,
-        target_username: target_user,
+        target_username: people
+            .iter()
+            .map(|person| person.target.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
         owned_matched,
-        streaming_hybrid_tracks,
+        streaming_hybrid_tracks: counts.streaming_hybrid_tracks,
         queued_to_acquire,
-        playlists_imported,
-        playlists_merged,
-        smart_playlists_imported,
-        annotations_imported,
-        pending_favorites_saved,
-        play_events_imported,
+        playlists_imported: counts.playlists_imported,
+        playlists_merged: counts.playlists_merged,
+        smart_playlists_imported: counts.smart_playlists_imported,
+        annotations_imported: counts.annotations_imported,
+        pending_favorites_saved: counts.pending_favorites_saved,
+        play_events_imported: counts.play_events_imported,
         radios_imported,
-        unmatched_count: unmatched_tracks.len(),
+        bookmarks_imported: counts.bookmarks_imported,
+        play_queues_imported: counts.play_queues_imported,
+        songs_dated: counts.songs_dated,
+        albums_dated: counts.albums_dated,
+        unmatched_count: missing.len(),
         switched_to_octo_mode,
         item_errors: item_errors
             .iter()
@@ -1054,7 +555,7 @@ pub async fn run_universal_migration(
         status: status.to_string(),
         phase: "done".to_string(),
         total_items: session.summary.total,
-        processed_items: owned_matched + streaming_hybrid_tracks,
+        processed_items: owned_matched + counts.streaming_hybrid_tracks,
         pre_snapshot_id,
         report_json: serde_json::to_string(&report).ok(),
         started_utc,
@@ -1066,6 +567,193 @@ pub async fn run_universal_migration(
     }
 
     Ok(report)
+}
+
+/// What each person of the source holds, with the Octo account of the same name.
+async fn people_in(
+    accounts: &AccountService,
+    bundle: &MigrationBundle,
+) -> Result<Vec<SourcePersonView>, MigrationError> {
+    let users = accounts
+        .list_users()
+        .await
+        .map_err(|e| MigrationError::Failed(format!("Could not verify account list: {e}")))?;
+    let mut people: Vec<SourcePersonView> = bundle
+        .source_users
+        .iter()
+        .map(|name| SourcePersonView {
+            name: name.clone(),
+            target_username: users
+                .iter()
+                .find(|user| user.username.eq_ignore_ascii_case(name))
+                .map(|user| user.username.clone()),
+            ..Default::default()
+        })
+        .collect();
+    let slots: HashMap<String, usize> = bundle
+        .source_users
+        .iter()
+        .enumerate()
+        .map(|(at, name)| (name.to_ascii_lowercase(), at))
+        .collect();
+    let slot = |name: &Option<String>| slots.get(&name.as_deref()?.to_ascii_lowercase()).copied();
+    let mut played: HashSet<(usize, usize)> = HashSet::new();
+    for ann in &bundle.annotations {
+        if let Some(at) = slot(&ann.username) {
+            people[at].favorites += usize::from(ann.starred);
+            if ann.play_count > 0 {
+                played.insert((at, ann.track_idx));
+            }
+        }
+    }
+    for event in &bundle.play_events {
+        played.extend(slot(&event.username).map(|at| (at, event.track_idx)));
+    }
+    for (at, _) in played {
+        people[at].played += 1;
+    }
+    for list in &bundle.playlists {
+        if let Some(at) = slot(&list.owner_username) {
+            people[at].playlists += 1;
+        }
+    }
+    Ok(people)
+}
+
+/// Whose things go to which account in this run. Without a choice, one person of the source is
+/// brought over: the one with the account's name, or else the first.
+async fn people_to_move(
+    state: &AppState,
+    req: &UniversalRunRequest,
+    bundle: &MigrationBundle,
+) -> Result<Vec<Person>, MigrationError> {
+    if req.people.is_empty() {
+        let target = resolve_target_username(state, req.target_username.as_deref()).await;
+        let chosen = req
+            .source_username
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        let source = chosen.or_else(|| {
+            let names = &bundle.source_users;
+            let same_name = names.iter().find(|name| name.eq_ignore_ascii_case(&target));
+            (names.len() > 1).then(|| same_name.unwrap_or(&names[0]).clone())
+        });
+        return Ok(vec![Person { source, target }]);
+    }
+    let mut people: Vec<Person> = Vec::with_capacity(req.people.len());
+    for pair in &req.people {
+        let name = pair.source_username.trim();
+        let Some(source) = bundle
+            .source_users
+            .iter()
+            .find(|known| known.eq_ignore_ascii_case(name))
+        else {
+            return Err(MigrationError::InvalidInput(format!(
+                "{} has no person called '{name}'.",
+                bundle.source_kind.display_name()
+            )));
+        };
+        let wanted = pair.target_username.trim();
+        let account = state
+            .accounts
+            .get_user_by_username(wanted)
+            .await
+            .map_err(|e| MigrationError::Failed(format!("Could not verify account list: {e}")))?;
+        let Some(account) = account else {
+            return Err(MigrationError::InvalidInput(format!(
+                "Octo has no account called '{wanted}' for {source}. Create it first, then move again."
+            )));
+        };
+        if !people.iter().any(|person| person.source.as_ref() == Some(source)) {
+            people.push(Person {
+                source: Some(source.clone()),
+                target: account.username,
+            });
+        }
+    }
+    Ok(people)
+}
+
+/// Names the people of the source this run doesn't bring over, or nothing when it brings all.
+fn people_left_out(bundle: &MigrationBundle, people: &[Person]) -> Option<String> {
+    let moved = |name: &str| {
+        people.iter().any(|person| {
+            person
+                .source
+                .as_deref()
+                .is_none_or(|source| source.eq_ignore_ascii_case(name))
+        })
+    };
+    let left: Vec<String> = bundle
+        .source_users
+        .iter()
+        .filter(|name| !moved(name))
+        .cloned()
+        .collect();
+    (!left.is_empty()).then(|| {
+        format!(
+            "This move didn't bring over what belongs to {}. Scan again to move {} too.",
+            super::sources::names_list(&left),
+            if left.len() == 1 {
+                "that person"
+            } else {
+                "those people"
+            }
+        )
+    })
+}
+
+/// Queues the songs Octo doesn't have for downloading, each for the person whose move needs it.
+async fn queue_missing(
+    state: &AppState,
+    bundle: &MigrationBundle,
+    missing: &[(usize, String)],
+    notes: &mut Vec<String>,
+) -> usize {
+    let mut by_person: Vec<(&str, Vec<ImportTrack>)> = Vec::new();
+    for (idx, person) in missing {
+        let track = &bundle.tracks[*idx];
+        let wanted = ImportTrack {
+            key: import_key_for_source_track(track),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            seconds: track.duration_secs,
+            isrc: track.isrc.clone(),
+            ..Default::default()
+        };
+        match by_person.iter_mut().find(|(name, _)| name == person) {
+            Some((_, tracks)) => tracks.push(wanted),
+            None => by_person.push((person, vec![wanted])),
+        }
+    }
+    let mut added = 0usize;
+    for (person, tracks) in by_person {
+        let imports = Arc::clone(&state.imports);
+        let owner = person.to_string();
+        let queued = tokio::task::spawn_blocking(move || imports.enqueue_migration_tracks(&owner, &tracks))
+            .await
+            .unwrap_or(Ok(0));
+        match queued {
+            Ok(count) => added += count,
+            Err(refused) => {
+                notes.push(format!(
+                    "{} The {} missing tracks were not queued to download.",
+                    refused.words(),
+                    missing.len()
+                ));
+                break;
+            }
+        }
+    }
+    if added > 0 {
+        notes.push(format!(
+            "Queued {added} missing tracks for gentle background acquisition; each playlist entry and favorite will upgrade in place to owned FLAC as files arrive."
+        ));
+    }
+    added
 }
 
 /// `OwnServerUpgradeBinder`: reconciles unbound streaming `external_track` rows against
@@ -1168,11 +856,14 @@ pub async fn reconcile_unbound_tracks_with(
     let active_users_count = all_users.iter().filter(|u| !u.disabled).count();
 
     let mut upgraded = 0usize;
+    let mut bound_songs: HashSet<String> = HashSet::new();
+    let mut whole_moves: Vec<(String, ItemType, String, String)> = Vec::new();
     for m in matches {
         if m.tier.is_auto_matched()
             && let Some(local_id) = m.matched_song_id
             && let Some(ext) = unbound.get(m.track_idx)
         {
+            let mut for_everyone = !has_accounts;
             let outcome = if has_accounts {
                 let Some(&lib_id) = song_libs.get(&local_id) else {
                     continue;
@@ -1186,6 +877,7 @@ pub async fn reconcile_unbound_tracks_with(
                     continue;
                 }
                 let mark_globally_bound = active_users_count > 0 && allowed_users.len() == active_users_count;
+                for_everyone = mark_globally_bound;
                 user_data
                     .bind_external_track_for_users(
                         &ext.ext_id,
@@ -1201,8 +893,31 @@ pub async fn reconcile_unbound_tracks_with(
                 && out.bound
             {
                 upgraded += 1;
+                if for_everyone {
+                    whole_moves.push((
+                        ext.source_kind.clone(),
+                        ItemType::Song,
+                        ext.ext_id.clone(),
+                        local_id.clone(),
+                    ));
+                }
+                bound_songs.insert(local_id);
             }
         }
+    }
+    if bound_songs.is_empty() {
+        return Ok(upgraded);
+    }
+    let failed = |e: String| MigrationError::Failed(format!("Could not finish the upgraded songs: {e}"));
+    user_data
+        .rekey_migrated_entities(&whole_moves, &user_data.now_utc_str())
+        .await
+        .map_err(|e| failed(e.to_string()))?;
+    let places = SongPlaces::read(&store).await.map_err(failed)?;
+    for user in &all_users {
+        roll_up_plays(user_data, &places, &user.username, &bound_songs)
+            .await
+            .map_err(failed)?;
     }
     Ok(upgraded)
 }
@@ -1210,27 +925,6 @@ pub async fn reconcile_unbound_tracks_with(
 fn import_key_for_source_track(tr: &SourceTrack) -> String {
     ImportKeys::for_spotify(tr.spotify_uri.as_deref())
         .unwrap_or_else(|| ImportKeys::for_words(Some(&tr.artist), Some(&tr.title)))
-}
-
-fn disambiguate_playlist_name(
-    base_name: &str,
-    source_name: &str,
-    used_lower: &mut HashSet<String>,
-) -> String {
-    if used_lower.insert(base_name.to_ascii_lowercase()) {
-        return base_name.to_string();
-    }
-    let tagged = format!("{base_name} ({source_name})");
-    if used_lower.insert(tagged.to_ascii_lowercase()) {
-        return tagged;
-    }
-    for n in 2..1000 {
-        let candidate = format!("{base_name} ({source_name} {n})");
-        if used_lower.insert(candidate.to_ascii_lowercase()) {
-            return candidate;
-        }
-    }
-    format!("{base_name} ({})", uuid::Uuid::new_v4().simple())
 }
 
 async fn resolve_target_username(state: &AppState, requested: Option<&str>) -> String {
@@ -1408,7 +1102,7 @@ pub(super) fn item_stars_note(stars: &[&SourceAnnotation], found: &[Vec<String>]
         .collect();
     (!parts.is_empty()).then(|| {
         format!(
-            "Starred but not in your library, so not carried over: {}.",
+            "Starred but not in your library yet: {}. The star shows as soon as Octo has the music.",
             parts.join(" and ")
         )
     })
@@ -1522,6 +1216,7 @@ mod tests {
     use super::*;
     use crate::app::TestServices;
     use crate::services::migration::model::SourceFilePayload;
+    use crate::services::user_data::ExternalTrackRecord;
 
     #[tokio::test]
     async fn zero_wait_hybrid_migration_streams_day_one_and_upgrades_in_place_when_local_lands() {
@@ -1571,6 +1266,7 @@ mod tests {
                 session_id: preview.session_id,
                 target_username: Some("brandon".to_string()),
                 source_username: None,
+                people: Vec::new(),
                 selected_playlist_ids: None,
                 merge_playlists: true,
                 keep_highest_play_count: true,
@@ -1716,6 +1412,7 @@ mod tests {
                 session_id: preview.session_id,
                 target_username: Some("alice".to_string()),
                 source_username: None,
+                people: Vec::new(),
                 selected_playlist_ids: Some(vec![keep_id]),
                 merge_playlists: true,
                 keep_highest_play_count: true,

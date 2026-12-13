@@ -7,7 +7,17 @@
 //! - History & files: Last.fm & ListenBrainz (keyless live API + offline export), batch
 //!   M3U / M3U8 / PLS / XSPF / CSV / TXT playlists.
 
-use std::collections::HashMap;
+pub(super) mod dates;
+mod fetch;
+mod jellyfin;
+mod jellyfin_db;
+mod listens;
+mod plex;
+mod streaming;
+mod subsonic;
+mod table;
+
+use std::collections::{BTreeSet, HashMap};
 use std::io::{Cursor, Read};
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Deref;
@@ -21,10 +31,12 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
+use listens::{LISTENBRAINZ_API, extract_listenbrainz_live, extract_scrobble_export_files};
+use streaming::{extract_spotify_or_csv_files, extract_youtube_files, report_unread};
+
 use super::model::{
     AnnotationKind, ConnectionProbeRequest, ConnectionProbeResponse, DetectedSourcePath, MigrationBundle,
-    SourceAnnotation, SourceFilePayload, SourceKind, SourcePlayEvent, SourcePlaylist, SourceRadio,
-    SourceTrack, UniversalInspectRequest,
+    SourceAnnotation, SourceFilePayload, SourceKind, SourcePlaylist, SourceTrack, UniversalInspectRequest,
 };
 use super::normalizer::{clean_streaming_title, clean_youtube_track, normalize_file_path};
 use super::reader::MigrationError;
@@ -34,8 +46,6 @@ const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ZIP_UNPACKED: usize = 128 * 1024 * 1024;
 const MAX_ZIP_ENTRIES: usize = 2_000;
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_API_PAGES: usize = 500;
-const MAX_API_TRACKS: usize = 500_000;
 const MAX_SQLITE_SNAPSHOT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
@@ -130,8 +140,12 @@ impl Resolve for SafeDnsResolver {
 }
 
 fn build_http_client() -> Result<reqwest::Client, MigrationError> {
+    build_http_client_with(Duration::from_secs(12))
+}
+
+fn build_http_client_with(timeout: Duration) -> Result<reqwest::Client, MigrationError> {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
+        .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(Arc::new(SafeDnsResolver))
         .user_agent("Octo-Migration/1.0")
@@ -286,12 +300,12 @@ fn open_sqlite_readonly(path: &str) -> Result<ReadOnlySqlite, MigrationError> {
     }
     let p = Path::new(trimmed);
     if !p.is_file() {
-        return Err(MigrationError::OpenFailed(format!(
+        return Err(MigrationError::InvalidInput(format!(
             "Could not find database file at '{trimmed}'."
         )));
     }
     let meta = std::fs::metadata(p)
-        .map_err(|e| MigrationError::OpenFailed(format!("Could not inspect '{trimmed}': {e}")))?;
+        .map_err(|e| MigrationError::InvalidInput(format!("Could not inspect '{trimmed}': {e}")))?;
     if meta.len() > MAX_SQLITE_SNAPSHOT_BYTES {
         return Err(MigrationError::InvalidInput(format!(
             "Database file '{trimmed}' exceeds the 2 GiB safety limit."
@@ -301,7 +315,7 @@ fn open_sqlite_readonly(path: &str) -> Result<ReadOnlySqlite, MigrationError> {
     std::fs::File::open(p)
         .and_then(|mut f| f.read_exact(&mut header))
         .map_err(|_| {
-            MigrationError::OpenFailed(format!("'{trimmed}' is not a valid SQLite database file."))
+            MigrationError::InvalidInput(format!("'{trimmed}' is not a valid SQLite database file."))
         })?;
     if &header != SQLITE_MAGIC {
         return Err(MigrationError::InvalidInput(format!(
@@ -312,8 +326,9 @@ fn open_sqlite_readonly(path: &str) -> Result<ReadOnlySqlite, MigrationError> {
     let dir = tempfile::tempdir()
         .map_err(|e| MigrationError::Failed(format!("Could not create temp snapshot directory: {e}")))?;
     let copy_db = dir.path().join("source.db");
-    std::fs::copy(p, &copy_db)
-        .map_err(|e| MigrationError::OpenFailed(format!("Could not snapshot '{trimmed}' read-only: {e}")))?;
+    std::fs::copy(p, &copy_db).map_err(|e| {
+        MigrationError::InvalidInput(format!("Could not snapshot '{trimmed}' read-only: {e}"))
+    })?;
 
     let mut had_wal = false;
     let mut had_journal = false;
@@ -345,7 +360,7 @@ fn open_sqlite_readonly(path: &str) -> Result<ReadOnlySqlite, MigrationError> {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
     }
-    .map_err(|e| MigrationError::OpenFailed(format!("Could not open '{trimmed}' read-only: {e}")))?;
+    .map_err(|e| MigrationError::InvalidInput(format!("Could not open '{trimmed}' read-only: {e}")))?;
     Ok(ReadOnlySqlite {
         conn,
         _snapshot_dir: dir,
@@ -550,30 +565,20 @@ async fn probe_plex_api(url: &str, token: &str) -> ConnectionProbeResponse {
 }
 
 fn probe_jellyfin_sqlite(db_path: &str, kind: SourceKind) -> ConnectionProbeResponse {
-    let conn = match open_sqlite_readonly(db_path) {
-        Ok(c) => c,
+    let source = kind.display_name();
+    let people = match jellyfin_db::people_in(db_path, kind) {
+        Ok(people) => people,
         Err(e) => return probe_err(e.to_string()),
     };
-    let has_base: bool = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('TypedBaseItems','BaseItems')",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-        > 0;
-    if !has_base {
-        return probe_err(format!(
-            "File does not appear to be a {} library database.",
-            kind.display_name()
-        ));
-    }
     ConnectionProbeResponse {
         ok: true,
-        summary: format!("{} database verified read-only.", kind.display_name()),
-        server_name: Some(kind.display_name().to_string()),
+        summary: format!(
+            "{source} database readable ({})",
+            counted(people.len(), "person", "people")
+        ),
+        server_name: Some(source.to_string()),
         version: None,
-        detected_users: Vec::new(),
+        detected_users: people,
     }
 }
 
@@ -592,9 +597,10 @@ async fn probe_jellyfin_api(url: &str, token: &str, kind: SourceKind) -> Connect
     let Ok(client) = build_http_client() else {
         return probe_err("HTTP client unavailable.");
     };
+    let sign_in = media_server_sign_in(kind, tok);
     let info_resp = client
         .get(format!("{base}/System/Info"))
-        .header("X-Emby-Token", tok)
+        .header(sign_in.0, &sign_in.1)
         .send()
         .await;
     let (server_name, version) = match info_resp {
@@ -627,7 +633,7 @@ async fn probe_jellyfin_api(url: &str, token: &str, kind: SourceKind) -> Connect
     let mut users = Vec::new();
     if let Ok(ur) = client
         .get(format!("{base}/Users"))
-        .header("X-Emby-Token", tok)
+        .header(sign_in.0, &sign_in.1)
         .send()
         .await
         && ur.status().is_success()
@@ -652,6 +658,17 @@ async fn probe_jellyfin_api(url: &str, token: &str, kind: SourceKind) -> Connect
     }
 }
 
+/// The header a Jellyfin or Emby key goes in. Jellyfin 12 no longer reads the one Emby uses.
+fn media_server_sign_in(kind: SourceKind, key: &str) -> (&'static str, String) {
+    if kind == SourceKind::Emby {
+        ("X-Emby-Token", key.to_string())
+    } else {
+        ("Authorization", format!("MediaBrowser Token=\"{key}\""))
+    }
+}
+
+/// Signs in as a client of API 1.13, the first with tokens. A server that knows an older API
+/// than its client names turns it away, as Airsonic with its 1.15 does.
 fn subsonic_auth_params(user: &str, pass: &str) -> Vec<(String, String)> {
     let salt = format!("{:012x}", rand::random::<u64>());
     let mut hasher = md5::Md5::new();
@@ -661,7 +678,7 @@ fn subsonic_auth_params(user: &str, pass: &str) -> Vec<(String, String)> {
         ("u".to_string(), user.to_string()),
         ("t".to_string(), token),
         ("s".to_string(), salt),
-        ("v".to_string(), "1.16.1".to_string()),
+        ("v".to_string(), "1.13.0".to_string()),
         ("c".to_string(), "OctoMigration".to_string()),
         ("f".to_string(), "json".to_string()),
     ]
@@ -791,11 +808,11 @@ pub async fn extract_bundle(req: &UniversalInspectRequest) -> Result<MigrationBu
             if let Some(db) = req.db_path.as_deref().filter(|s| !s.trim().is_empty()) {
                 let db = db.trim().to_string();
                 let high_love = req.treat_high_ratings_as_loved;
-                tokio::task::spawn_blocking(move || extract_plex_sqlite(&db, high_love))
+                tokio::task::spawn_blocking(move || plex::from_database(&db, high_love))
                     .await
                     .map_err(|e| MigrationError::Failed(format!("Plex extraction failed: {e}")))?
             } else {
-                extract_plex_api(
+                plex::from_server(
                     req.server_url.as_deref().unwrap_or(""),
                     req.api_token.as_deref().unwrap_or(""),
                     req.treat_high_ratings_as_loved,
@@ -806,11 +823,11 @@ pub async fn extract_bundle(req: &UniversalInspectRequest) -> Result<MigrationBu
         SourceKind::Jellyfin | SourceKind::Emby => {
             if let Some(db) = req.db_path.as_deref().filter(|s| !s.trim().is_empty()) {
                 let db = db.trim().to_string();
-                tokio::task::spawn_blocking(move || extract_jellyfin_sqlite(&db, kind))
+                tokio::task::spawn_blocking(move || jellyfin_db::from_database(&db, kind))
                     .await
                     .map_err(|e| MigrationError::Failed(format!("Database extraction failed: {e}")))?
             } else {
-                extract_jellyfin_api(
+                jellyfin::from_server(
                     req.server_url.as_deref().unwrap_or(""),
                     req.api_token.as_deref().unwrap_or(""),
                     kind,
@@ -819,7 +836,7 @@ pub async fn extract_bundle(req: &UniversalInspectRequest) -> Result<MigrationBu
             }
         }
         SourceKind::OpenSubsonic => {
-            extract_opensubsonic_api(
+            subsonic::from_server(
                 req.server_url.as_deref().unwrap_or(""),
                 req.username.as_deref().unwrap_or(""),
                 req.password.as_deref().unwrap_or(""),
@@ -879,7 +896,7 @@ pub async fn extract_bundle(req: &UniversalInspectRequest) -> Result<MigrationBu
                 .await
                 .map_err(|e| MigrationError::Failed(format!("ListenBrainz parse failed: {e}")))?
             } else {
-                extract_listenbrainz_live(req.username.as_deref().unwrap_or("")).await
+                extract_listenbrainz_live(req.username.as_deref().unwrap_or(""), LISTENBRAINZ_API).await
             }
         }
         SourceKind::LastFm => {
@@ -924,6 +941,9 @@ impl BundleBuilder {
                 playlists: Vec::new(),
                 annotations: Vec::new(),
                 play_events: Vec::new(),
+                items: Vec::new(),
+                bookmarks: Vec::new(),
+                queues: Vec::new(),
                 radios: Vec::new(),
                 warnings: Vec::new(),
             },
@@ -965,6 +985,12 @@ impl BundleBuilder {
             if existing.duration_secs.is_none() {
                 existing.duration_secs = track.duration_secs;
             }
+            existing.added_ms = match (existing.added_ms, track.added_ms) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            existing.album_source_id = existing.album_source_id.take().or(track.album_source_id);
+            existing.artist_source_id = existing.artist_source_id.take().or(track.artist_source_id);
             return idx;
         }
         let idx = self.bundle.tracks.len();
@@ -974,969 +1000,72 @@ impl BundleBuilder {
         idx
     }
 
-    fn finish(self) -> MigrationBundle {
+    fn warn(&mut self, words: impl Into<String>) {
+        self.bundle.warnings.push(words.into());
+    }
+
+    /// Carries the star and rating of an album or artist. Its plays follow from its songs.
+    fn mark_item(&mut self, source_id: &str, kind: AnnotationKind, mark: SourceAnnotation) {
+        if mark.starred || mark.rating > 0 {
+            self.bundle.annotations.push(SourceAnnotation {
+                track_idx: 0,
+                kind,
+                source_item_id: Some(source_id.to_string()),
+                play_count: 0,
+                last_played_utc: None,
+                ..mark
+            });
+        }
+    }
+
+    /// Lists everyone who holds something, also one the source no longer names, so a move never
+    /// puts two people's things into one account.
+    fn finish(mut self) -> MigrationBundle {
+        let bundle = &mut self.bundle;
+        let marks = bundle.annotations.iter().map(|ann| &ann.username);
+        let plays = bundle.play_events.iter().map(|event| &event.username);
+        let lists = bundle.playlists.iter().map(|list| &list.owner_username);
+        let holding: BTreeSet<String> = marks.chain(plays).chain(lists).flatten().cloned().collect();
+        let unlisted = holding
+            .into_iter()
+            .filter(|name| !bundle.source_users.contains(name))
+            .collect::<Vec<_>>();
+        bundle.source_users.extend(unlisted);
         self.bundle
     }
 }
 
-// -----------------------------------------------------------------------------
-// 1. Plex / Plexamp (SQLite Read-Only + Live X-Plex-Token API)
-// -----------------------------------------------------------------------------
-
-fn extract_plex_sqlite(db_path: &str, high_ratings_loved: bool) -> Result<MigrationBundle, MigrationError> {
-    let conn = open_sqlite_readonly(db_path)?;
-    let mut b = BundleBuilder::new(SourceKind::Plex, format!("Plex DB ({db_path})"));
-    if conn.had_wal {
-        b.bundle.warnings.push(
-            "Plex database had an active -wal file; Octo snapshotted both the DB and WAL together read-only."
-                .to_string(),
-        );
-    }
-
-    // Read music library root paths for Pass 1 prefix stripping.
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT sl.root_path FROM section_locations sl
-         JOIN library_sections ls ON ls.id = sl.library_section_id
-         WHERE ls.section_type = 8",
-    ) && let Ok(iter) = stmt.query_map([], |r| r.get::<_, String>(0))
-    {
-        for root in iter.flatten() {
-            if !root.trim().is_empty() {
-                b.bundle.source_roots.push(root);
-            }
-        }
-    }
-
-    // Accounts map (account_id -> username)
-    let mut acct_names: HashMap<i64, String> = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare("SELECT id, name FROM accounts")
-        && let Ok(iter) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)))
-    {
-        for (id, name_opt) in iter.flatten() {
-            if let Some(name) = name_opt.filter(|s| !s.trim().is_empty()) {
-                acct_names.insert(id, name.clone());
-                b.bundle.source_users.push(name);
-            }
-        }
-    }
-
-    // Avoid ORDER BY on columns with Plex's custom `natural_sort` collation.
-    let mut plex_id_to_idx: HashMap<i64, usize> = HashMap::new();
-    let mut guid_to_idx: HashMap<String, usize> = HashMap::new();
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT t.id, t.guid, t.title, COALESCE(ar.title, ''), COALESCE(al.title, ''),
-                        t.duration, mp.file
-                 FROM metadata_items t
-                 LEFT JOIN metadata_items al ON al.id = t.parent_id
-                 LEFT JOIN metadata_items ar ON ar.id = al.parent_id
-                 LEFT JOIN media_items mi ON mi.metadata_item_id = t.id
-                 LEFT JOIN media_parts mp ON mp.media_item_id = mi.id
-                 WHERE t.metadata_type = 10",
-            )
-            .map_err(|e| MigrationError::Failed(format!("Could not read Plex tracks: {e}")))?;
-        let iter = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, Option<i64>>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                ))
-            })
-            .map_err(|e| MigrationError::Failed(format!("Could not query Plex tracks: {e}")))?;
-        for row in iter.flatten() {
-            let (plex_id, guid, title, artist, album, dur_ms, file_path) = row;
-            let dur_secs = dur_ms.filter(|&ms| ms > 0).map(|ms| (ms / 1000) as i32);
-            let idx = b.intern_track(SourceTrack {
-                source_id: Some(plex_id.to_string()),
-                file_path,
-                title,
-                artist,
-                album: if album.is_empty() { None } else { Some(album) },
-                duration_secs: dur_secs,
-                ..Default::default()
-            });
-            plex_id_to_idx.insert(plex_id, idx);
-            if let Some(g) = guid.filter(|s| !s.is_empty()) {
-                guid_to_idx.insert(g, idx);
-            }
-        }
-    }
-
-    // Per-account ratings & view counts from `metadata_item_settings`.
-    // Plex stores `last_viewed_at` as Unix epoch INTEGER on newer versions and TEXT on older ones.
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT account_id, guid, rating, view_count, last_viewed_at
-         FROM metadata_item_settings
-         WHERE (rating IS NOT NULL AND rating > 0) OR (view_count IS NOT NULL AND view_count > 0)",
-    ) && let Ok(iter) = stmt.query_map([], |r| {
-        let last_viewed = match r.get_ref(4)? {
-            rusqlite::types::ValueRef::Integer(ts) if ts > 0 => {
-                chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0).map(|dt| dt.to_rfc3339())
-            }
-            rusqlite::types::ValueRef::Real(ts) if ts > 0.0 => {
-                chrono::DateTime::<chrono::Utc>::from_timestamp(ts as i64, 0).map(|dt| dt.to_rfc3339())
-            }
-            rusqlite::types::ValueRef::Text(bytes) => {
-                let s = String::from_utf8_lossy(bytes).trim().to_string();
-                if s.is_empty() { None } else { Some(s) }
-            }
-            _ => None,
-        };
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, Option<f64>>(2)?,
-            r.get::<_, Option<i64>>(3)?,
-            last_viewed,
-        ))
-    }) {
-        let mut decode_errors = 0usize;
-        for row_res in iter {
-            let Ok((acct_id, guid, rating_opt, views_opt, last_viewed)) = row_res else {
-                decode_errors += 1;
-                continue;
-            };
-            let Some(&track_idx) = guid_to_idx.get(&guid) else {
-                continue;
-            };
-            let rating = rating_opt
-                .filter(|&v| v > 0.0)
-                .map(|v| ((v / 2.0).round() as i32).clamp(1, 5))
-                .unwrap_or(0);
-            let starred = high_ratings_loved && rating_opt.is_some_and(|v| v >= 9.0);
-            let play_count = views_opt.unwrap_or(0).max(0);
-            if rating > 0 || starred || play_count > 0 {
-                b.bundle.annotations.push(SourceAnnotation {
-                    username: acct_names.get(&acct_id).cloned(),
-                    track_idx,
-                    starred,
-                    starred_utc: if starred { last_viewed.clone() } else { None },
-                    rating,
-                    play_count,
-                    last_played_utc: last_viewed,
-                    kind: AnnotationKind::Song,
-                });
-            }
-        }
-        if decode_errors > 0 {
-            b.bundle.warnings.push(format!(
-                "Skipped {decode_errors} Plex rating/play rows with unexpected column types."
-            ));
-        }
-    }
-
-    // Manual audio playlists from `metadata_items` (type 15) + `play_queue_generators`.
-    if let Ok(mut pl_stmt) = conn.prepare("SELECT id, title FROM metadata_items WHERE metadata_type = 15")
-        && let Ok(pls) = pl_stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)))
-    {
-        for (pl_id, pl_name_opt) in pls.flatten() {
-            let pl_name = pl_name_opt.unwrap_or_else(|| format!("Plex Playlist {pl_id}"));
-            let mut items: Vec<(f64, usize)> = Vec::new();
-            if let Ok(mut item_stmt) = conn.prepare(
-                "SELECT metadata_item_id, \"order\" FROM play_queue_generators WHERE playlist_id = ?1",
-            ) && let Ok(rows) = item_stmt.query_map([pl_id], |r| {
-                Ok((
-                    r.get::<_, Option<i64>>(0)?,
-                    r.get::<_, Option<f64>>(1)?.unwrap_or(0.0),
-                ))
-            }) {
-                for (item_id_opt, ord) in rows.flatten() {
-                    if let Some(item_id) = item_id_opt
-                        && let Some(&tidx) = plex_id_to_idx.get(&item_id)
-                    {
-                        items.push((ord, tidx));
-                    }
-                }
-            }
-            if !items.is_empty() {
-                items.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                b.bundle.playlists.push(SourcePlaylist {
-                    source_playlist_id: format!("plex-{pl_id}"),
-                    owner_username: None,
-                    name: pl_name,
-                    comment: "Imported from Plex".to_string(),
-                    public: false,
-                    smart_rules: None,
-                    track_indices: items.into_iter().map(|(_, idx)| idx).collect(),
-                });
-            }
-        }
-    }
-
-    Ok(b.finish())
+/// A rating out of 10 as 1 to 5 stars; 0 when there is none.
+fn stars_of_ten(rating: Option<f64>) -> i32 {
+    rating
+        .filter(|rating| *rating > 0.0)
+        .map_or(0, |rating| ((rating / 2.0).round() as i32).clamp(1, 5))
 }
 
-async fn extract_plex_api(
-    url: &str,
-    token: &str,
-    high_ratings_loved: bool,
-) -> Result<MigrationBundle, MigrationError> {
-    let base = validate_remote_url(url)?;
-    let tok = token.trim();
-    if tok.is_empty() {
-        return Err(MigrationError::InvalidInput(
-            "Enter your Plex URL and X-Plex-Token, or switch to Plex Database file mode.".to_string(),
-        ));
-    }
-    let client = build_http_client()?;
-    let mut b = BundleBuilder::new(SourceKind::Plex, format!("Plex Server ({base})"));
-    let mut key_to_idx: HashMap<String, usize> = HashMap::new();
+/// The end of the notice that a database was read while its server ran. The preview explains it,
+/// and the report leaves it out, since nothing is missing.
+pub(super) const READ_WHILE_RUNNING: &str =
+    "database had an active -wal file; Octo snapshotted both the DB and WAL together read-only.";
 
-    let sec_resp = client
-        .get(format!("{base}/library/sections"))
-        .header("Accept", "application/json")
-        .header("X-Plex-Token", tok)
-        .send()
-        .await
-        .map_err(|e| MigrationError::OpenFailed(format!("Could not reach Plex: {e}")))?;
-    let sec_val = read_capped_json(sec_resp).await?;
-
-    let dirs = sec_val
-        .get("MediaContainer")
-        .and_then(|mc| mc.get("Directory"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    for dir in dirs {
-        if dir.get("type").and_then(Value::as_str) != Some("artist") {
-            continue;
-        }
-        let Some(sec_key) = dir.get("key").and_then(Value::as_str) else {
-            continue;
-        };
-        let mut start = 0usize;
-        let page = 1000usize;
-        let mut pages_fetched = 0usize;
-        loop {
-            if pages_fetched >= MAX_API_PAGES || b.bundle.tracks.len() >= MAX_API_TRACKS {
-                b.bundle
-                    .warnings
-                    .push("Stopped Plex track fetch after reaching safety pagination cap.".to_string());
-                break;
-            }
-            pages_fetched += 1;
-            let page_resp = client
-                .get(format!(
-                    "{base}/library/sections/{sec_key}/all?type=10&X-Plex-Container-Start={start}&X-Plex-Container-Size={page}"
-                ))
-                .header("Accept", "application/json")
-                .header("X-Plex-Token", tok)
-                .send()
-                .await
-                .map_err(|e| MigrationError::Failed(format!("Plex track fetch failed: {e}")))?;
-            let page_val = read_capped_json(page_resp).await.unwrap_or_default();
-            let items = page_val
-                .get("MediaContainer")
-                .and_then(|mc| mc.get("Metadata"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let count = items.len();
-            if count == 0 {
-                break;
-            }
-            for item in items {
-                let rating_key = item.get("ratingKey").and_then(Value::as_str).map(str::to_string);
-                let title = item
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let artist = item
-                    .get("originalTitle")
-                    .or_else(|| item.get("grandparentTitle"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let album = item
-                    .get("parentTitle")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let dur = item
-                    .get("duration")
-                    .and_then(Value::as_i64)
-                    .filter(|&ms| ms > 0)
-                    .map(|ms| (ms / 1000) as i32);
-                let file_path = item
-                    .get("Media")
-                    .and_then(Value::as_array)
-                    .and_then(|m| m.first())
-                    .and_then(|m| m.get("Part"))
-                    .and_then(Value::as_array)
-                    .and_then(|p| p.first())
-                    .and_then(|p| p.get("file"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let idx = b.intern_track(SourceTrack {
-                    source_id: rating_key.clone(),
-                    file_path,
-                    title,
-                    artist,
-                    album,
-                    duration_secs: dur,
-                    ..Default::default()
-                });
-                if let Some(rk) = rating_key {
-                    key_to_idx.insert(rk, idx);
-                }
-                let raw_rating = item.get("userRating").and_then(Value::as_f64);
-                let rating = raw_rating
-                    .filter(|&r| r > 0.0)
-                    .map(|r| ((r / 2.0).round() as i32).clamp(1, 5))
-                    .unwrap_or(0);
-                let starred = high_ratings_loved && raw_rating.is_some_and(|r| r >= 9.0);
-                let views = item.get("viewCount").and_then(Value::as_i64).unwrap_or(0);
-                if rating > 0 || starred || views > 0 {
-                    b.bundle.annotations.push(SourceAnnotation {
-                        username: None,
-                        track_idx: idx,
-                        starred,
-                        starred_utc: None,
-                        rating,
-                        play_count: views,
-                        last_played_utc: None,
-                        kind: AnnotationKind::Song,
-                    });
-                }
-            }
-            if count < page {
-                break;
-            }
-            start += page;
-        }
-    }
-
-    // Audio playlists (paginated so playlists > 1,000 tracks stay complete)
-    if let Ok(pl_resp) = client
-        .get(format!("{base}/playlists?playlistType=audio"))
-        .header("Accept", "application/json")
-        .header("X-Plex-Token", tok)
-        .send()
-        .await
-        && let Ok(pl_val) = read_capped_json(pl_resp).await
-        && let Some(arr) = pl_val
-            .get("MediaContainer")
-            .and_then(|mc| mc.get("Metadata"))
-            .and_then(Value::as_array)
-    {
-        for pl in arr {
-            let Some(rk) = pl.get("ratingKey").and_then(Value::as_str) else {
-                continue;
-            };
-            let pl_name = pl.get("title").and_then(Value::as_str).unwrap_or("Plex Playlist");
-            let mut indices = Vec::new();
-            let mut pstart = 0usize;
-            let psize = 1000usize;
-            for _ in 0..MAX_API_PAGES {
-                let Ok(ir) = client
-                    .get(format!(
-                        "{base}/playlists/{rk}/items?X-Plex-Container-Start={pstart}&X-Plex-Container-Size={psize}"
-                    ))
-                    .header("Accept", "application/json")
-                    .header("X-Plex-Token", tok)
-                    .send()
-                    .await
-                else {
-                    break;
-                };
-                let Ok(iv) = read_capped_json(ir).await else {
-                    break;
-                };
-                let tracks = iv
-                    .get("MediaContainer")
-                    .and_then(|mc| mc.get("Metadata"))
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let batch_len = tracks.len();
-                if batch_len == 0 {
-                    break;
-                }
-                for t in tracks {
-                    if let Some(trk) = t.get("ratingKey").and_then(Value::as_str)
-                        && let Some(&idx) = key_to_idx.get(trk)
-                    {
-                        indices.push(idx);
-                    }
-                }
-                if batch_len < psize {
-                    break;
-                }
-                pstart += batch_len;
-            }
-            if !indices.is_empty() {
-                b.bundle.playlists.push(SourcePlaylist {
-                    source_playlist_id: format!("plex-{rk}"),
-                    owner_username: None,
-                    name: pl_name.to_string(),
-                    comment: "Imported from Plex".to_string(),
-                    public: false,
-                    smart_rules: None,
-                    track_indices: indices,
-                });
-            }
-        }
-    }
-
-    Ok(b.finish())
+pub(super) fn counted(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
 }
 
-// -----------------------------------------------------------------------------
-// 2. Jellyfin / Emby (Live API Key REST + SQLite RO fallback)
-// -----------------------------------------------------------------------------
-
-async fn extract_jellyfin_api(
-    url: &str,
-    token: &str,
-    kind: SourceKind,
-) -> Result<MigrationBundle, MigrationError> {
-    let base = validate_remote_url(url)?;
-    let tok = token.trim();
-    if tok.is_empty() {
-        return Err(MigrationError::InvalidInput(format!(
-            "Enter your {} server URL and API key.",
-            kind.display_name()
-        )));
-    }
-    let client = build_http_client()?;
-    let mut b = BundleBuilder::new(kind, format!("{} ({base})", kind.display_name()));
-
-    let users_resp = client
-        .get(format!("{base}/Users"))
-        .header("X-Emby-Token", tok)
-        .send()
-        .await
-        .map_err(|e| MigrationError::OpenFailed(format!("Could not reach {}: {e}", kind.display_name())))?;
-    let users_val = read_capped_json(users_resp).await?;
-
-    let users = users_val.as_array().cloned().unwrap_or_default();
-    let mut item_id_to_idx: HashMap<String, usize> = HashMap::new();
-
-    // Fetch the shared audio catalog ONCE; if global /Items is restricted or empty,
-    // fall back once to the first user's scoped /Users/{uid}/Items endpoint.
-    let first_uid = users.first().and_then(|u| u.get("Id")).and_then(Value::as_str);
-    let catalog_endpoints: Vec<String> = match first_uid {
-        Some(uid) => vec![format!("{base}/Items"), format!("{base}/Users/{uid}/Items")],
-        None => vec![format!("{base}/Items")],
-    };
-    for endpoint in catalog_endpoints {
-        let mut start = 0usize;
-        let limit = 1000usize;
-        let mut pages_fetched = 0usize;
-        let mut fetched_any = false;
-        loop {
-            if pages_fetched >= MAX_API_PAGES || b.bundle.tracks.len() >= MAX_API_TRACKS {
-                b.bundle.warnings.push(format!(
-                    "Stopped {} catalog fetch after reaching safety pagination cap.",
-                    kind.display_name()
-                ));
-                break;
-            }
-            pages_fetched += 1;
-            let Ok(resp) = client
-                .get(format!(
-                    "{endpoint}?IncludeItemTypes=Audio&Recursive=true&Fields=Path,ProviderIds&StartIndex={start}&Limit={limit}"
-                ))
-                .header("X-Emby-Token", tok)
-                .send()
-                .await
-            else {
-                break;
-            };
-            if !resp.status().is_success() {
-                break;
-            }
-            let Ok(items_val) = read_capped_json(resp).await else {
-                break;
-            };
-            let items = items_val
-                .get("Items")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let count = items.len();
-            if count == 0 {
-                break;
-            }
-            fetched_any = true;
-            for item in items {
-                let idx = intern_jellyfin_audio(&mut b, &item);
-                if let Some(id) = item.get("Id").and_then(Value::as_str) {
-                    item_id_to_idx.insert(id.to_string(), idx);
-                }
-            }
-            if count < limit {
-                break;
-            }
-            start += count;
-        }
-        if fetched_any {
-            break;
-        }
-    }
-
-    for u in &users {
-        let Some(uid) = u.get("Id").and_then(Value::as_str) else {
-            continue;
-        };
-        let uname = u
-            .get("Name")
-            .and_then(Value::as_str)
-            .unwrap_or("Listener")
-            .to_string();
-        b.bundle.source_users.push(uname.clone());
-
-        // Fetch only this user's favorites and played tracks (not the full unplayed catalog).
-        let mut seen_user_items = std::collections::HashSet::new();
-        for filter in ["IsFavorite", "IsPlayed"] {
-            let mut start = 0usize;
-            let limit = 1000usize;
-            for _ in 0..MAX_API_PAGES {
-                let Ok(resp) = client
-                    .get(format!(
-                        "{base}/Users/{uid}/Items?IncludeItemTypes=Audio&Recursive=true&Filters={filter}&Fields=Path,ProviderIds&EnableUserData=true&StartIndex={start}&Limit={limit}"
-                    ))
-                    .header("X-Emby-Token", tok)
-                    .send()
-                    .await
-                else {
-                    break;
-                };
-                let Ok(items_val) = read_capped_json(resp).await else {
-                    break;
-                };
-                let items = items_val
-                    .get("Items")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let count = items.len();
-                if count == 0 {
-                    break;
-                }
-                for item in items {
-                    let Some(id) = item.get("Id").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    if !seen_user_items.insert(id.to_string()) {
-                        continue;
-                    }
-                    let idx = match item_id_to_idx.get(id).copied() {
-                        Some(existing) => existing,
-                        None => {
-                            let new_idx = intern_jellyfin_audio(&mut b, &item);
-                            item_id_to_idx.insert(id.to_string(), new_idx);
-                            new_idx
-                        }
-                    };
-                    if let Some(ud) = item.get("UserData") {
-                        let fav = ud.get("IsFavorite").and_then(Value::as_bool).unwrap_or(false);
-                        let plays = ud.get("PlayCount").and_then(Value::as_i64).unwrap_or(0);
-                        let last = ud
-                            .get("LastPlayedDate")
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
-                        if fav || plays > 0 {
-                            b.bundle.annotations.push(SourceAnnotation {
-                                username: Some(uname.clone()),
-                                track_idx: idx,
-                                starred: fav,
-                                starred_utc: if fav { last.clone() } else { None },
-                                rating: 0,
-                                play_count: plays,
-                                last_played_utc: last,
-                                kind: AnnotationKind::Song,
-                            });
-                        }
-                    }
-                }
-                if count < limit {
-                    break;
-                }
-                start += count;
-            }
-        }
-
-        // User playlists
-        if let Ok(pr) = client
-            .get(format!(
-                "{base}/Users/{uid}/Items?IncludeItemTypes=Playlist&Recursive=true"
-            ))
-            .header("X-Emby-Token", tok)
-            .send()
-            .await
-            && let Ok(pv) = read_capped_json(pr).await
-            && let Some(pls) = pv.get("Items").and_then(Value::as_array)
-        {
-            for pl in pls {
-                let Some(pid) = pl.get("Id").and_then(Value::as_str) else {
-                    continue;
-                };
-                let pname = pl.get("Name").and_then(Value::as_str).unwrap_or("Playlist");
-                if let Ok(ir) = client
-                    .get(format!("{base}/Playlists/{pid}/Items?UserId={uid}"))
-                    .header("X-Emby-Token", tok)
-                    .send()
-                    .await
-                    && let Ok(iv) = read_capped_json(ir).await
-                    && let Some(arr) = iv.get("Items").and_then(Value::as_array)
-                {
-                    let mut indices = Vec::new();
-                    for item in arr {
-                        if let Some(id) = item.get("Id").and_then(Value::as_str) {
-                            let idx = match item_id_to_idx.get(id).copied() {
-                                Some(existing) => existing,
-                                None => {
-                                    let new_idx = intern_jellyfin_audio(&mut b, item);
-                                    item_id_to_idx.insert(id.to_string(), new_idx);
-                                    new_idx
-                                }
-                            };
-                            indices.push(idx);
-                        }
-                    }
-                    if !indices.is_empty() {
-                        b.bundle.playlists.push(SourcePlaylist {
-                            source_playlist_id: format!("jf-{pid}"),
-                            owner_username: Some(uname.clone()),
-                            name: pname.to_string(),
-                            comment: format!("Imported from {}", kind.display_name()),
-                            public: false,
-                            smart_rules: None,
-                            track_indices: indices,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(b.finish())
-}
-
-fn intern_jellyfin_audio(b: &mut BundleBuilder, item: &Value) -> usize {
-    let item_id = item.get("Id").and_then(Value::as_str).map(str::to_string);
-    let title = item.get("Name").and_then(Value::as_str).unwrap_or("").to_string();
-    let artist = item
-        .get("Artists")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .and_then(Value::as_str)
-        .or_else(|| item.get("AlbumArtist").and_then(Value::as_str))
-        .unwrap_or("")
-        .to_string();
-    let album = item.get("Album").and_then(Value::as_str).map(str::to_string);
-    let dur = item
-        .get("RunTimeTicks")
-        .and_then(Value::as_i64)
-        .filter(|&t| t > 0)
-        .map(|t| (t / 10_000_000) as i32);
-    let mbz = item
-        .get("ProviderIds")
-        .and_then(|p| {
-            p.get("MusicBrainzRecording")
-                .or_else(|| p.get("MusicBrainzTrack"))
-        })
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let path = item.get("Path").and_then(Value::as_str).map(str::to_string);
-    b.intern_track(SourceTrack {
-        source_id: item_id,
-        file_path: path,
-        mbz_recording_id: mbz,
-        title,
-        artist,
-        album,
-        duration_secs: dur,
-        ..Default::default()
-    })
-}
-
-fn extract_jellyfin_sqlite(db_path: &str, kind: SourceKind) -> Result<MigrationBundle, MigrationError> {
-    let conn = open_sqlite_readonly(db_path)?;
-    let mut b = BundleBuilder::new(kind, format!("{} DB ({db_path})", kind.display_name()));
-    if conn.had_wal {
-        b.bundle.warnings.push(format!(
-            "{} database had an active -wal file; Octo snapshotted both the DB and WAL together read-only.",
-            kind.display_name()
-        ));
-    }
-
-    let table = if conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='BaseItems'",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-        > 0
-    {
-        "BaseItems"
+/// Up to ten names in quotation marks, and how many more there are.
+pub(super) fn names_list(names: &[String]) -> String {
+    const SHOWN: usize = 10;
+    let shown: Vec<String> = names
+        .iter()
+        .take(SHOWN)
+        .map(|name| format!("\"{name}\""))
+        .collect();
+    let more = names.len().saturating_sub(SHOWN);
+    if more == 0 {
+        shown.join(", ")
     } else {
-        "TypedBaseItems"
-    };
-
-    let sql = format!(
-        "SELECT Name, Album, Artists, Path, RunTimeTicks FROM {table}
-         WHERE Type LIKE '%Audio%' AND Path IS NOT NULL"
-    );
-    if let Ok(mut stmt) = conn.prepare(&sql)
-        && let Ok(iter) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<i64>>(4)?,
-            ))
-        })
-    {
-        for (title, album, artist, path, ticks) in iter.flatten() {
-            let dur = ticks.filter(|&t| t > 0).map(|t| (t / 10_000_000) as i32);
-            b.intern_track(SourceTrack {
-                file_path: path,
-                title,
-                artist,
-                album,
-                duration_secs: dur,
-                ..Default::default()
-            });
-        }
+        format!("{} and {more} more", shown.join(", "))
     }
-
-    Ok(b.finish())
 }
-
-// -----------------------------------------------------------------------------
-// 3. Generic OpenSubsonic / Subsonic / Airsonic / Gonic
-// -----------------------------------------------------------------------------
-
-async fn extract_opensubsonic_api(
-    url: &str,
-    user: &str,
-    pass: &str,
-) -> Result<MigrationBundle, MigrationError> {
-    let base = validate_remote_url(url)?;
-    let uname = user.trim();
-    if uname.is_empty() || pass.is_empty() {
-        return Err(MigrationError::InvalidInput(
-            "Enter your OpenSubsonic server URL, username, and password.".to_string(),
-        ));
-    }
-    let client = build_http_client()?;
-    let mut b = BundleBuilder::new(SourceKind::OpenSubsonic, format!("OpenSubsonic ({base})"));
-    b.bundle.source_users.push(uname.to_string());
-
-    // Starred songs
-    let st_resp = client
-        .get(format!("{base}/rest/getStarred2.view"))
-        .query(&subsonic_auth_params(uname, pass))
-        .send()
-        .await
-        .map_err(|e| MigrationError::OpenFailed(format!("Could not reach {base}: {e}")))?;
-    let st_val = read_capped_json(st_resp).await.unwrap_or_default();
-    if let Some(songs) = st_val
-        .pointer("/subsonic-response/starred2/song")
-        .and_then(Value::as_array)
-    {
-        for s in songs {
-            let idx = intern_subsonic_song(&mut b, s);
-            b.bundle.annotations.push(SourceAnnotation {
-                username: Some(uname.to_string()),
-                track_idx: idx,
-                starred: true,
-                starred_utc: s.get("starred").and_then(Value::as_str).map(str::to_string),
-                rating: s.get("userRating").and_then(Value::as_i64).unwrap_or(0) as i32,
-                play_count: s.get("playCount").and_then(Value::as_i64).unwrap_or(0),
-                last_played_utc: s.get("played").and_then(Value::as_str).map(str::to_string),
-                kind: AnnotationKind::Song,
-            });
-        }
-    }
-
-    // Starred albums and artists, matched to the library by name when the move runs.
-    if let Some(albums) = st_val
-        .pointer("/subsonic-response/starred2/album")
-        .and_then(Value::as_array)
-    {
-        for a in albums {
-            let title = ["name", "title", "album"]
-                .iter()
-                .find_map(|key| a.get(*key).and_then(Value::as_str))
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if title.is_empty() {
-                continue;
-            }
-            b.bundle.annotations.push(SourceAnnotation {
-                username: Some(uname.to_string()),
-                track_idx: 0,
-                starred: true,
-                starred_utc: a.get("starred").and_then(Value::as_str).map(str::to_string),
-                rating: a.get("userRating").and_then(Value::as_i64).unwrap_or(0) as i32,
-                play_count: 0,
-                last_played_utc: None,
-                kind: AnnotationKind::Album {
-                    title,
-                    album_artist: a
-                        .get("artist")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim()
-                        .to_string(),
-                    year: a
-                        .get("year")
-                        .and_then(Value::as_i64)
-                        .filter(|year| *year > 0)
-                        .and_then(|year| i32::try_from(year).ok()),
-                },
-            });
-        }
-    }
-    if let Some(artists) = st_val
-        .pointer("/subsonic-response/starred2/artist")
-        .and_then(Value::as_array)
-    {
-        for a in artists {
-            let Some(name) = a
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-            else {
-                continue;
-            };
-            b.bundle.annotations.push(SourceAnnotation {
-                username: Some(uname.to_string()),
-                track_idx: 0,
-                starred: true,
-                starred_utc: a.get("starred").and_then(Value::as_str).map(str::to_string),
-                rating: a.get("userRating").and_then(Value::as_i64).unwrap_or(0) as i32,
-                play_count: 0,
-                last_played_utc: None,
-                kind: AnnotationKind::Artist {
-                    name: name.to_string(),
-                },
-            });
-        }
-    }
-
-    // Playlists
-    if let Ok(pr) = client
-        .get(format!("{base}/rest/getPlaylists.view"))
-        .query(&subsonic_auth_params(uname, pass))
-        .send()
-        .await
-        && let Ok(pv) = read_capped_json(pr).await
-        && let Some(pls) = pv
-            .pointer("/subsonic-response/playlists/playlist")
-            .and_then(Value::as_array)
-    {
-        for pl in pls {
-            let Some(pid) = pl.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            let mut params = subsonic_auth_params(uname, pass);
-            params.push(("id".to_string(), pid.to_string()));
-            if let Ok(dr) = client
-                .get(format!("{base}/rest/getPlaylist.view"))
-                .query(&params)
-                .send()
-                .await
-                && let Ok(dv) = read_capped_json(dr).await
-                && let Some(entries) = dv
-                    .pointer("/subsonic-response/playlist/entry")
-                    .and_then(Value::as_array)
-            {
-                let mut indices = Vec::with_capacity(entries.len());
-                for s in entries {
-                    indices.push(intern_subsonic_song(&mut b, s));
-                }
-                b.bundle.playlists.push(SourcePlaylist {
-                    source_playlist_id: format!("os-{pid}"),
-                    owner_username: Some(uname.to_string()),
-                    name: pl
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Playlist")
-                        .to_string(),
-                    comment: pl
-                        .get("comment")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    public: pl.get("public").and_then(Value::as_bool).unwrap_or(false),
-                    smart_rules: None,
-                    track_indices: indices,
-                });
-            }
-        }
-    }
-
-    // Internet radio stations
-    if let Ok(rr) = client
-        .get(format!("{base}/rest/getInternetRadioStations.view"))
-        .query(&subsonic_auth_params(uname, pass))
-        .send()
-        .await
-        && let Ok(rv) = read_capped_json(rr).await
-        && let Some(stations) = rv
-            .pointer("/subsonic-response/internetRadioStations/internetRadioStation")
-            .and_then(Value::as_array)
-    {
-        for st in stations {
-            if let (Some(name), Some(stream)) = (
-                st.get("name").and_then(Value::as_str),
-                st.get("streamUrl").and_then(Value::as_str),
-            ) {
-                b.bundle.radios.push(SourceRadio {
-                    name: name.to_string(),
-                    stream_url: stream.to_string(),
-                    homepage_url: st
-                        .get("homePageUrl")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                });
-            }
-        }
-    }
-
-    Ok(b.finish())
-}
-
-fn intern_subsonic_song(b: &mut BundleBuilder, s: &Value) -> usize {
-    b.intern_track(SourceTrack {
-        source_id: s.get("id").and_then(Value::as_str).map(str::to_string),
-        file_path: s.get("path").and_then(Value::as_str).map(str::to_string),
-        isrc: s
-            .get("isrc")
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        mbz_recording_id: s.get("musicBrainzId").and_then(Value::as_str).map(str::to_string),
-        title: s.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
-        artist: s.get("artist").and_then(Value::as_str).unwrap_or("").to_string(),
-        album: s.get("album").and_then(Value::as_str).map(str::to_string),
-        duration_secs: s.get("duration").and_then(Value::as_i64).map(|d| d as i32),
-        track_number: s.get("track").and_then(Value::as_i64).map(|t| t as i32),
-        year: s.get("year").and_then(Value::as_i64).map(|y| y as i32),
-        ..Default::default()
-    })
-}
-
-// -----------------------------------------------------------------------------
-// 4. YouTube / YouTube Music (Playlist URL + Google Takeout ZIP/CSV/JSON)
-// -----------------------------------------------------------------------------
 
 fn is_valid_yt_list_id(id: &str) -> bool {
     (8..=128).contains(&id.len())
@@ -1989,7 +1118,7 @@ async fn extract_youtube_playlist_url(raw_url: &str) -> Result<MigrationBundle, 
         .header("Accept-Language", "en-US,en;q=0.9")
         .send()
         .await
-        .map_err(|e| MigrationError::OpenFailed(format!("Could not fetch YouTube playlist: {e}")))?;
+        .map_err(|e| MigrationError::InvalidInput(format!("Could not fetch YouTube playlist: {e}")))?;
     let html = read_capped_text(resp).await?;
 
     let mut b = BundleBuilder::new(SourceKind::YoutubeMusic, format!("YouTube Playlist ({list_id})"));
@@ -2039,12 +1168,10 @@ async fn extract_youtube_playlist_url(raw_url: &str) -> Result<MigrationBundle, 
 
     b.bundle.playlists.push(SourcePlaylist {
         source_playlist_id: format!("yt-{list_id}"),
-        owner_username: None,
         name: playlist_title,
         comment: "Imported from YouTube Music with pinned video previews".to_string(),
-        public: false,
-        smart_rules: None,
         track_indices,
+        ..Default::default()
     });
     Ok(b.finish())
 }
@@ -2095,136 +1222,19 @@ fn collect_yt_playlist_videos(v: &Value, out: &mut Vec<(String, String, String, 
     }
 }
 
-fn strip_takeout_watch_prefix(title: &str) -> &str {
-    for prefix in [
-        "Watched ",
-        "Regard\u{00e9} ",
-        "Vous avez regard\u{00e9} ",
-        "Angesehen: ",
-        "Visto ",
-        "Has visto ",
-        "Assistiu a ",
-        "Bekeken: ",
-        "\u{8996}\u{8074}\u{3057}\u{307e}\u{3057}\u{305f}: ",
-        "\u{c2dc}\u{ccad}\u{d568}: ",
-        "\u{041f}\u{0440}\u{043e}\u{0441}\u{043c}\u{043e}\u{0442}\u{0440}\u{0435}\u{043d}\u{043e}: ",
-    ] {
-        if let Some(rest) = title.strip_prefix(prefix) {
-            return rest.trim();
-        }
-    }
-    title.trim()
-}
-
-fn extract_youtube_files(files: &[(String, Vec<u8>)]) -> Result<MigrationBundle, MigrationError> {
-    let mut b = BundleBuilder::new(SourceKind::YoutubeMusic, "YouTube Music Export");
-    let mut expanded = expand_zip_files(files, &mut b.bundle.warnings)?;
-    if expanded.is_empty() {
-        expanded = files.to_vec();
-    }
-
-    for (name, bytes) in &expanded {
-        let lower = name.to_ascii_lowercase();
-        if lower.ends_with("watch-history.json") {
-            if let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(bytes) {
-                for entry in arr {
-                    let header = entry.get("header").and_then(Value::as_str).unwrap_or("");
-                    let sub_name = entry
-                        .pointer("/subtitles/0/name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if !header.eq_ignore_ascii_case("YouTube Music") && !sub_name.ends_with(" - Topic") {
-                        continue;
-                    }
-                    let raw_title_full = entry.get("title").and_then(Value::as_str).unwrap_or("");
-                    let raw_title = strip_takeout_watch_prefix(raw_title_full);
-                    let (artist, title) = clean_youtube_track(raw_title, sub_name);
-                    if title.is_empty() {
-                        continue;
-                    }
-                    let idx = b.intern_track(SourceTrack {
-                        title,
-                        artist,
-                        ..Default::default()
-                    });
-                    if let Some(ts) = entry.get("time").and_then(Value::as_str) {
-                        b.bundle.play_events.push(SourcePlayEvent {
-                            username: None,
-                            track_idx: idx,
-                            played_utc: ts.to_string(),
-                        });
-                    }
-                }
-            }
-        } else if (lower.ends_with(".csv") || lower.ends_with(".txt") || lower.ends_with(".json"))
-            && let Ok(lists) = ImportFileReader::read(name, bytes)
-        {
-            let is_likes = lower.contains("library-songs") || lower.contains("liked");
-            for list in lists {
-                let mut indices = Vec::with_capacity(list.tracks.len());
-                for t in list.tracks {
-                    let (artist, title) = clean_youtube_track(&t.title, &t.artist);
-                    let idx = b.intern_track(SourceTrack {
-                        title,
-                        artist,
-                        album: t.album,
-                        duration_secs: t.seconds,
-                        isrc: t.isrc,
-                        ..Default::default()
-                    });
-                    if is_likes {
-                        b.bundle.annotations.push(SourceAnnotation {
-                            username: None,
-                            track_idx: idx,
-                            starred: true,
-                            starred_utc: None,
-                            rating: 0,
-                            play_count: 0,
-                            last_played_utc: None,
-                            kind: AnnotationKind::Song,
-                        });
-                    }
-                    indices.push(idx);
-                }
-                if !indices.is_empty() {
-                    b.bundle.playlists.push(SourcePlaylist {
-                        source_playlist_id: format!("ytfile-{}", b.bundle.playlists.len()),
-                        owner_username: None,
-                        name: list.name,
-                        comment: "Imported from YouTube Music export".to_string(),
-                        public: false,
-                        smart_rules: None,
-                        track_indices: indices,
-                    });
-                }
-            }
-        }
-    }
-
-    if b.bundle.tracks.is_empty() {
-        return Err(MigrationError::InvalidInput(
-            "No YouTube Music tracks found in the uploaded files. Drop a TuneMyMusic CSV, music-library-songs.csv, or watch-history.json.".to_string(),
-        ));
-    }
-    Ok(b.finish())
-}
-
-// -----------------------------------------------------------------------------
-// 5. Apple Music / iTunes (`Library.xml` plist + Privacy ZIP/CSV)
-// -----------------------------------------------------------------------------
-
 fn extract_apple_files(files: &[(String, Vec<u8>)]) -> Result<MigrationBundle, MigrationError> {
     let mut b = BundleBuilder::new(SourceKind::AppleMusic, "Apple Music / iTunes Export");
     let expanded = expand_zip_files(files, &mut b.bundle.warnings)?;
+    let mut unread = Vec::new();
 
     for (name, bytes) in &expanded {
         let lower = name.to_ascii_lowercase();
         if lower.ends_with(".xml") || lower.ends_with(".plist") {
             let text = String::from_utf8_lossy(bytes);
             parse_itunes_library_xml(&text, &mut b);
-        } else if (lower.ends_with(".csv") || lower.ends_with(".txt") || lower.ends_with(".json"))
-            && let Ok(lists) = ImportFileReader::read(name, bytes)
-        {
+        } else if !(lower.ends_with(".csv") || lower.ends_with(".txt") || lower.ends_with(".json")) {
+            unread.push(name.clone());
+        } else if let Ok(lists) = ImportFileReader::read(name, bytes) {
             for list in lists {
                 let mut indices = Vec::with_capacity(list.tracks.len());
                 for t in list.tracks {
@@ -2241,17 +1251,18 @@ fn extract_apple_files(files: &[(String, Vec<u8>)]) -> Result<MigrationBundle, M
                 if !indices.is_empty() {
                     b.bundle.playlists.push(SourcePlaylist {
                         source_playlist_id: format!("am-{}", b.bundle.playlists.len()),
-                        owner_username: None,
                         name: list.name,
                         comment: "Imported from Apple Music".to_string(),
-                        public: false,
-                        smart_rules: None,
                         track_indices: indices,
+                        ..Default::default()
                     });
                 }
             }
+        } else if files.iter().any(|(picked, _)| picked == name) {
+            unread.push(name.clone());
         }
     }
+    report_unread(&mut b, &unread);
 
     if b.bundle.tracks.is_empty() {
         return Err(MigrationError::InvalidInput(
@@ -2291,6 +1302,9 @@ fn parse_itunes_library_xml(xml: &str, b: &mut BundleBuilder) {
                 let dur_secs = total_ms.filter(|&ms| ms > 0).map(|ms| (ms / 1000) as i32);
                 let track_num = plist_val(block, "Track Number").and_then(|s| s.parse::<i32>().ok());
                 let year = plist_val(block, "Year").and_then(|s| s.parse::<i32>().ok());
+                let added_ms = plist_val(block, "Date Added")
+                    .and_then(|raw| dates::parse(&raw))
+                    .map(|date| date.timestamp_millis());
 
                 let idx = b.intern_track(SourceTrack {
                     source_id: if tid.is_empty() { None } else { Some(tid.clone()) },
@@ -2302,6 +1316,7 @@ fn parse_itunes_library_xml(xml: &str, b: &mut BundleBuilder) {
                     duration_secs: dur_secs,
                     track_number: track_num,
                     year,
+                    added_ms,
                     ..Default::default()
                 });
                 if !tid.is_empty() {
@@ -2322,17 +1337,16 @@ fn parse_itunes_library_xml(xml: &str, b: &mut BundleBuilder) {
                 let play_count = plist_val(block, "Play Count")
                     .and_then(|s| s.parse::<i64>().ok())
                     .unwrap_or(0);
-                let play_date = plist_val(block, "Play Date UTC");
+                let play_date = plist_val(block, "Play Date UTC").and_then(|raw| dates::kept(&raw));
                 if rating > 0 || loved || play_count > 0 {
                     b.bundle.annotations.push(SourceAnnotation {
-                        username: None,
                         track_idx: idx,
                         starred: loved,
                         starred_utc: if loved { play_date.clone() } else { None },
                         rating,
                         play_count,
                         last_played_utc: play_date,
-                        kind: AnnotationKind::Song,
+                        ..Default::default()
                     });
                 }
             }
@@ -2357,25 +1371,29 @@ fn parse_itunes_library_xml(xml: &str, b: &mut BundleBuilder) {
                     continue;
                 }
                 let mut indices = Vec::new();
+                let mut gone = 0usize;
                 let mut tc = 0usize;
                 while let Some(tp) = block[tc..].find("<key>Track ID</key>") {
                     let slice = &block[tc + tp..];
-                    if let Some(tid) = plist_val(slice, "Track ID")
-                        && let Some(&idx) = track_id_map.get(&tid)
-                    {
-                        indices.push(idx);
+                    match plist_val(slice, "Track ID").and_then(|tid| track_id_map.get(&tid)) {
+                        Some(&idx) => indices.push(idx),
+                        None => gone += 1,
                     }
                     tc += tp + 19;
+                }
+                if gone > 0 {
+                    b.warn(format!(
+                        "The playlist \"{pl_name}\" arrives without {} that the library file doesn't describe.",
+                        counted(gone, "song", "songs")
+                    ));
                 }
                 if !indices.is_empty() {
                     b.bundle.playlists.push(SourcePlaylist {
                         source_playlist_id: format!("itunes-{}", b.bundle.playlists.len()),
-                        owner_username: None,
                         name: pl_name,
                         comment: "Imported from Apple Music / iTunes".to_string(),
-                        public: false,
-                        smart_rules: None,
                         track_indices: indices,
+                        ..Default::default()
                     });
                 }
             }
@@ -2535,128 +1553,6 @@ pub(crate) fn xml_unescape(s: &str) -> String {
     out
 }
 
-// -----------------------------------------------------------------------------
-// 6. Spotify / TIDAL / Qobuz / TuneMyMusic / Soundiiz
-// -----------------------------------------------------------------------------
-
-fn extract_spotify_or_csv_files(
-    files: &[(String, Vec<u8>)],
-    kind: SourceKind,
-) -> Result<MigrationBundle, MigrationError> {
-    let mut b = BundleBuilder::new(kind, format!("{} Export", kind.display_name()));
-    let expanded = expand_zip_files(files, &mut b.bundle.warnings)?;
-
-    for (name, bytes) in &expanded {
-        let lower = name.to_ascii_lowercase();
-        // Spotify StreamingHistory_music_*.json or Streaming_History_Audio_*.json
-        if (lower.contains("streaminghistory") || lower.contains("streaming_history_audio"))
-            && lower.ends_with(".json")
-        {
-            if let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(bytes) {
-                for ev in arr {
-                    let ms = ev
-                        .get("msPlayed")
-                        .or_else(|| ev.get("ms_played"))
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0);
-                    if ms < 30_000 {
-                        continue;
-                    }
-                    let title = ev
-                        .get("trackName")
-                        .or_else(|| ev.get("master_metadata_track_name"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let artist = ev
-                        .get("artistName")
-                        .or_else(|| ev.get("master_metadata_album_artist_name"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    if title.is_empty() || artist.is_empty() {
-                        continue;
-                    }
-                    let album = ev
-                        .get("master_metadata_album_album_name")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    let ts = ev
-                        .get("endTime")
-                        .or_else(|| ev.get("ts"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let idx = b.intern_track(SourceTrack {
-                        title,
-                        artist,
-                        album,
-                        ..Default::default()
-                    });
-                    if !ts.is_empty() {
-                        b.bundle.play_events.push(SourcePlayEvent {
-                            username: None,
-                            track_idx: idx,
-                            played_utc: ts,
-                        });
-                    }
-                }
-            }
-            continue;
-        }
-
-        if let Ok(lists) = ImportFileReader::read(name, bytes) {
-            let is_liked_file = lower.ends_with("yourlibrary.json") || lower.contains("liked");
-            for list in lists {
-                let mut indices = Vec::with_capacity(list.tracks.len());
-                let is_liked = is_liked_file || list.name.eq_ignore_ascii_case("Liked Songs");
-                for t in list.tracks {
-                    let idx = b.intern_track(SourceTrack {
-                        title: clean_streaming_title(&t.title),
-                        artist: t.artist,
-                        album: t.album,
-                        duration_secs: t.seconds,
-                        isrc: t.isrc,
-                        ..Default::default()
-                    });
-                    if is_liked {
-                        b.bundle.annotations.push(SourceAnnotation {
-                            username: None,
-                            track_idx: idx,
-                            starred: true,
-                            starred_utc: None,
-                            rating: 0,
-                            play_count: 0,
-                            last_played_utc: None,
-                            kind: AnnotationKind::Song,
-                        });
-                    }
-                    indices.push(idx);
-                }
-                if !indices.is_empty() {
-                    b.bundle.playlists.push(SourcePlaylist {
-                        source_playlist_id: format!("{}-{}", kind.id(), b.bundle.playlists.len()),
-                        owner_username: None,
-                        name: list.name,
-                        comment: format!("Imported from {}", kind.display_name()),
-                        public: false,
-                        smart_rules: None,
-                        track_indices: indices,
-                    });
-                }
-            }
-        }
-    }
-
-    if b.bundle.tracks.is_empty() {
-        return Err(MigrationError::InvalidInput(format!(
-            "No tracks found in that {} export. Drop a TuneMyMusic CSV, Exportify CSV, or Privacy Export ZIP.",
-            kind.display_name()
-        )));
-    }
-    Ok(b.finish())
-}
-
 async fn extract_spotify_public_url(raw_url: &str) -> Result<MigrationBundle, MigrationError> {
     let reader = SpotifyLinkReader::new(SpotifyLinkReader::client());
     let link = reader
@@ -2683,376 +1579,12 @@ async fn extract_spotify_public_url(raw_url: &str) -> Result<MigrationBundle, Mi
     }
     b.bundle.playlists.push(SourcePlaylist {
         source_playlist_id: format!("sp-{}", link.id),
-        owner_username: None,
         name: link.name,
         comment: "Imported from Spotify link".to_string(),
-        public: false,
-        smart_rules: None,
         track_indices: indices,
+        ..Default::default()
     });
     Ok(b.finish())
-}
-
-// -----------------------------------------------------------------------------
-// 7. Last.fm & ListenBrainz (Live Keyless API + Offline Export)
-// -----------------------------------------------------------------------------
-
-async fn extract_listenbrainz_live(username: &str) -> Result<MigrationBundle, MigrationError> {
-    let u = username.trim();
-    if u.is_empty() {
-        return Err(MigrationError::InvalidInput(
-            "Enter your ListenBrainz username or drop a ListenBrainz export ZIP/JSON.".to_string(),
-        ));
-    }
-    let client = build_http_client()?;
-    let enc_u = percent_encoding::utf8_percent_encode(u, percent_encoding::NON_ALPHANUMERIC).to_string();
-    let mut b = BundleBuilder::new(SourceKind::ListenBrainz, format!("ListenBrainz ({u})"));
-    b.bundle.source_users.push(u.to_string());
-
-    // Fetch up to 1,000 recent listens in 10 quick pages (keeps preview fast; offline ZIP handles 100k+).
-    let mut max_ts: Option<i64> = None;
-    for _ in 0..10 {
-        let url = match max_ts {
-            Some(ts) => format!("https://api.listenbrainz.org/1/user/{enc_u}/listens?count=100&max_ts={ts}"),
-            None => format!("https://api.listenbrainz.org/1/user/{enc_u}/listens?count=100"),
-        };
-        let resp = client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| MigrationError::OpenFailed(format!("Could not reach ListenBrainz: {e}")))?;
-        if !resp.status().is_success() {
-            break;
-        }
-        let v = read_capped_json(resp).await.unwrap_or_default();
-        let listens = v
-            .pointer("/payload/listens")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if listens.is_empty() {
-            break;
-        }
-        let mut oldest = i64::MAX;
-        for l in &listens {
-            let ts = l.get("listened_at").and_then(Value::as_i64).unwrap_or(0);
-            if ts > 0 && ts < oldest {
-                oldest = ts;
-            }
-            let meta = l.get("track_metadata").unwrap_or(&Value::Null);
-            let title = meta
-                .get("track_name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let artist = meta
-                .get("artist_name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if title.is_empty() || artist.is_empty() {
-                continue;
-            }
-            let album = meta
-                .get("release_name")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let mbz = meta
-                .pointer("/additional_info/recording_mbid")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let isrc = meta
-                .pointer("/additional_info/isrc")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let idx = b.intern_track(SourceTrack {
-                mbz_recording_id: mbz,
-                isrc,
-                title,
-                artist,
-                album,
-                ..Default::default()
-            });
-            if ts > 0
-                && let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0)
-            {
-                b.bundle.play_events.push(SourcePlayEvent {
-                    username: Some(u.to_string()),
-                    track_idx: idx,
-                    played_utc: dt.to_rfc3339(),
-                });
-            }
-        }
-        if listens.len() < 100 || oldest == i64::MAX {
-            break;
-        }
-        max_ts = Some(oldest);
-    }
-
-    // Loved tracks via feedback API
-    if let Ok(fr) = client
-        .get(format!(
-            "https://api.listenbrainz.org/1/feedback/user/{enc_u}/get-feedback?score=1&count=200"
-        ))
-        .send()
-        .await
-        && fr.status().is_success()
-        && let Ok(fv) = read_capped_json(fr).await
-        && let Some(arr) = fv.get("feedback").and_then(Value::as_array)
-    {
-        for item in arr {
-            let meta = item.get("track_metadata").unwrap_or(&Value::Null);
-            let title = meta
-                .get("track_name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let artist = meta
-                .get("artist_name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let mbz = item
-                .get("recording_mbid")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            if title.is_empty() && mbz.is_none() {
-                continue;
-            }
-            let idx = b.intern_track(SourceTrack {
-                mbz_recording_id: mbz,
-                title,
-                artist,
-                ..Default::default()
-            });
-            b.bundle.annotations.push(SourceAnnotation {
-                username: Some(u.to_string()),
-                track_idx: idx,
-                starred: true,
-                starred_utc: None,
-                rating: 0,
-                play_count: 0,
-                last_played_utc: None,
-                kind: AnnotationKind::Song,
-            });
-        }
-    }
-
-    if b.bundle.play_events.len() >= 1000 {
-        b.bundle.warnings.push(
-            "Live pull imported your latest 1,000 listens for speed. To import 100,000+ historical listens in seconds, drop your ListenBrainz export ZIP here.".to_string(),
-        );
-    }
-    Ok(b.finish())
-}
-
-fn extract_scrobble_export_files(
-    files: &[(String, Vec<u8>)],
-    kind: SourceKind,
-) -> Result<MigrationBundle, MigrationError> {
-    let mut b = BundleBuilder::new(kind, format!("{} Export", kind.display_name()));
-    let expanded = expand_zip_files(files, &mut b.bundle.warnings)?;
-
-    for (name, bytes) in &expanded {
-        let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".jsonl") {
-            let text = String::from_utf8_lossy(bytes);
-            for line in text.lines() {
-                if let Ok(v) = serde_json::from_str::<Value>(line) {
-                    let meta = v.get("track_metadata").unwrap_or(&v);
-                    let title = meta
-                        .get("track_name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let artist = meta
-                        .get("artist_name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    if title.is_empty() || artist.is_empty() {
-                        continue;
-                    }
-                    let idx = b.intern_track(SourceTrack {
-                        title,
-                        artist,
-                        album: meta
-                            .get("release_name")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        mbz_recording_id: meta
-                            .pointer("/additional_info/recording_mbid")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        ..Default::default()
-                    });
-                    if let Some(ts) = v.get("listened_at").and_then(Value::as_i64)
-                        && let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0)
-                    {
-                        b.bundle.play_events.push(SourcePlayEvent {
-                            username: None,
-                            track_idx: idx,
-                            played_utc: dt.to_rfc3339(),
-                        });
-                    }
-                }
-            }
-        } else if lower.ends_with(".csv")
-            && parse_timestamped_scrobble_csv(bytes, lower.contains("loved"), &mut b)
-        {
-            // Parsed directly with timestamps and aggregated play counts.
-        } else if let Ok(lists) = ImportFileReader::read(name, bytes) {
-            let is_loved = lower.contains("loved");
-            let mut counts: HashMap<usize, i64> = HashMap::new();
-            for list in lists {
-                for t in list.tracks {
-                    let idx = b.intern_track(SourceTrack {
-                        title: t.title,
-                        artist: t.artist,
-                        album: t.album,
-                        duration_secs: t.seconds,
-                        isrc: t.isrc,
-                        ..Default::default()
-                    });
-                    *counts.entry(idx).or_insert(0) += 1;
-                }
-            }
-            for (track_idx, play_count) in counts {
-                b.bundle.annotations.push(SourceAnnotation {
-                    username: None,
-                    track_idx,
-                    starred: is_loved,
-                    starred_utc: None,
-                    rating: 0,
-                    play_count,
-                    last_played_utc: None,
-                    kind: AnnotationKind::Song,
-                });
-            }
-        }
-    }
-
-    if b.bundle.tracks.is_empty() {
-        return Err(MigrationError::InvalidInput(format!(
-            "No scrobbles or loved tracks found in that {} export.",
-            kind.display_name()
-        )));
-    }
-    Ok(b.finish())
-}
-
-/// Parses standard Last.fm / lastfmstats / ListenBrainz scrobble CSV exports, preserving
-/// Unix epoch (`uts`) or ISO timestamps into `play_events` and aggregating play counts.
-fn parse_timestamped_scrobble_csv(bytes: &[u8], is_loved: bool, b: &mut BundleBuilder) -> bool {
-    let text = String::from_utf8_lossy(bytes);
-    let mut records = parse_csv_records(text.trim_start_matches('\u{feff}')).into_iter();
-    let Some(header_row) = records.next() else {
-        return false;
-    };
-    let headers: Vec<String> = header_row
-        .into_iter()
-        .map(|h| h.trim().to_ascii_lowercase())
-        .collect();
-    let artist_col = headers
-        .iter()
-        .position(|h| matches!(h.as_str(), "artist" | "artist name" | "artist_name"));
-    let track_col = headers.iter().position(|h| {
-        matches!(
-            h.as_str(),
-            "track" | "title" | "track name" | "track_name" | "song"
-        )
-    });
-    let album_col = headers
-        .iter()
-        .position(|h| matches!(h.as_str(), "album" | "album name" | "release_name"));
-    let ts_col = headers.iter().position(|h| {
-        matches!(
-            h.as_str(),
-            "uts" | "utc_time" | "date" | "date_utc" | "timestamp" | "played_at" | "listened_at" | "time"
-        )
-    });
-    let (Some(ai), Some(ti), Some(tsi)) = (artist_col, track_col, ts_col) else {
-        return false;
-    };
-
-    let mut counts: HashMap<usize, (i64, Option<String>)> = HashMap::new();
-    let mut parsed_any = false;
-    for cols in records {
-        if cols.iter().all(|c| c.trim().is_empty()) {
-            continue;
-        }
-        let artist = cols.get(ai).map(|s| s.trim()).unwrap_or("");
-        let title = cols.get(ti).map(|s| s.trim()).unwrap_or("");
-        if artist.is_empty() || title.is_empty() {
-            continue;
-        }
-        let album = album_col
-            .and_then(|ci| cols.get(ci))
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let idx = b.intern_track(SourceTrack {
-            title: title.to_string(),
-            artist: artist.to_string(),
-            album,
-            ..Default::default()
-        });
-        let raw_ts = cols.get(tsi).map(|s| s.trim()).unwrap_or("");
-        let iso_ts = parse_scrobble_timestamp(raw_ts);
-        if let Some(ref ts) = iso_ts {
-            b.bundle.play_events.push(SourcePlayEvent {
-                username: None,
-                track_idx: idx,
-                played_utc: ts.clone(),
-            });
-        }
-        let entry = counts.entry(idx).or_insert((0, None));
-        entry.0 += 1;
-        if let Some(ts) = iso_ts
-            && entry.1.as_deref().is_none_or(|prev| ts.as_str() > prev)
-        {
-            entry.1 = Some(ts);
-        }
-        parsed_any = true;
-    }
-    for (track_idx, (play_count, last_played)) in counts {
-        b.bundle.annotations.push(SourceAnnotation {
-            username: None,
-            track_idx,
-            starred: is_loved,
-            starred_utc: if is_loved { last_played.clone() } else { None },
-            rating: 0,
-            play_count,
-            last_played_utc: last_played,
-            kind: AnnotationKind::Song,
-        });
-    }
-    parsed_any
-}
-
-fn parse_scrobble_timestamp(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(secs) = trimmed.parse::<i64>() {
-        let secs = if secs > 10_000_000_000 { secs / 1000 } else { secs };
-        return chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0).map(|dt| dt.to_rfc3339());
-    }
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
-        return Some(dt.with_timezone(&chrono::Utc).to_rfc3339());
-    }
-    for fmt in [
-        "%d %b %Y %H:%M",
-        "%d %b %Y, %H:%M",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%d %H:%M",
-    ] {
-        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
-            return Some(naive.and_utc().to_rfc3339());
-        }
-    }
-    None
 }
 
 /// RFC 4180 CSV record splitter that preserves newlines inside quoted fields.
@@ -3097,10 +1629,6 @@ fn parse_csv_records(text: &str) -> Vec<Vec<String>> {
     records
 }
 
-// -----------------------------------------------------------------------------
-// 8. Batch Playlist Files (M3U / M3U8 / PLS / XSPF / CSV / TXT)
-// -----------------------------------------------------------------------------
-
 pub fn extract_playlist_files(files: &[(String, Vec<u8>)]) -> Result<MigrationBundle, MigrationError> {
     let mut b = BundleBuilder::new(
         SourceKind::PlaylistFiles,
@@ -3112,6 +1640,7 @@ pub fn extract_playlist_files(files: &[(String, Vec<u8>)]) -> Result<MigrationBu
     );
     let expanded = expand_zip_files(files, &mut b.bundle.warnings)?;
 
+    let mut unread = Vec::new();
     for (name, bytes) in &expanded {
         let lower = name.to_ascii_lowercase();
         let stem = Path::new(name)
@@ -3119,6 +1648,7 @@ pub fn extract_playlist_files(files: &[(String, Vec<u8>)]) -> Result<MigrationBu
             .and_then(|s| s.to_str())
             .unwrap_or("Imported Playlist")
             .to_string();
+        let lists_before = b.bundle.playlists.len();
         if lower.ends_with(".m3u") || lower.ends_with(".m3u8") {
             let text = String::from_utf8_lossy(bytes);
             parse_m3u(&stem, &text, &mut b);
@@ -3144,17 +1674,19 @@ pub fn extract_playlist_files(files: &[(String, Vec<u8>)]) -> Result<MigrationBu
                 if !indices.is_empty() {
                     b.bundle.playlists.push(SourcePlaylist {
                         source_playlist_id: format!("file-{}", b.bundle.playlists.len()),
-                        owner_username: None,
                         name: list.name,
                         comment: "Imported playlist file".to_string(),
-                        public: false,
-                        smart_rules: None,
                         track_indices: indices,
+                        ..Default::default()
                     });
                 }
             }
         }
+        if b.bundle.playlists.len() == lists_before {
+            unread.push(name.clone());
+        }
     }
+    report_unread(&mut b, &unread);
 
     if b.bundle.tracks.is_empty() {
         return Err(MigrationError::InvalidInput(
@@ -3217,12 +1749,10 @@ fn parse_m3u(default_name: &str, text: &str, b: &mut BundleBuilder) {
     if !indices.is_empty() {
         b.bundle.playlists.push(SourcePlaylist {
             source_playlist_id: format!("m3u-{}", b.bundle.playlists.len()),
-            owner_username: None,
             name: pl_name,
             comment: "Imported M3U playlist".to_string(),
-            public: false,
-            smart_rules: None,
             track_indices: indices,
+            ..Default::default()
         });
     }
 }
@@ -3273,12 +1803,10 @@ fn parse_pls(default_name: &str, text: &str, b: &mut BundleBuilder) {
     if !indices.is_empty() {
         b.bundle.playlists.push(SourcePlaylist {
             source_playlist_id: format!("pls-{}", b.bundle.playlists.len()),
-            owner_username: None,
             name: default_name.to_string(),
             comment: "Imported PLS playlist".to_string(),
-            public: false,
-            smart_rules: None,
             track_indices: indices,
+            ..Default::default()
         });
     }
 }
@@ -3320,12 +1848,10 @@ fn parse_xspf(default_name: &str, xml: &str, b: &mut BundleBuilder) {
     if !indices.is_empty() {
         b.bundle.playlists.push(SourcePlaylist {
             source_playlist_id: format!("xspf-{}", b.bundle.playlists.len()),
-            owner_username: None,
             name: pl_name,
             comment: "Imported XSPF playlist".to_string(),
-            public: false,
-            smart_rules: None,
             track_indices: indices,
+            ..Default::default()
         });
     }
 }
@@ -3372,6 +1898,7 @@ fn is_relevant_migration_file(name: &str) -> bool {
         || lower.ends_with(".pls")
         || lower.ends_with(".xspf")
         || lower.ends_with(".txt")
+        || lower.ends_with("watch-history.html")
 }
 
 /// Safely expands any `.zip` files inside `files` with zip-bomb byte caps, pre-filtering
@@ -3410,6 +1937,12 @@ fn expand_zip_files(
                         continue;
                     }
                 };
+                if entry_name.to_ascii_lowercase().ends_with(".zip") {
+                    warnings.push(format!(
+                        "'{entry_name}' is another ZIP inside '{name}', so it wasn't read. Unpack '{name}' and drop that ZIP too."
+                    ));
+                    continue;
+                }
                 if !is_relevant_migration_file(&entry_name) {
                     continue;
                 }
@@ -3526,7 +2059,7 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        let bundle = extract_plex_sqlite(&db.to_string_lossy(), true).expect("plex extract");
+        let bundle = plex::from_database(&db.to_string_lossy(), true).expect("plex extract");
         assert_eq!(bundle.tracks.len(), 1);
         assert_eq!(bundle.annotations.len(), 1);
         assert_eq!(bundle.annotations[0].rating, 5);
@@ -3588,7 +2121,7 @@ mod tests {
         )
         .unwrap();
         // Keep `conn` open so the live -wal holds uncommitted checkpointed frames!
-        let bundle = extract_plex_sqlite(&db.to_string_lossy(), true).expect("plex wal extract");
+        let bundle = plex::from_database(&db.to_string_lossy(), true).expect("plex wal extract");
         assert_eq!(bundle.tracks.len(), 1);
         assert_eq!(bundle.annotations.len(), 1);
         assert_eq!(bundle.annotations[0].play_count, 27);
@@ -3712,3 +2245,8 @@ mod tests {
         assert_eq!(ml.tracks[0].album.as_deref(), Some("Kid A\nCollector Edition"));
     }
 }
+
+#[cfg(test)]
+mod export_tests;
+#[cfg(test)]
+mod server_tests;
