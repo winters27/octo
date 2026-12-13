@@ -338,6 +338,7 @@ impl YouTubeLinkReader {
                 library_id: None,
                 video_id: Some(video_id.to_string()),
                 video_length_only: !is_catalog_length,
+                added_utc: None,
             });
         }
         if tracks.is_empty() {

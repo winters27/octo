@@ -1247,6 +1247,14 @@ Soulseek's outage hold, Lidarr). It never starts a song while anyone's own downl
 waits out a Soulseek outage instead of taking a YouTube copy. Lists and the trickle live in
 `/app/config/imports.json` and `imports-trickle.json` (and the recordings the music database named for each list's ISRCs in `imports-isrc.json`), so a restart carries on.
 
+A file or pasted list called Liked Songs (or Loved Tracks, Liked Music and the like) is read as
+that person's likes: the songs your library has become their favorites, with the day each was
+liked when the file says it, and the rest join them as they arrive. The albums and artists saved
+in Spotify's own export are liked too. A like never starts a download, one you take back in Octo
+stays taken back however often you import the list, and any other playlist likes nothing. On
+Navidrome, the likes go in signed in as their owner, so someone outside the family may have to
+open a music app connected to Octo first (`imports-likes.json` remembers which likes were given).
+
 No account, app or key is needed. For Spotify, Apple Music, YouTube Music, Amazon Music, TIDAL,
 Deezer, Qobuz, SoundCloud, Pandora and YouTube, the page walks you through TuneMyMusic's free
 export to a file, private playlists and liked songs included, and the file comes back to

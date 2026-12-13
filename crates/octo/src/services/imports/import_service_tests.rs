@@ -178,6 +178,7 @@ async fn rig_with_file(
     *navidrome.admin.lock() = "alice".into();
     let service = ImportService::new(ImportParts {
         store: store.clone(),
+        likes: ImportLikes::new(None),
         queue: queue.clone(),
         trickle: trickle.clone(),
         matcher,
@@ -1343,6 +1344,7 @@ async fn unreachable_shim_during_refresh_advances_read_utc_without_blocking_othe
     let (now, clock) = moving_clock();
     let down_service = ImportService::new(ImportParts {
         store: rig.store.clone(),
+        likes: ImportLikes::new(None),
         queue: rig.queue.clone(),
         trickle: rig.trickle.clone(),
         matcher: rig.service.matcher().clone(),
@@ -1468,6 +1470,7 @@ async fn refresh_failure_surfaces_no_playable_and_unsupported_notes_in_partial()
 
     let service = ImportService::new(ImportParts {
         store: rig.store.clone(),
+        likes: ImportLikes::new(None),
         queue: rig.queue.clone(),
         trickle: rig.trickle.clone(),
         matcher: rig.service.matcher().clone(),
@@ -1527,4 +1530,79 @@ async fn refresh_failure_surfaces_no_playable_and_unsupported_notes_in_partial()
         "expected 'does not support' refresh note in partial, got {:?}",
         unsup.partial
     );
+}
+
+/// Liked songs become favorites as the library gets them, in whatever way it got them, and a
+/// playlist that only shares the name on someone's page is nobody's likes.
+#[tokio::test]
+async fn liked_songs_become_favorites_as_the_library_gets_them() {
+    use super::super::test_support::FakeLikeKeeper;
+    let rig = rig().await;
+    let keeper = Arc::new(FakeLikeKeeper::default());
+    rig.service.likes().use_keeper(keeper.clone());
+    let pass = async || {
+        rig.service.loop_once().await.unwrap();
+        rig.service.drain_liker().await;
+    };
+    let csv = "Title,Artist,Duration\nTeardrop,Massive Attack,331\nAngel,Massive Attack,379\n";
+    let added = rig
+        .service
+        .add_file("bob", "Liked Songs (1).csv", csv.as_bytes())
+        .await;
+    assert_eq!(
+        added.message,
+        "Added Liked Songs (1), 2 songs. The 1 in your library goes into your favorites now, and the rest join them once they arrive."
+    );
+    pass().await;
+    assert_eq!(keeper.ids_given(), ["nd-teardrop"]);
+    assert!(rig.queue.snapshot(None).is_empty(), "a like asks for no download");
+
+    rig.library.lock().push(row(
+        "nd-angel",
+        "Massive Attack",
+        "Angel",
+        Some(379),
+        Some("Mezzanine"),
+        "flac",
+        900,
+    ));
+    pass().await;
+    assert_eq!(
+        keeper.ids_given().len(),
+        1,
+        "the library is not read again at every pass"
+    );
+    *rig.now.lock() += TimeDelta::days(1);
+    rig.service.matcher().forget();
+    pass().await;
+    assert_eq!(keeper.ids_given(), ["nd-teardrop", "nd-angel"]);
+    assert!(keeper.given.lock().iter().all(|(user, _)| user == "bob"));
+
+    let link = format!("https://open.spotify.com/playlist/{THEIRS}");
+    let added = rig.service.add_link("carol", &link).await.unwrap();
+    rig.store.update("carol", &added.list_id.unwrap(), |list| {
+        list.name = "Liked Songs".into()
+    });
+    pass().await;
+    assert!(keeper.given.lock().iter().all(|(user, _)| user == "bob"));
+}
+
+/// Someone Octo cannot sign in as is told when their likes go in.
+#[tokio::test]
+async fn likes_that_wait_for_a_sign_in_say_so() {
+    use super::super::test_support::FakeLikeKeeper;
+    let rig = rig().await;
+    let keeper = Arc::new(FakeLikeKeeper::default());
+    keeper.signed_out.lock().insert("bob".into());
+    rig.service.likes().use_keeper(keeper.clone());
+    let text = "Massive Attack - Teardrop\nBeyonce - Halo\n";
+    let added = rig.service.add_text("bob", Some("Liked Songs"), text).await;
+    assert_eq!(
+        added.message,
+        "Added Liked Songs, 2 songs. They go into your favorites the next time bob opens a music app connected to Octo."
+    );
+    rig.service.loop_once().await.unwrap();
+    rig.service.drain_liker().await;
+    assert!(rig.service.likes().wants_sign_in("bob"));
+    assert!(keeper.ids_given().is_empty());
 }

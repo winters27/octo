@@ -210,3 +210,12 @@ fn a_table_saved_as_text_is_still_read_as_a_table() {
         ImportFileReader::read("mine.txt", "Earth, Wind & Fire - September\n".as_bytes()).expect("read");
     assert_eq!(plain[0].tracks[0].artist, "Earth, Wind & Fire");
 }
+
+#[test]
+fn a_songs_added_day_is_kept_where_the_file_has_one() {
+    let csv =
+        "Track Name,Artist Name(s),Added At\nAngel,Massive Attack,2019-05-01T08:00:00Z\nHalo,Beyonce,soon\n";
+    let lists = ImportFileReader::read("Liked_Songs.csv", csv.as_bytes()).expect("read");
+    let days: Vec<Option<&str>> = lists[0].tracks.iter().map(|t| t.added_utc.as_deref()).collect();
+    assert_eq!(days, [Some("2019-05-01T08:00:00.000Z"), None]);
+}

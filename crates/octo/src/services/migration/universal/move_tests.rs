@@ -667,3 +667,209 @@ async fn an_unknown_account_stops_the_move_before_it_starts() {
         .expect("the scan is still there for another try");
     octo.close().await;
 }
+
+impl Octo {
+    async fn heart(&self, user: &str, item_type: ItemType, id: &str, liked: bool) {
+        self.state
+            .user_data
+            .set_starred(user, &[(item_type, id.to_string())], liked)
+            .await
+            .expect("the heart");
+    }
+
+    async fn likes(&self, user: &str, item_type: ItemType, id: &str) -> bool {
+        self.mark(user, item_type, id)
+            .await
+            .is_some_and(|mark| mark.starred)
+    }
+
+    /// As an Octo that did not yet note which likes it brought would have left it.
+    async fn forget_which_likes_came(&self) {
+        let store = self.state.user_data.live_store().expect("the user data");
+        store
+            .write(|tx| {
+                tx.execute("DELETE FROM moved_state WHERE kind LIKE 'liked-%'", [])?;
+                Ok(())
+            })
+            .await
+            .expect("forgotten");
+    }
+}
+
+#[tokio::test]
+async fn moving_again_brings_back_no_heart_taken_back_since_and_takes_none_given_since() {
+    for older_octo in [false, true] {
+        let octo = Octo::read().await;
+        octo.account("brandon", true).await;
+        octo.account("anna", false).await;
+        let db = octo.database("jellyfin.db", JELLYFIN);
+        let everyone = How {
+            people: &[("owner", "brandon"), ("anna", "anna")],
+            ..Default::default()
+        };
+        let preview = octo
+            .inspect(from_database(SourceKind::Jellyfin, db.clone()))
+            .await;
+        octo.run(&preview, everyone).await;
+
+        let opening = octo.song("Opening").await;
+        let calm = octo.song("Calm").await;
+        let annas_calm = octo.mark("anna", ItemType::Song, &calm).await;
+        let second_wind = octo.album("Second Wind").await;
+        let lonely = octo.album("Lonely").await;
+        let alpha = octo.artist("Alpha Artist").await;
+        let taken_back = [
+            (ItemType::Song, &opening),
+            (ItemType::Album, &second_wind),
+            (ItemType::Artist, &alpha),
+        ];
+        for (item_type, id) in taken_back {
+            assert!(octo.likes("brandon", item_type, id).await, "{id} came over");
+            octo.heart("brandon", item_type, id, false).await;
+        }
+        octo.heart("brandon", ItemType::Song, &calm, true).await;
+        let annas = octo.mark("anna", ItemType::Album, &lonely).await;
+        assert!(annas.as_ref().is_some_and(|mark| mark.starred));
+        if older_octo {
+            octo.forget_which_likes_came().await;
+        }
+
+        for run in ["second", "third"] {
+            let again = octo
+                .inspect(from_database(SourceKind::Jellyfin, db.clone()))
+                .await;
+            octo.run(&again, everyone).await;
+            for (item_type, id) in taken_back {
+                assert!(
+                    !octo.likes("brandon", item_type, id).await,
+                    "{id} after the {run} run, older Octo: {older_octo}"
+                );
+            }
+            assert!(octo.likes("brandon", ItemType::Song, &calm).await);
+            assert_eq!(
+                octo.mark("anna", ItemType::Album, &lonely).await,
+                annas,
+                "anna's own like keeps its day"
+            );
+            assert_eq!(octo.mark("anna", ItemType::Song, &calm).await, annas_calm);
+        }
+        octo.heart("brandon", ItemType::Song, &opening, true).await;
+        let again = octo.inspect(from_database(SourceKind::Jellyfin, db)).await;
+        octo.run(&again, everyone).await;
+        assert!(
+            octo.likes("brandon", ItemType::Song, &opening).await,
+            "liked again by hand"
+        );
+        octo.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_liked_song_octo_only_knows_of_stays_unliked_once_taken_back() {
+    let octo = Octo::read().await;
+    octo.account("brandon", true).await;
+    let liked = json!({"tracks": [{"artist": "Nobody Here", "album": "", "track": "Elsewhere", "uri": ""}]});
+    let file = || from_file("YourLibrary.json", &liked.to_string());
+    let keeping = How {
+        keep_outside: true,
+        ..Default::default()
+    };
+    let outside = async || -> Vec<String> {
+        let states = octo
+            .state
+            .user_data
+            .list_pending_favorite_states("brandon")
+            .await
+            .expect("the likes");
+        let liked = states.into_iter().filter(|(_, (starred, _))| starred.is_some());
+        liked.map(|(id, _)| id).collect()
+    };
+    let preview = octo.inspect(file()).await;
+    octo.run(&preview, keeping).await;
+    let ids = outside().await;
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    assert!(
+        octo.state.acquisition_tracker.all().is_empty(),
+        "nothing is fetched"
+    );
+
+    octo.state
+        .user_data
+        .unstar_pending_favorite("brandon", &ids[0])
+        .await
+        .expect("taken back");
+    let preview = octo.inspect(file()).await;
+    octo.run(&preview, keeping).await;
+    assert_eq!(outside().await, Vec::<String>::new());
+    octo.close().await;
+}
+
+#[tokio::test]
+async fn an_imported_liked_songs_file_gives_its_likes_once_and_a_playlist_gives_none() {
+    let octo = Octo::read().await;
+    octo.account("brandon", true).await;
+    octo.account("anna", false).await;
+    let imports = Arc::clone(&octo.state.imports);
+    let liked = "Track Name,Artist Name(s),Album Name,Track Duration (ms),Added At\n\
+                 Opening,Alpha Artist,First Album,41000,2021-02-03T04:05:06Z\n\
+                 Windy,Beta Band,Second Wind,44000,2019-01-01T00:00:00Z\n\
+                 Elsewhere,Nobody Here,,200000,2018-01-01T00:00:00Z\n";
+    let playlist =
+        "Track Name,Artist Name(s),Album Name,Track Duration (ms)\nCalm,Beta Band,Second Wind,45000\n";
+    let added = imports
+        .add_file("anna", "Liked_Songs.csv", liked.as_bytes())
+        .await;
+    assert_eq!(
+        added.message,
+        "Added Liked_Songs, 3 songs. The 2 in your library go into your favorites now, and the rest join them once they arrive."
+    );
+    let added = imports
+        .add_file("anna", "Songs Mum liked.csv", playlist.as_bytes())
+        .await;
+    assert_eq!(added.message, "Added Songs Mum liked, 1 songs.");
+    let pass = async || {
+        imports.loop_once().await.expect("a pass");
+        imports.drain_liker().await;
+    };
+    pass().await;
+
+    let opening = octo.song("Opening").await;
+    let windy = octo.song("Windy").await;
+    let calm = octo.song("Calm").await;
+    let mark = octo.song_mark("anna", "Opening").await;
+    assert_eq!(mark.starred_utc.as_deref(), Some("2021-02-03T04:05:06.000Z"));
+    assert!(octo.likes("anna", ItemType::Song, &windy).await);
+    assert_eq!(octo.mark("anna", ItemType::Song, &calm).await, None);
+    assert_eq!(octo.mark("brandon", ItemType::Song, &opening).await, None);
+    assert!(
+        octo.state.acquisition_tracker.all().is_empty(),
+        "nothing is fetched"
+    );
+
+    octo.heart("anna", ItemType::Song, &opening, false).await;
+    imports
+        .add_file("anna", "Liked_Songs.csv", liked.as_bytes())
+        .await;
+    pass().await;
+    assert!(!octo.likes("anna", ItemType::Song, &opening).await);
+
+    let library = json!({
+        "tracks": [],
+        "albums": [{"artist": "Delta", "album": "Lonely"}, {"artist": "Nobody", "album": "Nowhere"}],
+        "artists": [{"name": "Gämma & Co"}],
+    });
+    octo.state.imports.likes().keep(
+        "anna",
+        &crate::services::imports::import_likes::SavedBeside::read(
+            "YourLibrary.json",
+            library.to_string().as_bytes(),
+        ),
+    );
+    imports.rematch("anna").await;
+    pass().await;
+    let lonely = octo.album("Lonely").await;
+    let gamma = octo.artist("Gämma & Co").await;
+    assert!(octo.likes("anna", ItemType::Album, &lonely).await);
+    assert!(octo.likes("anna", ItemType::Artist, &gamma).await);
+    octo.close().await;
+}

@@ -75,6 +75,9 @@ pub struct ImportTrack {
     /// duration.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub video_length_only: bool,
+    /// When the person added it to the list, where the file said so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub added_utc: Option<String>,
 }
 
 impl ImportTrack {
@@ -140,6 +143,9 @@ pub struct ImportList {
     /// missing songs or writing a Navidrome playlist.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto_refresh: bool,
+    /// The person's own Liked Songs: its songs become their favorites once the library has them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub likes: bool,
 }
 
 impl Default for ImportList {
@@ -166,6 +172,7 @@ impl Default for ImportList {
             gone: false,
             family_approved: false,
             auto_refresh: false,
+            likes: false,
         }
     }
 }
@@ -244,6 +251,7 @@ impl TrickleJob {
             library_id: None,
             video_id: self.video_id.clone(),
             video_length_only: self.video_length_only,
+            added_utc: None,
         }
     }
 }

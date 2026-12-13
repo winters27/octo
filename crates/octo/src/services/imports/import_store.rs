@@ -117,8 +117,9 @@ impl ImportStore {
         owners
     }
 
-    /// The owners of streaming lists that have a song by this artist and title without a
-    /// library copy yet. Loose on purpose: a wrong guess only costs one more match.
+    /// The owners of streaming lists, and of Liked Songs lists, that have a song by this artist
+    /// and title without a library copy yet. Loose on purpose: a wrong guess only costs one more
+    /// match.
     pub fn streaming_owners_missing(&self, artist: Option<&str>, title: Option<&str>) -> Vec<String> {
         let Some(title) = title.map(loose).filter(|title| !title.is_empty()) else {
             return Vec::new();
@@ -129,7 +130,7 @@ impl ImportStore {
             .lists
             .lock()
             .iter()
-            .filter(|list| list.stream_without_downloading)
+            .filter(|list| list.stream_without_downloading || list.likes)
         {
             let misses = list.tracks.iter().any(|track| {
                 track.library_id.is_none()
@@ -189,6 +190,7 @@ impl ImportStore {
             read.get_missing = existing.get_missing;
             read.family_approved = existing.family_approved;
             read.matched_utc = existing.matched_utc;
+            read.likes |= existing.likes;
             let mut matched: HashMap<&str, &Option<String>> = HashMap::with_capacity(existing.tracks.len());
             for track in &existing.tracks {
                 matched.entry(&track.key).or_insert(&track.library_id);

@@ -1,10 +1,12 @@
 //! Importing songs from a public Spotify link, an exported file or a pasted list. Reading each
 //! list, matching each song against the library, keeping a list as a Navidrome playlist, and the
 //! trickle that fetches the missing songs a few an hour; and what the import keeps on disk
-//! (`imports.json`, `imports-trickle.json`, `imports-isrc.json`), in the shape existing files already have.
+//! (`imports.json`, `imports-trickle.json`, `imports-isrc.json`), in the shape existing files already have,
+//! beside the likes it gave (`imports-likes.json`).
 
 pub mod import_file_reader;
 pub mod import_keys;
+pub mod import_likes;
 pub mod import_matcher;
 pub mod import_models;
 pub mod import_playlists;
@@ -12,6 +14,8 @@ pub mod import_service;
 pub mod import_store;
 pub mod import_streaming;
 pub mod import_views;
+pub mod like_keeper;
+pub mod liked_lists;
 pub mod spotify_link_reader;
 mod spotify_whole_list;
 mod spotify_wire;
@@ -26,6 +30,7 @@ pub(crate) mod test_support;
 
 pub use import_file_reader::{FileList, ImportFileReader};
 pub use import_keys::ImportKeys;
+pub use import_likes::ImportLikes;
 pub use import_matcher::{ImportMatcher, LibraryIndex};
 pub use import_models::{ImportList, ImportTrack, TrickleJob};
 pub use import_playlists::{ImportPlaylists, NavidromePlaylists, PlaylistNavidrome};

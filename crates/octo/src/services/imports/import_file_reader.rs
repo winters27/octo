@@ -10,6 +10,7 @@ use super::ImportTrack;
 use super::import_keys::{ImportKeys, str_of};
 use super::text_list;
 use crate::controllers::admin::json_body::stj_parse_error;
+use crate::services::user_data::utc::stored_utc;
 
 /// A list a file held: its name and songs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -409,6 +410,7 @@ const SPOTIFY_COLUMNS: &[&str] = &[
     "spotify track id",
 ];
 const PLAYLIST_COLUMNS: &[&str] = &["playlist name", "playlist"];
+const ADDED_COLUMNS: &[&str] = &["added at", "added_at", "added date", "addeddate", "date added"];
 
 pub(crate) fn read_csv(name: &str, text: &str) -> Result<Vec<FileList>, FileReadError> {
     // One row past the most a file may hold is enough to know it holds too many.
@@ -438,6 +440,7 @@ pub(crate) fn read_csv(name: &str, text: &str) -> Result<Vec<FileList>, FileRead
     let isrc = column(ISRC_COLUMNS);
     let spotify = column(SPOTIFY_COLUMNS);
     let playlist = column(PLAYLIST_COLUMNS);
+    let added = column(ADDED_COLUMNS);
     let length_in_ms = length.is_some_and(|l| header[l].contains("ms"));
 
     fn cell(row: &[String], index: Option<usize>) -> Option<String> {
@@ -456,7 +459,7 @@ pub(crate) fn read_csv(name: &str, text: &str) -> Result<Vec<FileList>, FileRead
         {
             (title_text, artist_text) = (Some(t.to_string()), Some(a.to_string()));
         }
-        let Some(found) = track(
+        let Some(mut found) = track(
             title_text.as_deref(),
             artist_text.as_deref(),
             cell(row, album).as_deref(),
@@ -466,6 +469,7 @@ pub(crate) fn read_csv(name: &str, text: &str) -> Result<Vec<FileList>, FileRead
         ) else {
             continue;
         };
+        found.added_utc = cell(row, added).and_then(|added| stored_utc(&added));
         let list = cell(row, playlist).unwrap_or_else(|| name.to_string());
         match order.iter_mut().find(|(n, _)| *n == list) {
             Some((_, tracks)) => tracks.push(found),
@@ -563,6 +567,7 @@ pub(super) fn track(
         library_id: None,
         video_id: None,
         video_length_only: false,
+        added_utc: None,
     })
 }
 

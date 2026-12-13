@@ -378,3 +378,60 @@ fn a_playlist_file_that_holds_nothing_is_named() {
         ["Octo found no songs it could read in this file: \"Empty.m3u8\"."]
     );
 }
+
+fn likes(bundle: &MigrationBundle) -> Vec<(&str, Option<&str>)> {
+    bundle
+        .annotations
+        .iter()
+        .filter(|ann| ann.starred && matches!(ann.kind, AnnotationKind::Song))
+        .map(|ann| (title(bundle, ann.track_idx), ann.starred_utc.as_deref()))
+        .collect()
+}
+
+#[test]
+fn only_a_list_of_likes_gives_likes_whatever_the_file_came_from() {
+    let csv = "Title,Artist,Added At\nIdioteque,Radiohead,2020-01-01T00:00:00Z\n";
+    let liked = [("Idioteque", Some("2020-01-01T00:00:00.000Z"))];
+    let spotify = |name: &str| {
+        extract_spotify_or_csv_files(&[file(name, csv)], SourceKind::Spotify).expect("the list is read")
+    };
+    let apple = |name: &str| extract_apple_files(&[file(name, csv)]).expect("the list is read");
+    let plain = |name: &str| extract_playlist_files(&[file(name, csv)]).expect("the list is read");
+    assert_eq!(likes(&spotify("Liked_Songs.csv")), liked);
+    assert_eq!(likes(&apple("Favorite Songs.csv")), liked);
+    assert_eq!(likes(&plain("Liked Songs (1).csv")), liked);
+    for name in ["Songs Mum liked.csv", "Most liked 2024.csv"] {
+        assert_eq!(likes(&spotify(name)), [], "{name}");
+        assert_eq!(likes(&apple(name)), [], "{name}");
+        assert_eq!(likes(&plain(name)), [], "{name}");
+    }
+}
+
+#[test]
+fn an_album_loved_in_itunes_is_liked_once() {
+    let song = |id: u32, name: &str| {
+        format!(
+            "<key>{id}</key><dict><key>Track ID</key><integer>{id}</integer><key>Name</key><string>{name}</string>\
+             <key>Artist</key><string>Radiohead</string><key>Album</key><string>Kid A</string>\
+             <key>Album Loved</key><true/></dict>"
+        )
+    };
+    let xml = format!(
+        "<plist><dict><key>Tracks</key><dict>{}{}</dict></dict></plist>",
+        song(101, "Idioteque"),
+        song(102, "Kid A")
+    );
+    let bundle = extract_apple_files(&[file("Library.xml", &xml)]).expect("the library is read");
+    let kid_a = AnnotationKind::Album {
+        title: "Kid A".to_string(),
+        album_artist: "Radiohead".to_string(),
+        year: None,
+    };
+    let loved: Vec<&AnnotationKind> = bundle
+        .annotations
+        .iter()
+        .filter(|ann| ann.starred)
+        .map(|ann| &ann.kind)
+        .collect();
+    assert_eq!(loved, [&kid_a], "and none of its songs on their own");
+}

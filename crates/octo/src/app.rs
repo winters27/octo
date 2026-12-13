@@ -99,6 +99,8 @@ use crate::services::health::{HealthServices, LibraryHealthService};
 use crate::services::http_client_factory;
 use crate::services::i_download_service::IDownloadService;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
+use crate::services::imports::import_likes::LikeKeeper;
+use crate::services::imports::like_keeper::{NavidromeLikeKeeper, OwnLikeKeeper};
 use crate::services::last_fm::last_fm_key::LastFmKey;
 use crate::services::last_fm::{
     FfmpegLastFmRadioAudioTranscoder, LastFmRadioRecommendationService, LastFmRadioRefreshQueue,
@@ -3202,8 +3204,9 @@ impl Imports {
         music_brainz: Option<Arc<MusicBrainzClient>>,
     ) -> Imports {
         use crate::services::imports::{
-            ImportMatcher, ImportParts, ImportPlaylists, ImportService, ImportStore, NavidromePlaylists,
-            SpotifyLinkReader, TrickleQueue, TrickleServices, TrickleWorker, YouTubeLinkReader,
+            ImportLikes, ImportMatcher, ImportParts, ImportPlaylists, ImportService, ImportStore,
+            NavidromePlaylists, SpotifyLinkReader, TrickleQueue, TrickleServices, TrickleWorker,
+            YouTubeLinkReader,
         };
         let file = |name: &str| config_dir.map(|dir| dir.join(name));
         let queue = Arc::new(TrickleQueue::new(file("imports-trickle.json")));
@@ -3235,6 +3238,7 @@ impl Imports {
         let held_slot: HeldSlot = Arc::default();
         let service = ImportService::new(ImportParts {
             store: Arc::new(ImportStore::new(file("imports.json"))),
+            likes: ImportLikes::new(file("imports-likes.json")),
             queue,
             trickle: trickle.clone(),
             matcher,
@@ -4249,6 +4253,27 @@ impl AppInner {
         self.request_identity
             .use_accounts(Arc::clone(&self.accounts), Arc::clone(&self.settings));
         self.navidrome_identity.use_accounts(Arc::clone(&self.accounts));
+        self.imports.likes().use_keeper(self.like_keeper());
+    }
+
+    /// Where the likes an import brings are given.
+    fn like_keeper(&self) -> Arc<dyn LikeKeeper> {
+        if self.settings.startup_mode().is_octo() {
+            Arc::new(OwnLikeKeeper {
+                user_data: Arc::clone(&self.user_data),
+                own_library: Arc::clone(&self.own_library),
+                accounts: Arc::clone(&self.accounts),
+                playlists: Arc::clone(&self.generated_playlists),
+            })
+        } else {
+            Arc::new(NavidromeLikeKeeper::new(
+                self.subsonic_proxy.clone(),
+                self.navidrome_identity.clone(),
+                Arc::clone(&self.family_credentials),
+                Arc::clone(&self.album_ownership),
+                Arc::clone(&self.generated_playlists),
+            ))
+        }
     }
 
     /// Begins a graceful shutdown.

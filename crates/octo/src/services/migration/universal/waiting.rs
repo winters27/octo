@@ -9,7 +9,7 @@ use super::super::normalizer::normalize_file_path;
 use super::super::reader::MigrationError;
 use super::carry::{Carrier, item_type};
 use super::plays::SongPlaces;
-use super::{library_index, match_item_stars};
+use super::{import_key_for_source_track, library_index, match_item_stars};
 use crate::services::user_data::{ItemType, PendingSourceAliasRecord, StagedSourceDates};
 
 impl Carrier<'_> {
@@ -136,6 +136,21 @@ impl Carrier<'_> {
             bound_id: None,
             bound_utc: None,
             created_utc: self.started_utc.clone(),
+        }
+    }
+
+    /// What a source song is known by in every run: a server's own id for it, or its words from an
+    /// export, which numbers its songs anew each time if at all.
+    pub fn song_key(&self, track_idx: usize) -> String {
+        let track = &self.bundle.tracks[track_idx];
+        let keeps_ids = self.bundle.source_kind.descriptor().is_server;
+        match track
+            .source_id
+            .as_deref()
+            .filter(|id| keeps_ids && !id.is_empty())
+        {
+            Some(id) => self.alias(ItemType::Song, id, 1).source_id,
+            None => import_key_for_source_track(track),
         }
     }
 

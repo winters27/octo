@@ -10,6 +10,7 @@ use super::super::model::{
 };
 use super::super::reader::MigrationError;
 use super::super::sources::{counted, names_list};
+use super::brought::{Brought, Put};
 use super::playlists::{PlaylistNames, PlaylistPlace, songs_to_add};
 use super::plays::{FavoriteDays, SongMark, SongPlaces, roll_up_plays, song_marks};
 use super::{
@@ -21,7 +22,7 @@ use crate::services::library_server::routing_for_external_track;
 use crate::services::user_data::utc::{earlier_utc, later_utc};
 use crate::services::user_data::{
     ExternalTrackRecord, ItemType, MigrationJobItemError, PlayQueueRecord, PlaylistRecord,
-    UpdatePlaylistPatch, UserAnnotation,
+    UpdatePlaylistPatch, UserAnnotation, UserDataError,
 };
 
 /// The name Octo gives as the device that last changed a queue it brought over.
@@ -154,9 +155,18 @@ impl<'a> Carrier<'a> {
         );
         let landings = self.land(person, &index, &matches, &marks, &playlists).await;
         let places = self.places().await;
+        let user_data = &self.state.user_data;
+        let mut brought = Brought::read(user_data, bundle.source_kind.id(), &person.target)
+            .await
+            .map_err(|e| MigrationError::Failed(e.to_string()))?;
 
-        self.song_marks(person, &marks, &landings, &places).await;
-        self.item_marks(person, libraries.as_deref(), &places).await;
+        self.song_marks(person, &marks, &landings, &places, &mut brought)
+            .await;
+        self.item_marks(person, libraries.as_deref(), &places, &mut brought)
+            .await;
+        if let Err(e) = brought.save(&self.state.user_data).await {
+            self.fail("annotations", "brought", "Which likes this move brought", e);
+        }
         self.history(person, &landings).await;
         self.playlists(person, &playlists, &landings).await;
         self.bookmarks(person, &landings).await;
@@ -391,22 +401,53 @@ impl<'a> Carrier<'a> {
         marks: &[SongMark],
         landings: &Landings,
         places: &SongPlaces,
+        brought: &mut Brought,
     ) {
         let now = self.state.user_data.now_utc();
         let dated = marks.iter().filter_map(|mark| mark.starred_utc.as_deref());
         let mut days = FavoriteDays::new(now, dated);
         let mut joined = JoinedMarks::default();
+        let outside_likes = match self
+            .state
+            .user_data
+            .list_pending_favorite_states(&person.target)
+            .await
+        {
+            Ok(states) => states,
+            Err(e) => {
+                let words =
+                    format!("Octo couldn't read the ones already here, so none were carried over: {e}");
+                return self.fail(
+                    "pending_favorites",
+                    "read",
+                    "Song stars, ratings and plays",
+                    words,
+                );
+            }
+        };
         for mark in marks {
             let Some(landed) = landings.get(&mark.track_idx) else {
                 continue;
             };
             let made_up_day = (mark.starred && mark.starred_utc.is_none()).then(|| days.take());
+            let liked_as = mark.starred.then(|| self.song_key(mark.track_idx));
             if landed.owned {
-                joined.add(&landed.id, mark, made_up_day);
-            } else {
-                let day = mark.starred_utc.clone().or(made_up_day);
-                self.outside_mark(person, &landed.id, mark, day).await;
+                joined.add(&landed.id, mark, made_up_day, liked_as);
+                continue;
             }
+            let mut mark = mark.clone();
+            let mut day = mark.starred_utc.clone().or(made_up_day);
+            if let Some(key) = liked_as {
+                let still_liked = outside_likes
+                    .get(&landed.id)
+                    .is_some_and(|(starred, _)| starred.is_some());
+                if brought.taken_back_outside(&key, still_liked) {
+                    mark.starred = false;
+                    day = None;
+                }
+                brought.note(ItemType::Song, &key, Put::Outside);
+            }
+            self.outside_mark(person, &landed.id, &mark, day).await;
         }
         if joined.songs.is_empty() {
             return;
@@ -426,16 +467,33 @@ impl<'a> Carrier<'a> {
             .filter(|song| song.mark.plays > 0)
             .map(|song| song.id.clone())
             .collect();
+        let mut liked = Vec::new();
         let batch: Vec<UserAnnotation> = joined
             .songs
             .into_iter()
-            .map(|song| self.merge_song(song, &held))
+            .map(|mut song| {
+                let (here, day) = (held.get(&song.id), song.mark.starred_utc.as_deref());
+                let taken_back = song
+                    .liked_as
+                    .iter()
+                    .any(|key| brought.taken_back(ItemType::Song, key, here, day));
+                if taken_back {
+                    song.mark.starred = false;
+                }
+                liked.append(&mut song.liked_as);
+                self.merge_song(song, &held)
+            })
             .collect();
         match user_data
             .upsert_annotations_batch(&person.target, ItemType::Song, &batch)
             .await
         {
-            Ok(written) => self.counts.annotations_imported += written,
+            Ok(written) => {
+                self.counts.annotations_imported += written;
+                for key in &liked {
+                    brought.note(ItemType::Song, key, Put::Here);
+                }
+            }
             Err(e) => {
                 let label = format!("{} song annotations", batch.len());
                 return self.fail("annotations", "batch", label, e);
@@ -509,7 +567,13 @@ impl<'a> Carrier<'a> {
 
     /// Stars and ratings of albums and artists. One that isn't in the library yet waits under
     /// the source's id, and moves onto the album or artist once Octo has it.
-    async fn item_marks(&mut self, person: &Person, libraries: Option<&[i64]>, places: &SongPlaces) {
+    async fn item_marks(
+        &mut self,
+        person: &Person,
+        libraries: Option<&[i64]>,
+        places: &SongPlaces,
+        brought: &mut Brought,
+    ) {
         let bundle = self.bundle;
         let mut marks: Vec<SourceAnnotation> = bundle
             .annotations
@@ -520,21 +584,15 @@ impl<'a> Carrier<'a> {
         if marks.is_empty() {
             return;
         }
-        let now = self.state.user_data.now_utc();
-        let mut days = FavoriteDays::new(now, marks.iter().filter_map(|mark| mark.starred_utc.as_deref()));
-        for mark in &mut marks {
-            if mark.starred && mark.starred_utc.is_none() {
-                mark.starred_utc = Some(days.take());
-            }
-        }
-        let refs: Vec<&SourceAnnotation> = marks.iter().collect();
+        let label = format!("{} album and artist stars", marks.len());
         let found = match self.find_items(&marks, libraries, places).await {
             Ok(found) => found,
-            Err(e) => {
-                let label = format!("{} album and artist stars", marks.len());
-                return self.fail("item_stars", "library", label, e);
-            }
+            Err(e) => return self.fail("item_stars", "library", label, e),
         };
+        if let Err(e) = self.settle_item_likes(person, &mut marks, &found, brought).await {
+            return self.fail("item_stars", "read", label, e);
+        }
+        let refs: Vec<&SourceAnnotation> = marks.iter().collect();
         if let Some(note) = item_stars_note(&refs, &found) {
             self.note(person, note);
         }
@@ -560,6 +618,51 @@ impl<'a> Carrier<'a> {
         }
         let ids: Vec<Vec<String>> = aliases.into_iter().map(|alias| vec![alias.source_id]).collect();
         self.counts.pending_favorites_saved += self.write_item_marks(person, &waiting, &ids).await;
+    }
+
+    /// Leaves out the likes of albums and artists the person took back in Octo since an earlier
+    /// run, and gives a day to each the source gives none for: the one it has here already, or
+    /// else its place in the source's order.
+    async fn settle_item_likes(
+        &self,
+        person: &Person,
+        marks: &mut [SourceAnnotation],
+        found: &[Vec<String>],
+        brought: &mut Brought,
+    ) -> Result<(), UserDataError> {
+        let user_data = &self.state.user_data;
+        let albums = user_data.annotations_map(&person.target, ItemType::Album).await?;
+        let artists = user_data
+            .annotations_map(&person.target, ItemType::Artist)
+            .await?;
+        let dated = marks.iter().filter_map(|mark| mark.starred_utc.as_deref());
+        let mut days = FavoriteDays::new(user_data.now_utc(), dated);
+        for (mark, ids) in marks.iter_mut().zip(found).filter(|(mark, _)| mark.starred) {
+            let item_type = item_type(&mark.kind);
+            let held = if item_type == ItemType::Album {
+                &albums
+            } else {
+                &artists
+            };
+            let key = self
+                .item_alias(&mark.kind, mark.source_item_id.as_deref(), 1)
+                .source_id;
+            let liked = mark.starred_utc.as_deref();
+            let taken_back = ids
+                .iter()
+                .any(|id| brought.taken_back(item_type, &key, held.get(id), liked));
+            brought.note(item_type, &key, Put::Here);
+            if taken_back {
+                mark.starred = false;
+                mark.starred_utc = None;
+            } else if mark.starred_utc.is_none() {
+                let held_day = ids
+                    .iter()
+                    .find_map(|id| held.get(id).filter(|held| held.starred)?.starred_utc.clone());
+                mark.starred_utc = Some(held_day.unwrap_or_else(|| days.take()));
+            }
+        }
+        Ok(())
     }
 
     async fn write_item_marks(
@@ -866,6 +969,8 @@ struct JoinedSong {
     mark: SongMark,
     made_up_day: Option<String>,
     counted: HashSet<String>,
+    /// The source's songs whose like this is, by [`Brought`]'s key.
+    liked_as: Vec<String>,
 }
 
 #[derive(Default)]
@@ -875,17 +980,19 @@ struct JoinedMarks {
 }
 
 impl JoinedMarks {
-    fn add(&mut self, id: &str, mark: &SongMark, made_up_day: Option<String>) {
+    fn add(&mut self, id: &str, mark: &SongMark, made_up_day: Option<String>, liked_as: Option<String>) {
         let slot = *self.slots.entry(id.to_string()).or_insert_with(|| {
             self.songs.push(JoinedSong {
                 id: id.to_string(),
                 mark: SongMark::default(),
                 made_up_day: None,
                 counted: HashSet::new(),
+                liked_as: Vec::new(),
             });
             self.songs.len() - 1
         });
         let song = &mut self.songs[slot];
+        song.liked_as.extend(liked_as);
         let counts_here = mark
             .shared_count
             .as_ref()

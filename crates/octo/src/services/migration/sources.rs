@@ -17,7 +17,7 @@ mod streaming;
 mod subsonic;
 mod table;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Deref;
@@ -40,6 +40,7 @@ use super::model::{
 };
 use super::normalizer::{clean_streaming_title, clean_youtube_track, normalize_file_path};
 use super::reader::MigrationError;
+use crate::services::imports::liked_lists::is_likes_list;
 use crate::services::imports::{ImportFileReader, SpotifyLinkReader};
 
 const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
@@ -1222,6 +1223,9 @@ fn collect_yt_playlist_videos(v: &Value, out: &mut Vec<(String, String, String, 
     }
 }
 
+/// What Apple Music calls the playlist it keeps of a person's favorites.
+const APPLE_FAVORITES: &str = "Favorite Songs";
+
 fn extract_apple_files(files: &[(String, Vec<u8>)]) -> Result<MigrationBundle, MigrationError> {
     let mut b = BundleBuilder::new(SourceKind::AppleMusic, "Apple Music / iTunes Export");
     let expanded = expand_zip_files(files, &mut b.bundle.warnings)?;
@@ -1236,6 +1240,7 @@ fn extract_apple_files(files: &[(String, Vec<u8>)]) -> Result<MigrationBundle, M
             unread.push(name.clone());
         } else if let Ok(lists) = ImportFileReader::read(name, bytes) {
             for list in lists {
+                let liked = is_likes_list(&list.name) || list.name.eq_ignore_ascii_case(APPLE_FAVORITES);
                 let mut indices = Vec::with_capacity(list.tracks.len());
                 for t in list.tracks {
                     let idx = b.intern_track(SourceTrack {
@@ -1246,6 +1251,14 @@ fn extract_apple_files(files: &[(String, Vec<u8>)]) -> Result<MigrationBundle, M
                         isrc: t.isrc,
                         ..Default::default()
                     });
+                    if liked {
+                        b.bundle.annotations.push(SourceAnnotation {
+                            track_idx: idx,
+                            starred: true,
+                            starred_utc: t.added_utc,
+                            ..Default::default()
+                        });
+                    }
                     indices.push(idx);
                 }
                 if !indices.is_empty() {
@@ -1275,6 +1288,7 @@ fn extract_apple_files(files: &[(String, Vec<u8>)]) -> Result<MigrationBundle, M
 /// Fast, zero-dependency parser for Apple Music / iTunes `Library.xml` plist files.
 fn parse_itunes_library_xml(xml: &str, b: &mut BundleBuilder) {
     let mut track_id_map: HashMap<String, usize> = HashMap::new();
+    let mut loved_albums: HashSet<(String, String)> = HashSet::new();
 
     // Parse <key>Tracks</key><dict> ... </dict> by tracking nested <dict> / </dict> depth so
     // any nested <dict> inside a track entry cannot misalign parsing.
@@ -1305,6 +1319,23 @@ fn parse_itunes_library_xml(xml: &str, b: &mut BundleBuilder) {
                 let added_ms = plist_val(block, "Date Added")
                     .and_then(|raw| dates::parse(&raw))
                     .map(|date| date.timestamp_millis());
+                if plist_has_true(block, "Album Loved")
+                    && let Some(title) = album.clone().filter(|title| !title.is_empty())
+                {
+                    let album_artist = album_artist.clone().unwrap_or_else(|| artist.clone());
+                    if loved_albums.insert((album_artist.clone(), title.clone())) {
+                        let kind = AnnotationKind::Album {
+                            title,
+                            album_artist,
+                            year: None,
+                        };
+                        let loved = SourceAnnotation {
+                            starred: true,
+                            ..Default::default()
+                        };
+                        b.mark_item("", kind, loved);
+                    }
+                }
 
                 let idx = b.intern_track(SourceTrack {
                     source_id: if tid.is_empty() { None } else { Some(tid.clone()) },
@@ -1658,16 +1689,26 @@ pub fn extract_playlist_files(files: &[(String, Vec<u8>)]) -> Result<MigrationBu
             parse_xspf(&stem, &text, &mut b);
         } else if let Ok(lists) = ImportFileReader::read(name, bytes) {
             for list in lists {
+                let liked = is_likes_list(&list.name);
                 let mut indices = Vec::with_capacity(list.tracks.len());
                 for t in list.tracks {
-                    indices.push(b.intern_track(SourceTrack {
+                    let idx = b.intern_track(SourceTrack {
                         title: clean_streaming_title(&t.title),
                         artist: t.artist,
                         album: t.album,
                         duration_secs: t.seconds,
                         isrc: t.isrc,
                         ..Default::default()
-                    }));
+                    });
+                    if liked {
+                        b.bundle.annotations.push(SourceAnnotation {
+                            track_idx: idx,
+                            starred: true,
+                            starred_utc: t.added_utc,
+                            ..Default::default()
+                        });
+                    }
+                    indices.push(idx);
                 }
                 if !indices.is_empty() {
                     b.bundle.playlists.push(SourcePlaylist {

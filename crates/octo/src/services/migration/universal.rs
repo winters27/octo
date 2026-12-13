@@ -3,6 +3,7 @@
 //! `OwnServerUpgradeBinder` (tenant-scoped in-place upgrade from streaming `external_track`
 //! rows to owned local `library.db` songs).
 
+mod brought;
 mod carry;
 #[cfg(test)]
 mod move_tests;
@@ -123,7 +124,7 @@ pub fn get_unmatched_csv(job_id: &str) -> Option<String> {
     csvs.get(job_id).map(|c| c.csv.clone())
 }
 
-async fn allowed_libraries_for_user(
+pub(crate) async fn allowed_libraries_for_user(
     accounts: &AccountService,
     username: &str,
 ) -> Result<Option<Vec<i64>>, MigrationError> {
@@ -992,7 +993,7 @@ pub(crate) fn build_unmatched_csv(tracks: &[&SourceTrack]) -> String {
 /// preferring copies whose years hold the starred year; artists match by their id, the hash of the
 /// name, when the artist has a present song inside the library root (as the song matcher counts
 /// songs).
-pub(super) fn match_item_stars(
+pub(crate) fn match_item_stars(
     conn: &rusqlite::Connection,
     kinds: &[AnnotationKind],
     allowed: Option<&[i64]>,

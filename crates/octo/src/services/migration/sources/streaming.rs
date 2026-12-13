@@ -1,12 +1,13 @@
 //! What streaming services hand over as files: Spotify's account and streaming history exports,
 //! Google Takeout for YouTube Music, and the CSV files of tools like TuneMyMusic and Exportify.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
 use super::fetch::{number, text};
 use super::{BundleBuilder, counted, dates, expand_zip_files, names_list, parse_csv_records};
+use crate::services::imports::liked_lists::is_likes_list;
 use crate::services::imports::{FileList, ImportFileReader};
 use crate::services::migration::model::{
     AnnotationKind, MigrationBundle, SourceAnnotation, SourceKind, SourcePlayEvent, SourcePlaylist,
@@ -66,11 +67,10 @@ pub(super) fn extract_spotify_or_csv_files(
         let library = is_json && lower == "yourlibrary.json";
         match ImportFileReader::read(name, bytes) {
             Ok(lists) => {
-                let mut liked_days = LikedDays::read(bytes, &lower);
-                let liked_file = library || lower.contains("liked");
+                let liked_file = library || (lists.len() == 1 && is_likes_list(stem(name)));
                 for list in lists {
-                    let liked = liked_file || list.name.eq_ignore_ascii_case("Liked Songs");
-                    add_list(&mut b, kind, list, liked.then_some(&mut liked_days));
+                    let liked = liked_file || is_likes_list(&list.name);
+                    add_list(&mut b, kind, list, liked);
                 }
             }
             Err(_) if library || wanted(files, name, &lower) => {
@@ -100,10 +100,9 @@ fn wanted(files: &Files, name: &str, lower: &str) -> bool {
     files.iter().any(|(picked, _)| picked == name) || lower.starts_with("playlist") || lower.ends_with(".csv")
 }
 
-fn add_list(b: &mut BundleBuilder, kind: SourceKind, list: FileList, mut liked: Option<&mut LikedDays>) {
+fn add_list(b: &mut BundleBuilder, kind: SourceKind, list: FileList, liked: bool) {
     let mut track_indices = Vec::with_capacity(list.tracks.len());
     for song in list.tracks {
-        let day = liked.as_mut().and_then(|days| days.take(&song.title));
         let idx = b.intern_track(SourceTrack {
             title: clean_streaming_title(&song.title),
             artist: song.artist,
@@ -112,11 +111,11 @@ fn add_list(b: &mut BundleBuilder, kind: SourceKind, list: FileList, mut liked: 
             isrc: song.isrc,
             ..Default::default()
         });
-        if liked.is_some() {
+        if liked {
             b.bundle.annotations.push(SourceAnnotation {
                 track_idx: idx,
                 starred: true,
-                starred_utc: day,
+                starred_utc: song.added_utc,
                 ..Default::default()
             });
         }
@@ -132,46 +131,6 @@ fn add_list(b: &mut BundleBuilder, kind: SourceKind, list: FileList, mut liked: 
         track_indices,
         ..Default::default()
     });
-}
-
-/// The days songs were liked, from the "Added At" column Exportify writes, by title in order.
-#[derive(Default)]
-struct LikedDays(HashMap<String, VecDeque<String>>);
-
-impl LikedDays {
-    fn read(bytes: &[u8], lower_name: &str) -> Self {
-        let mut days = Self::default();
-        if !lower_name.ends_with(".csv") {
-            return days;
-        }
-        let content = String::from_utf8_lossy(bytes);
-        let mut rows = parse_csv_records(content.trim_start_matches('\u{feff}')).into_iter();
-        let header: Vec<String> = rows
-            .next()
-            .unwrap_or_default()
-            .iter()
-            .map(|cell| cell.trim().to_lowercase())
-            .collect();
-        let column = |name: &str| header.iter().position(|cell| cell == name);
-        let (Some(title), Some(added)) = (column("track name"), column("added at")) else {
-            return days;
-        };
-        for row in rows {
-            if let (Some(title), Some(day)) =
-                (row.get(title), row.get(added).and_then(|day| dates::kept(day)))
-            {
-                days.0
-                    .entry(title.trim().to_lowercase())
-                    .or_default()
-                    .push_back(day);
-            }
-        }
-        days
-    }
-
-    fn take(&mut self, title: &str) -> Option<String> {
-        self.0.get_mut(&title.trim().to_lowercase())?.pop_front()
-    }
 }
 
 /// The saved albums and followed artists in Spotify's `YourLibrary.json`, as stars.
@@ -423,8 +382,10 @@ pub(super) fn extract_youtube_files(files: &Files) -> Result<MigrationBundle, Mi
         }
         match ImportFileReader::read(name, bytes) {
             Ok(lists) => {
-                let liked = lower.contains("library-songs") || lower.contains("liked");
+                let saved =
+                    lower.contains("library-songs") || (lists.len() == 1 && is_likes_list(stem(name)));
                 for list in lists {
+                    let liked = saved || is_likes_list(&list.name);
                     add_youtube_list(&mut b, list, liked);
                 }
             }

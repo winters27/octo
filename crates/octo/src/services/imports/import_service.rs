@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
 use super::import_file_reader::{FileList, FileRead, FileReadError, ImportFileReader};
+use super::import_likes::{ImportLikes, SavedBeside, Turn};
 use super::import_matcher::ImportMatcher;
 use super::import_models::{import_sources, import_track_states};
 use super::import_playlists::ImportPlaylists;
@@ -24,6 +25,7 @@ use super::import_store::ImportStore;
 use super::import_views::{
     ApprovalView, ImportActionResult, ImportOverview, ListDetail, ListSummary, TrackView, TrickleView,
 };
+use super::liked_lists::is_likes_list;
 use super::spotify_link_reader::{Shortfall, SpotifyException, SpotifyLinkReader};
 use super::text_list::{self, TextLine, TextList};
 use super::trickle_queue::TrickleQueue;
@@ -50,6 +52,9 @@ pub const ACCOUNT_LIST_NOTE: &str = "Octo does not read Spotify accounts, so thi
 /// playlist that changed is written. Everything slow runs here, never inside a request.
 pub struct ImportService {
     store: Arc<ImportStore>,
+    likes: Arc<ImportLikes>,
+    /// The round of giving likes running beside the loop, if one is.
+    liker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     queue: Arc<TrickleQueue>,
     trickle: Arc<TrickleWorker>,
     matcher: Arc<ImportMatcher>,
@@ -109,6 +114,7 @@ enum ListWrite {
 /// What the import is built over.
 pub struct ImportParts {
     pub store: Arc<ImportStore>,
+    pub likes: Arc<ImportLikes>,
     pub queue: Arc<TrickleQueue>,
     pub trickle: Arc<TrickleWorker>,
     pub matcher: Arc<ImportMatcher>,
@@ -136,6 +142,8 @@ impl ImportService {
     pub fn new(parts: ImportParts) -> Arc<Self> {
         let service = Arc::new(ImportService {
             store: parts.store,
+            likes: parts.likes,
+            liker: Mutex::new(None),
             queue: parts.queue,
             trickle: parts.trickle,
             matcher: parts.matcher,
@@ -258,6 +266,20 @@ impl ImportService {
     pub async fn rematch(&self, user: &str) {
         self.matcher.forget();
         self.match_and_follow(user).await;
+    }
+
+    /// A person's account is gone: their lists give nobody likes any more, so the next person of
+    /// that name starts with their own.
+    pub fn forget_likes_of(&self, user: &str) {
+        if self.store.lists_of(user).iter().any(|list| list.likes) {
+            self.store.update_all(user, |list| list.likes = false);
+        }
+        self.likes.forget_person(user);
+    }
+
+    /// The likes imports bring.
+    pub fn likes(&self) -> &ImportLikes {
+        &self.likes
     }
 
     pub fn matcher(&self) -> &Arc<ImportMatcher> {
@@ -691,11 +713,13 @@ impl ImportService {
                 return ImportActionResult::failed(format!("Octo could not read that file: {words}"));
             }
         };
+        let beside = SavedBeside::read(file_name, content);
         if lists.is_empty() {
             return ImportActionResult::failed(
                 "That file held no songs Octo could read. It needs a title and an artist for each song.",
             );
         }
+        self.likes.keep(user, &beside);
         let source_ref = file_name.rsplit('/').next().unwrap_or(file_name).to_string();
         self.save_file_lists(user, &source_ref, lists).await
     }
@@ -760,11 +784,17 @@ impl ImportService {
         let songs: usize = lists.iter().map(|list| list.tracks.len()).sum();
         let count = lists.len();
         let first_name = lists[0].name.clone();
+        let mut liked: Vec<String> = Vec::new();
         for list in lists {
             // By name, so a newer export of the same playlist updates it rather than adding a second.
             let id = format!("file-{}", hash(&list.name));
             first.get_or_insert_with(|| id.clone());
+            let likes = is_likes_list(&list.name);
+            if likes {
+                liked.push(id.clone());
+            }
             self.store.save(ImportList {
+                likes,
                 id,
                 owner: user.to_string(),
                 name: list.name,
@@ -778,13 +808,49 @@ impl ImportService {
         }
         self.forget_unheld_answers();
         self.match_and_follow(user).await;
-        ImportActionResult::ok(if count == 1 {
+        let added = if count == 1 {
             format!("Added {first_name}, {songs} songs.")
         } else {
             format!("Added {count} lists, {songs} songs.")
-        })
-        .with_list(first)
-        .with_count(songs as i32)
+        };
+        let favorites = self.favorites_note(user, &liked);
+        ImportActionResult::ok(added + &favorites)
+            .with_list(first)
+            .with_count(songs as i32)
+    }
+
+    /// What an imported Liked Songs list does for the person's favorites, after the words that it
+    /// was added; nothing when it was no such list.
+    fn favorites_note(&self, user: &str, liked: &[String]) -> String {
+        let lists: Vec<ImportList> = liked.iter().filter_map(|id| self.store.get(user, id)).collect();
+        let songs = ImportLikes::songs_of(&lists);
+        let (total, have) = (
+            songs.len(),
+            songs.iter().filter(|song| song.library_id.is_some()).count(),
+        );
+        if total == 0 {
+            return String::new();
+        }
+        if have == 0 {
+            return " Each one joins your favorites once it is in your library.".to_string();
+        }
+        let which = match have {
+            1 if total == 1 => "It".to_string(),
+            _ if have == total => "They".to_string(),
+            _ => format!("The {have} in your library"),
+        };
+        let goes = if have == 1 { "goes" } else { "go" };
+        let when = if self.likes.can_give(user) {
+            " now".to_string()
+        } else {
+            format!(" the next time {user} opens a music app connected to Octo")
+        };
+        let rest = if have == total {
+            String::new()
+        } else {
+            ", and the rest join them once they arrive".to_string()
+        };
+        format!(" {which} {goes} into your favorites{when}{rest}.")
     }
 
     /// Why these lists would not fit beside the person's others, or None. A list that takes the
@@ -1012,6 +1078,9 @@ impl ImportService {
             self.set_get_missing(user, id, false);
         }
         self.store.remove(user, id);
+        if list.likes && !self.store.lists_of(user).iter().any(|list| list.likes) {
+            self.likes.stop_waiting(user);
+        }
         self.forget_unheld_answers();
         ImportActionResult::ok(if list.playlist_id.is_none() {
             format!("Removed {}.", list.name)
@@ -1104,6 +1173,7 @@ impl ImportService {
         let lists = self.store.lists_of(user);
         let mut tracks: Vec<ImportTrack> = lists.into_iter().flat_map(|list| list.tracks).collect();
         if !self.matcher.match_tracks_for(user, &mut tracks).await {
+            self.likes.look_again_soon(user, self.now());
             return;
         }
         let mut found: HashMap<String, Option<String>> = HashMap::new();
@@ -1121,6 +1191,7 @@ impl ImportService {
             }
             list.matched_utc = Some(now);
         });
+        self.likes.matched(user);
         if self.matcher.has_pending_isrcs(&tracks) {
             self.learn_later(user);
         }
@@ -1341,8 +1412,61 @@ impl ImportService {
         }
     }
 
-    /// One pass of the loop: matches people the trickle brought songs, writes playlists, and
-    /// reads stale links again.
+    /// Everyone with a Liked Songs list, or with saved albums or artists still to find.
+    fn people_with_likes(&self) -> Vec<String> {
+        let owners = self.store.all().into_iter().filter(|list| list.likes);
+        let mut people: Vec<String> = Vec::new();
+        for user in owners
+            .map(|list| list.owner)
+            .chain(self.likes.people_waiting_for_music())
+        {
+            if !people.iter().any(|known| eq_ignore_case(known, &user)) {
+                people.push(user);
+            }
+        }
+        people
+    }
+
+    /// Looks in the library again for music that came in since, then gives the likes whose turn
+    /// it is beside the loop, so a long list never holds up a pass.
+    async fn follow_likes(self: &Arc<Self>) {
+        let mut ready: Vec<String> = Vec::new();
+        for user in self.people_with_likes() {
+            if self.likes.turn(&user, self.now()) == Turn::LookInLibrary {
+                let gate = self.gate(&user);
+                let Ok(_held) = gate.try_lock() else { continue };
+                self.match_and_follow(&user).await;
+            }
+            if self.likes.turn(&user, self.now()) == Turn::Give {
+                ready.push(user);
+            }
+        }
+        let mut liker = self.liker.lock();
+        if ready.is_empty() || liker.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        let service = Arc::clone(self);
+        *liker = Some(tokio::spawn(async move {
+            for user in ready {
+                let songs = || ImportLikes::songs_of(&service.store.lists_of(&user));
+                service.likes.follow(&user, songs, service.now()).await;
+                let key = to_lower_invariant(&user);
+                service.songs.lock().retain(|(listener, _), _| *listener != key);
+            }
+        }));
+    }
+
+    /// Waits for the likes being given now, if any are.
+    #[cfg(test)]
+    pub async fn drain_liker(&self) {
+        let task = self.liker.lock().take();
+        if let Some(task) = task {
+            task.await.expect("the likes were given");
+        }
+    }
+
+    /// One pass of the loop: matches people the trickle brought songs, writes playlists, gives
+    /// imported likes, and reads stale links again.
     pub async fn loop_once(self: &Arc<Self>) -> anyhow::Result<()> {
         if self.reread_library.swap(false, Ordering::Relaxed) {
             self.matcher.forget();
@@ -1377,6 +1501,7 @@ impl ImportService {
             self.match_and_follow(&user).await;
         }
         self.write_dirty_playlists().await;
+        self.follow_likes().await;
 
         let hours = self.settings.current().imports.refresh_hours;
         if hours <= 0 {

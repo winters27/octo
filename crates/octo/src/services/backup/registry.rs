@@ -51,6 +51,7 @@ pub const DEFAULT_BACKUP_FILES: &[&str] = &[
     "lastfm-key.json",
     "trash-folders.json",
     "playlist-folders.json",
+    "imports-likes.json",
     "open-music-graph-overlay.json",
     "places.bin",
 ];

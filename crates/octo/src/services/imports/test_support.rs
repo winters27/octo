@@ -1,10 +1,12 @@
 //! Stand-ins the import tests share: a Navidrome that keeps playlists in memory, and library rows.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
+use octo_subsonic::SubsonicCredential;
 use parking_lot::Mutex;
 
+use super::import_likes::{CannotRead, FoundBeside, Gave, LikeKeeper, LikeKind, NewLike, SavedBeside};
 use super::import_playlists::PlaylistNavidrome;
 use crate::services::library::quality_upgrade_worker::LibrarySongRow;
 
@@ -148,4 +150,71 @@ pub fn row(
         isrcs: Vec::new(),
         ..Default::default()
     }
+}
+
+/// A library's favorites in memory, with every like given written down in order.
+#[derive(Default)]
+pub struct FakeLikeKeeper {
+    pub favorites: Mutex<HashSet<(LikeKind, String)>>,
+    pub given: Mutex<Vec<(String, NewLike)>>,
+    /// The library's ids of albums by title and artists by name.
+    pub music: Mutex<HashMap<String, String>>,
+    /// People nobody can sign in for yet.
+    pub signed_out: Mutex<HashSet<String>>,
+    pub unreachable: Mutex<bool>,
+}
+
+impl FakeLikeKeeper {
+    pub fn ids_given(&self) -> Vec<String> {
+        self.given
+            .lock()
+            .iter()
+            .map(|(_, like)| like.id.clone())
+            .collect()
+    }
+}
+
+#[async_trait]
+impl LikeKeeper for FakeLikeKeeper {
+    fn can_sign_in(&self, user: &str) -> bool {
+        !self.signed_out.lock().contains(user)
+    }
+
+    async fn favorites(&self, user: &str) -> Result<HashSet<(LikeKind, String)>, CannotRead> {
+        if !self.can_sign_in(user) {
+            return Err(CannotRead::NoSignIn);
+        }
+        if *self.unreachable.lock() {
+            return Err(CannotRead::Unreachable);
+        }
+        Ok(self.favorites.lock().clone())
+    }
+
+    async fn find(&self, _user: &str, beside: &SavedBeside) -> Option<FoundBeside> {
+        let music = self.music.lock();
+        Some(FoundBeside {
+            albums: beside
+                .albums
+                .iter()
+                .map(|album| music.get(&album.title).cloned())
+                .collect(),
+            artists: beside
+                .artists
+                .iter()
+                .map(|name| music.get(name).cloned())
+                .collect(),
+        })
+    }
+
+    async fn give(&self, user: &str, like: &NewLike) -> Gave {
+        self.favorites.lock().insert((like.kind, like.id.clone()));
+        self.given.lock().push((user.to_string(), like.clone()));
+        Gave::Done
+    }
+
+    fn signed_in(&self, user: &str, _credential: &SubsonicCredential) {
+        self.signed_out.lock().remove(user);
+    }
+
+    fn changed(&self, _user: &str) {}
 }

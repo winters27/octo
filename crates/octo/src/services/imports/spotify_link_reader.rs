@@ -293,6 +293,7 @@ impl SpotifyLinkReader {
                     library_id: None,
                     video_id: None,
                     video_length_only: false,
+                    added_utc: None,
                 });
             }
         }
