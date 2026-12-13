@@ -3126,6 +3126,8 @@ body:not(.has-track) .bottom-scrim { background: linear-gradient(180deg, transpa
 
 .slab { display: contents; }
 
+#main-stage.is-returning { visibility: hidden; }
+
 .dock {
   position: fixed;
   left: calc(var(--sidebar-cur-w) + (100vw - var(--sidebar-cur-w)) / 2);

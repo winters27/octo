@@ -912,7 +912,12 @@
     let count = 0;
     let heights = new Float64Array(0);
     let tops = new Float64Array(1);
+    let remembered = new Float32Array(0);
     let validTo = 0;
+
+    function expected(i) {
+      return remembered[i] || guess;
+    }
 
     function setCount(n) {
       const want = Math.max(0, Math.floor(num(n)));
@@ -929,7 +934,7 @@
     }
 
     function settle() {
-      for (let i = validTo; i < count; i += 1) tops[i + 1] = tops[i] + (heights[i] || guess);
+      for (let i = validTo; i < count; i += 1) tops[i + 1] = tops[i] + (heights[i] || expected(i));
       validTo = count;
     }
 
@@ -937,6 +942,16 @@
     function reset(nextEstimate) {
       if (nextEstimate !== undefined) guess = Math.max(1, num(nextEstimate, guess));
       heights.fill(0);
+      remembered = new Float32Array(0);
+      validTo = 0;
+    }
+
+    function snapshot() {
+      return Float32Array.from({ length: Math.max(count, remembered.length) }, (_, i) => heights[i] || remembered[i] || 0);
+    }
+
+    function remember(seen) {
+      remembered = seen;
       validTo = 0;
     }
 
@@ -944,7 +959,7 @@
     function measure(i, height) {
       const h = num(height);
       if (i < 0 || i >= count || !(h > 0)) return false;
-      const before = heights[i] || guess;
+      const before = heights[i] || expected(i);
       const known = heights[i] > 0;
       heights[i] = h;
       if (known && Math.abs(before - h) < 0.5) return false;
@@ -958,7 +973,7 @@
     }
 
     function heightOf(i) {
-      return i >= 0 && i < count ? heights[i] || guess : guess;
+      return i >= 0 && i < count ? heights[i] || expected(i) : guess;
     }
 
     // The row under offset y (clamped to the rows there are)
@@ -985,6 +1000,8 @@
     return {
       setCount,
       reset,
+      snapshot,
+      remember,
       measure,
       topOf,
       heightOf,

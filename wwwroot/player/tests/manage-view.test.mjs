@@ -1245,3 +1245,36 @@ test('Shift-click suppresses text selection on mousedown/click, manage.css disab
 
   page.manage.destroy();
 });
+
+test('a list opened fresh starts at its top, and coming back reads on until the person\'s place is there', async () => {
+  let returnTo = 0;
+  const page = listPage({ list: songPages(10000), rowHeight: () => 48, deps: { returnScroll: () => returnTo } });
+  Object.defineProperty(page.doc, 'documentElement', { value: { get scrollHeight() { return 200 + (parseFloat(page.spacer.style.height) || 0); } } });
+  const scrolls = [];
+  page.winTarget.scrollTo = (x, y) => { scrolls.push(y); page.winTarget.scrollY = y; };
+  const settle = async () => { for (let i = 0; i < 60; i += 1) { await page.timers.runAll(); await flush(); } };
+  try {
+    page.manage.renderRoute({ name: 'songs' });
+    await settle();
+    page.winTarget.scrollY = 9000;
+    page.manage.renderRoute({ name: 'albums' });
+    page.winTarget.scrollY = 0;
+    page.manage.renderRoute({ name: 'songs' });
+    await settle();
+    assert.deepEqual(scrolls, [], 'opened again from the menu');
+
+    page.manage.renderRoute({ name: 'albums' });
+    returnTo = 300000;
+    page.manage.renderRoute({ name: 'songs' });
+    await settle();
+    assert.deepEqual(scrolls, [300000], 'row 6,000 and more, past the pages the list keeps');
+
+    page.manage.renderRoute({ name: 'albums' });
+    page.manage.renderRoute({ name: 'songs' });
+    returnTo = 0;
+    await settle();
+    assert.deepEqual(scrolls, [300000], 'the person scrolled on their own while it came back');
+  } finally {
+    page.manage.destroy();
+  }
+});

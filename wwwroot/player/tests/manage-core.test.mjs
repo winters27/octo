@@ -777,3 +777,18 @@ test('saving a half-typed rule stops and points at the empty value', async () =>
   assert.match(sheet.innerHTML, /One rule has no value yet\. Fill it in or remove it\./);
   assert.deepEqual(focused.slice(-1), ['value']);
 });
+
+test('a list that comes back knows the row heights it had, so the same offset is the same row', () => {
+  const before = Core.createRowHeights(48);
+  before.setCount(100);
+  for (let i = 0; i < 40; i += 1) before.measure(i, 66);
+  const after = Core.createRowHeights(48);
+  after.remember(before.snapshot());
+  after.setCount(50);
+  after.setCount(100);
+  assert.equal(after.topOf(40), before.topOf(40));
+  assert.equal(after.total(), before.total());
+  assert.equal(after.measure(3, 66), false, 'drawing the row again moves nothing');
+  after.reset(48);
+  assert.equal(after.topOf(40), 40 * 48, 'another width forgets them');
+});

@@ -1046,6 +1046,7 @@
       let selectMode = false;
       let textTimer = null;
       let pendingScroll = null;
+      let comingBack = false;
       let alive = true;
 
       stage.innerHTML = `
@@ -1435,10 +1436,16 @@
 
       function continueScroll() {
         if (pendingScroll === null) return;
+        const returnTo = deps.returnScroll?.();
+        if (returnTo === 0 && comingBack) {
+          pendingScroll = null;
+          return;
+        }
         const maxScroll = (doc.documentElement?.scrollHeight || 0) - (win.innerHeight || 0);
-        if (pendingScroll <= maxScroll || !model.hasMore() || model.pageCount() >= core.PAGES_KEPT) {
+        if (pendingScroll <= maxScroll || !model.hasMore() || (!comingBack && model.pageCount() >= core.PAGES_KEPT)) {
           const y = pendingScroll;
           pendingScroll = null;
+          comingBack = false;
           if (typeof win.scrollTo === 'function') win.scrollTo(0, y);
           return;
         }
@@ -2372,10 +2379,14 @@
         perHash.set(key, memory);
         sel.restore(memory.selection);
         active = memory.active || 0;
-        pendingScroll = memory.scrollY || 0;
       }
+      const returnTo = deps.returnScroll?.();
+      comingBack = returnTo > 0;
+      if (comingBack) pendingScroll = returnTo;
+      else if (returnTo === undefined && memory) pendingScroll = memory.scrollY || 0;
       renderControls();
       applyLayout();
+      if (memory && memory.layout === layoutKey) heights.remember(memory.heights);
       renderHeadRow();
       renderStatus();
       paint(true);
@@ -2403,7 +2414,7 @@
             || (ae && ae === doc.body)
           );
         },
-        memory: () => ({ scrollY: win.scrollY || 0, selection: sel.save(), active }),
+        memory: () => ({ scrollY: win.scrollY || 0, selection: sel.save(), active, layout: layoutKey, heights: heights.snapshot() }),
         teardown() {
           alive = false;
           gen += 1;

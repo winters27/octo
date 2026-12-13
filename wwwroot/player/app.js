@@ -1414,6 +1414,10 @@
         })
       : null;
 
+    function tabStorage() {
+      try { return window.sessionStorage || null; } catch { return null; }
+    }
+
     let liveChannel = null;
     if (typeof BroadcastChannel === 'function') {
       try {
@@ -1433,6 +1437,7 @@
 
     const ui = {
       backLayers: root.OctoBackLayers?.createBackLayers({ win: window }) || null,
+      pages: root.OctoPageScroll?.createPageScroll({ win: window, stage: () => $('main-stage'), storage: tabStorage() }) || null,
       view: 'home', // home | albums | album | artists | artist | playlists | playlist | favorites | explore | genre | search
       albumSort: 'newest',
       albumOffset: 0,
@@ -3046,7 +3051,7 @@
       });
       syncOverlayScrollLock();
       if (trigger && typeof trigger.focus === 'function') {
-        try { trigger.focus(); } catch {}
+        try { trigger.focus({ preventScroll: true }); } catch {}
       }
     }
 
@@ -3099,11 +3104,16 @@
       syncHistoryButtons();
     }
 
+    function opensOverPage(hash) {
+      return hash.startsWith('#/smart/') && ui.view === 'playlists';
+    }
+
     function pushHash(hashStr) {
       if (typeof window === 'undefined' || !window.location) return;
       const normalized = hashStr.startsWith('#') ? hashStr : `#${hashStr}`;
       const current = ui.backLayers?.ahead() || window.location.hash;
       if (current === normalized) return;
+      ui.pages?.fresh(current, normalized, { stay: opensOverPage(normalized) });
       if (current && ui.historyStack[ui.historyStack.length - 1] !== current) {
         ui.historyStack.push(current);
         if (ui.historyStack.length > 40) ui.historyStack.shift();
@@ -3115,6 +3125,7 @@
       };
       if (ui.backLayers) ui.backLayers.go(normalized, set);
       else set();
+      ui.pages?.sync();
       syncHistoryButtons();
     }
 
@@ -3137,11 +3148,13 @@
       if (!from.startsWith('#/smart')) return;
       if (!ui.backLayers || ui.historyStack[ui.historyStack.length - 1] !== to) {
         replaceHashUrl(to);
+        ui.pages?.adopt(to);
         return;
       }
       ui.expectedHash = to;
       ui.backLayers.back(to, () => {
         if (window.location.hash !== to) replaceHashUrl(to);
+        ui.pages?.adopt(to);
       });
       reconcileHistoryOnHashChange(from, to);
     }
@@ -3149,12 +3162,14 @@
     function navigateRoute(route, opts = { updateHash: true }) {
       const r = route || { name: 'home' };
       const go = () => {
+        const before = window.location?.hash;
         if (opts.hash) {
           pushHash(opts.hash);
           openRoute(r, { updateHash: false });
         } else {
           openRoute(r, { updateHash: opts.updateHash !== false });
         }
+        if (opts.updateHash !== false && window.location?.hash === before && !ui.backLayers?.ahead()) ui.pages?.top();
       };
       if (manage && manage.holdsRoute(r, window.location.href, go)) return;
       go();
@@ -3180,6 +3195,7 @@
           ui.forwardStack.push(cur);
           if (ui.forwardStack.length > 40) ui.forwardStack.shift();
         }
+        ui.pages?.step('back', cur, prevHash);
         replaceHashUrl(prevHash);
         openRoute(route, { updateHash: false });
         syncHistoryButtons();
@@ -3206,6 +3222,7 @@
           ui.historyStack.push(cur);
           if (ui.historyStack.length > 40) ui.historyStack.shift();
         }
+        ui.pages?.step('forward', cur, nextHash);
         replaceHashUrl(nextHash);
         openRoute(route, { updateHash: false });
         syncHistoryButtons();
@@ -4485,6 +4502,7 @@
         closeModal,
         libraryTabs,
         stageEl: () => $('main-stage'),
+        returnScroll: () => ui.pages?.target(),
         playTracks: (tracks, startIndex) => playTracksWithUndo(tracks, startIndex),
         playItems: playManagedItems,
         playNextItems,
@@ -4627,6 +4645,7 @@
 
     // Loading shows the shape of what is coming: a grid of ghost covers, or a quiet spinner
     function setLoading(label = 'Loading…', kind = 'grid') {
+      ui.pages?.hold();
       const sr = `<span class="sr-only" role="status">${esc(label)}</span>`;
       if (kind === 'grid') {
         const card = '<div class="skeleton-card"><div class="sk-art"></div><div class="sk-line"></div><div class="sk-line short"></div></div>';
@@ -9811,6 +9830,7 @@
       if (typeof ui.closeSongsFilterMenu === 'function') ui.closeSongsFilterMenu();
       if (typeof closeCommandPalette === 'function') closeCommandPalette({ restoreFocus: false });
       if (typeof clearViewCache === 'function') clearViewCache();
+      ui.pages?.forget();
       if (typeof resetAcquisitions === 'function') resetAcquisitions();
       if (manage) manage.destroy();
       manage = null;
@@ -9983,12 +10003,13 @@
         refreshSidebarPlaylists(),
         typeof resumeAcquisitions === 'function' ? resumeAcquisitions() : Promise.resolve(),
         engine.restoreSavedQueue(),
-        openRoute(initialRoute, { updateHash: !window.location.hash }),
+        (ui.pages?.begin(), openRoute(initialRoute, { updateHash: !window.location.hash })),
       ]);
     }
 
     // ── Event Wiring ──────────────────────────────────────────────────
     window.addEventListener('hashchange', ev => {
+      ui.pages?.sync();
       const newHash = window.location.hash;
       if (ui.expectedHash) {
         const expected = ui.expectedHash;
@@ -10001,6 +10022,7 @@
       const route = parseRouteHash(newHash);
       const proceed = () => {
         reconcileHistoryOnHashChange(oldHash, newHash);
+        ui.pages?.arrive(oldHash, newHash, { stay: opensOverPage(newHash) });
         openRoute(route, { updateHash: false });
       };
       if (manage && manage.holdsRoute(route, ev?.oldURL, proceed)) return;
@@ -10796,7 +10818,7 @@
       if (ev.target.closest('[data-rmp-close]')) {
         const liveTrigger = getRadioMixTrigger();
         setRadioMixPopoverOpen(false);
-        liveTrigger?.focus();
+        liveTrigger?.focus({ preventScroll: true });
         return;
       }
       const modeBtn = ev.target.closest('[data-rmp-mode]');
@@ -12016,7 +12038,7 @@
         closeOverlay(view, 230, syncOverlayScrollLock);
         syncOverlayScrollLock();
         if (wasOpen && ui.immReturnFocus && typeof ui.immReturnFocus.focus === 'function') {
-          try { ui.immReturnFocus.focus(); } catch {}
+          try { ui.immReturnFocus.focus({ preventScroll: true }); } catch {}
           ui.immReturnFocus = null;
         }
       }
