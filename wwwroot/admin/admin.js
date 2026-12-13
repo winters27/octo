@@ -13364,7 +13364,7 @@ const IMP_OTHER = [
 const IMP_LINK_WAYS = {
   spotify: {
     title: 'Or a public playlist or album',
-    desc: 'Share, then Copy link, on Spotify. No sign-in needed, though a link shows Octo only the first 100 songs.',
+    desc: 'Share, then Copy link, on Spotify. No sign-in needed, and Octo reads every song on it. A private playlist comes in as a file, above.',
     placeholder: 'https://open.spotify.com/playlist/…',
     label: 'Spotify playlist or album link',
   },
@@ -13802,6 +13802,7 @@ function impShowResult({ error = null, list = null, message = '', from = '' }) {
       <div class="imp-stat"><span class="imp-stat-n">${missing.toLocaleString()}</span><span class="imp-stat-l">${missing ? 'missing' : 'missing, so nothing to fetch'}</span></div>
     </div>
     <span class="lossy-meter imp-result-meter" aria-hidden="true"><span style="width:${pct}%"></span></span>
+    ${list.partial ? `<p class="imp-result-partial">${icon('i-warning')}<span>${esc(list.partial)}</span></p>` : ''}
     <div class="imp-result-actions">
       ${list.streamWithoutDownloading ? `<span class="imp-result-note">${icon('i-check')}Streaming in Octo</span>`
         : `<button type="button" class="btn btn-primary" data-imp-result-stream="${esc(list.id)}">${icon('i-playlist')}<span>Stream without downloading</span></button>`}

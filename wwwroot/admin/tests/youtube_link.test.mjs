@@ -88,7 +88,7 @@ test('the link box shows with Spotify\'s own words for Spotify', () => {
   choose(p, 'spotify');
   assert.equal(p.el('imp-spotify').hidden, false);
   assert.equal(p.el('imp-link-title').textContent, 'Or a public playlist or album');
-  assert.equal(p.el('imp-link-desc').textContent, 'Share, then Copy link, on Spotify. No sign-in needed, though a link shows Octo only the first 100 songs.');
+  assert.equal(p.el('imp-link-desc').textContent, 'Share, then Copy link, on Spotify. No sign-in needed, and Octo reads every song on it. A private playlist comes in as a file, above.');
   assert.equal(p.link.placeholder, 'https://open.spotify.com/playlist/…');
   assert.equal(p.link.getAttribute('aria-label'), 'Spotify playlist or album link');
 });

@@ -1932,6 +1932,8 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .imp-stat-n { font-size: 26px; font-weight: 700; color: var(--ink); font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
 .imp-stat-l { font-size: var(--t-meta); color: var(--text-muted); }
 .imp-result-meter { margin-top: 0; height: 4px; }
+.imp-result-partial { display: flex; align-items: flex-start; gap: var(--s-m); margin: 0; font-size: var(--t-meta); color: var(--ink-2); line-height: 1.5; text-wrap: pretty; }
+.imp-result-partial .icon { width: 16px; height: 16px; flex: none; margin-top: 2px; color: var(--warn); }
 .imp-result-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-m); }
 .imp-result-note { display: inline-flex; align-items: center; gap: var(--s-s); font-size: var(--t-meta); color: var(--good); }
 .imp-result-note .icon { width: 15px; height: 15px; }

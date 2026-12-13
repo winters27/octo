@@ -2004,9 +2004,9 @@
       'On phone only? Click Export via TuneMyMusic below or drop your Apple Data & Privacy ZIP.',
     ],
     spotify: [
-      'Fastest for any playlist size: Click Export via TuneMyMusic below and drop the downloaded CSV here.',
+      'One public playlist: paste its Spotify link. Octo reads every song on it, with no sign-in.',
+      'Private playlists and liked songs: Click Export via TuneMyMusic below and drop the downloaded CSV here.',
       'Full account archive: Drop your Spotify Privacy Export ZIP (YourLibrary.json, Playlist1.json, StreamingHistory).',
-      'Or paste a public Spotify playlist URL (up to 100 tracks via public embed).',
     ],
     tidal: [
       'Click Export via TuneMyMusic below (or export from Soundiiz) to save your playlists and favorites as CSV.',
