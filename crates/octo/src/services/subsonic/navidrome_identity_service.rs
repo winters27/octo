@@ -104,6 +104,8 @@ struct Inner {
     state: Mutex<State>,
     /// `_detectGate`: one detection at a time.
     detect_gate: tokio::sync::Mutex<()>,
+    /// One admin login at a time, holding when the last one failed.
+    login_gate: tokio::sync::Mutex<Option<Instant>>,
     /// Which addresses refused `_sort=id` deep in their song list.
     walk_memory: WalkMemory,
     /// Independent Octo accounts service, used for admin identity in `ServerMode::Octo`.
@@ -174,6 +176,7 @@ impl NavidromeIdentityService {
                 http,
                 state: Mutex::new(State::default()),
                 detect_gate: tokio::sync::Mutex::new(()),
+                login_gate: tokio::sync::Mutex::new(None),
                 walk_memory: WalkMemory::default(),
                 accounts: OnceLock::new(),
             }),
@@ -556,11 +559,31 @@ impl NavidromeIdentityService {
     }
 
     /// Ensure a usable admin JWT: a captured one, else a fresh login with configured admin
-    /// creds. Returns the token or `None` when neither is available.
+    /// creds. Returns the token or `None` when neither is available. Callers that ask together
+    /// share one login and its answer: Navidrome limits logins per address, and everyone who
+    /// signs in through Octo counts against the same one.
     async fn ensure_jwt(&self) -> Option<String> {
-        if let Some(jwt) = self.inner.state.lock().jwt.clone().filter(|j| !j.is_empty()) {
+        if let Some(jwt) = self.standing_jwt() {
             return Some(jwt);
         }
+        let asked = Instant::now();
+        let mut last_failure = self.inner.login_gate.lock().await;
+        if let Some(jwt) = self.standing_jwt() {
+            return Some(jwt);
+        }
+        if last_failure.is_some_and(|at| at >= asked) {
+            return None;
+        }
+        let jwt = self.log_in_as_admin().await;
+        *last_failure = jwt.is_none().then(Instant::now);
+        jwt
+    }
+
+    fn standing_jwt(&self) -> Option<String> {
+        self.inner.state.lock().jwt.clone().filter(|j| !j.is_empty())
+    }
+
+    async fn log_in_as_admin(&self) -> Option<String> {
         let settings = self.inner.settings.current();
         let subsonic = &settings.subsonic;
         let (Some(user), Some(password), Some(url)) = (
@@ -733,6 +756,53 @@ mod tests {
         let ids = service(&server.uri(), Some(("admin", "pw")), "");
         assert_eq!(ids.detect_music_folder(true).await, None);
         assert_eq!(ids.effective_download_path("./downloads"), "./downloads");
+    }
+
+    async fn ask_together(status: u16) -> (Vec<Option<String>>, NavidromeIdentityService, MockServer) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/login"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_json(serde_json::json!({
+                        "token": "jwt-1", "isAdmin": true, "username": "admin",
+                    }))
+                    .set_delay(std::time::Duration::from_millis(150)),
+            )
+            .mount(&server)
+            .await;
+        let ids = service(&server.uri(), Some(("admin", "pw")), "");
+        let answers = futures::future::join_all((0..8).map(|_| ids.ensure_admin_jwt())).await;
+        (answers, ids, server)
+    }
+
+    async fn logins(server: &MockServer) -> usize {
+        let requests = server.received_requests().await.expect("recorded requests");
+        requests
+            .iter()
+            .filter(|request| request.url.path() == "/auth/login")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn callers_that_ask_together_share_one_login() {
+        let (answers, ids, server) = ask_together(200).await;
+        assert!(answers.iter().all(|jwt| jwt.as_deref() == Some("jwt-1")));
+        assert_eq!(logins(&server).await, 1);
+
+        ids.invalidate_admin_jwt("jwt-1");
+        assert_eq!(ids.ensure_admin_jwt().await.as_deref(), Some("jwt-1"));
+        assert_eq!(logins(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn callers_that_ask_together_share_a_refused_login_and_the_next_one_tries_again() {
+        let (answers, ids, server) = ask_together(429).await;
+        assert!(answers.iter().all(Option::is_none));
+        assert_eq!(logins(&server).await, 1);
+
+        assert_eq!(ids.ensure_admin_jwt().await, None);
+        assert_eq!(logins(&server).await, 2);
     }
 
     #[tokio::test]
