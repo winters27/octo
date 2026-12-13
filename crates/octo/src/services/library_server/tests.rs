@@ -973,7 +973,7 @@ async fn octo_mode_serves_user_data_shares_smart_playlists_and_transcoding() {
     )
     .await;
 
-    // 2. Scrobble (submission=false -> Now Playing; submission=true -> playCount/played + clears Now Playing).
+    // 2. Scrobble (submission=false -> Now Playing; submission=true -> playCount/played, and the song stays in Now Playing until it ends).
     let np_scrobble = get(
         app,
         &format!("/rest/scrobble?{OWNER_AUTH}&f=json&id={sunset_id}&submission=false"),
@@ -998,7 +998,7 @@ async fn octo_mode_serves_user_data_shares_smart_playlists_and_transcoding() {
     assert_eq!(submit_scrobble.envelope()["status"], "ok");
 
     let np_after = get(app, &format!("/rest/getNowPlaying?{OWNER_AUTH}&f=json")).await;
-    assert!(np_after.envelope()["nowPlaying"].get("entry").is_none());
+    assert_eq!(np_after.envelope()["nowPlaying"]["entry"][0]["id"], sunset_id);
 
     let song_enriched = get(app, &format!("/rest/getSong?{OWNER_AUTH}&f=json&id={sunset_id}")).await;
     assert_eq!(song_enriched.envelope()["song"]["playCount"], 1);

@@ -1336,9 +1336,6 @@ impl LibraryServer {
             {
                 return map_user_data_error(fmt, e);
             }
-            self.user_data
-                .now_playing()
-                .clear_playing(username, player, Some(canonical_id));
         }
 
         response::ok_empty(fmt)

@@ -131,7 +131,7 @@ impl NowPlayingRegistry {
     }
 
     /// Removes the active Now Playing entry for `(username, player_id)` and any matching `song_id`
-    /// held by the same user (for completed scrobble submissions).
+    /// held by the same user, for a player that paused or stopped.
     pub fn clear_playing(&self, username: &str, player_id: &str, song_id: Option<&str>) {
         let now = Instant::now();
         let user_lower = username.trim().to_ascii_lowercase();
