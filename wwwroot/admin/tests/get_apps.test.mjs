@@ -62,7 +62,7 @@ test('the About list fills nothing, and the two get pills are a matching pair of
 test('the get pills carry the site wording, and only the F-Droid one has an arrow', () => {
   const pills = links(apps.list(doc)).filter(node => /btn-get/.test(node.className));
   const subs = pills.map(node => all(node).find(child => child.className === 'get-sub').textContent);
-  assert.deepEqual(subs, ['on TestFlight, opening soon', 'via our F\u2011Droid repo']);
+  assert.deepEqual(subs, ['on TestFlight', 'via our F\u2011Droid repo']);
   assert.deepEqual(pills.map(node => all(node).some(child => /\bout\b/.test(child.attrs.class || ''))), [false, true]);
   const quiet = links(apps.list(doc)).filter(node => /btn-ghost/.test(node.className)).map(node => node.textContent);
   assert.ok(quiet.includes('Sideload the .ipa') && quiet.includes('APK on GitHub'));

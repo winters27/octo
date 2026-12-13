@@ -160,7 +160,7 @@ Any Subsonic app works with Octo. Its own apps, [Octo Player](https://github.com
 | Device | Get it from the [latest Octo Player release](https://github.com/winters27/octo-player/releases/latest) |
 | --- | --- |
 | Android 10 and newer | the `.apk`, or add [Octo's F-Droid repository](https://winters27.github.io/octo/fdroid/) so it updates through F-Droid, Droid-ify or Neo Store |
-| iPhone, iOS 26 and newer | the `.ipa`, installed with a sideloading app such as AltStore or SideStore (TestFlight is coming) |
+| iPhone, iOS 26 and newer | the [public beta on TestFlight](https://octoplayer.app/testflight/), or the `.ipa` with a sideloading app such as AltStore or SideStore |
 | Windows | the `.msi` installer or the portable zip |
 | Mac with Apple silicon | the `.dmg` |
 | Linux | the AppImage, the Flatpak, the `.deb` or `.rpm`, the Arch Linux package or the portable zip |

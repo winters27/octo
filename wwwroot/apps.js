@@ -16,9 +16,9 @@
     getApps: GET_APPS,
     rows: [
       { id: 'iphone', name: 'iPhone', tile: 'Beta on TestFlight', icon: ['apple'],
-        note: 'iOS 26 and newer. Today: sideload it with AltStore or SideStore',
+        note: 'iOS 26 and newer. Free and open to everyone',
         actions: [
-          { kind: 'get', label: 'Get the iPhone beta', sub: 'on TestFlight, opening soon', href: SITE + '/testflight/', mark: 'testflight' },
+          { kind: 'get', label: 'Get the iPhone beta', sub: 'on TestFlight', href: SITE + '/testflight/', mark: 'testflight' },
           { label: 'Sideload the .ipa', href: SITE + '/testflight/#today', quiet: true }] },
       { id: 'android', name: 'Android', tile: 'F\u2011Droid repo or APK', icon: ['android'],
         note: 'Android 10 and newer. F\u2011Droid keeps it updated',
