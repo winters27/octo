@@ -216,6 +216,97 @@ fn song_radio_keeps_to_the_library_songs_the_graph_links_to_the_seed() {
     assert!(!ids.contains(&"seed"));
 }
 
+/// The artist and title of every pick, as the rows name them.
+fn named(picks: &[LibraryPick], rows: &[IndexRow]) -> Vec<(String, String)> {
+    picks
+        .iter()
+        .map(|pick| {
+            let row = rows.iter().find(|row| row.id == pick.id).expect("a library song");
+            (row.artist.clone(), row.title.clone())
+        })
+        .collect()
+}
+
+// A library often holds a song twice, on its album and on a collection: the radio plays one copy
+// of each song, and never the seed's other copy.
+#[test]
+fn a_song_held_twice_plays_once_and_the_seeds_other_copy_never() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path());
+    let graph = store.view().unwrap();
+    let marks = [" - 2011 Remaster", " (feat. Guest)", " (Album Version)"];
+    let rows: Vec<IndexRow> = library(6, 6)
+        .into_iter()
+        .zip(marks.iter().cycle())
+        .flat_map(|(song, mark)| {
+            let copy = row(
+                &format!("{}-again", song.id),
+                &song.artist,
+                &format!("{}{mark}", song.title),
+                "The Hits",
+            );
+            [song, copy]
+        })
+        .collect();
+    let index = index_of(rows.clone(), &graph);
+    let exclude = HashSet::new();
+    for (seed_song, seed_title) in [
+        (Some("seed"), "Seed Song"),
+        (Some("seed-again"), "Seed Song"),
+        (None, "Seed Song"),
+    ] {
+        for turn in 0..30 {
+            let ask = LibraryAsk {
+                seed_title,
+                ..ask(seed_song, "Seed", 25, &exclude)
+            };
+            let picks = index.radio(Some(&graph), &ask, &mut Steps(turn));
+            assert!(picks.len() >= 5, "{picks:?}");
+            let names: Vec<(String, String)> = named(&picks, &rows)
+                .into_iter()
+                .map(|(artist, title)| {
+                    (
+                        artist,
+                        marks.iter().fold(title, |title, mark| title.replace(mark, "")),
+                    )
+                })
+                .collect();
+            let once: HashSet<&(String, String)> = names.iter().collect();
+            assert_eq!(once.len(), names.len(), "{seed_song:?} {turn}: {names:?}");
+            assert!(
+                !names.iter().any(|(_, title)| title == "Seed Song"),
+                "{seed_song:?} {turn}: {names:?}"
+            );
+        }
+    }
+}
+
+// A live take is its own song, and rows with no title are no copies of one another.
+#[test]
+fn another_take_or_a_song_with_no_title_is_no_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path());
+    let graph = store.view().unwrap();
+    let rows = vec![
+        row("seed", "Seed", "Seed Song", "Seed Album"),
+        row("near", "Near", "Near Song", "Near Album"),
+        row("near-live", "Near", "Near Song (Live)", "Near Live"),
+        row(
+            "near-live-2",
+            "Near",
+            "Near Song (Live) [2011 Remaster]",
+            "Near Live 2",
+        ),
+        row("far", "Far", "", "Far Album"),
+        row("far-2", "Far", "", "Far Album"),
+    ];
+    let index = index_of(rows, &graph);
+    let picks = radio_of(&index, &graph, Some("seed"), "Seed", 25);
+    let mut ids: Vec<&str> = picks.iter().map(|pick| pick.id.trim_end_matches("-2")).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["far", "far", "near", "near-live"]);
+}
+
 #[test]
 fn a_radio_reads_no_file_when_its_seed_is_in_the_index() {
     let dir = tempfile::tempdir().unwrap();
@@ -874,41 +965,6 @@ fn switched_off_an_idle_index_still_goes_and_a_sweep_lets_every_index_go() {
     assert!(radio.is_empty(), "off, a sweep lets go of every index");
 }
 
-#[tokio::test(start_paused = true)]
-async fn the_sweeper_lets_an_idle_index_go_with_no_radio_asked() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = store(dir.path());
-    let graph = store.view().unwrap();
-    let radio = Arc::new(radio_over(store.clone()));
-    let idle_since = Utc::now() - INDEX_IDLE - TimeDelta::hours(1);
-    radio.install(
-        "bob",
-        Arc::new(index_of(library(1, 1), &graph)),
-        Utc::now(),
-        Builder::Radio,
-    );
-    radio.install(
-        "ann",
-        Arc::new(index_of(library(1, 1), &graph)),
-        idle_since,
-        Builder::Radio,
-    );
-    let stopping = CancellationToken::new();
-    let sweeper = tokio::spawn(radio.clone().run_sweeper(SWEEP_EVERY, stopping.clone()));
-    tokio::task::yield_now().await;
-    assert_eq!(radio.len(), 2, "nothing goes before the first sweep");
-    tokio::time::advance(SWEEP_EVERY + Duration::from_secs(1)).await;
-    for _ in 0..1_000 {
-        if radio.len() == 1 {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(radio.len(), 1, "the sweep let the idle one go");
-    stopping.cancel();
-    sweeper.await.unwrap().unwrap();
-}
-
 #[test]
 fn another_graph_mounted_lets_the_old_graphs_indexes_and_links_go() {
     let dir = tempfile::tempdir().unwrap();
@@ -1084,13 +1140,16 @@ fn a_search_page_reads_into_index_rows() {
 
 /// A library of `total` songs a page at a time; answers 500 at `fail_at`, the first page again
 /// for any offset from `repeat_from`, and 500 to anything past its 60th call. A `stutter` page
-/// starts with the song at its offset, then repeats the library's first songs.
+/// starts with the song at its offset, then repeats the library's first songs. `moved`: once a
+/// page from that offset on is asked for, every song sits that many places further back (1: an
+/// earlier song came back; -1: an earlier song went).
 #[derive(Clone)]
 struct PagedLibrary {
     total: usize,
     fail_at: Option<usize>,
     repeat_from: Option<usize>,
     stutter: bool,
+    moved: Option<(usize, isize)>,
     calls: Arc<parking_lot::Mutex<Vec<HashMap<String, String>>>>,
     count: Arc<AtomicUsize>,
 }
@@ -1102,6 +1161,7 @@ impl PagedLibrary {
             fail_at: None,
             repeat_from: None,
             stutter: false,
+            moved: None,
             calls: Arc::default(),
             count: Arc::default(),
         }
@@ -1124,6 +1184,9 @@ impl Respond for PagedLibrary {
         }
         if self.repeat_from.is_some_and(|from| offset >= from) {
             offset = 0;
+        }
+        if let Some((_, by)) = self.moved.filter(|(from, _)| offset >= *from) {
+            offset = offset.checked_add_signed(-by).expect("past the first song");
         }
         let page = number("songCount");
         let ids: Vec<usize> = if self.stutter {
@@ -1250,6 +1313,158 @@ async fn a_walk_of_pages_that_mostly_repeat_reads_at_most_twice_its_cap() {
     assert!(walked.truncated);
 }
 
+// The library changed while it was walked: a song that came back pushes the last one read onto
+// the next page again, and the walk reads on; a song that went leaves one out, never the rest.
+#[tokio::test]
+async fn a_library_that_changes_under_the_walk_is_still_read_to_its_end() {
+    for (by, read) in [(1, 2_300), (-1, 2_299)] {
+        let dir = tempfile::tempdir().unwrap();
+        let library = PagedLibrary {
+            moved: Some((1_000, by)),
+            ..PagedLibrary::new(2_300)
+        };
+        let setup = walk_setup(&dir, &library).await;
+        let walked = walk_capped(&setup.proxy, &setup.auth, 10_000)
+            .await
+            .expect("read");
+        assert_eq!((walked.rows.len(), walked.truncated), (read, false), "moved {by}");
+        let ids: HashSet<&str> = walked.rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids.len(), read, "each once");
+        assert!(ids.contains("s2299"), "to the last song");
+    }
+}
+
+// A walk that failed, or whose graph's links could not be read, starts no other for that listener
+// for a minute, whatever their radios ask; another listener's walk is not held up.
+#[tokio::test]
+async fn a_failed_walk_holds_the_listeners_next_one_off_for_a_minute() {
+    let dir = tempfile::tempdir().unwrap();
+    let broken = PagedLibrary {
+        fail_at: Some(0),
+        ..PagedLibrary::new(1_012)
+    };
+    let setup = walk_setup(&dir, &broken).await;
+    setup.walk().await;
+    setup.walk().await;
+    assert_eq!(setup.radio.walks_started(), 1);
+    assert!(setup.radio.may_walk("bob", Utc::now()));
+    assert!(setup.radio.may_walk("ann", Utc::now() + FAILED_WALK_PAUSE));
+    assert_eq!(setup.radio.pauses.lock().len(), 1);
+    setup.radio.sweep(Utc::now() + FAILED_WALK_PAUSE);
+    assert_eq!(
+        setup.radio.pauses.lock().len(),
+        0,
+        "a pause that is over is let go"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let library = PagedLibrary::new(12);
+    let setup = walk_setup(&dir, &library).await;
+    let view = setup.radio.graph().expect("mounted");
+    cut_the_graph_file_short(dir.path());
+    assert!(view.links().is_none(), "the links can't be read");
+    setup.walk().await;
+    setup.walk().await;
+    assert_eq!(setup.radio.walks_started(), 1);
+    assert!(setup.radio.is_empty());
+}
+
+/// Every file under `dir` cut to its first bytes, as a disk losing the mounted graph would.
+fn cut_the_graph_file_short(dir: &std::path::Path) {
+    for entry in std::fs::read_dir(dir).expect("the folder").flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            cut_the_graph_file_short(&path);
+        } else {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_len(64))
+                .expect("cut short");
+        }
+    }
+}
+
+// A library with no songs is not walked again by every radio, yet one that has just gained some
+// is walked at once.
+#[tokio::test]
+async fn an_empty_library_is_walked_again_once_it_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let setup = walk_setup(&dir, &PagedLibrary::new(0)).await;
+    let version = Arc::new(AtomicU64::new(1));
+    let seen = version.clone();
+    setup
+        .radio
+        .follow_library(Arc::new(move || seen.load(Ordering::SeqCst)));
+    setup.walk().await;
+    setup.walk().await;
+    assert_eq!(setup.radio.walks_started(), 1, "nothing changed");
+    version.store(2, Ordering::SeqCst);
+    setup.walk().await;
+    assert_eq!(setup.radio.walks_started(), 2, "the library changed");
+    assert!(setup.radio.may_walk("ann", Utc::now() + FAILED_WALK_PAUSE));
+}
+
+#[test]
+fn the_pauses_after_failed_walks_are_capped() {
+    let dir = tempfile::tempdir().unwrap();
+    let radio = radio_over(store(dir.path()));
+    for listener in 0..MAX_PAUSES + 20 {
+        radio.pause(&format!("listener{listener}"), WalkEnd::Failed, now());
+        radio.pause(&format!("listener{listener}"), WalkEnd::Failed, now());
+    }
+    assert_eq!(radio.pauses.lock().len(), MAX_PAUSES);
+    assert!(radio.may_walk("listener0", now()), "the oldest ended early");
+    assert!(!radio.may_walk(&format!("listener{}", MAX_PAUSES + 19), now()));
+    radio.pause("late", WalkEnd::Failed, now() + FAILED_WALK_PAUSE);
+    assert_eq!(radio.pauses.lock().len(), 1, "the ones that are over went");
+}
+
+// A mix reads an index without counting as use: only radio keeps one from going idle. One made
+// for a mix and never used by radio goes once it is too old to draw from anyway.
+#[test]
+fn a_mix_keeps_no_index_from_going_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path());
+    let graph = store.view().unwrap();
+    let radio = radio_over(store);
+    let index = || Arc::new(index_of(library(1, 1), &graph));
+    radio.install("ann", index(), now(), Builder::Radio);
+    let later = now() + TimeDelta::hours(20);
+    assert!(radio.index_unused("ann", later).is_some());
+    radio.install("ann", index(), later, Builder::Mix);
+    assert_eq!(radio.last_used("ann"), Some(now()));
+    let idle = now() + INDEX_IDLE + TimeDelta::minutes(1);
+    assert!(radio.index_unused("ann", idle).is_none());
+
+    radio.install("ann", index(), now(), Builder::Radio);
+    assert!(radio.index("ann", later).is_some());
+    assert!(
+        radio.index_unused("ann", idle).is_some(),
+        "radio used it meanwhile"
+    );
+
+    radio.install("bob", index(), now(), Builder::Mix);
+    let stale = now() + INDEX_MAX_AGE;
+    assert!(radio.index_unused("bob", stale - TimeDelta::minutes(1)).is_some());
+    assert!(radio.index_unused("bob", stale + TimeDelta::minutes(1)).is_none());
+}
+
+#[test]
+fn an_index_is_read_only_with_the_graph_it_names_its_songs_by() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path());
+    let index = index_of(library(1, 1), &store.view().unwrap());
+    let radio = radio_over(store.clone());
+    assert!(radio.graph_of(&index).is_some());
+    let other = build_test_octograph_v1(1_796_000_001, &[artist("Near", &[])], &[], &[]);
+    store
+        .install_snapshot_bytes(&other)
+        .expect("the other graph mounts");
+    assert!(radio.graph().is_some());
+    assert!(radio.graph_of(&index).is_none());
+}
+
 #[tokio::test]
 async fn a_walk_reads_every_page_as_the_listener_and_indexes_the_whole_library() {
     let dir = tempfile::tempdir().unwrap();
@@ -1298,7 +1513,7 @@ async fn a_library_that_repeats_a_page_ends_the_walk_there() {
 }
 
 // Octo's own library answers a search with no songs while it has no database, so a walk that read
-// none is no library to keep: the next radio walks again.
+// none is no library to keep.
 #[tokio::test]
 async fn a_walk_or_a_mix_that_read_no_songs_keeps_no_index() {
     let dir = tempfile::tempdir().unwrap();

@@ -25,6 +25,7 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::sync::Semaphore;
 use tokio::task::{AbortHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 use super::library_radio::{LibraryAsk, LibraryRadio, MAX_RADIO_SONGS};
@@ -61,8 +62,18 @@ pub const FOLLOW_UP_MARGIN: Duration = Duration::from_secs(5);
 /// The two-part radios kept at once; past it the oldest is dropped and its work stopped.
 pub const FOLLOW_UPS_KEPT_AT_MOST: usize = 64;
 
-/// The memory the kept rests may hold together ([`rest_bytes`]); past it the oldest are dropped.
+/// The memory the kept rests may hold together ([`rest_bytes`]); past it the oldest finished ones
+/// are dropped. Rests still being made never are, so the most there can be is
+/// [`FOLLOW_UPS_KEPT_AT_MOST`] of those at once, 128 MB counted, until their sources answer or
+/// run out of time.
 pub const FOLLOW_UP_BYTES_AT_MOST: usize = 32 * 1024 * 1024;
+
+/// A rest still being made counts as one part in this many of that memory: 2 MB, about what its
+/// answers, lookups and songs come to before it settles.
+const UNFINISHED_PARTS: usize = 16;
+
+/// How often [`SongRadioService::run_sweeper`] lets go of what nobody came back for.
+pub const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
 /// Library lookups started at once while the slower sources answer, as many as the resolution
 /// itself runs.
@@ -98,8 +109,17 @@ struct FollowUp {
     listener: Option<String>,
     made: Instant,
     rest: Shared<BoxFuture<'static, Vec<Song>>>,
+    /// What the finished rest holds; [`UNFINISHED`] while it is being made.
     bytes: Arc<AtomicUsize>,
     maker: AbortHandle,
+}
+
+const UNFINISHED: usize = usize::MAX;
+
+impl FollowUp {
+    fn finished_bytes(&self) -> Option<usize> {
+        Some(self.bytes.load(Ordering::Relaxed)).filter(|bytes| *bytes != UNFINISHED)
+    }
 }
 
 impl Drop for FollowUp {
@@ -147,17 +167,32 @@ fn drop_oldest(follow_ups: &mut HashMap<String, FollowUp>) {
     }
 }
 
-fn kept_bytes(follow_ups: &HashMap<String, FollowUp>) -> usize {
-    follow_ups
-        .values()
-        .map(|kept| kept.bytes.load(Ordering::Relaxed))
-        .sum()
-}
-
-/// The oldest rests out until the others hold at most `bytes_at_most`, the newest always kept.
+/// The oldest finished rests out until all that are kept count for at most `bytes_at_most`, one
+/// still being made for a fixed part of it ([`UNFINISHED_PARTS`]). The newest always stays, and so
+/// does every rest still being made: dropping one frees nothing it has finished, and its listener
+/// is waiting for it.
 fn drop_past_bytes(follow_ups: &mut HashMap<String, FollowUp>, bytes_at_most: usize) {
-    while follow_ups.len() > 1 && kept_bytes(follow_ups) > bytes_at_most {
-        drop_oldest(follow_ups);
+    let unfinished = bytes_at_most / UNFINISHED_PARTS;
+    let Some(newest) = follow_ups.values().map(|kept| kept.made).max() else {
+        return;
+    };
+    loop {
+        let held: usize = follow_ups
+            .values()
+            .map(|kept| kept.finished_bytes().unwrap_or(unfinished))
+            .sum();
+        if held <= bytes_at_most {
+            return;
+        }
+        let oldest = follow_ups
+            .iter()
+            .filter(|(_, kept)| kept.finished_bytes().is_some() && kept.made < newest)
+            .min_by_key(|(_, kept)| kept.made)
+            .map(|(token, _)| token.clone());
+        let Some(oldest) = oldest else {
+            return;
+        };
+        follow_ups.remove(&oldest);
     }
 }
 
@@ -249,6 +284,42 @@ fn not_in_head(head: &[Song], full: Vec<Song>, count: i32) -> Vec<Song> {
         })
         .take(room)
         .collect()
+}
+
+/// The songs a radio holds already and its seed, so none plays twice: neither the same song nor
+/// another copy of it, by artist and title ([`seed_normalizer::track_key`]).
+struct Played {
+    ids: HashSet<String>,
+    keys: HashSet<String>,
+}
+
+impl Played {
+    fn after(seed: &RadioSeed) -> Self {
+        let mut played = Played {
+            ids: HashSet::new(),
+            keys: HashSet::new(),
+        };
+        played
+            .ids
+            .extend(seed.library_song.as_ref().map(|song| song.id.clone()));
+        played.keys.extend(Self::key(&seed.artist, &seed.title));
+        played
+    }
+
+    /// Whether `song` is new to the radio, which then holds it.
+    fn take(&mut self, song: &Song) -> bool {
+        let key = Self::key(&song.artist, &song.title);
+        if self.ids.contains(&song.id) || key.as_ref().is_some_and(|key| self.keys.contains(key)) {
+            return false;
+        }
+        self.ids.insert(song.id.clone());
+        self.keys.extend(key);
+        true
+    }
+
+    fn key(artist: &str, title: &str) -> Option<String> {
+        (!title.trim().is_empty()).then(|| seed_normalizer::track_key(artist, title))
+    }
 }
 
 /// Library radio picks drawn beyond the count asked for, for the ones a kid profile, a hidden
@@ -472,7 +543,7 @@ impl SongRadioService {
         let listener = asked.listener.clone();
         let service = Arc::clone(self);
         let sent = head.clone();
-        let bytes = Arc::new(AtomicUsize::new(0));
+        let bytes = Arc::new(AtomicUsize::new(UNFINISHED));
         let finished = Arc::clone(&bytes);
         let rest: BoxFuture<'static, Vec<Song>> = Box::pin(async move {
             let full = service.whole(ask, &asked).await;
@@ -508,7 +579,36 @@ impl SongRadioService {
 
     /// The memory the finished rests kept now hold, as [`FOLLOW_UP_BYTES_AT_MOST`] counts it.
     pub fn follow_up_bytes(&self) -> usize {
-        kept_bytes(&self.follow_ups.lock())
+        self.follow_ups
+            .lock()
+            .values()
+            .filter_map(FollowUp::finished_bytes)
+            .sum()
+    }
+
+    /// Every `every` until `stopping`, lets go of the rests past [`FOLLOW_UP_KEPT`] and sweeps the
+    /// listeners' library indexes ([`LibraryRadio::sweep`]), so a server nobody asks for radio
+    /// keeps neither.
+    pub async fn run_sweeper(
+        self: Arc<Self>,
+        every: Duration,
+        stopping: CancellationToken,
+    ) -> anyhow::Result<()> {
+        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        loop {
+            tokio::select! {
+                () = stopping.cancelled() => return Ok(()),
+                _ = ticks.tick() => self.sweep(chrono::Utc::now()),
+            }
+        }
+    }
+
+    fn sweep(&self, now: chrono::DateTime<chrono::Utc>) {
+        let kept_for = *self.follow_up_kept.lock();
+        drop_expired(&mut self.follow_ups.lock(), kept_for);
+        if let Some(library) = &self.library {
+            library.sweep(now);
+        }
     }
 
     /// The memory the kept rests may hold ([`FOLLOW_UP_BYTES_AT_MOST`]), for tests.
@@ -747,7 +847,7 @@ impl SongRadioService {
 
         let allowed = self.allowed_for(listener);
 
-        let mut seen = HashSet::new();
+        let mut played = Played::after(seed);
         let mut budget_capped = false;
         let mut quota_reached = false;
         let mut tag_expanded = false;
@@ -769,14 +869,12 @@ impl SongRadioService {
                     .iter()
                     .zip(resolved)
                     .filter_map(|(pick, song)| song.map(|song| (song, pick.score)))
-                    .filter(|(song, _)| Some(song.id.as_str()) != seed_id)
-                    .filter(|(song, _)| seen.insert(song.id.clone()))
+                    .filter(|(song, _)| allowed(song) && played.take(song))
                     .collect();
                 self.apply_sonic_ranking(seed, &mut scored);
                 scored
                     .into_iter()
                     .map(|(song, _)| song)
-                    .filter(allowed)
                     .take(target_count)
                     .collect()
             }
@@ -797,11 +895,7 @@ impl SongRadioService {
                     let batch = resolve_batch(chunk, auth, resolver, ResolveMode::LocalOnly, remaining).await;
                     for (pick, song) in chunk.iter().zip(batch) {
                         let Some(song) = song else { continue };
-                        if !song.is_local
-                            || Some(song.id.as_str()) == seed_id
-                            || !allowed(&song)
-                            || !seen.insert(song.id.clone())
-                        {
+                        if !song.is_local || !allowed(&song) || !played.take(&song) {
                             continue;
                         }
                         local_candidates.push((song, pick.score));
@@ -831,11 +925,7 @@ impl SongRadioService {
                         resolve_batch(chunk, auth, resolver, ResolveMode::OutsideOnly, remaining).await;
                     for (pick, song) in chunk.iter().zip(batch) {
                         let Some(song) = song else { continue };
-                        if song.is_local
-                            || Some(song.id.as_str()) == seed_id
-                            || !allowed(&song)
-                            || !seen.insert(song.id.clone())
-                        {
+                        if song.is_local || !allowed(&song) || !played.take(&song) {
                             continue;
                         }
                         outside_candidates.push((song, pick.score));
@@ -877,11 +967,7 @@ impl SongRadioService {
                             resolve_batch(chunk, auth, resolver, ResolveMode::OutsideOnly, remaining).await;
                         for (pick, song) in chunk.iter().zip(batch) {
                             let Some(song) = song else { continue };
-                            if song.is_local
-                                || Some(song.id.as_str()) == seed_id
-                                || !allowed(&song)
-                                || !seen.insert(song.id.clone())
-                            {
+                            if song.is_local || !allowed(&song) || !played.take(&song) {
                                 continue;
                             }
                             outside_candidates.push((song, pick.score));
@@ -916,10 +1002,7 @@ impl SongRadioService {
                         resolve_batch(chunk, auth, resolver, ResolveMode::PreferLocal, remaining).await;
                     for (pick, song) in chunk.iter().zip(batch) {
                         let Some(song) = song else { continue };
-                        if Some(song.id.as_str()) == seed_id
-                            || !allowed(&song)
-                            || !seen.insert(song.id.clone())
-                        {
+                        if !allowed(&song) || !played.take(&song) {
                             continue;
                         }
                         if song.is_local {
@@ -967,11 +1050,7 @@ impl SongRadioService {
                             resolve_batch(chunk, auth, resolver, ResolveMode::OutsideOnly, remaining).await;
                         for (pick, song) in chunk.iter().zip(batch) {
                             let Some(song) = song else { continue };
-                            if song.is_local
-                                || Some(song.id.as_str()) == seed_id
-                                || !allowed(&song)
-                                || !seen.insert(song.id.clone())
-                            {
+                            if song.is_local || !allowed(&song) || !played.take(&song) {
                                 continue;
                             }
                             outside_candidates.push((song, pick.score));
@@ -1087,11 +1166,13 @@ impl SongRadioService {
     /// blended radio answers, for any other Discovery share, when there is no listener, no graph,
     /// Octo's smart radio is off or weighs nothing, the listener's first index is not built
     /// within [`super::library_radio::FIRST_BUILD_WAIT`] (its build carries on, or starts now when
-    /// another listener's was in its way), no pick has a graph link, or fewer than [`LIBRARY_RADIO_FEWEST`] songs (or the count asked) are found.
-    /// A short answer past that is honest: the library holds no more songs of the seed's kind,
-    /// and none are made up to fill it. A seed song the index does not hold yet starts a build
-    /// once the index is old enough ([`LibraryRadio::needs_rebuild`]); an outside seed the
-    /// library holds by artist and title is that library song.
+    /// another listener's was in its way), another graph was mounted since that index, no pick has
+    /// a graph link, or fewer than [`LIBRARY_RADIO_FEWEST`] songs (or the count asked) are found
+    /// and read within the resolution budget. A short answer past that is honest: the library
+    /// holds no more songs of the seed's kind, and none are made up to fill it. A seed song the
+    /// index does not hold yet starts a build once the index is old enough
+    /// ([`LibraryRadio::needs_rebuild`]); an outside seed the library holds by artist and title is
+    /// that library song.
     async fn library_radio_songs(&self, asked: &SourceAsk) -> Option<Vec<Song>> {
         let SourceAsk {
             seed,
@@ -1118,7 +1199,8 @@ impl SongRadioService {
         {
             return None;
         }
-        let graph = library.graph()?;
+        library.graph()?;
+        let until = tokio::time::Instant::now() + *self.resolve_budget.lock();
         let now = chrono::Utc::now();
         let library_seed = seed.library_song.as_ref().map(|song| song.id.as_str());
         if library.needs_rebuild(listener, library_seed, now) {
@@ -1128,6 +1210,7 @@ impl SongRadioService {
             library.rebuild(listener, resolver.proxy(), auth);
             return None;
         };
+        let graph = library.graph_of(&index)?;
         let seed_id = library_seed.or_else(|| {
             (!seed.title.is_empty())
                 .then(|| index.find(&seed.artist, &seed.title))
@@ -1168,12 +1251,18 @@ impl SongRadioService {
         let read: Vec<Option<Song>> = futures::future::join_all(picks.iter().map(|pick| {
             let gate = &gate;
             async move {
-                let _permit = gate.acquire().await.expect("the gate is never closed");
-                resolver.read_library_song(&pick.id, auth).await
+                tokio::time::timeout_at(until, async {
+                    let _permit = gate.acquire().await.expect("the gate is never closed");
+                    resolver.read_library_song(&pick.id, auth).await
+                })
+                .await
+                .ok()
+                .flatten()
             }
         }))
         .await;
         let allowed = self.allowed_for(Some(listener));
+        let mut played = Played::after(seed);
         let name = radio_provider::display_name(Some(OPEN_MUSIC_GRAPH)).map(str::to_string);
         let mut why: IndexMap<&'static str, usize> = IndexMap::new();
         let songs: Vec<Song> = picks
@@ -1181,7 +1270,9 @@ impl SongRadioService {
             .zip(read)
             .filter_map(|(pick, song)| song.map(|song| (pick, song)))
             .filter(|(_, song)| {
-                allowed(song) && !bans.contains(&seed_normalizer::track_key(&song.artist, &song.title))
+                allowed(song)
+                    && !bans.contains(&seed_normalizer::track_key(&song.artist, &song.title))
+                    && played.take(song)
             })
             .take(count as usize)
             .map(|(pick, mut song)| {

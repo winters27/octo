@@ -192,7 +192,7 @@ use crate::services::prefetch::{
     AppKeepReadySources, HeardSampleParts, HeardSamples, KeepReadyService, KeepReadyStore, PrefetchParts,
     PrefetchService, PrefetchStore, PrefetchedFiles, PreviewCopies,
 };
-use crate::services::radio::library_radio::SWEEP_EVERY;
+use crate::services::radio::song_radio_service::SWEEP_EVERY;
 use crate::services::radio::{
     IRadioSource, LastFmRadioSource, LibraryRadio, ListenBrainzRadioSource, OpenMusicGraphRadioSource,
     OpenMusicGraphStore, OpenMusicGraphUpdater, RadioOutcomeStore, RadioSourceSet, SongRadioService,
@@ -3641,11 +3641,10 @@ impl Radio {
         workers.register("OpenMusicGraphUpdater", move |stopping| {
             music_graph.clone().run_scheduler(stopping)
         });
-        if let Some(library_radio) = self.song_radio.library_radio().cloned() {
-            workers.register("LibraryRadioSweep", move |stopping| {
-                library_radio.clone().run_sweeper(SWEEP_EVERY, stopping)
-            });
-        }
+        let song_radio = self.song_radio.clone();
+        workers.register("SongRadioSweep", move |stopping| {
+            song_radio.clone().run_sweeper(SWEEP_EVERY, stopping)
+        });
     }
 }
 

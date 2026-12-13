@@ -1,9 +1,13 @@
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use axum::response::Response;
+use bytes::Bytes;
+use http::{HeaderMap, Method};
 use indexmap::IndexMap;
 use octo_core::last_fm::SimilarTrack;
 use octo_core::last_fm::last_fm_radio_recommendation_service::IgnoreCaseKeys;
@@ -14,21 +18,24 @@ use octo_core::radio::radio_provider::{
 };
 use octo_core::radio::{RadioAnswer, RadioMatch, RadioSeed};
 use octo_core::settings::{
-    AppSettings, LastFmSettings, RadioSourceSettings, SettingsStore, SubsonicSettings,
+    AppSettings, LastFmSettings, RadioSourceSettings, ServerMode, ServerSettings, SettingsStore,
+    SubsonicSettings,
 };
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::{
-    FOLLOW_UPS_KEPT_AT_MOST, FollowUpAnswer, HEAD_SONGS, SongRadioService, SourceAsk, after_head,
-    look_ahead_count,
+    DISCOVERY_RESOLVE_BUDGET, FOLLOW_UPS_KEPT_AT_MOST, FollowUpAnswer, HEAD_SONGS, SongRadioService,
+    SourceAsk, UNFINISHED_PARTS, after_head, look_ahead_count,
 };
 use crate::controllers::subsonic::route_tests::TestMetadata;
+use crate::services::i_download_service::DirectStreamInfo;
 use crate::services::last_fm::LastFmRadioTrackResolver;
 use crate::services::last_fm::last_fm_radio_track_resolver::LocalLookup;
 use crate::services::radio::library_radio::{
-    Builder, IndexRow, LibraryAsk, LibraryIndex, LibraryRadio, Play,
+    Builder, INDEX_IDLE, IndexRow, LibraryAsk, LibraryIndex, LibraryRadio, Play,
 };
 use crate::services::radio::open_music_graph_store::OpenMusicGraphStore;
 use crate::services::radio::open_music_graph_store::test_support::{
@@ -38,6 +45,9 @@ use crate::services::radio::radio_source::IRadioSource;
 use crate::services::radio::radio_source_set::RadioSourceSet;
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::subsonic::SubsonicProxyService;
+use crate::services::subsonic::subsonic_proxy_service::{
+    LocalUpstream, RawRelayResult, RelayError, RelayResponse,
+};
 use octo_core::common::dotnet_random::DotnetRandom;
 use octo_core::settings::ExplicitFilter;
 
@@ -1303,6 +1313,8 @@ fn smart_radio_graph(dir: &std::path::Path) -> Arc<OpenMusicGraphStore> {
                 ("Near Artist", 60000),
                 ("Second Artist", 55000),
                 ("Third Artist", 50000),
+                ("Fourth Artist", 48000),
+                ("Fifth Artist", 46000),
             ],
         },
         TestArtistSpec {
@@ -1325,6 +1337,20 @@ fn smart_radio_graph(dir: &std::path::Path) -> Arc<OpenMusicGraphStore> {
             era_year: 2018,
             users: 100,
             similar: &[("Seed Artist", 50000)],
+        },
+        TestArtistSpec {
+            name: "Fourth Artist",
+            mbid: None,
+            era_year: 2018,
+            users: 100,
+            similar: &[("Seed Artist", 48000)],
+        },
+        TestArtistSpec {
+            name: "Fifth Artist",
+            mbid: None,
+            era_year: 2018,
+            users: 100,
+            similar: &[("Seed Artist", 46000)],
         },
         TestArtistSpec {
             name: "Other Artist",
@@ -1395,6 +1421,26 @@ fn smart_radio_library() -> (Vec<IndexRow>, HashMap<String, (String, String)>) {
         .iter()
         .map(|row| (row.id.clone(), (row.artist.clone(), row.title.clone())))
         .collect();
+    (rows, songs)
+}
+
+/// [`smart_radio_library`] with songs by two more artists the graph links to the seed.
+fn wider_library() -> (Vec<IndexRow>, HashMap<String, (String, String)>) {
+    let (mut rows, mut songs) = smart_radio_library();
+    for (prefix, artist) in [("fourth", "Fourth Artist"), ("fifth", "Fifth Artist")] {
+        for i in 0..4 {
+            let (id, title) = (format!("{prefix}-{i}"), format!("{prefix} {i}"));
+            songs.insert(id.clone(), (artist.to_string(), title.clone()));
+            rows.push(IndexRow {
+                id,
+                title,
+                artist: artist.into(),
+                album: format!("{artist} Album {i}"),
+                duration: Some(200),
+                ..Default::default()
+            });
+        }
+    }
     (rows, songs)
 }
 
@@ -1849,4 +1895,481 @@ async fn outside_off_radio_asked_during_another_listeners_build_starts_its_own_w
     .await
     .expect("her own walk builds her index");
     assert_eq!(library.walks_started(), 1);
+}
+
+/// Octo's own library of `songs` by id, whose reads of `hangs` never answer.
+struct HangingLibrary {
+    songs: HashMap<String, (String, String)>,
+    hangs: HashSet<&'static str>,
+}
+
+#[async_trait]
+impl LocalUpstream for HangingLibrary {
+    async fn handle_rest(
+        &self,
+        _endpoint: &str,
+        params: &[(String, String)],
+        _headers: &HeaderMap,
+        _client_ip: Option<IpAddr>,
+    ) -> Result<RelayResponse, RelayError> {
+        let id = params
+            .iter()
+            .find(|(name, _)| name == "id")
+            .map(|(_, id)| id.as_str())
+            .unwrap_or_default();
+        if self.hangs.contains(id) {
+            std::future::pending::<()>().await;
+        }
+        let song = self.songs.get(id).map(|(artist, title)| {
+            json!({ "id": id, "artist": artist, "title": title, "album": "Album", "duration": 200 })
+        });
+        let body = json!({
+            "subsonic-response": { "status": "ok", "version": "1.16.1", "song": song }
+        });
+        Ok(RelayResponse {
+            body: body.to_string().into(),
+            content_type: Some("application/json".into()),
+        })
+    }
+
+    async fn handle_dated_image(
+        &self,
+        _endpoint: &str,
+        _params: &[(String, String)],
+        _headers: &HeaderMap,
+        _client_ip: Option<IpAddr>,
+    ) -> Result<Option<Bytes>, RelayError> {
+        unreachable!("a radio asks for songs alone")
+    }
+
+    async fn handle_raw(
+        &self,
+        _endpoint: &str,
+        _method: &Method,
+        _params: &[(String, String)],
+        _headers: &HeaderMap,
+        _body: Option<&Bytes>,
+        _client_ip: Option<IpAddr>,
+    ) -> Result<RawRelayResult, RelayError> {
+        unreachable!("a radio asks for songs alone")
+    }
+
+    async fn handle_stream(
+        &self,
+        _params: &[(String, String)],
+        _headers: &HeaderMap,
+        _client_ip: Option<IpAddr>,
+        _is_head: bool,
+        _is_download: bool,
+    ) -> Response {
+        unreachable!("a radio asks for songs alone")
+    }
+
+    async fn handle_transcode_stream(
+        &self,
+        _params: &[(String, String)],
+        _headers: &HeaderMap,
+        _client_ip: Option<IpAddr>,
+    ) -> Response {
+        unreachable!("a radio asks for songs alone")
+    }
+
+    async fn handle_cover_art(
+        &self,
+        _params: &[(String, String)],
+        _headers: &HeaderMap,
+        _client_ip: Option<IpAddr>,
+    ) -> Option<Response> {
+        unreachable!("a radio asks for songs alone")
+    }
+
+    async fn open_audio_stream(
+        &self,
+        _params: &[(String, String)],
+        _headers: &HeaderMap,
+        _client_ip: Option<IpAddr>,
+    ) -> Result<Option<DirectStreamInfo>, RelayError> {
+        unreachable!("a radio asks for songs alone")
+    }
+
+    async fn handle_events(
+        &self,
+        _endpoint: &str,
+        _params: &[(String, String)],
+        _headers: &HeaderMap,
+        _client_ip: Option<IpAddr>,
+    ) -> Response {
+        unreachable!("a radio asks for songs alone")
+    }
+
+    async fn handle_native(
+        self: Arc<Self>,
+        _endpoint: &str,
+        _method: &Method,
+        _params: &[(String, String)],
+        _headers: &HeaderMap,
+        _body: Option<&Bytes>,
+        _client_ip: Option<IpAddr>,
+    ) -> Option<Response> {
+        unreachable!("a radio asks for songs alone")
+    }
+}
+
+// The library stops answering for some of the picks: the radio is the songs it did read, no
+// later than the time kept for looking songs up.
+#[tokio::test(start_paused = true)]
+async fn outside_off_radio_is_the_songs_read_in_time_when_a_read_never_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = smart_radio_graph(dir.path());
+    let (rows, songs) = wider_library();
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        server: ServerSettings {
+            mode: ServerMode::Octo,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    let proxy = SubsonicProxyService::new(Arc::clone(&settings));
+    proxy.set_local_upstream(Arc::new(HangingLibrary {
+        songs,
+        hangs: HashSet::from(["near-0", "second-1"]),
+    }));
+    let resolver = LastFmRadioTrackResolver::new(
+        proxy,
+        Arc::new(TestMetadata::default()),
+        Arc::new(ExternalIdRegistry::in_memory()),
+    );
+    let sources = Arc::new(RadioSourceSet::new(
+        vec![graph_source(&Arc::default())],
+        Arc::clone(&settings),
+        None,
+    ));
+    let service = SongRadioService::new(sources, settings, None, None);
+    let (service, _) = smart_radio_for_alice(service, &graph, rows, &[]);
+    service.set_randomizer(seeded_randomizer(7));
+
+    let asked = tokio::time::Instant::now();
+    let songs = radio_for_alice(&service, &seed_with_genre("Electronic"), &resolver).await;
+
+    assert_eq!(asked.elapsed().as_secs(), DISCOVERY_RESOLVE_BUDGET.as_secs());
+    assert!(from_octos_own_walk(&songs), "{songs:?}");
+    assert!(
+        songs
+            .iter()
+            .all(|song| song.id != "near-0" && song.id != "second-1"),
+        "{songs:?}"
+    );
+}
+
+/// A library and a catalog that name the Cure one way whatever they were asked, each ask's copy
+/// with its own id.
+async fn cure_resolver(owned: bool) -> (MockServer, LastFmRadioTrackResolver, Arc<SettingsStore>) {
+    let server = MockServer::builder().start().await;
+    Mock::given(any())
+        .respond_with(move |request: &Request| {
+            let query: HashMap<String, String> = request.url.query_pairs().into_owned().collect();
+            let search = query.get("query").map(String::as_str).unwrap_or("");
+            let title = ["Lullaby", "Seed Song"]
+                .into_iter()
+                .find(|title| search.ends_with(title))
+                .filter(|_| owned);
+            let songs: Vec<serde_json::Value> = title
+                .map(|title| json!({ "id": format!("lib-{search}"), "artist": "The Cure", "title": title, "duration": 200 }))
+                .into_iter()
+                .collect();
+            let body = json!({
+                "subsonic-response": { "status": "ok", "version": "1.16.1", "searchResult3": { "song": songs } }
+            });
+            ResponseTemplate::new(200).set_body_raw(body.to_string(), "application/json")
+        })
+        .mount(&server)
+        .await;
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        subsonic: SubsonicSettings {
+            url: Some(server.uri()),
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    let metadata = Arc::new(TestMetadata::answering(|artist, title, _| {
+        vec![Song {
+            id: format!("ext-{artist}-{title}"),
+            artist: if artist.ends_with("Cure") {
+                "The Cure"
+            } else {
+                artist
+            }
+            .into(),
+            title: title.into(),
+            ..Default::default()
+        }]
+    }));
+    let resolver = LastFmRadioTrackResolver::new(
+        SubsonicProxyService::new(Arc::clone(&settings)),
+        metadata,
+        Arc::new(ExternalIdRegistry::in_memory()),
+    );
+    (server, resolver, settings)
+}
+
+// Two suggestions written differently can find two copies of one song, or the seed's own other
+// copy: whatever share of the radio comes from outside, each song plays once and the seed never.
+#[tokio::test]
+async fn a_radio_plays_one_copy_of_a_song_and_none_of_its_seed() {
+    for (owned, discovery) in [
+        (true, None),
+        (false, None),
+        (true, Some(0)),
+        (true, Some(50)),
+        (false, Some(50)),
+        (false, Some(100)),
+    ] {
+        let (_server, resolver, settings) = cure_resolver(owned).await;
+        let track = |artist: &str, title: &str| SimilarTrack::new(artist.to_string(), title.to_string(), 0.9);
+        let mut tracks = vec![
+            track("Cure", "Seed Song"),
+            track("The Cure", "Lullaby"),
+            track("Cure", "Lullaby"),
+        ];
+        tracks.extend(make_tracks("Mix", 1..=10));
+        let source: Arc<dyn IRadioSource> = Arc::new(ScriptedSource {
+            provider: LAST_FM,
+            tracks,
+            library_songs: Vec::new(),
+            tag_tracks: Vec::new(),
+            asked: Arc::default(),
+            tag_asked: Arc::default(),
+        });
+        let sources = Arc::new(RadioSourceSet::new(vec![source], Arc::clone(&settings), None));
+        let service = SongRadioService::new(sources, settings, None, None);
+        let songs = service
+            .build(
+                &RadioSeed::new("The Cure", "Seed Song", Some(200), None),
+                10,
+                Some("alice"),
+                &IndexMap::new(),
+                &IgnoreCaseKeys::default(),
+                &resolver,
+                true,
+                discovery,
+            )
+            .await;
+        let cures: Vec<&str> = songs
+            .iter()
+            .filter(|song| song.artist == "The Cure")
+            .map(|song| song.title.as_str())
+            .collect();
+        assert_eq!(cures, ["Lullaby"], "owned {owned}, {discovery:?}: {songs:?}");
+    }
+}
+
+// The library renamed a song after it was indexed, so two picks read back as one: it plays once.
+#[tokio::test]
+async fn outside_off_radio_plays_a_song_once_when_two_picks_read_back_as_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = smart_radio_graph(dir.path());
+    let (rows, mut songs) = wider_library();
+    songs.insert("near-1".into(), ("Near Artist".into(), "Near 0".into()));
+    songs.insert("second-0".into(), ("Seed Artist".into(), "Seed Song".into()));
+    let (_server, service, resolver, _) =
+        harness(NavidromeMode::Library(songs), vec![graph_source(&Arc::default())]).await;
+    let (service, _) = smart_radio_for_alice(service, &graph, rows, &[]);
+    service.set_randomizer(seeded_randomizer(7));
+
+    let songs = radio_for_alice(&service, &seed_with_genre("Electronic"), &resolver).await;
+
+    assert!(from_octos_own_walk(&songs), "{songs:?}");
+    let names = keys(&songs);
+    assert_eq!(
+        names.iter().collect::<HashSet<_>>().len(),
+        names.len(),
+        "{names:?}"
+    );
+    assert!(!names.contains(&"Seed Artist|Seed Song".to_string()), "{names:?}");
+}
+
+// Another graph is mounted while alice's first radio waits for her index: the radio reads the
+// graph her index was built over, so an outside seed finds the artists that graph links to it.
+#[tokio::test]
+async fn outside_off_radio_reads_the_graph_its_index_was_built_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, service, resolver, library, asked, _) =
+        unindexed_alice(dir.path(), Duration::from_secs(60)).await;
+    let build = library.begin_build().expect("the slot is free");
+    let seed = RadioSeed::new("Outside Artist", "Outside Song", Some(200), None);
+    let radio = radio_asked_by_alice(&service, &seed, &resolver);
+    tokio::pin!(radio);
+    assert!(futures::poll!(&mut radio).is_pending());
+
+    let artist = |name, similar| TestArtistSpec {
+        name,
+        mbid: None,
+        era_year: 2018,
+        users: 100,
+        similar,
+    };
+    let graph = library.graph_store();
+    graph
+        .install_snapshot_bytes(&build_test_octograph_v1(
+            1_796_000_001,
+            &[
+                artist("Other Artist", &[]),
+                artist("Third Artist", &[]),
+                artist("Second Artist", &[]),
+                artist("Near Artist", &[]),
+                artist(
+                    "Outside Artist",
+                    &[
+                        ("Near Artist", 60000),
+                        ("Second Artist", 55000),
+                        ("Third Artist", 50000),
+                    ],
+                ),
+            ],
+            &[],
+            &[],
+        ))
+        .expect("the newer graph mounts");
+    let view = graph.view().expect("mounted");
+    let now = chrono::Utc::now();
+    let links = Arc::new(view.links().expect("the links load"));
+    library.install(
+        "alice",
+        Arc::new(LibraryIndex::build(
+            smart_radio_library().0,
+            false,
+            &[],
+            &view,
+            links,
+            0,
+            now,
+        )),
+        now,
+        Builder::Radio,
+    );
+    drop(build);
+
+    let songs = radio.await;
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "no source is asked");
+    assert!(from_octos_own_walk(&songs), "{songs:?}");
+}
+
+// With nobody asking for radio, the sweep still lets go of a rest nobody came back for and of an
+// index idle for a day.
+#[tokio::test]
+async fn the_sweeper_lets_expired_rests_and_idle_indexes_go_with_no_radio_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = smart_radio_graph(dir.path());
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let sources: Vec<Arc<dyn IRadioSource>> = vec![
+        Arc::new(CountedGate {
+            gate: Arc::new(tokio::sync::Semaphore::new(0)),
+            waiting: Arc::clone(&waiting),
+        }),
+        Arc::new(OwnDataSource {
+            tracks: make_tracks("Graph", 1..=40),
+        }),
+    ];
+    let (_server, service, resolver, _) = harness(NavidromeMode::Owned(HashSet::new()), sources).await;
+    let (service, library) = smart_radio_for_alice(service, &graph, smart_radio_library().0, &[]);
+    let view = graph.view().expect("mounted");
+    let long_ago = chrono::Utc::now() - INDEX_IDLE - chrono::TimeDelta::hours(1);
+    let links = Arc::new(view.links().expect("the links load"));
+    library.install(
+        "bob",
+        Arc::new(LibraryIndex::build(
+            smart_radio_library().0,
+            false,
+            &[],
+            &view,
+            links,
+            0,
+            long_ago,
+        )),
+        long_ago,
+        Builder::Radio,
+    );
+    let service = Arc::new(service);
+    service.start(asked_for(plain_seed(), &resolver, 30)).await;
+    settle(&waiting, 1).await;
+    assert_eq!((service.follow_ups_kept(), library.len()), (1, 2));
+    service.set_follow_up_kept(Duration::ZERO);
+
+    let stopping = CancellationToken::new();
+    let sweeper = tokio::spawn(Arc::clone(&service).run_sweeper(Duration::from_millis(1), stopping.clone()));
+    settle(&waiting, 0).await;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while (service.follow_ups_kept(), library.len()) != (0, 1) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both are let go, and alice's fresh index stays");
+    stopping.cancel();
+    sweeper.await.unwrap().unwrap();
+}
+
+/// Radios started over a gate that lets their rests finish one at a time, oldest first.
+async fn gated_radios() -> (
+    MockServer,
+    Arc<SongRadioService>,
+    LastFmRadioTrackResolver,
+    Arc<tokio::sync::Semaphore>,
+) {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (sources, _) = two_part_sources(1..=40, &gate);
+    let (server, service, resolver, _) =
+        harness(NavidromeMode::Owned(owned_keys("Graph", 1..=40)), sources).await;
+    (server, Arc::new(service), resolver, gate)
+}
+
+// Rests still being made count for their share of the memory, so finished ones make room for
+// them before they are done.
+#[tokio::test]
+async fn rests_still_being_made_count_toward_the_memory_kept() {
+    let (_server, service, resolver, gate) = gated_radios().await;
+    let (_, first) = service.start(asked_for(plain_seed(), &resolver, 30)).await;
+    let first = first.expect("a follow-up token");
+    gate.add_permits(1);
+    assert!(rest_of(service.follow_up(&first, Some("alice")).await).is_some());
+    let one = service.follow_up_bytes();
+    service.set_follow_up_bytes_at_most(one * 5 / 4);
+
+    let room = (one / 4) / (one * 5 / 4 / 16);
+    for _ in 0..room {
+        service.start(asked_for(plain_seed(), &resolver, 30)).await;
+    }
+    assert_eq!(service.follow_ups_kept(), room + 1, "the finished one still fits");
+    for _ in 0..2 {
+        service.start(asked_for(plain_seed(), &resolver, 30)).await;
+    }
+    assert_eq!(service.follow_ups_kept(), room + 2);
+    assert_eq!(service.follow_up_bytes(), 0, "the finished one made room");
+}
+
+// Over the memory kept, a rest still being made stays: dropping it would free nothing it holds
+// and leave the listener waiting for it without the rest of their radio.
+#[tokio::test]
+async fn a_rest_still_being_made_is_never_dropped_for_the_memory_kept() {
+    let (_server, service, resolver, gate) = gated_radios().await;
+    let started = UNFINISHED_PARTS + 4;
+    let mut tokens = Vec::new();
+    for _ in 0..started {
+        let (_, token) = service.start(asked_for(plain_seed(), &resolver, 30)).await;
+        tokens.push(token.expect("a follow-up token"));
+    }
+    assert_eq!(service.follow_ups_kept(), started, "past the memory, all stay");
+
+    gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while service.follow_ups_kept() == started {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the finished rest is dropped");
+    assert_eq!(service.follow_ups_kept(), started - 1);
+    let waiting = service.follow_up(&tokens[1], Some("alice"));
+    gate.add_permits(started);
+    assert!(rest_of(waiting.await).is_some());
 }

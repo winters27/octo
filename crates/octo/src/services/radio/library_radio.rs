@@ -39,7 +39,8 @@ pub const MAX_INDEXES: usize = 32;
 pub const INDEX_MAX_AGE: TimeDelta = TimeDelta::hours(6);
 pub const INDEX_MIN_AGE: TimeDelta = TimeDelta::minutes(10);
 pub const INDEX_IDLE: TimeDelta = TimeDelta::hours(24);
-pub const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
+pub const FAILED_WALK_PAUSE: TimeDelta = TimeDelta::minutes(1);
+pub const MAX_PAUSES: usize = 256;
 pub const FIRST_BUILD_WAIT: Duration = Duration::from_millis(400);
 pub const MIX_SLOT_WAIT: Duration = Duration::from_secs(30);
 pub const DRAW_SCAN: usize = 2_000;
@@ -289,6 +290,22 @@ fn artist_key(artist: &str) -> String {
     norm_text(&SongIdentity::primary_artist(artist))
 }
 
+/// A title as the index tells one song from another: its featured credits and the markers of one
+/// recording ("2011 Remaster", "Album Version") left out, a live take kept apart. Empty for no
+/// title.
+fn song_name(title: &str) -> String {
+    let name = SongIdentity::key(&SongIdentity::strip_features(title));
+    let marked = SongIdentity::NEUTRAL_VERSIONS.iter().any(|marker| {
+        let word = marker.split(' ').next().unwrap_or(marker);
+        name.contains(word)
+    });
+    if marked {
+        SongIdentity::title_key(title).replace(['|', '+', ' '], "")
+    } else {
+        name
+    }
+}
+
 fn spacing(songs: usize) -> usize {
     ((SPACING_BASE + songs as f64 * SPACING_PER_SONG) as usize).clamp(SPACING_MIN, SPACING_MAX)
 }
@@ -468,7 +485,7 @@ impl LibraryIndex {
                 id: row.id.into_boxed_str(),
                 artist,
                 album: hash64(&format!("{key}\0{}", norm_text(&row.album))),
-                title: hash64(&title),
+                title: hash64(&song_name(&row.title)),
                 recording,
                 graph_artist,
                 plays: if loved {
@@ -547,6 +564,11 @@ impl LibraryIndex {
         self.heap_bytes
     }
 
+    /// The SHA-256 of the graph file the index names its songs by.
+    pub fn graph_sha256(&self) -> [u8; 32] {
+        self.links.sha256()
+    }
+
     /// Whether the index holds only the first part of a bigger library.
     pub fn truncated(&self) -> bool {
         self.truncated
@@ -574,11 +596,11 @@ impl LibraryIndex {
     }
 
     /// The library song this listener holds as `artist` and `title`, matched as the index
-    /// keys them (main artist and title through `norm_text`, featured credits left out); one-star
-    /// songs are not held. Read from memory, so a radio can tell a library song without a search.
+    /// keys them (main artist through `norm_text`, title through [`song_name`]); one-star songs
+    /// are not held. Read from memory, so a radio can tell a library song without a search.
     pub fn find(&self, artist: &str, title: &str) -> Option<&str> {
         let artist = self.artist_keys.get(artist_key(artist).as_str())?;
-        let title = hash64(&norm_text(&SongIdentity::strip_features(title)));
+        let title = hash64(&song_name(title));
         self.by_artist
             .get(artist)?
             .iter()
@@ -611,8 +633,8 @@ impl LibraryIndex {
     }
 
     /// Up to `ask.count` library songs like the seed, in play order, each with the link that
-    /// vouched for it. Fewer when the library holds fewer songs of the seed's kind: weak links
-    /// never fill. It reads no file when the seed is in the index; `graph` is asked only for a
+    /// vouched for it, one copy of each song and no copy of the seed. Fewer when the library holds
+    /// fewer songs of the seed's kind: weak links never fill. It reads no file when the seed is in the index; `graph` is asked only for a
     /// seed the index does not hold.
     pub fn radio(
         &self,
@@ -822,6 +844,21 @@ impl LibraryIndex {
         let mut full_in_pool = 0usize;
         let mut played: Vec<u32> = seed_song.into_iter().collect();
         let mut taken: HashSet<u32> = HashSet::new();
+        let untitled = hash64("");
+        let name_of = |song: u32| {
+            let entry = &self.songs[song as usize];
+            (entry.title != untitled).then_some((entry.artist, entry.title))
+        };
+        let seed_title = hash64(&song_name(ask.seed_title));
+        let mut names: HashSet<(u32, u64)> = seed_song.and_then(name_of).into_iter().collect();
+        names.extend(
+            seed_artist
+                .filter(|_| seed_title != untitled)
+                .map(|artist| (artist, seed_title)),
+        );
+        let used = |song: u32, taken: &HashSet<u32>, names: &HashSet<(u32, u64)>| {
+            taken.contains(&song) || name_of(song).is_some_and(|name| names.contains(&name))
+        };
         let mut per_artist: HashMap<u32, usize> = HashMap::new();
         let full = |song: u32, per_artist: &HashMap<u32, usize>| {
             per_artist
@@ -836,7 +873,7 @@ impl LibraryIndex {
             if (picks.len() + 1).is_multiple_of(every) && last_artist != seed_artist {
                 let fresh: Vec<(u32, f32)> = own
                     .iter()
-                    .filter(|(song, _)| !taken.contains(song))
+                    .filter(|(song, _)| !used(*song, &taken, &names))
                     .take(SEED_ARTIST_CHOICES)
                     .copied()
                     .collect();
@@ -855,6 +892,7 @@ impl LibraryIndex {
                 let choices = if away.is_empty() { &fresh } else { &away };
                 if let Some(song) = weighted_pick(choices, random) {
                     taken.insert(song);
+                    names.extend(name_of(song));
                     played.push(song);
                     picks.push(LibraryPick {
                         id: self.songs[song as usize].id.to_string(),
@@ -877,7 +915,7 @@ impl LibraryIndex {
                 }
                 for step in 0..pool.len().min(DRAW_SCAN) {
                     let candidate = pool[(start + step) % pool.len()];
-                    if !taken.contains(&candidate.0)
+                    if !used(candidate.0, &taken, &names)
                         && !full(candidate.0, &per_artist)
                         && !self.too_soon(candidate.0, &played, gap, random)
                     {
@@ -891,7 +929,7 @@ impl LibraryIndex {
                     .iter()
                     .chain(spare.iter())
                     .find(|c| {
-                        !taken.contains(&c.0)
+                        !used(c.0, &taken, &names)
                             && !full(c.0, &per_artist)
                             && Some(self.songs[c.0 as usize].artist) != last_artist
                     })
@@ -901,6 +939,7 @@ impl LibraryIndex {
                 break;
             };
             taken.insert(song);
+            names.extend(name_of(song));
             played.push(song);
             let artist = self.songs[song as usize].artist;
             let drawn = per_artist.entry(artist).or_insert(0);
@@ -958,6 +997,21 @@ struct Kept {
     used: DateTime<Utc>,
 }
 
+/// Why a listener's walk left no index: it failed, or it read no song with the library at this
+/// version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalkEnd {
+    Failed,
+    Empty(u64),
+}
+
+/// A listener whose last walk left no index, waiting out [`FAILED_WALK_PAUSE`] before the next.
+struct Pause {
+    listener: String,
+    since: DateTime<Utc>,
+    end: WalkEnd,
+}
+
 /// The listeners' library indexes: at most [`MAX_INDEXES`] holding at most [`MAX_INDEXED_BYTES`]
 /// together, the least recently used dropped first, none kept past [`INDEX_IDLE`] unused or once
 /// another graph is mounted, all let go while the smart radio is off, and one index built at a
@@ -971,6 +1025,9 @@ pub struct LibraryRadio {
     plays: OnceLock<Arc<LastFmRadioStateStore>>,
     library_version: OnceLock<LibraryVersion>,
     walks: AtomicUsize,
+    /// The listeners whose last walk left no index: at most [`MAX_PAUSES`], each for
+    /// [`FAILED_WALK_PAUSE`].
+    pauses: Mutex<Vec<Pause>>,
     byte_budget: usize,
     first_build_wait: Duration,
 }
@@ -997,6 +1054,7 @@ impl LibraryRadio {
             plays: OnceLock::new(),
             library_version: OnceLock::new(),
             walks: AtomicUsize::new(0),
+            pauses: Mutex::new(Vec::new()),
             byte_budget: MAX_INDEXED_BYTES,
             first_build_wait: FIRST_BUILD_WAIT,
         }
@@ -1014,25 +1072,12 @@ impl LibraryRadio {
         self
     }
 
-    /// Sweeps ([`Self::sweep`]) every `every` until `stopping`, so idle indexes go even with no
-    /// radio asked.
-    pub async fn run_sweeper(
-        self: Arc<Self>,
-        every: Duration,
-        stopping: CancellationToken,
-    ) -> anyhow::Result<()> {
-        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
-        loop {
-            tokio::select! {
-                () = stopping.cancelled() => return Ok(()),
-                _ = ticks.tick() => self.sweep(Utc::now()),
-            }
-        }
-    }
-
     /// Drops every index unused for [`INDEX_IDLE`] or of a graph no longer mounted, and every
-    /// index while the smart radio is off.
+    /// index while the smart radio is off; and every pause that is over.
     pub fn sweep(&self, now: DateTime<Utc>) {
+        self.pauses
+            .lock()
+            .retain(|pause| now - pause.since < FAILED_WALK_PAUSE);
         let on = self.graph().is_some();
         let mut indexes = self.indexes.lock();
         let mut gone = self.prune(&mut indexes, now);
@@ -1056,6 +1101,13 @@ impl LibraryRadio {
     /// The mounted graph, when Octo's smart radio is on and counts for something.
     pub fn graph(&self) -> Option<GraphView> {
         graph_enabled(&self.settings).then(|| self.graph.view()).flatten()
+    }
+
+    /// [`Self::graph`], when it is the one `index` names its songs by: another file's ids mean
+    /// other songs. Taken after the index, since a new graph can be mounted while one is built.
+    pub fn graph_of(&self, index: &LibraryIndex) -> Option<GraphView> {
+        self.graph()
+            .filter(|graph| graph.sha256() == index.graph_sha256())
     }
 
     /// The artists Octo's smart radio links to `artist`, strongest first; none while it is off.
@@ -1090,6 +1142,16 @@ impl LibraryRadio {
 
     /// The listener's index when the smart radio is on, marked used at `now`.
     pub fn index(&self, listener: &str, now: DateTime<Utc>) -> Option<Arc<LibraryIndex>> {
+        self.find_index(listener, now, true)
+    }
+
+    /// [`Self::index`] with its last use left as it was, for a mix: only radio keeps an index
+    /// from going idle.
+    pub fn index_unused(&self, listener: &str, now: DateTime<Utc>) -> Option<Arc<LibraryIndex>> {
+        self.find_index(listener, now, false)
+    }
+
+    fn find_index(&self, listener: &str, now: DateTime<Utc>, using: bool) -> Option<Arc<LibraryIndex>> {
         let on = self.graph().is_some();
         let mut indexes = self.indexes.lock();
         let gone = self.prune(&mut indexes, now);
@@ -1097,7 +1159,9 @@ impl LibraryRadio {
             .iter_mut()
             .find(|kept| on && kept.listener.eq_ignore_ascii_case(listener))
             .map(|kept| {
-                kept.used = now;
+                if using {
+                    kept.used = now;
+                }
                 kept.index.clone()
             });
         drop(indexes);
@@ -1113,6 +1177,20 @@ impl LibraryRadio {
         }
         drop(tokio::time::timeout(self.first_build_wait, self.building.acquire()).await);
         self.index(listener, Utc::now())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn graph_store(&self) -> &Arc<OpenMusicGraphStore> {
+        &self.graph
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_used(&self, listener: &str) -> Option<DateTime<Utc>> {
+        self.indexes
+            .lock()
+            .iter()
+            .find(|kept| kept.listener.eq_ignore_ascii_case(listener))
+            .map(|kept| kept.used)
     }
 
     /// Whether the smart radio is on and the listener's index is missing, older than
@@ -1168,8 +1246,9 @@ impl LibraryRadio {
     /// Puts the listener's new index in place of their old one. A radio's index then drops the
     /// least recently used others until at most [`MAX_INDEXES`] hold at most the byte budget
     /// ([`MAX_INDEXED_BYTES`]); a mix's index replaces theirs or takes free room only when it fits
-    /// without dropping another listener's, and otherwise leaves their old one in place. True
-    /// when it was kept.
+    /// without dropping another listener's, and otherwise leaves their old one in place. A mix's
+    /// index is no use of it: it keeps their old one's last use, and one no radio has ever used
+    /// goes after [`INDEX_MAX_AGE`], when it would be stale anyway. True when it was kept.
     pub fn install(
         &self,
         listener: &str,
@@ -1189,14 +1268,21 @@ impl LibraryRadio {
             drop(gone);
             return false;
         }
-        gone.extend(indexes.extract_if(.., |kept| mine(kept)));
+        let old: Vec<Kept> = indexes.extract_if(.., |kept| mine(kept)).collect();
+        let used = match builder {
+            Builder::Radio => now,
+            Builder::Mix => old
+                .first()
+                .map_or(now - (INDEX_IDLE - INDEX_MAX_AGE), |old| old.used),
+        };
+        gone.extend(old);
         indexes.sort_by_key(|kept| std::cmp::Reverse(kept.used));
         indexes.insert(
             0,
             Kept {
                 listener: listener.to_string(),
                 index,
-                used: now,
+                used,
             },
         );
         while indexes.len() > 1
@@ -1226,8 +1312,41 @@ impl LibraryRadio {
         Self::bytes_of(&self.indexes.lock())
     }
 
+    /// Whether the listener's library may be walked now: not within [`FAILED_WALK_PAUSE`] of a
+    /// walk of theirs that failed or read no song, unless the library that had none has changed
+    /// since.
+    fn may_walk(&self, listener: &str, now: DateTime<Utc>) -> bool {
+        let version = self.library_version();
+        !self.pauses.lock().iter().any(|pause| {
+            pause.listener.eq_ignore_ascii_case(listener)
+                && now - pause.since < FAILED_WALK_PAUSE
+                && match pause.end {
+                    WalkEnd::Failed => true,
+                    WalkEnd::Empty(then) => then == version,
+                }
+        })
+    }
+
+    /// Keeps the listener's next walk off for [`FAILED_WALK_PAUSE`]; past [`MAX_PAUSES`] the
+    /// oldest pause ends early.
+    fn pause(&self, listener: &str, end: WalkEnd, now: DateTime<Utc>) {
+        let mut pauses = self.pauses.lock();
+        pauses.retain(|pause| {
+            now - pause.since < FAILED_WALK_PAUSE && !pause.listener.eq_ignore_ascii_case(listener)
+        });
+        if pauses.len() >= MAX_PAUSES {
+            pauses.remove(0);
+        }
+        pauses.push(Pause {
+            listener: listener.to_string(),
+            since: now,
+            end,
+        });
+    }
+
     /// Starts a walk of the listener's library, a page at a time, that installs a fresh index; None
-    /// when an index is being built already. The build slot is taken before this returns, so
+    /// when an index is being built already, and for a minute after a walk of theirs that failed or
+    /// read no song ([`FAILED_WALK_PAUSE`]). The build slot is taken before this returns, so
     /// [`Self::index_soon`] waits for the walk. A walk that fails part way keeps the index they have.
     pub fn rebuild(
         self: &Arc<Self>,
@@ -1235,6 +1354,9 @@ impl LibraryRadio {
         proxy: &SubsonicProxyService,
         auth: &IndexMap<String, String>,
     ) -> Option<JoinHandle<()>> {
+        if !self.may_walk(listener, Utc::now()) {
+            return None;
+        }
         let slot = self.begin_build()?;
         let (radio, listener, proxy, auth) =
             (self.clone(), listener.to_string(), proxy.clone(), auth.clone());
@@ -1254,10 +1376,22 @@ impl LibraryRadio {
         let version = self.library_version();
         let Some(walked) = walk_capped(proxy, auth, MAX_INDEXED_SONGS).await else {
             debug!("Library radio: the library walk for {listener} did not finish, so the index stays");
+            self.pause(listener, WalkEnd::Failed, Utc::now());
             return;
         };
-        self.build_and_install(listener, walked, version, Builder::Radio)
-            .await;
+        if walked.rows.is_empty() {
+            debug!("Library radio: the library walk for {listener} read no songs, so no index is kept");
+            self.pause(listener, WalkEnd::Empty(version), Utc::now());
+            return;
+        }
+        if self
+            .build_and_install(listener, walked, version, Builder::Radio)
+            .await
+            .is_none()
+        {
+            debug!("Library radio: no index was made for {listener}");
+            self.pause(listener, WalkEnd::Failed, Utc::now());
+        }
     }
 
     /// The listener's index from `rows`, a whole library a mix refresh walked with the library at
@@ -1295,7 +1429,6 @@ impl LibraryRadio {
         builder: Builder,
     ) -> Option<Arc<LibraryIndex>> {
         if walked.rows.is_empty() {
-            debug!("Library radio: the library walk for {listener} read no songs, so no index is kept");
             return None;
         }
         let view = self.graph()?;
@@ -1352,8 +1485,8 @@ impl LibraryRadio {
 
 /// Every song of the listener's library as they see it, [`WALK_PAGE`] at a time, up to
 /// `max_songs`, reading at most twice that many rows; None when an answer could not be
-/// read. A page that starts with a song already read ends the walk: the server has no more pages
-/// to give.
+/// read. A page of nothing but songs already read ends the walk: the server has no more pages to
+/// give. A page that only starts with some is a library that gained a song while it was read.
 pub async fn walk_capped(
     proxy: &SubsonicProxyService,
     auth: &IndexMap<String, String>,
@@ -1375,7 +1508,7 @@ pub async fn walk_capped(
         parameters.insert("f".into(), "json".into());
         let answer = proxy.relay_safe("rest/search3", &parameters).await?;
         let page = read_page(&answer.body)?;
-        if page.first().is_some_and(|row| seen.contains(&hash64(&row.id))) {
+        if !page.is_empty() && page.iter().all(|row| seen.contains(&hash64(&row.id))) {
             warn!("Library radio: the library repeated a page at song {offset}, so the walk stops there");
             break;
         }

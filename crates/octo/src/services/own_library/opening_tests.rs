@@ -130,13 +130,19 @@ async fn an_apps_ping_never_waits_for_the_library() {
     assert!(body.contains(r#""status":"ok""#), "{body}");
 }
 
-/// Library radio over an empty graph, walking the owner's library as the kit's server answers it.
+/// Library radio over an empty graph, walking the owner's library as the kit's server answers it
+/// and following its changes.
 fn library_radio(kit: &OpeningKit) -> Arc<LibraryRadio> {
     let graph = Arc::new(OpenMusicGraphStore::new(kit.dir.path().join("graph")));
     graph
         .install_snapshot_bytes(&build_test_octograph_v1(1_796_000_000, &[], &[], &[]))
         .expect("the test graph mounts");
-    Arc::new(LibraryRadio::new(graph, Arc::clone(&kit.state.settings)))
+    let radio = LibraryRadio::new(graph, Arc::clone(&kit.state.settings));
+    let library = Arc::downgrade(&kit.library());
+    radio.follow_library(Arc::new(move || {
+        library.upgrade().map_or(0, |library| library.total_commits())
+    }));
+    Arc::new(radio)
 }
 
 async fn library_walk(kit: &OpeningKit, radio: &Arc<LibraryRadio>) {
