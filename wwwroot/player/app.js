@@ -22,7 +22,8 @@
   const DEFAULT_FAVICON_URL = '/Assets/octo_logo.png';
   const SETTINGS_TABS = ['playback', 'eq', 'appearance', 'lyrics', 'apps', 'scrobbling', 'shortcuts'];
   const OCTO_APP_URLS = Object.freeze({
-    releases: 'https://github.com/winters27/octo/releases',
+    releases: 'https://github.com/winters27/octo-player/releases/latest',
+    iphone: 'https://octoplayer.app/testflight/',
     fdroid: 'https://winters27.github.io/octo/fdroid/',
     source: 'https://github.com/winters27/octo-player',
   });
@@ -9510,6 +9511,21 @@
               <div class="apps-showcase-grid">
                 <article class="apps-showcase-card">
                   <div class="apps-showcase-card-head">
+                    <div class="apps-showcase-name">Octo for iPhone</div>
+                    <span class="apps-showcase-badge">iOS 26+ · TestFlight</span>
+                  </div>
+                  <ul class="apps-feature-list">
+                    <li>Offline downloads</li>
+                    <li>AirPlay, Siri &amp; Shortcuts</li>
+                    <li>Lock screen &amp; widgets</li>
+                    <li>Automatic updates via TestFlight</li>
+                  </ul>
+                  <div class="apps-card-actions">
+                    <a class="btn btn-primary" href="${esc(OCTO_APP_URLS.iphone)}" target="_blank" rel="noopener noreferrer">Join the beta</a>
+                  </div>
+                </article>
+                <article class="apps-showcase-card">
+                  <div class="apps-showcase-card-head">
                     <div class="apps-showcase-name">Octo for Desktop</div>
                     <span class="apps-showcase-badge">Windows · macOS · Linux</span>
                   </div>
@@ -9883,7 +9899,7 @@
           <button type="button" class="modal-option" data-mob-action="queue"><span>Up next queue</span><span>${qCount}</span></button>
           <button type="button" class="modal-option" data-mob-action="signal"><span>Signal Path &amp; Quality</span><span>${esc(qLabel)}</span></button>
           <button type="button" class="modal-option" data-mob-action="settings"><span>Settings &amp; Equalizer</span><span>Audio &amp; Theme</span></button>
-          <button type="button" class="modal-option" data-mob-action="apps"><span>Get Octo apps</span><span>Desktop &amp; Android</span></button>
+          <button type="button" class="modal-option" data-mob-action="apps"><span>Get Octo apps</span><span>Phone &amp; desktop</span></button>
           <button type="button" class="modal-option" data-mob-action="shuffle"><span>Shuffle library</span><span>50 tracks</span></button>
           ${isAdmin ? `<a class="modal-option" href="${esc(adminHref())}" style="text-decoration:none"><span>Admin Dashboard</span><span>Server</span></a>` : ''}
           <button type="button" class="modal-option is-danger" data-mob-action="signout"><span>Sign out</span><span>Account</span></button>
@@ -10116,7 +10132,7 @@
       const err = $('auth-error');
       err.hidden = !errorMsg;
       err.textContent = errorMsg;
-      $('auth-user')?.focus();
+      $($('auth-user')?.value && $('auth-pass')?.value ? 'auth-submit' : 'auth-user')?.focus();
     }
 
     function showShell() {
@@ -10289,6 +10305,16 @@
     if ($('auth-where') && window.location?.host) {
       $('auth-where').textContent = `Sign in to the music at ${window.location.host}`;
     }
+
+    function fillSignInFromLink() {
+      const [route, query = ''] = String(window.location?.hash || '').split('?');
+      if (route !== '#/signin') return;
+      const link = new URLSearchParams(query);
+      $('auth-user').value = link.get('user') || '';
+      $('auth-pass').value = link.get('password') || '';
+      window.history?.replaceState(null, '', '#/');
+    }
+    fillSignInFromLink();
 
     function setAuthMode(mode) {
       const byKey = mode === 'apiKey';

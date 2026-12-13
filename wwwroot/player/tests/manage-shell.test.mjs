@@ -97,7 +97,8 @@ test('brand guards hold in every player script and the library stylesheet', () =
   const scripts = readdirSync(dir).filter(f => f.endsWith('.js'));
   assert.ok(manageFiles.every(f => scripts.includes(f)));
   const allowedAppUrls = new Set([
-    'https://github.com/winters27/octo/releases',
+    'https://github.com/winters27/octo-player/releases/latest',
+    'https://octoplayer.app/testflight/',
     'https://winters27.github.io/octo/fdroid/',
     'https://github.com/winters27/octo-player',
   ]);
@@ -139,7 +140,7 @@ test('list rows grow with a wrapped title; no title is clamped, clipped or cut w
 });
 
 test('the shell cache holds every library file and moved to a new name', () => {
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v11';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v12';/);
   for (const f of [...manageFiles, 'manage.css']) assert.match(swSrc, new RegExp(`'/player/${f.replace('.', '\\.')}'`));
   for (const m of indexHtml.matchAll(/<script src="([^"]+)"/g)) assert.ok(swSrc.includes(`'${m[1]}'`), `${m[1]} is cached`);
   const order = ['subsonic.js', 'manage-core.js', 'manage-inspector.js', 'manage-smart.js', 'manage.js', 'app.js']

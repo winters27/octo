@@ -21,18 +21,20 @@ const slice = (from, to) => {
 };
 
 // The sign-in's handlers over stand-in elements and a client that answers with `outcome`.
-function world(outcome = null) {
+function world(outcome = null, hash = '') {
   const els = new Map();
   const $ = id => {
     if (!els.has(id)) els.set(id, { id, value: '', textContent: '', hidden: false, heard: {}, focused: 0, focus() { this.focused += 1; }, addEventListener(name, fn) { this.heard[name] = fn; } });
     return els.get(id);
   };
-  const calls = { said: [], busy: [], sent: [], entered: 0 };
+  const calls = { said: [], busy: [], sent: [], entered: 0, went: [] };
   const context = {
     $,
+    URLSearchParams,
     ui: { authMode: 'password' },
     window: {
-      location: { host: 'music.example.com' },
+      location: { host: 'music.example.com', hash },
+      history: { replaceState: (_, __, to) => calls.went.push(to) },
       OctoSignIn: { say: (_, words, field) => calls.said.push([words, field?.id || null]), busy: (_, __, words) => calls.busy.push(words) },
     },
     client: { async signIn(creds) { calls.sent.push({ ...creds }); if (outcome) throw outcome; } },
@@ -52,6 +54,18 @@ test('the sign-in names its server, labels every field and keeps what a password
   assert.match(screen, /id="auth-pass" name="password" autocomplete="current-password"/);
   assert.match(screen, /<a href="\/admin">Open the dashboard<\/a>/);
   assert.doesNotMatch(screen, /octo_logo|auth-card|auth-seg|onerror/);
+});
+
+test('a link can fill the sign-in, which still waits for a press and leaves the address bar', async () => {
+  const w = world(null, '#/signin?user=demo&password=d%26mo');
+  assert.deepEqual([w.$('auth-user').value, w.$('auth-pass').value], ['demo', 'd&mo']);
+  assert.deepEqual([w.calls.went, w.calls.sent], [['#/'], []]);
+  await w.submit();
+  assert.deepEqual(w.calls.sent, [{ mode: 'token', username: 'demo', password: 'd&mo' }]);
+  assert.equal(w.$('auth-pass').value, '');
+
+  const plain = world(null, '#/album/a1?user=demo&password=demo');
+  assert.deepEqual([plain.$('auth-user').value, plain.$('auth-pass').value, plain.calls.went], ['', '', []]);
 });
 
 test('an API key and a password swap places, and a swap clears the last error', () => {
