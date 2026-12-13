@@ -521,6 +521,7 @@ struct TimerSeamInner {
 struct TimerSeamState {
     armed: Vec<PendingTimer>,
     fired: Vec<ArmedSleep>,
+    fire_on_arm: Vec<String>,
 }
 
 impl TimerSeamInner {
@@ -627,10 +628,18 @@ impl TimerSeam {
         let (tx, rx) = oneshot::channel();
         {
             let mut state = self.inner.lock_recover();
-            state.armed.push(PendingTimer {
-                info: ArmedSleep { id, label, duration },
-                wake: WakeTarget::Async(tx),
-            });
+            let info = ArmedSleep { id, label, duration };
+            let asked = state.fire_on_arm.iter().position(|wanted| wanted == label);
+            if let Some(asked) = asked {
+                state.fire_on_arm.remove(asked);
+                state.fired.push(info);
+                let _ = tx.send(());
+            } else {
+                state.armed.push(PendingTimer {
+                    info,
+                    wake: WakeTarget::Async(tx),
+                });
+            }
         }
         self.inner.armed_notify.notify_waiters();
         self.inner.armed_cv.notify_all();
@@ -721,6 +730,12 @@ impl TimerSeam {
         } else {
             false
         }
+    }
+
+    /// Fires the next [`sleep`] with `label` the moment it is created, so it is already over when
+    /// it is first polled.
+    pub fn fire_when_armed(&self, label: &str) {
+        self.inner.lock_recover().fire_on_arm.push(label.to_string());
     }
 
     /// Fires every armed sleep whose duration equals `duration`. Returns the count fired.

@@ -74,6 +74,31 @@ fn start_harness(
     patience: Option<Duration>,
     pathless: bool,
 ) -> Harness {
+    start_harness_with(
+        id_str,
+        song_id,
+        adopted,
+        promised,
+        with_guard,
+        initial_path,
+        patience,
+        pathless,
+        |_, _| {},
+    )
+}
+
+/// Runs `before_start` before the driver exists, so what it sends is waiting at the first turn.
+fn start_harness_with(
+    id_str: &str,
+    song_id: &str,
+    adopted: bool,
+    promised: bool,
+    with_guard: bool,
+    initial_path: Option<&str>,
+    patience: Option<Duration>,
+    pathless: bool,
+    before_start: impl FnOnce(&TimerSeam, &MailboxSend<DriverMsg>),
+) -> Harness {
     let seam = TimerSeam::new();
     let drivers = DriverThread::<DriverKey>::start_with_timer(seam.clone()).expect("drivers");
     let ledger = LedgerHandle::new();
@@ -122,6 +147,7 @@ fn start_harness(
         None
     };
     let freed = guard.as_ref().map(|g| g.freed());
+    before_start(&seam, &inbox_tx);
 
     let handle = Driver::start(
         &drivers,
@@ -167,7 +193,7 @@ fn start_harness(
 
 #[tokio::test]
 async fn same_turn_park_before_touch_closes_over_patience() {
-    let h = start_harness(
+    let h = start_harness_with(
         "act-1",
         "s1",
         false,
@@ -176,27 +202,29 @@ async fn same_turn_park_before_touch_closes_over_patience() {
         None,
         Some(Duration::from_millis(50)),
         false,
+        |seam, inbox_tx| {
+            seam.fire_when_armed("patience");
+            inbox_tx
+                .send(DriverMsg::Event {
+                    worker: WorkerId::FIRST,
+                    event: ActionEvent::Parked {
+                        target: Root::Music,
+                        step: Some(Step::new(1)),
+                    },
+                })
+                .expect("send park");
+        },
     );
     let mut unlocked = Unlocked::new((), TestKey);
-    let _ = h.seam.wait_armed("patience").await;
 
-    // Enqueue Parked before Touch and fire patience; inbox polls ahead of patience.
-    h.inbox_tx
-        .send(DriverMsg::Event {
-            worker: WorkerId::FIRST,
-            event: ActionEvent::Parked {
-                target: Root::Music,
-                step: Some(Step::new(1)),
-            },
-        })
-        .expect("send park");
-    let _ = h.seam.fire_label("patience");
-
-    let input = h
-        .worker_input_rx
-        .wait_for(&mut unlocked, |i| i.verdict.is_some())
-        .await
-        .expect("verdict");
+    let input = tokio::time::timeout(
+        Duration::from_secs(10),
+        h.worker_input_rx.wait_for(&mut unlocked, |i| i.verdict.is_some()),
+    )
+    .await
+    .expect("the park is read before the patience that ended in the same turn")
+    .expect("verdict");
+    assert_eq!(h.seam.fired().len(), 1, "patience was over at that turn");
     assert_eq!(
         input.verdict,
         Some(Verdict {
