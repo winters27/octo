@@ -205,19 +205,20 @@ impl UserDataService {
         self.store.set_rating(username, item_type, item_id, rating).await
     }
 
+    /// Counts one play of a song, its album and each artist credited on it.
     pub async fn record_scrobble(
         &self,
         username: &str,
         song_id: &str,
         album_id: Option<&str>,
-        artist_id: Option<&str>,
+        artist_ids: &[String],
         played_utc: Option<&str>,
     ) -> Result<(), UserDataError> {
         let ts = played_utc
             .map(str::to_string)
             .unwrap_or_else(|| self.now_utc_str());
         self.store
-            .record_scrobble(username, song_id, album_id, artist_id, &ts)
+            .record_scrobble(username, song_id, album_id, artist_ids, &ts)
             .await
     }
 

@@ -2,7 +2,7 @@
 //! scrobble history, manual and smart playlists, play queues, bookmarks, shares, internet
 //! radio stations, and per-player bitrate caps.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -900,7 +900,7 @@ impl UserDataStore {
         username: &str,
         song_id: &str,
         album_id: Option<&str>,
-        artist_id: Option<&str>,
+        artist_ids: &[String],
         played_utc: &str,
     ) -> Result<(), UserDataError> {
         let _changed = self.after_user(username);
@@ -908,7 +908,7 @@ impl UserDataStore {
         let username = username.trim().to_string();
         let song_id = song_id.to_string();
         let album_id = album_id.filter(|s| !s.is_empty()).map(str::to_string);
-        let artist_id = artist_id.filter(|s| !s.is_empty()).map(str::to_string);
+        let artist_ids: BTreeSet<String> = artist_ids.iter().filter(|s| !s.is_empty()).cloned().collect();
         let played_utc = stored_utc(played_utc).unwrap_or_else(|| format_utc(Utc::now()));
         store
             .write(move |tx| {
@@ -916,7 +916,7 @@ impl UserDataStore {
                 if let Some(aid) = album_id.as_deref() {
                     bump_play_count(tx, &username, "album", aid, &played_utc)?;
                 }
-                if let Some(rid) = artist_id.as_deref() {
+                for rid in &artist_ids {
                     bump_play_count(tx, &username, "artist", rid, &played_utc)?;
                 }
                 tx.execute(
