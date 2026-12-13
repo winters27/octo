@@ -746,7 +746,7 @@ async fn the_annotation_walk_reads_groups_and_ids_in_index_order() {
             .await
             .expect("reads"),
         vec![AnnGroup {
-            value: AnnValue::Text("2025-01-02T00:00:00Z".to_string()),
+            value: AnnValue::Text("2025-01-02T00:00:00.000Z".to_string()),
             count: 1,
         }]
     );
@@ -813,7 +813,7 @@ async fn every_by_id_walk_reads_through_its_columns_index() {
                 AnnColumn::Starred,
             ] {
                 let value = match column {
-                    AnnColumn::LastPlayed => AnnValue::Text("2025-01-02T00:00:00Z".to_string()),
+                    AnnColumn::LastPlayed => AnnValue::Text("2025-01-02T00:00:00.000Z".to_string()),
                     _ => AnnValue::Int(1),
                 };
                 plans.push((

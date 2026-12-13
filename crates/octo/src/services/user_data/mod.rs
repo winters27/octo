@@ -497,7 +497,7 @@ impl UserDataService {
     }
 
     pub async fn increment_share_visit(&self, id: &str) -> Result<(), UserDataError> {
-        self.store.increment_share_visit(id).await
+        self.store.increment_share_visit(id, &self.now_utc_str()).await
     }
 
     pub async fn list_internet_radios(&self) -> Result<Vec<InternetRadioRecord>, UserDataError> {

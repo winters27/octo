@@ -763,3 +763,18 @@ async fn a_play_counts_once_for_every_artist_on_the_song() {
         );
     }
 }
+
+#[tokio::test]
+async fn opening_a_share_link_counts_the_visit_and_its_time() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let svc = UserDataService::new(dir.path(), Clock::system());
+    let share = svc
+        .create_share("alice", "Two songs", vec!["s1".to_string()], None, true)
+        .await
+        .expect("share");
+    assert_eq!(share.last_visited_utc, None);
+    svc.increment_share_visit(&share.id).await.expect("visit");
+    let share = svc.get_share(&share.id).await.expect("read").expect("share");
+    assert_eq!(share.visit_count, 1);
+    assert!(share.last_visited_utc.is_some_and(|at| at >= share.created_utc));
+}

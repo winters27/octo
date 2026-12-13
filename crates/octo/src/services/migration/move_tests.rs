@@ -10,7 +10,7 @@ use rusqlite::{Connection, params};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::nd_tables::navidrome_ms;
+use super::nd_tables::navidrome_ns;
 use super::reader::{
     NEWEST_TESTED_NAVIDROME_MIGRATION, NavidromeSnapshot, inspect_navidrome_db, read_navidrome_snapshot,
 };
@@ -272,7 +272,7 @@ fn rows_of(conn: &Connection, sql: &str) -> Vec<Row> {
 /// A date as Octo must hold it, from the text of Navidrome's cell.
 fn stored(cell: &Option<String>) -> Option<String> {
     let raw = cell.as_deref()?;
-    let ms = navidrome_ms(rusqlite::types::ValueRef::Text(raw.as_bytes()))?;
+    let ms = navidrome_ns(rusqlite::types::ValueRef::Text(raw.as_bytes()))? / 1_000_000;
     chrono::DateTime::from_timestamp_millis(ms).map(format_utc)
 }
 
@@ -288,7 +288,8 @@ fn dated_from(first: usize, rows: Vec<Row>) -> Vec<Row> {
         .collect()
 }
 
-/// The share of an album Navidrome 0.65 gave a new id when it upgraded the 0.52 database.
+/// The share of "The Wall", which Navidrome 0.65 gave a new id when it upgraded the 0.52 database.
+/// The link opens empty there.
 const DEAD_SHARE: &str = "hWxfXa6tzr";
 
 const SMART: &str = "(rules IS NOT NULL AND CAST(rules AS TEXT) NOT IN ('', 'null'))";
@@ -424,23 +425,17 @@ async fn everything_each_navidrome_holds_comes_across() {
         let shares = rows_of(
             &navidrome,
             "SELECT s.id, u.user_name, s.description, s.visit_count, s.created_at, s.updated_at,
-                    s.expires_at FROM share s JOIN user u ON u.id = s.user_id ORDER BY 1",
+                    s.expires_at, s.last_visited_at FROM share s JOIN user u ON u.id = s.user_id ORDER BY 1",
         );
-        let (dead, shares): (Vec<Row>, Vec<Row>) = shares
-            .into_iter()
-            .partition(|row| *version == "0.52-to-0.65" && row[0].as_deref() == Some(DEAD_SHARE));
-        assert_eq!(shares.len() + dead.len(), 4, "{version}");
-        assert_eq!(
-            report
-                .not_carried
-                .iter()
-                .any(|line| line.starts_with("1 share link leads to nothing")),
-            !dead.is_empty(),
+        assert_eq!(shares.len(), 4, "{version}");
+        assert!(
+            !report.not_carried.iter().any(|line| line.contains("share link")),
             "{version}"
         );
         assert_eq!(
             kit.ask(
-                "SELECT id, owner, description, visit_count, created_utc, updated_utc, expires_utc
+                "SELECT id, owner, description, visit_count, created_utc, updated_utc, expires_utc,
+                        last_visited_utc
                  FROM share ORDER BY 1"
             )
             .await,
@@ -535,6 +530,49 @@ async fn the_newest_tested_navidrome_is_the_newest_test_database() {
 }
 
 #[tokio::test]
+async fn a_share_link_the_navidrome_upgrade_broke_opens_its_album_again() {
+    let kit = Kit::new("0.52-to-0.65");
+    kit.run().await;
+    let shared = kit
+        .ask("SELECT entry_ids_json FROM share WHERE description = 'A whole album'")
+        .await;
+    let shared: Vec<String> = serde_json::from_str(shared[0][0].as_deref().expect("ids")).expect("ids");
+    let wall: Vec<String> = rows_of(
+        &kit.navidrome(),
+        "SELECT id FROM media_file WHERE album = 'The Wall' ORDER BY disc_number, track_number",
+    )
+    .into_iter()
+    .map(|row| row[0].clone().expect("id"))
+    .collect();
+    assert_eq!(wall.len(), 5);
+    assert_eq!(shared, wall);
+    kit.end().await;
+
+    let kit = Kit::new("0.52-to-0.65");
+    kit.navidrome()
+        .execute(
+            "UPDATE album SET name = 'Another Wall' WHERE name = 'The Wall'",
+            [],
+        )
+        .expect("the shared album is gone");
+    let report = kit.run().await;
+    assert!(
+        !kit.ask("SELECT id FROM share")
+            .await
+            .contains(&vec![Some(DEAD_SHARE.to_string())])
+    );
+    assert!(
+        report
+            .not_carried
+            .iter()
+            .any(|line| line.starts_with("1 share link leads to nothing in Navidrome anymore")),
+        "{:?}",
+        report.not_carried
+    );
+    kit.end().await;
+}
+
+#[tokio::test]
 async fn what_octo_cannot_do_is_said_and_an_app_keeps_the_limit_used_last() {
     let kit = Kit::new("0.65.0");
     kit.navidrome()
@@ -562,7 +600,7 @@ async fn what_octo_cannot_do_is_said_and_an_app_keeps_the_limit_used_last() {
         report
             .not_carried
             .iter()
-            .any(|line| line.contains("uploaded for playlists, artists or stations")),
+            .any(|line| line.contains("uploaded for playlists or stations")),
         "{:?}",
         report.not_carried
     );
@@ -642,7 +680,8 @@ async fn songs_of_a_library_still_to_be_scanned_never_land_on_the_same_path_in_a
     kit.navidrome()
         .execute_batch(
             "UPDATE media_file SET path = replace(path, '.flac', '.mp3')
-             WHERE album = 'Discovery';",
+             WHERE album = 'Discovery';
+             INSERT INTO user_library (user_id, library_id) SELECT id, 1 FROM user WHERE user_name = 'june';",
         )
         .expect("mp3s");
     let songs = kit.put_the_music_there();
@@ -696,6 +735,127 @@ async fn songs_of_a_library_still_to_be_scanned_never_land_on_the_same_path_in_a
         );
     }
     kit.end().await;
+}
+
+fn picture(shade: u8) -> Vec<u8> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(8, 8, image::Rgb([shade, 0, 0]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .expect("png");
+    png.into_inner()
+}
+
+#[tokio::test]
+async fn an_artist_keeps_the_picture_uploaded_in_navidrome_until_octo_gets_another() {
+    let mut kit = Kit::new("0.65.0");
+    let artist = |sql: &str| -> String {
+        kit.navidrome()
+            .query_row(sql, [], |row| row.get(0))
+            .expect("Jay-Z")
+    };
+    let file = artist("SELECT uploaded_image FROM artist WHERE name = 'Jay-Z'");
+    let folder = kit.dir.path().join("artwork/artist");
+    let shown = |config: &std::path::Path, id: &str| {
+        std::fs::read(config.join("artist-images").join(format!("{id}.jpg"))).ok()
+    };
+    let config = kit.dir.path().join("config");
+    write_tagged_mp3(
+        &kit.music().join("Jay-Z/The Blueprint/01.mp3"),
+        "Takeover",
+        "Jay-Z",
+        "The Blueprint",
+        2001,
+    );
+
+    let report = kit.run().await;
+    assert!(
+        report
+            .not_carried
+            .iter()
+            .any(|line| line.starts_with("1 artist picture you uploaded isn't beside navidrome.db")),
+        "{:?}",
+        report.not_carried
+    );
+
+    std::fs::create_dir_all(&folder).expect("artwork");
+    std::fs::write(folder.join(&file), picture(10)).expect("picture");
+    let report = kit.run().await;
+    assert!(
+        !report
+            .not_carried
+            .iter()
+            .any(|line| line.contains("artist picture"))
+    );
+    kit.start_the_library().await;
+    kit.reconcile().await;
+    let octo = kit
+        .ask_library("SELECT id FROM artist WHERE name = 'Jay-Z'")
+        .await[0][0]
+        .clone()
+        .expect("id");
+    let first = shown(&config, &octo).expect("Jay-Z's picture");
+
+    std::fs::write(folder.join(&file), picture(90)).expect("picture");
+    kit.run().await;
+    let second = shown(&config, &octo).expect("Jay-Z's picture");
+    assert_ne!(first, second, "a new picture in Navidrome follows");
+
+    std::fs::write(
+        config.join("artist-images").join(format!("{octo}.jpg")),
+        b"set in Octo",
+    )
+    .expect("picture");
+    std::fs::write(folder.join(&file), picture(200)).expect("picture");
+    kit.run().await;
+    assert_eq!(shown(&config, &octo).as_deref(), Some(&b"set in Octo"[..]));
+    std::fs::remove_file(config.join("artist-images").join(format!("{octo}.jpg"))).expect("remove");
+    kit.run().await;
+    assert_eq!(shown(&config, &octo), None, "one removed in Octo stays away");
+    kit.end().await;
+}
+
+#[test]
+fn a_picture_kept_under_the_old_id_moves_to_the_artist_once_it_is_known() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let images = data.path().join("artist-images");
+    std::fs::create_dir_all(&images).expect("folder");
+    std::fs::write(images.join("old.jpg"), b"moved").expect("picture");
+    std::fs::write(images.join("other.jpg"), b"moved").expect("picture");
+    std::fs::write(images.join("mine.jpg"), b"set in Octo").expect("picture");
+    let pair = |old: &str, octo: &str| (old.to_string(), octo.to_string());
+    super::artist_pictures::settle(data.path(), &[pair("old", "new"), pair("other", "mine")])
+        .expect("settle");
+    assert_eq!(std::fs::read(images.join("new.jpg")).expect("new"), b"moved");
+    assert_eq!(
+        std::fs::read(images.join("mine.jpg")).expect("mine"),
+        b"set in Octo"
+    );
+}
+
+#[test]
+fn things_added_within_one_millisecond_keep_their_order() {
+    let ids = |raw: &[(&str, i64)]| -> HashMap<String, i64> {
+        raw.iter().map(|(id, ns)| (id.to_string(), *ns)).collect()
+    };
+    let at = 1_797_160_568_000_000_000_i64;
+    let kept = super::nd_tables::in_their_order(ids(&[
+        ("first", at + 100),
+        ("second", at + 200),
+        ("twin", at + 200),
+        ("third", at + 1_000_000),
+        ("later", at + 9_000_000),
+    ]));
+    let ms = at / 1_000_000;
+    assert_eq!(
+        kept,
+        ids(&[
+            ("first", ms),
+            ("second", ms + 1),
+            ("twin", ms + 1),
+            ("third", ms + 2),
+            ("later", ms + 9),
+        ])
+    );
 }
 
 #[tokio::test]

@@ -579,6 +579,21 @@ async fn bind_unbound_aliases(
         RekeyOutcome::default()
     };
 
+    let artists: Vec<(String, String)> = plan
+        .bindings
+        .iter()
+        .filter(|(_, kind, _, _)| *kind == ItemType::Artist)
+        .map(|(_, _, old, octo)| (old.clone(), octo.clone()))
+        .collect();
+    if let Some(data) = user_data.db_path().parent().map(std::path::Path::to_path_buf)
+        && !artists.is_empty()
+    {
+        tokio::task::spawn_blocking(move || super::artist_pictures::settle(&data, &artists))
+            .await
+            .map_err(|e| MigrationError::Failed(format!("Could not place the artist pictures: {e}")))?
+            .map_err(|e| MigrationError::Failed(format!("Could not place the artist pictures: {e}")))?;
+    }
+
     if look_again || !plan.corrections.is_empty() {
         let corrections = plan.corrections.clone();
         if !corrections.is_empty() {

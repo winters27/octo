@@ -1212,6 +1212,23 @@ async fn octo_mode_serves_user_data_shares_smart_playlists_and_transcoding() {
     assert_eq!(get_pq_idx.envelope()["playQueueByIndex"]["currentIndex"], 1);
     assert_eq!(get_pq_idx.envelope()["playQueueByIndex"]["position"], 15000);
 
+    let save_gone = get(
+        app,
+        &format!(
+            "/rest/savePlayQueue?{OWNER_AUTH}&f=json&id={sunset_id}&id=gone&id={jason_id}&current=gone&position=9000"
+        ),
+    )
+    .await;
+    assert_eq!(save_gone.envelope()["status"], "ok");
+    let without = get(app, &format!("/rest/getPlayQueueByIndex?{OWNER_AUTH}&f=json")).await;
+    let queue = &without.envelope()["playQueueByIndex"];
+    assert_eq!(queue["entry"].as_array().unwrap().len(), 2);
+    assert_eq!(queue["currentIndex"], 1, "the song after the one that is gone");
+    assert!(
+        queue["position"].as_i64().unwrap_or(0) == 0,
+        "the saved place was inside a song that is gone"
+    );
+
     // 6. Bookmarks (createBookmark, getBookmarks, deleteBookmark).
     let create_bm = get(
         app,

@@ -245,6 +245,7 @@ const MIGRATIONS: &[Migration] = &[
         ALTER TABLE pending_source_alias ADD COLUMN missing_there INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE pending_source_alias ADD COLUMN in_album TEXT;
         ALTER TABLE pending_source_alias ADD COLUMN by_artist TEXT;
+        ALTER TABLE share ADD COLUMN last_visited_utc TEXT;
         CREATE INDEX idx_pending_source_alias_dates ON pending_source_alias(item_type)
             WHERE added_ms IS NOT NULL OR birth_ms IS NOT NULL;
 
@@ -451,6 +452,8 @@ pub struct ShareRecord {
     pub created_utc: String,
     pub updated_utc: String,
     pub downloadable: bool,
+    /// When somebody last opened the link.
+    pub last_visited_utc: Option<String>,
 }
 
 impl ShareRecord {
@@ -2341,7 +2344,7 @@ impl UserDataStore {
                 if is_admin {
                     let mut stmt = conn.prepare(
                         "SELECT id, owner, description, entry_ids_json, expires_utc,
-                                visit_count, created_utc, updated_utc, downloadable
+                                visit_count, created_utc, updated_utc, downloadable, last_visited_utc
                          FROM share
                          ORDER BY created_utc DESC, id ASC",
                     )?;
@@ -2352,7 +2355,7 @@ impl UserDataStore {
                 } else {
                     let mut stmt = conn.prepare(
                         "SELECT id, owner, description, entry_ids_json, expires_utc,
-                                visit_count, created_utc, updated_utc, downloadable
+                                visit_count, created_utc, updated_utc, downloadable, last_visited_utc
                          FROM share
                          WHERE owner = ?1
                          ORDER BY created_utc DESC, id ASC",
@@ -2377,7 +2380,7 @@ impl UserDataStore {
             .read(move |conn| {
                 conn.query_row(
                     "SELECT id, owner, description, entry_ids_json, expires_utc,
-                            visit_count, created_utc, updated_utc, downloadable
+                            visit_count, created_utc, updated_utc, downloadable, last_visited_utc
                      FROM share WHERE id = ?1",
                     [&id],
                     read_share_row,
@@ -2428,6 +2431,7 @@ impl UserDataStore {
                     created_utc: now.clone(),
                     updated_utc: now,
                     downloadable,
+                    last_visited_utc: None,
                 })
             })
             .await?;
@@ -2453,7 +2457,7 @@ impl UserDataStore {
                 let Some(mut rec) = tx
                     .query_row(
                         "SELECT id, owner, description, entry_ids_json, expires_utc,
-                                visit_count, created_utc, updated_utc, downloadable
+                                visit_count, created_utc, updated_utc, downloadable, last_visited_utc
                          FROM share WHERE id = ?1",
                         [&id],
                         read_share_row,
@@ -2550,17 +2554,17 @@ impl UserDataStore {
         Ok(())
     }
 
-    pub async fn increment_share_visit(&self, id: &str) -> Result<(), UserDataError> {
+    pub async fn increment_share_visit(&self, id: &str, now_utc: &str) -> Result<(), UserDataError> {
         if !self.exists_or_open() {
             return Ok(());
         }
         let store = self.ensure_open().await?;
-        let id = id.to_string();
+        let (id, now) = (id.to_string(), now_utc.to_string());
         store
             .write(move |tx| {
                 tx.execute(
-                    "UPDATE share SET visit_count = visit_count + 1 WHERE id = ?1",
-                    [&id],
+                    "UPDATE share SET visit_count = visit_count + 1, last_visited_utc = ?2 WHERE id = ?1",
+                    [&id, &now],
                 )?;
                 Ok(())
             })
@@ -4505,6 +4509,7 @@ fn read_share_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShareRecord> {
         created_utc: row.get(6)?,
         updated_utc: row.get(7)?,
         downloadable: row.get::<_, i64>(8)? != 0,
+        last_visited_utc: row.get(9)?,
     })
 }
 

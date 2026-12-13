@@ -639,9 +639,21 @@ pub(super) fn share(
             ],
         )?;
     }
+    let visited: Option<String> = conn
+        .query_row(
+            "SELECT last_visited_utc FROM share WHERE id = ?1",
+            [&share.id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
     conn.execute(
-        "UPDATE share SET visit_count = ?2 WHERE id = ?1",
-        params![share.id, visits],
+        "UPDATE share SET visit_count = ?2, last_visited_utc = ?3 WHERE id = ?1",
+        params![
+            share.id,
+            visits,
+            later_utc(visited, share.last_visited_at.clone())
+        ],
     )?;
     let ours = match (&held, takes) {
         (_, true) => updated,

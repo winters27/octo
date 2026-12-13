@@ -5,6 +5,7 @@
 
 pub mod added_dates;
 pub mod aes_gcm;
+mod artist_pictures;
 pub mod binder;
 mod editions;
 pub mod importer;
