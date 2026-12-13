@@ -154,17 +154,31 @@ pub fn no_answer_message(error: &reqwest::Error, timeout: Duration) -> String {
     }
 }
 
-/// The other server a redirect points to, such as the https:// form of an http:// address; None
-/// for one that stays on the server asked (a sign-in page of its own).
-pub fn onward_server(response: &reqwest::Response) -> Option<String> {
-    let location = response.headers().get(LOCATION)?.to_str().ok()?;
-    onward_origin(response.url(), location)
+/// What an address that takes none of ListenBrainz's calls says.
+pub fn not_a_listen_server(name: &str) -> String {
+    format!("{name} answered, but not the way ListenBrainz does. Check the address.")
 }
 
-fn onward_origin(asked: &Url, location: &str) -> Option<String> {
+/// What a redirect to another server says, such as one to the https:// form of an http:// address
+/// or to a sign-in gateway; None for one that stays on the server asked.
+pub fn onward_words(response: &reqwest::Response, name: &str) -> Option<String> {
+    let location = response.headers().get(LOCATION)?.to_str().ok()?;
+    words_for_onward(response.url(), location, name)
+}
+
+fn words_for_onward(asked: &Url, location: &str, name: &str) -> Option<String> {
     let onward = asked.join(location).ok()?;
-    (matches!(onward.scheme(), "http" | "https") && onward.origin() != asked.origin())
-        .then(|| onward.origin().ascii_serialization())
+    if !matches!(onward.scheme(), "http" | "https") || onward.origin() == asked.origin() {
+        return None;
+    }
+    let server = onward.origin().ascii_serialization();
+    Some(if onward.host() == asked.host() {
+        format!("{name} sends callers on to {server}. Use that address instead.")
+    } else {
+        format!(
+            "{name} sends callers on to {server}. If that is a sign-in page, use an address that skips it, such as the server's own on your network."
+        )
+    })
 }
 
 /// Whether an answer reads as a ListenBrainz one to a token check: the check itself, or a
@@ -278,11 +292,13 @@ mod tests {
     #[test]
     fn a_redirect_to_another_server_is_named_and_one_to_a_page_of_its_own_is_not() {
         let asked = Url::parse("http://koito.lan/apis/listenbrainz/1/validate-token").expect("an address");
+        let words = |location: &str| words_for_onward(&asked, location, "koito.lan");
         assert_eq!(
-            onward_origin(&asked, "https://koito.lan/apis/listenbrainz/1/validate-token").as_deref(),
-            Some("https://koito.lan")
+            words("https://koito.lan/apis/listenbrainz/1/validate-token").as_deref(),
+            Some("koito.lan sends callers on to https://koito.lan. Use that address instead.")
         );
-        assert_eq!(onward_origin(&asked, "/login"), None);
-        assert_eq!(onward_origin(&asked, "javascript:alert(1)"), None);
+        assert!(words("https://auth.lan/?rd=x").is_some_and(|said| said.contains("sign-in page")));
+        assert_eq!(words("/login"), None);
+        assert_eq!(words("javascript:alert(1)"), None);
     }
 }

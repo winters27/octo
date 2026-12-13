@@ -8111,7 +8111,7 @@ let lbListeners = [];
 // A check's answer as [kind, words], kind being what `lfm-check-` styles: ok, bad or warn.
 function lbCheckLine(answer) {
   if (!answer?.configured) return ['warn', 'No token saved or typed.'];
-  if (answer.valid) return ['ok', `Valid, for ${answer.userName}.`];
+  if (answer.valid) return ['ok', answer.userName ? `Valid, for ${answer.userName}.` : 'Valid token.'];
   return ['bad', peopleText(answer.detail) || "This token wasn't accepted."];
 }
 

@@ -99,21 +99,6 @@ impl Server {
     }
 }
 
-/// Why a listener's server cannot be sent to: it did not answer (worth another try), or the
-/// address needs changing.
-enum SendProblem {
-    NoAnswer(String),
-    Unusable(String),
-}
-
-impl SendProblem {
-    fn into_words(self) -> String {
-        match self {
-            SendProblem::NoAnswer(words) | SendProblem::Unusable(words) => words,
-        }
-    }
-}
-
 struct Sent {
     answer: reqwest::Result<HttpAnswer>,
     reset_in: Option<Duration>,
@@ -365,8 +350,8 @@ impl ListenBrainzService {
     }
 
     /// The server behind a destination, its address found first when it is not ListenBrainz
-    /// itself.
-    async fn server(&self, to: ListenDestination) -> Result<Server, SendProblem> {
+    /// itself. `Err` is what people read.
+    async fn server(&self, to: ListenDestination) -> Result<Server, String> {
         if to.url.is_empty() {
             return Ok(Server {
                 base: self.api_base.clone(),
@@ -387,15 +372,11 @@ impl ListenBrainzService {
     }
 
     /// Where a typed address takes ListenBrainz's calls, and what it says of the token.
-    async fn find(&self, to: &ListenDestination) -> Result<(String, TokenValidation), SendProblem> {
-        let address = listen_server::typed_address(&to.url)
-            .map_err(|words| SendProblem::Unusable(words.to_string()))?;
+    async fn find(&self, to: &ListenDestination) -> Result<(String, TokenValidation), String> {
+        let address = listen_server::typed_address(&to.url)?;
         let name = listen_server::server_name(&address);
         let no_answer = |error: reqwest::Error| {
-            SendProblem::NoAnswer(listen_server::no_answer_message(
-                &error,
-                listen_server::OTHER_SERVER_TIMEOUT,
-            ))
+            listen_server::no_answer_message(&error, listen_server::OTHER_SERVER_TIMEOUT)
         };
         for base in listen_server::possible_bases(&address) {
             let response = self
@@ -406,10 +387,8 @@ impl ListenBrainzService {
                 .await
                 .map_err(no_answer)?;
             if response.status().is_redirection() {
-                if let Some(onward) = listen_server::onward_server(&response) {
-                    return Err(SendProblem::Unusable(format!(
-                        "{name} sends callers on to {onward}. Use that address instead."
-                    )));
+                if let Some(words) = listen_server::onward_words(&response, &name) {
+                    return Err(words);
                 }
                 continue;
             }
@@ -425,15 +404,13 @@ impl ListenBrainzService {
                 return Ok((base, read_check(&answer, &name)));
             }
             if answer.status.is_server_error() {
-                return Err(SendProblem::NoAnswer(format!(
+                return Err(format!(
                     "{name} answered with an error ({}). Check that it is running.",
                     answer.status.as_u16()
-                )));
+                ));
             }
         }
-        Err(SendProblem::Unusable(format!(
-            "{name} answered, but not the way ListenBrainz does. Check the address."
-        )))
+        Err(listen_server::not_a_listen_server(&name))
     }
 
     async fn post_listens(&self, server: &Server, body: String) -> Sent {
@@ -732,9 +709,7 @@ impl ListenBrainzService {
                             Some(429) => {
                                 format!("Plays sent while {name} was limiting requests were not saved there.")
                             }
-                            _ => format!(
-                                "{name} was unavailable, so plays from that time were not saved there."
-                            ),
+                            _ => self.unavailable_words(&username),
                         };
                         self.record_trouble(&username, status, "lost", message);
                         warn!(
@@ -744,6 +719,33 @@ impl ListenBrainzService {
                     }
                 }
             }
+        }
+    }
+
+    /// Keeps plays for another try while a listener's own server cannot take them, and says why at
+    /// once: that server is theirs to look at.
+    fn wait_for_own_server(&self, username: &str, attempt: u8, why: String) -> BatchOutcome {
+        let wait = self.transient_backoff(attempt);
+        warn!("Listens for {username} wait {wait:?}: {why}");
+        if self
+            .trouble_for(username)
+            .is_none_or(|trouble| trouble.kind != "lost")
+        {
+            self.record_trouble(username, None, "listen", why);
+        }
+        BatchOutcome::Retry { status: None, wait }
+    }
+
+    /// What people read once plays were given up on for a server that could not take them.
+    fn unavailable_words(&self, username: &str) -> String {
+        let name = self.server_name(username);
+        let why = self
+            .trouble_for(username)
+            .filter(|trouble| trouble.kind == "listen" && trouble.status.is_none())
+            .map(|trouble| trouble.message);
+        match why {
+            Some(why) => format!("{why} Plays from that time were not saved there."),
+            None => format!("{name} was unavailable, so plays from that time were not saved there."),
         }
     }
 
@@ -758,16 +760,7 @@ impl ListenBrainzService {
         let attempt = batch.iter().map(|item| item.attempts).max().unwrap_or(0);
         let server = match self.server(to).await {
             Ok(server) => server,
-            Err(SendProblem::NoAnswer(words)) => {
-                let wait = self.transient_backoff(attempt);
-                warn!("Listens for {username} wait {wait:?}: {words}");
-                return BatchOutcome::Retry { status: None, wait };
-            }
-            Err(SendProblem::Unusable(words)) => {
-                warn!("Listens for {username} could not be sent: {words}");
-                self.record_trouble(username, None, "listen", words);
-                return BatchOutcome::Done(self.min_interval);
-            }
+            Err(words) => return self.wait_for_own_server(username, attempt, words),
         };
         let name = server.name.as_str();
         let listen_type = if batch.len() == 1 { "single" } else { "import" };
@@ -817,6 +810,9 @@ impl ListenBrainzService {
                     self.min_interval
                 };
                 BatchOutcome::Done(wait)
+            }
+            Ok(answer) if !server.is_listen_brainz() && is_no_such_call(answer.status) => {
+                self.wait_for_own_server(username, attempt, listen_server::not_a_listen_server(name))
             }
             Ok(answer) if answer.status == reqwest::StatusCode::TOO_MANY_REQUESTS => {
                 let wait = reset_in
@@ -890,6 +886,9 @@ impl ListenBrainzService {
             }
             Err(e) => {
                 let detail = listen_server::no_answer_message(&e, server.timeout());
+                if !server.is_listen_brainz() {
+                    return self.wait_for_own_server(username, attempt, detail);
+                }
                 let wait = self.transient_backoff(attempt);
                 warn!(
                     error = %detail,
@@ -1031,8 +1030,7 @@ impl ListenBrainzService {
     ) -> bool {
         let server = match self.server(to).await {
             Ok(server) => server,
-            Err(problem) => {
-                let words = problem.into_words();
+            Err(words) => {
                 warn!("A {kind} for {username} could not be sent: {words}");
                 self.record_trouble(username, None, kind, words);
                 return false;
@@ -1080,7 +1078,7 @@ impl ListenBrainzService {
         if !to.url.is_empty() {
             return match self.find(to).await {
                 Ok((_, check)) => check,
-                Err(problem) => TokenValidation::refused(problem.into_words()),
+                Err(words) => TokenValidation::refused(words),
             };
         }
         let sent = self
@@ -1397,13 +1395,10 @@ mod tests {
                 name(&page)
             )
         );
-        assert_eq!(
-            said(&moved).await,
-            format!(
-                "{} sends callers on to https://koito.example. Use that address instead.",
-                name(&moved)
-            )
-        );
+        assert!(said(&moved).await.starts_with(&format!(
+            "{} sends callers on to https://koito.example.",
+            name(&moved)
+        )));
         assert_eq!(
             said(&down).await,
             format!(
@@ -1443,8 +1438,49 @@ mod tests {
         }
         assert_eq!(
             wrong.trouble_for("owner").expect("the page says why").message,
-            listen_server::BLOCKED_ADDRESS
+            format!(
+                "{} Plays from that time were not saved there.",
+                listen_server::BLOCKED_ADDRESS
+            )
         );
+    }
+
+    #[tokio::test]
+    async fn plays_wait_for_a_server_that_is_restarting_and_the_notice_goes_once_they_are_in() {
+        let koito = koito(ResponseTemplate::new(200).set_body_string(r#"{"status": "ok"}"#)).await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("404 page not found"))
+            .up_to_n_times(2)
+            .with_priority(1)
+            .mount(&koito)
+            .await;
+        let listen_brainz = MockServer::builder().start().await;
+        let service =
+            Arc::new(service(&listen_brainz, sent_to_koito(&koito)).with_pacing(Duration::from_millis(1)));
+
+        let first = QueuedListen {
+            username: "owner".into(),
+            artist: "Air".into(),
+            title: "Sexy Boy".into(),
+            album: None,
+            duration_seconds: None,
+            listened_at_utc: Utc::now(),
+            proven: None,
+            attempts: 0,
+            solo: false,
+        };
+        assert!(matches!(
+            service.send_queued_batch(std::slice::from_ref(&first)).await,
+            BatchOutcome::Retry { .. }
+        ));
+        let said = service.trouble_for("owner").expect("the page says why").message;
+        assert!(said.contains("not the way ListenBrainz does"), "{said}");
+
+        assert!(matches!(
+            service.send_queued_batch(std::slice::from_ref(&first)).await,
+            BatchOutcome::Done(_)
+        ));
+        assert!(service.trouble_for("owner").is_none());
     }
 
     #[tokio::test]
