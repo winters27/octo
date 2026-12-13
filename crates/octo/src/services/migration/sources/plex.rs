@@ -329,6 +329,8 @@ struct PlaylistRow {
     name: String,
     comment: Option<String>,
     owner: Option<i64>,
+    created_utc: Option<String>,
+    changed_utc: Option<String>,
 }
 
 fn read_playlists(
@@ -343,11 +345,14 @@ fn read_playlists(
         "NULL"
     };
     let summary = table::column_or_null(conn, "metadata_items", "summary");
+    let created = table::column_or_null(conn, "metadata_items", "added_at");
+    let changed = table::column_or_null(conn, "metadata_items", "updated_at");
     let mut lists: Vec<PlaylistRow> = Vec::new();
     let failed = table::each_row(
         conn,
         &format!(
-            "SELECT id, title, {summary}, {owner} FROM metadata_items WHERE metadata_type = 15 ORDER BY id"
+            "SELECT id, title, {summary}, {owner}, {created}, {changed}
+             FROM metadata_items WHERE metadata_type = 15 ORDER BY id"
         ),
         [],
         |row| {
@@ -357,6 +362,8 @@ fn read_playlists(
                     name: table::text(row, 1).unwrap_or_else(|| format!("Plex Playlist {id}")),
                     comment: table::text(row, 2),
                     owner: table::int(row, 3),
+                    created_utc: table::when(row, 4).map(format_utc),
+                    changed_utc: table::when(row, 5).map(format_utc),
                 });
             }
         },
@@ -415,6 +422,8 @@ fn read_playlists(
             owner_username: Some(account_name(accounts, list.owner.unwrap_or(OWNER_ACCOUNT))),
             name: list.name,
             comment: list.comment.unwrap_or_else(|| "Imported from Plex".to_string()),
+            created_utc: list.created_utc,
+            changed_utc: list.changed_utc,
             track_indices,
             ..Default::default()
         });
@@ -591,16 +600,18 @@ async fn read_section(
 fn server_mark(item: &Value) -> Mark {
     Mark {
         rating: item.get("userRating").and_then(Value::as_f64),
-        rated: number(item, "lastRatedAt").and_then(dates::from_epoch),
+        rated: day(item, "lastRatedAt"),
         plays: number(item, "viewCount").unwrap_or(0),
-        played: number(item, "lastViewedAt").and_then(dates::from_epoch),
+        played: day(item, "lastViewedAt"),
     }
 }
 
+fn day(item: &Value, key: &str) -> Option<DateTime<Utc>> {
+    number(item, key).and_then(dates::from_epoch)
+}
+
 fn added_ms(item: &Value) -> Option<i64> {
-    number(item, "addedAt")
-        .and_then(dates::from_epoch)
-        .map(|date| date.timestamp_millis())
+    day(item, "addedAt").map(|date| date.timestamp_millis())
 }
 
 fn server_item(item: &Value, kind: i64) -> Option<SourceItem> {
@@ -696,6 +707,8 @@ async fn read_server_playlists(
             source_playlist_id: format!("plex-{key}"),
             name,
             comment: text(&list, "summary").unwrap_or_else(|| "Imported from Plex".to_string()),
+            created_utc: day(&list, "addedAt").map(format_utc),
+            changed_utc: day(&list, "updatedAt").map(format_utc),
             track_indices,
             ..Default::default()
         });

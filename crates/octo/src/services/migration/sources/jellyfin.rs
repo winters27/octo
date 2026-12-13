@@ -11,6 +11,10 @@ use crate::services::migration::model::{
 };
 use crate::services::migration::reader::MigrationError;
 
+/// Emby knows `DateModified` and `ShareLevel`, Jellyfin `DateLastMediaAdded`. Each passes over the
+/// other's.
+const PLAYLIST_FIELDS: &str = "CanDelete,ShareLevel,Overview,DateCreated,DateModified,DateLastMediaAdded";
+
 const PAGES: Paging = Paging {
     start_key: "StartIndex",
     size_key: "Limit",
@@ -37,6 +41,8 @@ struct SeenPlaylist {
     comment: Option<String>,
     viewers: Vec<Viewer>,
     reader: String,
+    created_utc: Option<String>,
+    changed_utc: Option<String>,
 }
 
 pub(super) async fn from_server(
@@ -297,7 +303,7 @@ fn user_mark(data: &Value) -> Option<SourceAnnotation> {
     let starred = flag(data, "IsFavorite");
     let play_count = number(data, "PlayCount").unwrap_or(0).max(0);
     let rating = stars_of_ten(data.get("Rating").and_then(Value::as_f64));
-    let last_played_utc = text(data, "LastPlayedDate").and_then(|raw| dates::kept(&raw));
+    let last_played_utc = kept_day(data, "LastPlayedDate");
     if !starred && play_count == 0 && rating == 0 && last_played_utc.is_none() {
         return None;
     }
@@ -328,7 +334,7 @@ async fn read_playlists(
     let mut lists: Vec<SeenPlaylist> = Vec::new();
     for person in people {
         let path = format!("/Users/{}/Items", person.id);
-        let query = catalog_query("Playlist", "CanDelete,ShareLevel,Overview");
+        let query = catalog_query("Playlist", PLAYLIST_FIELDS);
         let read = server
             .list(&path, &query, PAGES, &mut |item| {
                 see_playlist(&mut lists, person, item);
@@ -344,6 +350,7 @@ async fn read_playlists(
 
     let mut unowned = Vec::new();
     let mut shared_with_some = Vec::new();
+    let mut dateless = Vec::new();
     for list in lists {
         let owner = playlist_owner(&list.viewers, owners_shown);
         if owner.is_none() {
@@ -372,6 +379,9 @@ async fn read_playlists(
         if list.viewers.len() > 1 && !everyone_sees_it {
             shared_with_some.push(list.name.clone());
         }
+        if list.created_utc.is_none() && list.changed_utc.is_none() {
+            dateless.push(list.name.clone());
+        }
         b.bundle.playlists.push(SourcePlaylist {
             source_playlist_id: format!("jf-{}", list.id),
             visible_to: if owner.is_none() {
@@ -383,11 +393,19 @@ async fn read_playlists(
             name: list.name,
             comment: list.comment.unwrap_or_else(|| format!("Imported from {source}")),
             public: everyone_sees_it,
+            created_utc: list.created_utc,
+            changed_utc: list.changed_utc,
             track_indices,
             ..Default::default()
         });
     }
     report_partly_shared(b, &shared_with_some);
+    if !dateless.is_empty() {
+        b.warn(format!(
+            "{source} doesn't say when these playlists were made, so they show the day of this move: {}.",
+            names_list(&dateless)
+        ));
+    }
     if !unowned.is_empty() {
         b.warn(format!(
             "{source} doesn't say who made these shared playlists, so each goes to the first person brought over who sees it: {}.",
@@ -445,7 +463,14 @@ fn see_playlist(lists: &mut Vec<SeenPlaylist>, person: &Person, item: &Value) {
         comment: text(item, "Overview"),
         viewers: vec![viewer],
         reader: person.id.clone(),
+        created_utc: kept_day(item, "DateCreated"),
+        changed_utc: kept_day(item, "DateModified").or_else(|| kept_day(item, "DateLastMediaAdded")),
     });
+}
+
+/// A day as Octo keeps it. Both programs write the year 1 for one they don't know.
+fn kept_day(item: &Value, key: &str) -> Option<String> {
+    text(item, key).and_then(|raw| dates::kept(&raw))
 }
 
 /// Whose a playlist is: the one person who sees it, or the one who may change it. An

@@ -54,8 +54,8 @@ fn spotifys_two_exports_hold_the_same_play_once_and_skips_are_named() {
     assert_eq!(
         plays(&bundle),
         [
-            ("Idioteque", "2025-05-01T10:20:00Z"),
-            ("Idioteque", "2019-01-02T03:04:05Z"),
+            ("Idioteque", "2025-05-01T10:20:00.000Z"),
+            ("Idioteque", "2019-01-02T03:04:05.000Z"),
         ]
     );
     assert_eq!(
@@ -106,7 +106,10 @@ fn exportifys_liked_songs_keep_the_day_each_was_liked() {
         .iter()
         .map(|ann| ann.starred_utc.as_deref())
         .collect();
-    assert_eq!(days, [Some("2024-03-02T10:00:00Z"), Some("2020-01-01T00:00:00Z")]);
+    assert_eq!(
+        days,
+        [Some("2024-03-02T10:00:00.000Z"), Some("2020-01-01T00:00:00.000Z")]
+    );
 }
 
 #[test]
@@ -150,7 +153,7 @@ fn takeout_playlists_get_their_songs_from_the_library_and_the_history() {
         .collect();
     assert_eq!(songs, ["Voyager", "Jóga"]);
     assert_eq!(bundle.annotations.iter().filter(|ann| ann.starred).count(), 2);
-    assert_eq!(plays(&bundle), [("Jóga", "2025-01-02T03:04:05Z")]);
+    assert_eq!(plays(&bundle), [("Jóga", "2025-01-02T03:04:05.678Z")]);
     assert_eq!(
         bundle.warnings,
         [
@@ -213,9 +216,9 @@ fn a_listenbrainz_export_brings_every_play_and_names_its_loved_songs() {
     assert_eq!(
         plays(&bundle),
         [
-            ("Idioteque", "2024-12-01T00:00:00Z"),
-            ("Idioteque", "2024-12-01T01:00:00Z"),
-            ("Kid A", "2024-12-01T02:00:00Z"),
+            ("Idioteque", "2024-12-01T00:00:00.000Z"),
+            ("Idioteque", "2024-12-01T01:00:00.000Z"),
+            ("Kid A", "2024-12-01T02:00:00.000Z"),
         ]
     );
     let loved: Vec<(&str, Option<&str>)> = bundle
@@ -226,8 +229,8 @@ fn a_listenbrainz_export_brings_every_play_and_names_its_loved_songs() {
     assert_eq!(
         loved,
         [
-            ("Idioteque", Some("2023-11-14T22:13:20Z")),
-            ("Kid A", Some("2023-11-14T22:15:00Z")),
+            ("Idioteque", Some("2023-11-14T22:13:20.000Z")),
+            ("Kid A", Some("2023-11-14T22:15:00.000Z")),
         ]
     );
     assert_eq!(
@@ -340,7 +343,7 @@ fn loved_songs_of_lastfm_are_hearts_and_no_plays() {
     assert_eq!(bundle.annotations[0].play_count, 0);
     assert_eq!(
         bundle.annotations[0].starred_utc.as_deref(),
-        Some("2024-12-01T00:00:00Z")
+        Some("2024-12-01T00:00:00.000Z")
     );
 }
 

@@ -303,6 +303,23 @@ impl Octo {
         lists
     }
 
+    /// When each of a person's own playlists was made and last changed.
+    async fn playlist_days(&self, user: &str) -> Vec<String> {
+        let lists = self
+            .state
+            .user_data
+            .list_visible_playlists(user, Some(user))
+            .await
+            .expect("read the playlists");
+        let mut days: Vec<String> = lists
+            .into_iter()
+            .filter(|list| list.owner == user)
+            .map(|list| format!("{}: {}, {}", list.name, list.created_utc, list.updated_utc))
+            .collect();
+        days.sort();
+        days
+    }
+
     async fn history(&self, user: &'static str) -> Vec<(String, String)> {
         let store = self.state.user_data.live_store().expect("the user data");
         store
@@ -408,10 +425,10 @@ async fn a_household_moves_in_one_run_and_everyone_keeps_their_own() {
 
     let opening = octo.song_mark("brandon", "Opening").await;
     assert_eq!((opening.starred, opening.play_count), (true, 2));
-    assert_eq!(opening.starred_utc.as_deref(), Some("2025-02-03T04:05:06Z"));
+    assert_eq!(opening.starred_utc.as_deref(), Some("2025-02-03T04:05:06.000Z"));
     assert_eq!(octo.song_mark("brandon", "Middle Song").await.rating, 4);
     let undated = octo.song_mark("brandon", "Lied Eins").await;
-    assert_eq!(undated.starred_utc.as_deref(), Some("2025-02-03T04:05:05Z"));
+    assert_eq!(undated.starred_utc.as_deref(), Some("2025-02-03T04:05:05.000Z"));
     let solo = octo.song("Solo").await;
     assert_eq!(octo.mark("brandon", ItemType::Song, &solo).await, None);
     assert_eq!(octo.song_mark("anna", "Solo").await.play_count, 1);
@@ -452,12 +469,19 @@ async fn a_household_moves_in_one_run_and_everyone_keeps_their_own() {
     assert_eq!(octo.playlists("brandon").await, brandons);
     assert_eq!(octo.playlists("anna").await, annas);
     assert_eq!(octo.added_ms("Opening").await, OPENING_ADDED_MS);
+    let days = [
+        "Empty one: 2026-12-13T11:10:53.000Z, 2026-12-13T11:10:53.000Z",
+        "Mix (Jellyfin): 2026-12-13T11:10:53.000Z, 2026-12-13T11:10:53.775Z",
+        "Mix: 2026-12-13T11:10:53.000Z, 2026-12-13T11:10:53.768Z",
+    ];
+    assert_eq!(octo.playlist_days("brandon").await, days);
 
     let again = octo.inspect(from_database(SourceKind::Jellyfin, db)).await;
     let report = octo.run(&again, everyone).await;
     assert_eq!((report.playlists_imported, report.playlists_merged), (0, 5));
     assert_eq!(octo.playlists("brandon").await, brandons);
     assert_eq!(octo.playlists("anna").await, annas);
+    assert_eq!(octo.playlist_days("brandon").await, days);
     assert_eq!(octo.song_mark("brandon", "Opening").await, opening);
     assert_eq!(octo.song_mark("brandon", "Lied Eins").await, undated);
     octo.close().await;
@@ -551,7 +575,10 @@ async fn plays_from_a_streaming_history_count_and_the_missing_ones_are_named() {
     let report = octo.run(&preview, How::default()).await;
     let opening = octo.song_mark("brandon", "Opening").await;
     assert_eq!(opening.play_count, 2);
-    assert_eq!(opening.last_played_utc.as_deref(), Some("2025-05-02T10:20:00Z"));
+    assert_eq!(
+        opening.last_played_utc.as_deref(),
+        Some("2025-05-02T10:20:00.000Z")
+    );
     let first_album = octo.album("First Album").await;
     let album = octo
         .mark("brandon", ItemType::Album, &first_album)

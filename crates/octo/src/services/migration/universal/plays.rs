@@ -8,6 +8,7 @@ use octo_store::Store;
 
 use super::super::model::{AnnotationKind, SourceAnnotation, SourcePlayEvent};
 use super::super::sources::dates;
+use crate::services::user_data::utc::{earlier_utc, later_utc};
 use crate::services::user_data::{ItemType, UserAnnotation, UserDataService, format_utc};
 
 /// Everything a source says one person did with a song.
@@ -52,10 +53,10 @@ pub(super) fn song_marks<'a>(
     for ann in annotations.filter(|ann| ann.kind == AnnotationKind::Song) {
         let mark = joined.of(ann.track_idx);
         mark.starred |= ann.starred;
-        mark.starred_utc = earliest(mark.starred_utc.take(), ann.starred_utc.clone());
+        mark.starred_utc = earlier_utc(mark.starred_utc.take(), ann.starred_utc.clone());
         mark.rating = mark.rating.max(ann.rating);
         mark.plays = mark.plays.saturating_add(ann.play_count.max(0));
-        mark.last_played = mark.last_played.take().max(ann.last_played_utc.clone());
+        mark.last_played = later_utc(mark.last_played.take(), ann.last_played_utc.clone());
         mark.shared_count = mark.shared_count.take().or_else(|| ann.source_item_id.clone());
     }
     let mut seen: HashSet<(usize, &str)> = HashSet::new();
@@ -64,7 +65,7 @@ pub(super) fn song_marks<'a>(
         if seen.insert((event.track_idx, event.played_utc.as_str())) {
             *dated.entry(event.track_idx).or_default() += 1;
             let mark = joined.of(event.track_idx);
-            mark.last_played = mark.last_played.take().max(Some(event.played_utc.clone()));
+            mark.last_played = later_utc(mark.last_played.take(), Some(event.played_utc.clone()));
         }
     }
     for (track_idx, plays) in dated {
@@ -72,13 +73,6 @@ pub(super) fn song_marks<'a>(
         mark.plays = mark.plays.max(plays);
     }
     joined.marks
-}
-
-pub(super) fn earliest(a: Option<String>, b: Option<String>) -> Option<String> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
 }
 
 /// Days for favorites the source gives none for. They keep the order the source lists them in,
@@ -213,7 +207,7 @@ fn sums_by(
         {
             let sum = sums.entry(id.to_string()).or_default();
             sum.0 = sum.0.saturating_add(plays.play_count);
-            sum.1 = sum.1.take().max(plays.last_played_utc.clone());
+            sum.1 = later_utc(sum.1.take(), plays.last_played_utc.clone());
         }
     }
     sums
@@ -239,7 +233,7 @@ async fn raise_counts(
                 starred_utc: held.and_then(|held| held.starred_utc.clone()),
                 rating: held.map_or(0, |held| held.rating),
                 play_count: plays.max(held.map_or(0, |held| held.play_count)),
-                last_played_utc: last_played.max(held.and_then(|held| held.last_played_utc.clone())),
+                last_played_utc: later_utc(last_played, held.and_then(|held| held.last_played_utc.clone())),
             }
         })
         .collect();
@@ -287,10 +281,10 @@ mod tests {
         let mut alone = FavoriteDays::new(now, std::iter::empty());
         assert_eq!(
             [alone.take(), alone.take()],
-            ["2026-12-01T00:00:00Z", "2026-11-30T23:59:59Z"]
+            ["2026-12-01T00:00:00.000Z", "2026-11-30T23:59:59.000Z"]
         );
         let dated = ["2020-05-01T00:00:10Z", "2021-01-01T00:00:00Z"];
         let mut behind = FavoriteDays::new(now, dated.into_iter());
-        assert_eq!(behind.take(), "2020-05-01T00:00:09Z");
+        assert_eq!(behind.take(), "2020-05-01T00:00:09.000Z");
     }
 }

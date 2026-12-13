@@ -11,13 +11,14 @@ use super::super::model::{
 use super::super::reader::MigrationError;
 use super::super::sources::{counted, names_list};
 use super::playlists::{PlaylistNames, PlaylistPlace, songs_to_add};
-use super::plays::{FavoriteDays, SongMark, SongPlaces, earliest, roll_up_plays, song_marks};
+use super::plays::{FavoriteDays, SongMark, SongPlaces, roll_up_plays, song_marks};
 use super::{
     allowed_libraries_for_user, commit_item_stars, import_key_for_source_track, item_stars_note,
     library_index, match_item_stars,
 };
 use crate::app::AppState;
 use crate::services::library_server::routing_for_external_track;
+use crate::services::user_data::utc::{earlier_utc, later_utc};
 use crate::services::user_data::{
     ExternalTrackRecord, ItemType, MigrationJobItemError, PlayQueueRecord, PlaylistRecord,
     UpdatePlaylistPatch, UserAnnotation,
@@ -499,9 +500,10 @@ impl<'a> Carrier<'a> {
             } else {
                 mark.plays.saturating_add(held_plays)
             },
-            last_played_utc: mark
-                .last_played
-                .max(held.and_then(|held| held.last_played_utc.clone())),
+            last_played_utc: later_utc(
+                mark.last_played,
+                held.and_then(|held| held.last_played_utc.clone()),
+            ),
         }
     }
 
@@ -720,10 +722,23 @@ impl<'a> Carrier<'a> {
             }
             return;
         }
-        let created = user_data
-            .create_manual_playlist(owner, name, &list.comment, list.public, song_ids)
+        let known_day = list.created_utc.as_ref().or(list.changed_utc.as_ref());
+        let created_utc = known_day.unwrap_or(&self.started_utc);
+        let changed_utc = list.changed_utc.as_ref().unwrap_or(created_utc);
+        let store = user_data.store();
+        let created = store
+            .create_manual_playlist(owner, name, &list.comment, list.public, song_ids, created_utc)
             .await;
-        match created {
+        let written = match created {
+            Ok(made) if made.updated_utc != *changed_utc => {
+                let same = UpdatePlaylistPatch::default();
+                store
+                    .update_playlist(&made.id, owner, true, same, changed_utc)
+                    .await
+            }
+            made => made,
+        };
+        match written {
             Ok(_) => self.counts.playlists_imported += 1,
             Err(e) => self.fail("playlists", &list.source_playlist_id, name, e),
         }
@@ -879,9 +894,9 @@ impl JoinedMarks {
             song.mark.plays = song.mark.plays.saturating_add(mark.plays);
         }
         song.mark.starred |= mark.starred;
-        song.mark.starred_utc = earliest(song.mark.starred_utc.take(), mark.starred_utc.clone());
+        song.mark.starred_utc = earlier_utc(song.mark.starred_utc.take(), mark.starred_utc.clone());
         song.mark.rating = song.mark.rating.max(mark.rating);
-        song.mark.last_played = song.mark.last_played.take().max(mark.last_played.clone());
+        song.mark.last_played = later_utc(song.mark.last_played.take(), mark.last_played.clone());
         song.made_up_day = song.made_up_day.take().or(made_up_day);
     }
 }
