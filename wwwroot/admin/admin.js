@@ -7752,7 +7752,6 @@ async function loadRadioStatus() {
       : refreshWords ? `Last refresh failed: ${refreshWords}`
       : 'The last refresh failed. Octo tries again on its own.';
     const stateMessage = !data.enabled ? 'Radio is off. Stations and their history are kept.'
-      : lastFmKeyState === 'missing' ? 'No Last.fm key, so stations use your other radio sources.'
       : lastFmKeyState === 'refused' ? 'Last.fm refused the saved key, so stations use your other radio sources.'
       : !learning ? 'Waiting for the first song played to the end.'
       : learning.needed > 0 ? `${learning.plays} songs played to the end · ${learning.needed} more before Your Radio.`
@@ -7792,12 +7791,10 @@ function keyLineHtml(state) {
   return 'Used while a Last.fm key works.';
 }
 
-// The Radio sources line and the Mixes line that depend on the key.
+// The Radio sources line that depends on the key.
 function drawKeyLines() {
   const line = document.getElementById('radio-lastfm-line');
   if (line) line.innerHTML = keyLineHtml(lastFmKeyState);
-  const mixLine = document.getElementById('mix-artist-nokey');
-  if (mixLine) mixLine.hidden = lastFmKeyState !== 'missing' && lastFmKeyState !== 'refused';
 }
 
 function setRadioNote(id, text) {
@@ -7811,6 +7808,7 @@ function setRadioNote(id, text) {
 function drawRadioNotes() {
   setRadioNote('radio-tag-note', radioNotes.tag);
   setRadioNote('radio-artist-genre-note', radioNotes.artistGenre);
+  setRadioNote('mix-artist-nokey', radioNotes.artistMix);
   renderNewShareMirror();
 }
 

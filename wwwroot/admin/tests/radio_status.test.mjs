@@ -108,26 +108,29 @@ test('nothing kept, no kept line', async () => {
 test('the state line says what is true: off, no key, refused key, not started, refreshing', async () => {
   const line = async (changes, learning = learned) => (await render({ ...base, ...changes, learning })).html.match(/<p class="radio-state-copy">([^<]*)<\/p>/)[1];
   assert.equal(await line({ enabled: false }), 'Radio is off. Stations and their history are kept.');
-  assert.equal(await line({ hasApiKey: false, keyUsable: false }), 'No Last.fm key, so stations use your other radio sources.');
+  assert.equal(await line({ hasApiKey: false, keyUsable: false }), '12 songs played to the end.');
+  assert.equal(await line({ hasApiKey: false, keyUsable: false }, { ...learned, plays: 4, needed: 6 }), '4 songs played to the end · 6 more before Your Radio.');
   assert.equal(await line({ hasApiKey: true, keyUsable: false }), 'Last.fm refused the saved key, so stations use your other radio sources.');
   assert.equal(await line({}, null), 'Waiting for the first song played to the end.');
   assert.equal(await line({}, { ...learned, refreshing: true }), 'Refreshing now. The last good songs stay playable.');
 });
 
-test('the Last.fm line, and the Mixes line under artist mixes, follow the key', async () => {
-  const ok = await render({ ...base, learning: learned });
+test('the Last.fm line follows the key, and the Mixes line under artist mixes the server note', async () => {
+  const quiet = { tag: null, artistGenre: null, discovery: null, artistMix: null };
+  const ok = await render({ ...base, learning: learned, notes: quiet });
   assert.equal(ok.byId['radio-lastfm-line'].innerHTML, "On: Last.fm's suggestions join the blend.");
   assert.equal(ok.byId['mix-artist-nokey'].hidden, true);
 
   const missing = await render({ ...base, hasApiKey: false, keyUsable: false, learning: learned });
   assert.match(missing.byId['radio-lastfm-line'].innerHTML, /^Off: no Last\.fm key\. Add one on the <button type="button" class="link-button" data-open-tab="lastfm">Last\.fm page<\/button>; a key needs Last\.fm Pro\.$/);
   assert.equal(missing.byId['mix-artist-nokey'].hidden, false);
+  assert.equal(missing.byId['mix-artist-nokey'].textContent, contract.notes.artistMix);
 
-  const refused = await render({ ...base, keyUsable: false, learning: learned });
+  const refused = await render({ ...base, keyUsable: false, learning: learned, notes: quiet });
   assert.match(refused.byId['radio-lastfm-line'].innerHTML, /^Off: Last\.fm refused the saved key\. Check it on the <button[^>]*data-open-tab="lastfm"[^>]*>Last\.fm page<\/button>\.$/);
-  assert.equal(refused.byId['mix-artist-nokey'].hidden, false);
+  assert.equal(refused.byId['mix-artist-nokey'].hidden, true);
 
-  const unknown = await render({ ...base, keyUsable: undefined, learning: learned });
+  const unknown = await render({ ...base, keyUsable: undefined, learning: learned, notes: {} });
   assert.equal(unknown.byId['radio-lastfm-line'].innerHTML, 'Used while a Last.fm key works.');
   assert.equal(unknown.byId['mix-artist-nokey'].hidden, true);
 });

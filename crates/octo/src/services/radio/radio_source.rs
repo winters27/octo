@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
+use octo_core::last_fm::{SimilarArtist, SimilarTrack};
 use octo_core::radio::{RadioAnswer, RadioSeed};
 
 /// A place radio's suggestions come from.
@@ -31,5 +32,20 @@ pub trait IRadioSource: Send + Sync {
     /// Songs for a station built on a tag ("phonk"). Most sources have none.
     async fn tag(&self, _tag: &str, _count: i32) -> anyhow::Result<RadioAnswer> {
         Ok(RadioAnswer::nothing(self.provider()))
+    }
+
+    /// The artist's own songs, the most played first, from this server's own data.
+    fn artist_songs(&self, _artist: &str, _count: usize) -> Vec<SimilarTrack> {
+        Vec::new()
+    }
+
+    /// Artists like this one, the closest first, from this server's own data.
+    fn similar_artists(&self, _artist: &str, _count: usize) -> Vec<SimilarArtist> {
+        Vec::new()
+    }
+
+    /// The genres that fit the artist, best first, from this server's own data.
+    fn artist_genres(&self, _artist: &str, _count: usize) -> Vec<String> {
+        Vec::new()
     }
 }

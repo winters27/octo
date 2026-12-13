@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Local, LocalResult, NaiveDate, TimeDelta, TimeZone, Timelike, Utc};
 use futures::future::{BoxFuture, FutureExt, Shared};
 use indexmap::IndexMap;
-use octo_core::last_fm::SimilarTrack;
+use octo_core::last_fm::{SimilarArtist, SimilarTrack};
 use octo_core::radio::radio_provider::OPEN_MUSIC_GRAPH;
 use octo_core::radio::{RadioAnswer, RadioMatch, RadioSeed};
 use octo_core::settings::{RadioSourceSettings, SettingsStore};
@@ -230,6 +230,22 @@ impl IRadioSource for OpenMusicGraphRadioSource {
             to_similar_tracks(hits),
             Vec::new(),
         ))
+    }
+
+    fn artist_songs(&self, artist: &str, count: usize) -> Vec<SimilarTrack> {
+        to_similar_tracks(self.store.artist_top_songs(artist, count))
+    }
+
+    fn similar_artists(&self, artist: &str, count: usize) -> Vec<SimilarArtist> {
+        self.store
+            .similar_artists(artist, None, count)
+            .into_iter()
+            .map(|(name, r#match)| SimilarArtist { name, r#match })
+            .collect()
+    }
+
+    fn artist_genres(&self, artist: &str, count: usize) -> Vec<String> {
+        self.store.artist_genres(artist, count)
     }
 }
 

@@ -7,7 +7,10 @@ use serde_json::{Value, json};
 
 use super::{UpdateFixture, app, request, send};
 use crate::app::AppState;
-use crate::controllers::admin::lastfm::{RADIO_ARTIST_GENRE_NOTE, RADIO_DISCOVERY_NOTE, RADIO_TAG_NOTE};
+use crate::controllers::admin::lastfm::{
+    ARTIST_MIX_NOTE, RADIO_ARTIST_GENRE_NOTE, RADIO_DISCOVERY_NOTE, RADIO_TAG_NOTE,
+};
+use crate::services::radio::open_music_graph_store::test_support::sample_graph_bytes;
 use crate::controllers::admin::system;
 use crate::services::last_fm::last_fm_key::KeyVerdict;
 
@@ -94,7 +97,7 @@ async fn radio(state: &AppState) -> Value {
 }
 
 fn no_notes() -> Value {
-    json!({ "tag": null, "artistGenre": null, "discovery": null })
+    json!({ "tag": null, "artistGenre": null, "discovery": null, "artistMix": null })
 }
 
 /// T-R9a. Fails without the change because the answer has no `notes` or `keyUsable`.
@@ -108,8 +111,23 @@ async fn the_radio_notes_say_what_works_without_a_key() {
             "tag": RADIO_TAG_NOTE,
             "artistGenre": RADIO_ARTIST_GENRE_NOTE,
             "discovery": RADIO_DISCOVERY_NOTE,
+            "artistMix": ARTIST_MIX_NOTE,
         })
     );
+
+    let image = tempfile::tempdir().expect("image dir");
+    let bundled = image.path().join("graph.octograph");
+    std::fs::write(&bundled, sample_graph_bytes(1_765_000_040)).expect("write the built-in graph");
+    let with_catalog = AppState::for_tests_with(
+        AppSettings::default(),
+        TestServices {
+            music_graph_bundled: Some(Some(bundled)),
+            ..Default::default()
+        },
+    );
+    let answer = radio(&with_catalog).await;
+    assert_eq!(answer["keyUsable"], json!(false));
+    assert_eq!(answer["notes"], no_notes());
 
     let mut keyed = AppSettings::default();
     keyed.last_fm.api_key = "the-key".into();
@@ -120,7 +138,10 @@ async fn the_radio_notes_say_what_works_without_a_key() {
     let mut token = AppSettings::default();
     token.listen_brainz.token = "lb-token".into();
     let answer = radio(&AppState::for_tests(token)).await;
-    assert_eq!(answer["notes"], no_notes());
+    for note in ["tag", "artistGenre", "discovery"] {
+        assert!(answer["notes"][note].is_null(), "{note}");
+    }
+    assert_eq!(answer["notes"]["artistMix"], json!(ARTIST_MIX_NOTE));
 
     let mut listener = AppSettings::default();
     listener

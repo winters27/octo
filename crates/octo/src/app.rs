@@ -3584,6 +3584,10 @@ impl Radio {
             recommendations: Some(recommendations.clone()),
         });
         streams.use_listening(stores.listening.clone());
+        let genre_sources = sources.clone();
+        stores
+            .listening
+            .use_own_genres(move |artist| genre_sources.artist_genres(artist, 1).into_iter().next());
         let warmup = Arc::new(LastFmRadioWarmupService::new(streams.clone(), state.clone()));
         let refresh_worker = Arc::new(
             LastFmRadioRefreshWorker::new(

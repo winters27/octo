@@ -116,7 +116,12 @@ pub async fn get_last_fm_radio(
 
     // The same test the radio's Last.fm source makes before it asks.
     let key_usable = state.last_fm.key_usable_for("track.getsimilar");
-    let notes = radio_notes(key_usable, &state.settings.current().listen_brainz);
+    let own_catalog =
+        state.settings.current().radio_sources.open_music_graph && state.music_graph.store().has_data();
+    let notes = radio_notes(
+        key_usable || own_catalog,
+        &state.settings.current().listen_brainz,
+    );
     ok(&json!({
         "enabled": settings.enable_radio,
         "hasApiKey": !is_blank(&settings.api_key),
@@ -144,19 +149,22 @@ pub const RADIO_TAG_NOTE: &str =
 pub const RADIO_ARTIST_GENRE_NOTE: &str = "Without a Last.fm key or a ListenBrainz token, genre stations don't appear and artist stations draw on YouTube Music only.";
 /// The note under Discovery Radio, at the same times.
 pub const RADIO_DISCOVERY_NOTE: &str = "Without a Last.fm key, Discovery Radio doesn't appear.";
+/// The Mixes page's note under artist mixes while nothing names similar artists.
+pub const ARTIST_MIX_NOTE: &str = "Without a Last.fm key, an artist mix is that artist's songs only.";
 
-/// What radio does without Last.fm, said only while no key works and no ListenBrainz token (the
-/// default or a listener's) is set; each is null otherwise.
-fn radio_notes(key_usable: bool, listen_brainz: &ListenBrainzSettings) -> serde_json::Value {
+/// What radio does without Last.fm, said only while nothing names artists and their songs
+/// (`knows_artists`: a Last.fm key that works, or the smart radio's own catalog) and, for the
+/// station notes, no ListenBrainz token (the default or a listener's) is set; each is null
+/// otherwise.
+fn radio_notes(knows_artists: bool, listen_brainz: &ListenBrainzSettings) -> serde_json::Value {
     let has_token =
         !is_blank(&listen_brainz.token) || listen_brainz.user_tokens.values().any(|token| !is_blank(token));
-    if key_usable || has_token {
-        return json!({ "tag": null, "artistGenre": null, "discovery": null });
-    }
+    let station = |note: &'static str| (!knows_artists && !has_token).then_some(note);
     json!({
-        "tag": RADIO_TAG_NOTE,
-        "artistGenre": RADIO_ARTIST_GENRE_NOTE,
-        "discovery": RADIO_DISCOVERY_NOTE,
+        "tag": station(RADIO_TAG_NOTE),
+        "artistGenre": station(RADIO_ARTIST_GENRE_NOTE),
+        "discovery": station(RADIO_DISCOVERY_NOTE),
+        "artistMix": (!knows_artists).then_some(ARTIST_MIX_NOTE),
     })
 }
 

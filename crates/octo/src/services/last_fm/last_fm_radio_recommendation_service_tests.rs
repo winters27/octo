@@ -1640,3 +1640,150 @@ async fn a_carried_station_drops_a_walked_on_song_rated_one_star() {
         .collect();
     assert_eq!(left, ["Kept"]);
 }
+
+/// A graph of one scene: every artist links to every other, each has three songs, and the genre
+/// "Dream Pop" lists them all.
+fn scene_graph(artists: &[String]) -> Vec<u8> {
+    use crate::services::radio::open_music_graph_store::test_support::{
+        TestArtistSpec, TestRecordingSpec, TestTagSpec, build_test_octograph_v1,
+    };
+    let links: Vec<Vec<(&str, u16)>> = artists
+        .iter()
+        .map(|artist| {
+            artists
+                .iter()
+                .filter(|other| *other != artist)
+                .map(|other| (other.as_str(), 40_000))
+                .collect()
+        })
+        .collect();
+    let names: Vec<&str> = artists.iter().map(String::as_str).collect();
+    let specs: Vec<TestArtistSpec<'_>> = names
+        .iter()
+        .zip(&links)
+        .map(|(name, similar)| TestArtistSpec {
+            name,
+            mbid: None,
+            era_year: 2000,
+            users: 100,
+            similar,
+        })
+        .collect();
+    let recordings: Vec<TestRecordingSpec<'_>> = names
+        .iter()
+        .flat_map(|artist| {
+            ["First", "Second", "Third"].map(|title| TestRecordingSpec {
+                artist,
+                title,
+                release: "Album",
+                mbid: None,
+                users: 10,
+                similar: &[],
+            })
+        })
+        .collect();
+    let genres = [TestTagSpec {
+        name: "Dream Pop",
+        artists: &names,
+        total_masters: 10,
+    }];
+    build_test_octograph_v1(1_796_000_000, &specs, &recordings, &genres)
+}
+
+/// A listener's stations with no Last.fm key and the smart radio's own catalog: the plays name
+/// no genre, as in a library whose files have none.
+async fn keyless_stations(with_catalog: bool) -> Vec<LastFmRadioStation> {
+    let mut fixture = fixture(
+        LastFmSettings {
+            api_key: String::new(),
+            ..learned()
+        },
+        Nothing,
+    )
+    .await;
+    for index in 0..12 {
+        record(
+            &fixture.state,
+            LastFmRadioPlay {
+                artist: format!("Artist {}", index % 3),
+                title: format!("T{index}"),
+                ..Default::default()
+            },
+        );
+    }
+    let last_fm = Arc::new(LastFmService::with_base_url(
+        fixture.settings.clone(),
+        &format!("{}/", fixture._server.uri()),
+    ));
+    let store = Arc::new(crate::services::radio::OpenMusicGraphStore::new(
+        fixture._dir.path(),
+    ));
+    if with_catalog {
+        let artists: Vec<String> = (0..3)
+            .map(|index| format!("Artist {index}"))
+            .chain((0..9).map(|index| format!("New {index}")))
+            .collect();
+        store
+            .install_snapshot_bytes(&scene_graph(&artists))
+            .expect("the graph mounts");
+    }
+    let sources: Vec<Arc<dyn crate::services::radio::IRadioSource>> = vec![
+        Arc::new(crate::services::radio::LastFmRadioSource::new(last_fm.clone())),
+        Arc::new(crate::services::radio::OpenMusicGraphRadioSource::new(
+            store,
+            fixture.settings.clone(),
+        )),
+    ];
+    let set = Arc::new(crate::services::radio::RadioSourceSet::new(
+        sources,
+        fixture.settings.clone(),
+        None,
+    ));
+    fixture.service = LastFmRadioRecommendationService::new(
+        last_fm,
+        fixture.state.clone(),
+        fixture.settings.clone(),
+        Some(set),
+    );
+    let stations = build(&fixture.service).await;
+    assert!(fixture._server.received_requests().await.unwrap().is_empty());
+    stations
+}
+
+#[tokio::test]
+async fn without_a_key_discovery_walks_to_new_artists_and_an_artist_station_plays_its_artist() {
+    let stations = keyless_stations(true).await;
+    let of_kind = |kind: LastFmRadioStationKind| {
+        stations
+            .iter()
+            .find(|station| station.kind == kind)
+            .unwrap_or_else(|| panic!("no {kind:?} among {stations:?}"))
+    };
+
+    let discovery = of_kind(LastFmRadioStationKind::Discovery);
+    assert!(discovery.tracks.len() >= 5);
+    assert!(
+        discovery.tracks.iter().all(|track| track.artist.starts_with("New ")),
+        "{:?}",
+        discovery.tracks
+    );
+
+    let artist = of_kind(LastFmRadioStationKind::Artist);
+    assert!(
+        artist.tracks.iter().any(|track| track.artist == artist.seeds[0]),
+        "{:?}",
+        artist.tracks
+    );
+
+    let genre = of_kind(LastFmRadioStationKind::Genre);
+    assert_eq!(genre.name, "Dream Pop Radio");
+}
+
+#[tokio::test]
+async fn without_a_key_or_a_catalog_only_the_listeners_own_songs_make_a_station() {
+    let stations = keyless_stations(false).await;
+    assert_eq!(
+        stations.iter().map(|station| station.kind).collect::<Vec<_>>(),
+        [LastFmRadioStationKind::YourMix]
+    );
+}

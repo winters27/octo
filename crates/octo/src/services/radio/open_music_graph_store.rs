@@ -7,8 +7,8 @@ use std::io::{Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Timelike, Utc};
@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
+use super::open_music_graph_genres::{ArtistGenres, MOST_GENRE_ENTRIES, is_music_genre};
 use crate::services::gate::{UNROOTED, UnrootedGuard, gated_fs};
 use crate::services::state_file;
 
@@ -416,6 +417,7 @@ struct MountedGraph {
     reader: RandomAccessFile,
     header: GraphHeader,
     meta: SnapshotMeta,
+    artist_genres: OnceLock<ArtistGenres>,
 }
 
 impl MountedGraph {
@@ -501,7 +503,68 @@ impl MountedGraph {
             reader: RandomAccessFile::new(file, payload_len),
             header,
             meta,
+            artist_genres: OnceLock::new(),
         })
+    }
+
+    /// Every artist's genres, read once; empty when a read fails or the lists are past
+    /// [`MOST_GENRE_ENTRIES`].
+    fn artist_genres(&self) -> &ArtistGenres {
+        self.artist_genres
+            .get_or_init(|| self.read_artist_genres().unwrap_or_default())
+    }
+
+    fn read_artist_genres(&self) -> Option<ArtistGenres> {
+        let header = &self.header;
+        if header.tag_artists_count > MOST_GENRE_ENTRIES {
+            return None;
+        }
+        let mut listed = Vec::with_capacity(usize::try_from(header.tag_artists_count).ok()?);
+        self.read_rows(
+            header.tag_artists_off,
+            header.tag_artists_count,
+            ID_ENTRY_LEN,
+            |raw| listed.push(le_u32(raw, 0)),
+        )?;
+        let mut genres = ArtistGenres::default();
+        let mut genre = 0u32;
+        self.read_rows(
+            header.tags_off,
+            u64::from(header.tag_count),
+            TAG_ROW_LEN,
+            |raw| {
+                let start = le_u32(raw, 16) as usize;
+                let end = start.saturating_add(le_u32(raw, 20) as usize);
+                for artist in listed.get(start..end).unwrap_or_default() {
+                    genres.add(*artist, genre);
+                }
+                genre += 1;
+            },
+        )?;
+        Some(genres)
+    }
+
+    /// `artists`, the ones that belong to `genre` most first.
+    fn by_genre_fit(&self, artists: Vec<u32>, genre: u32) -> Vec<ArtistRow> {
+        let genres = self.artist_genres();
+        let mut rows: Vec<(f64, ArtistRow)> = artists
+            .into_iter()
+            .filter_map(|artist| {
+                let row = self.read_artist_row(artist)?;
+                Some((genres.fit(artist, &self.artist_links(&row), genre), row))
+            })
+            .collect();
+        rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+        rows.into_iter().map(|(_, row)| row).collect()
+    }
+
+    fn artist_links(&self, row: &ArtistRow) -> Vec<(u32, u16)> {
+        self.read_edges(
+            self.header.artist_edges_off,
+            self.header.artist_edges_count,
+            row.sim_off,
+            row.sim_len,
+        )
     }
 
     fn read_string(&self, off: u32, len: u16) -> Option<String> {
@@ -844,12 +907,7 @@ impl MountedGraph {
         out: &mut HashMap<(String, String), GraphTrackHit>,
         seed_exclude: Option<&(String, String)>,
     ) {
-        let sim_artists = self.read_edges(
-            self.header.artist_edges_off,
-            self.header.artist_edges_count,
-            artist_row.sim_off,
-            artist_row.sim_len,
-        );
+        let sim_artists = self.artist_links(artist_row);
         if sim_artists.is_empty() {
             return;
         }
@@ -896,12 +954,7 @@ impl MountedGraph {
         let Some((_, artist_row)) = self.find_artist(artist_norm, artist_mbid) else {
             return Vec::new();
         };
-        let mut edges = self.read_edges(
-            self.header.artist_edges_off,
-            self.header.artist_edges_count,
-            artist_row.sim_off,
-            artist_row.sim_len,
-        );
+        let mut edges = self.artist_links(&artist_row);
         edges.sort_by_key(|edge| std::cmp::Reverse(edge.1));
         edges
             .into_iter()
@@ -1583,6 +1636,45 @@ impl OpenMusicGraphStore {
         graph.similar_artist_names(&norm_text(artist), artist_mbid.and_then(parse_uuid), limit)
     }
 
+    /// The artist's own songs, the most played first, at most `limit`.
+    pub fn artist_top_songs(&self, artist: &str, limit: usize) -> Vec<GraphTrackHit> {
+        let mounted = self.mounted.load();
+        let Some(graph) = mounted.as_ref() else {
+            return Vec::new();
+        };
+        let Some((_, row)) = graph.find_artist(&norm_text(artist), None) else {
+            return Vec::new();
+        };
+        graph
+            .artist_top_rec_ids(&row)
+            .into_iter()
+            .take(limit)
+            .filter_map(|song| graph.recording_hit(song, 1.0))
+            .collect()
+    }
+
+    /// The genres that fit the artist, best first, at most `limit`.
+    pub fn artist_genres(&self, artist: &str, limit: usize) -> Vec<String> {
+        let mounted = self.mounted.load();
+        let Some(graph) = mounted.as_ref() else {
+            return Vec::new();
+        };
+        let Some((id, row)) = graph.find_artist(&norm_text(artist), None) else {
+            return Vec::new();
+        };
+        graph
+            .artist_genres()
+            .genres_of(id, &graph.artist_links(&row))
+            .into_iter()
+            .filter_map(|(genre, _)| {
+                let row = graph.read_tag_row(genre)?;
+                graph.read_string(row.name_off, row.name_len)
+            })
+            .filter(|name| is_music_genre(name))
+            .take(limit)
+            .collect()
+    }
+
     pub fn tag_songs(&self, tag: &str, limit: usize) -> Vec<GraphTrackHit> {
         if limit == 0 {
             return Vec::new();
@@ -1602,7 +1694,7 @@ impl OpenMusicGraphStore {
 
         let mut candidates: HashMap<(String, String), GraphTrackHit> = HashMap::new();
         if let Some(graph) = self.mounted.load().as_ref()
-            && let Some((_, tag_row)) = graph.find_tag(&tag_norm)
+            && let Some((tag_id, tag_row)) = graph.find_tag(&tag_norm)
         {
             let artist_cap = limit.saturating_mul(4).clamp(256, 4096) as u32;
             let artist_ids = graph.read_u32_list(
@@ -1613,10 +1705,7 @@ impl OpenMusicGraphStore {
             );
             let mut per_artist: Vec<(usize, Vec<u32>)> = Vec::with_capacity(artist_ids.len());
             let mut max_depth = 0usize;
-            for (artist_rank, artist_id) in artist_ids.into_iter().enumerate() {
-                let Some(artist_row) = graph.read_artist_row(artist_id) else {
-                    continue;
-                };
+            for (artist_rank, artist_row) in graph.by_genre_fit(artist_ids, tag_id).into_iter().enumerate() {
                 let recs = graph.artist_top_rec_ids(&artist_row);
                 if recs.is_empty() {
                     continue;

@@ -8,6 +8,7 @@ use std::time::Duration;
 use chrono::{DateTime, TimeDelta, Utc};
 use indexmap::IndexMap;
 use octo_core::json::datetime;
+use octo_core::last_fm::{SimilarArtist, SimilarTrack};
 use octo_core::radio::radio_blend::{RadioWeights, SOUNDS_ALIKE_WHEN_UNKNOWN};
 use octo_core::radio::radio_provider::{
     LAST_FM, LIBRARY, LISTEN_BRAINZ, OPEN_MUSIC_GRAPH, SOUNDS_ALIKE, YOU_TUBE_MUSIC,
@@ -230,6 +231,31 @@ impl RadioSourceSet {
         .await;
         note_unanswered(&answers, resting);
         answers.into_iter().map(|(answer, _)| answer).collect()
+    }
+
+    /// The artist's own songs from this server's own data; none without any.
+    pub fn artist_songs(&self, artist: &str, count: usize) -> Vec<SimilarTrack> {
+        self.from_own_data(|source| source.artist_songs(artist, count))
+    }
+
+    /// Artists like this one from this server's own data; none without any.
+    pub fn similar_artists(&self, artist: &str, count: usize) -> Vec<SimilarArtist> {
+        self.from_own_data(|source| source.similar_artists(artist, count))
+    }
+
+    /// The artist's genres from this server's own data; none without any.
+    pub fn artist_genres(&self, artist: &str, count: usize) -> Vec<String> {
+        self.from_own_data(|source| source.artist_genres(artist, count))
+    }
+
+    fn from_own_data<T>(&self, ask: impl Fn(&dyn IRadioSource) -> Vec<T>) -> Vec<T> {
+        let weights = self.weights(None, false);
+        self.available()
+            .iter()
+            .filter(|source| source.local() && weights.get(source.provider()).is_none_or(|weight| *weight > 0.0))
+            .map(|source| ask(source.as_ref()))
+            .find(|found| !found.is_empty())
+            .unwrap_or_default()
     }
 
     /// Whether any configured radio source is currently resting after repeated failures.

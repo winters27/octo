@@ -53,7 +53,7 @@ The installer asks a few questions, starts everything, and prints where to go ne
 
 - **Do you want to connect to an existing Navidrome server instead?** Answer **no** (the default) and Octo runs its own music server. Answer **yes** and give Navidrome's address (a LAN IP, not `localhost`), and Octo sits in front of it.
 - **Your music folder** on this machine: the music you have, and where downloads land. With Navidrome, choose the folder Navidrome reads.
-- **A [Last.fm API key](https://www.last.fm/api/account/create)** powers Last.fm radio, scrobbling and the best ranked search. It's optional: without it, search finds outside songs through Deezer. From December 1, 2026 Last.fm only lets a key work while the account that owns it has Last.fm Pro.
+- **A [Last.fm API key](https://www.last.fm/api/account/create)** adds Last.fm's suggestions to radio, scrobbling to Last.fm and the best ranked search. It's optional: without it, song radio, Discovery Radio, artist, genre and tag stations and artist pages run on Octo's own smart radio, and search finds outside songs through Deezer. From December 1, 2026 Last.fm only lets a key work while the account that owns it has Last.fm Pro.
 - **A free [Soulseek account](https://www.slsknet.org/news/node/1)** lets Octo download the songs you keep. It's optional: leave the username blank and hearts download from YouTube. An existing [Lidarr](https://github.com/Lidarr/Lidarr) with working indexers can do the downloading instead.
 - **Your heart download source:** Soulseek, YouTube, Soulseek then YouTube, or Lidarr. Change the order later under **Streams & hearts → Heart download priority**.
 - **An [AcoustID user key](https://acoustid.org/api-key)** (optional): from January 1, 2027 AcoustID needs your own to name the exact recording of each download. Without one, Octo still checks each download's sound against the catalog's clip of the song. Leave it blank to connect AcoustID on the dashboard instead.
@@ -1177,8 +1177,8 @@ of each listener's library as Made for you (up to 40,000 songs), with the same t
 at most `MIX_MAX_YEAR_PLAYLISTS` (10) on top of `MIX_MAX_PLAYLISTS`, the years with the most
 songs first. `MIXES_ARTISTS` (off by default) adds a mix for each of the listener's
 `MIX_ARTIST_COUNT` (5) most played artists ("Radiohead Mix"): half the artist's own songs,
-half songs in the library by the artists Last.fm calls similar (all the artist's own without
-a Last.fm key), drawn again every `MIX_REFRESH_HOURS`. The artist cap holds for the similar
+half songs in the library by similar artists (Last.fm's with a key, else the ones Octo's smart
+radio knows), drawn again every `MIX_REFRESH_HOURS`. The artist cap holds for the similar
 artists, never for the artist themself. An artist keeps their mix while they rank within
 three places past the count, and one that falls further keeps it until it is a week old.
 

@@ -19,7 +19,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -264,7 +264,10 @@ pub struct ListeningLog {
     clock: Clock,
     inner: Mutex<Inner>,
     writer: mpsc::Sender<Op>,
+    own_genres: OnceLock<GenreOf>,
 }
+
+type GenreOf = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 impl ListeningLog {
     pub fn new(dir: impl Into<PathBuf>, settings: Arc<SettingsStore>) -> Self {
@@ -294,6 +297,7 @@ impl ListeningLog {
             clock,
             inner: Mutex::new(inner),
             writer,
+            own_genres: OnceLock::new(),
         }
     }
 
@@ -1014,9 +1018,19 @@ impl ListeningLog {
         changed
     }
 
-    /// Looks up on Last.fm the artists of plays with no genre, keeping each answer. A lookup
-    /// that fails keeps nothing and stops the rest until the next run. Returns how many
-    /// artists were answered.
+    /// Hands over the genre the smart radio's own data gives an artist, for when Last.fm names
+    /// none.
+    pub fn use_own_genres(&self, genres: impl Fn(&str) -> Option<String> + Send + Sync + 'static) {
+        let _ = self.own_genres.set(Box::new(genres));
+    }
+
+    pub(super) fn own_genre(&self, artist: &str) -> Option<String> {
+        self.own_genres.get().and_then(|genres| genres(artist))
+    }
+
+    /// Looks up the artists of plays with no genre, on Last.fm and then in the smart radio's own
+    /// data, keeping each answer. With a key, a lookup that fails keeps nothing and stops the
+    /// rest until the next run. Returns how many artists were answered.
     pub async fn look_up_missing_genres(
         self: &Arc<Self>,
         last_fm: &crate::services::last_fm::LastFmService,
@@ -1030,11 +1044,12 @@ impl ListeningLog {
             if !self.recording() {
                 break;
             }
-            match super::genres::artist_genre_from_last_fm(last_fm, &artist).await {
+            match super::genres::artist_genre(self, last_fm, &artist).await {
                 Ok(genre) => {
                     self.remember_artist_genre(&artist, genre.as_deref());
                     answered += 1;
                 }
+                Err(_) if !last_fm.has_api_key() => continue,
                 Err(_) => break,
             }
             tokio::time::sleep(Duration::from_millis(250)).await;

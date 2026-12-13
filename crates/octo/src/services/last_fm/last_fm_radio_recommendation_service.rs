@@ -12,12 +12,13 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use indexmap::IndexMap;
 use octo_core::common::{Clock, dotnet};
-use octo_core::last_fm::SimilarTrack;
+use octo_core::json::element::ElementResult;
+use octo_core::last_fm::{SimilarArtist, SimilarTrack};
 use octo_core::last_fm::last_fm_radio_recommendation_service::{
     ARTIST_RADIO_NEIGHBOURS, Candidate, FRONTIER_ARTIST_CAP, FRONTIER_ARTISTS, FRONTIER_FEWEST_SONGS,
     FRONTIER_NEIGHBOURS, FRONTIER_SEEDS, FRONTIER_TRACKS_EACH, FrontierScores, HEARTED_SEED_AFFINITY,
     IgnoreCaseKeys, NEIGHBOUR_ARTIST_AFFINITY, Randomizer, SECOND_STEP_SEEDS, SECOND_STEP_WEIGHT,
-    SEED_RECENCY_DECAY, SEEDS_AT_ONCE, artist_cap, artist_key, blocked_tracks, create, default_randomizer,
+    SEED_RECENCY_DECAY, SEEDS_AT_ONCE, TagScores, artist_cap, artist_key, blocked_tracks, create, default_randomizer,
     definition_version, discount_known, is_learned, key, known_artists, ranked, score_artists,
     score_local_tags, seed_score, shape, shape_walk, shape_with_reserve, still_unavailable,
     suppress_station_overlap, title, to_candidate, unknown_neighbours_first,
@@ -31,7 +32,7 @@ use octo_core::models::radio::{
 };
 use octo_core::radio::RadioSeed;
 use octo_core::radio::radio_blend;
-use octo_core::radio::radio_provider::LAST_FM;
+use octo_core::radio::radio_provider::{LAST_FM, OPEN_MUSIC_GRAPH};
 use octo_core::settings::SettingsStore;
 use parking_lot::Mutex;
 use tokio::sync::Semaphore;
@@ -43,6 +44,7 @@ use super::last_fm_radio_state_store::LastFmRadioStateStore;
 use super::lookup_trouble;
 use super::{LastFmService, OperationCanceled};
 use crate::services::radio::RadioSourceSet;
+use crate::services::radio::open_music_graph_store::norm_text;
 
 /// Provider expansion has a hard fan-out and deadline. Partial results are useful.
 const PROVIDER_BUDGET: Duration = Duration::from_secs(25);
@@ -53,7 +55,10 @@ const DISCOVERY_WALK_BUDGET: Duration = Duration::from_secs(8);
 /// How many songs each source is asked for when a station goes on past its snapshot.
 const CONTINUATION_CANDIDATES: i32 = 100;
 
-/// How many stations' new songs are kept at once; the one walked on least recently goes first.
+/// How many genres of an artist the smart radio's own data adds to the listener's.
+const OWN_GENRES_EACH: usize = 3;
+
+/// How many stations' new songs are kept at once;the one walked on least recently goes first.
 const CONTINUATIONS_KEPT: usize = 64;
 
 /// How many new songs one station keeps; the oldest go first.
@@ -340,14 +345,18 @@ impl LastFmRadioRecommendationService {
             for (artist, _) in artist_scores.iter().take(5) {
                 match budget.run(self.last_fm.get_artist_top_tags(artist, 6)).await {
                     Ok(top_tags) => {
-                        for tag in top_tags? {
+                        let top_tags = top_tags?;
+                        if top_tags.is_empty() {
+                            self.add_own_genres(&mut tags, artist, &plays);
+                        }
+                        for tag in top_tags {
                             tags.add(&tag, 1.0);
                         }
                     }
                     Err(canceled) if cancellation_token.is_cancelled() => {
                         return Err(anyhow::Error::from(canceled));
                     }
-                    Err(_) => break,
+                    Err(_) => self.add_own_genres(&mut tags, artist, &plays),
                 }
             }
             Ok::<(), anyhow::Error>(())
@@ -648,12 +657,15 @@ impl LastFmRadioRecommendationService {
                 .await;
                 let mut candidates = candidates?;
                 let station_key = format!("pinned-{}", definition.id);
-                // Last.fm's own tag charts make a pinned station; when they got no answer, the
-                // station the listener has stands in for a thinner one, and for one made of
-                // their plays.
+                // Last.fm's tag charts or the smart radio's own make a pinned station; when neither
+                // answered, the station the listener has stands in for a thinner one, and for one
+                // made of their plays.
+                let own_chart = format!("{OPEN_MUSIC_GRAPH}:tag:");
                 let charted = candidates
                     .iter()
-                    .filter(|candidate| candidate.source.starts_with("tag:"))
+                    .filter(|candidate| {
+                        candidate.source.starts_with("tag:") || candidate.source.starts_with(&own_chart)
+                    })
                     .count();
                 if trouble.core && charted < FRONTIER_FEWEST_SONGS {
                     unanswered = true;
@@ -1379,28 +1391,22 @@ impl LastFmRadioRecommendationService {
         let mut result = Vec::new();
         // The build's budget running out keeps what was found so far: the artist's own top
         // tracks alone still make a station.
-        let Ok(own) = budget
-            .run(
-                self.last_fm
-                    .get_artist_top_tracks(artist, 50.min(candidate_target)),
-            )
+        let Ok(own) = self
+            .artist_songs(artist, 50.min(candidate_target), budget)
             .await
         else {
             return Ok(result);
         };
         result.extend(ranked(own, &format!("artist:{artist}"), 1.0));
-        let Ok(similar) = budget
-            .run(self.last_fm.get_similar_artists(artist, ARTIST_RADIO_NEIGHBOURS))
+        let Ok(similar) = self
+            .similar_artists(artist, ARTIST_RADIO_NEIGHBOURS, budget)
             .await
         else {
             return Ok(result);
         };
         for similar in unknown_neighbours_first(similar?, known).into_iter().take(5) {
-            let Ok(tracks) = budget
-                .run(
-                    self.last_fm
-                        .get_artist_top_tracks(&similar.name, 20.min(6.max(candidate_target / 5))),
-                )
+            let Ok(tracks) = self
+                .artist_songs(&similar.name, 20.min(6.max(candidate_target / 5)), budget)
                 .await
             else {
                 return Ok(result);
@@ -1479,10 +1485,7 @@ impl LastFmRadioRecommendationService {
                 let Ok(_permit) = budget.run(gate.acquire()).await else {
                     return Vec::new();
                 };
-                let Ok(tracks) = budget
-                    .run(self.last_fm.get_artist_top_tracks(artist, FRONTIER_TRACKS_EACH))
-                    .await
-                else {
+                let Ok(tracks) = self.artist_songs(artist, FRONTIER_TRACKS_EACH, budget).await else {
                     return Vec::new();
                 };
                 ranked(tracks, &format!("frontier:{artist}"), score / top)
@@ -1498,12 +1501,9 @@ impl LastFmRadioRecommendationService {
         &self,
         from: &[(String, f64)],
         budget: &Budget<'_>,
-    ) -> Vec<(Vec<octo_core::last_fm::SimilarArtist>, f64)> {
+    ) -> Vec<(Vec<SimilarArtist>, f64)> {
         futures::future::join_all(from.iter().map(|(artist, weight)| async move {
-            match budget
-                .run(self.last_fm.get_similar_artists(artist, FRONTIER_NEIGHBOURS))
-                .await
-            {
+            match self.similar_artists(artist, FRONTIER_NEIGHBOURS, budget).await {
                 Ok(Ok(similar)) => Some((similar, *weight)),
                 _ => None,
             }
@@ -1512,6 +1512,75 @@ impl LastFmRadioRecommendationService {
         .into_iter()
         .flatten()
         .collect()
+    }
+
+    /// The artist's own songs, the most played first: Last.fm's, or the smart radio's own when
+    /// Last.fm has none to give (no key, a refused one, no answer in time, an artist it does not
+    /// know).
+    async fn artist_songs(
+        &self,
+        artist: &str,
+        count: i32,
+        budget: &Budget<'_>,
+    ) -> Result<Vec<SimilarTrack>, OperationCanceled> {
+        let answer = budget
+            .run(self.last_fm.get_artist_top_tracks(artist, count))
+            .await;
+        if answer.as_ref().is_ok_and(|songs| !songs.is_empty()) || budget.caller.is_cancelled() {
+            return answer;
+        }
+        let own = self.sources.as_ref().map(|sources| {
+            sources.artist_songs(artist, usize::try_from(count).unwrap_or_default())
+        });
+        own.filter(|songs| !songs.is_empty()).map_or(answer, Ok)
+    }
+
+    /// Artists like this one, from Last.fm or the smart radio's own data as in
+    /// [`Self::artist_songs`].
+    async fn similar_artists(
+        &self,
+        artist: &str,
+        count: i32,
+        budget: &Budget<'_>,
+    ) -> Result<ElementResult<Vec<SimilarArtist>>, OperationCanceled> {
+        let answer = budget.run(self.last_fm.get_similar_artists(artist, count)).await;
+        let named = matches!(&answer, Ok(Ok(similar)) if !similar.is_empty());
+        if named || budget.caller.is_cancelled() {
+            return answer;
+        }
+        let own = self.sources.as_ref().map(|sources| {
+            sources.similar_artists(artist, usize::try_from(count).unwrap_or_default())
+        });
+        own.filter(|similar| !similar.is_empty())
+            .map_or(answer, |similar| Ok(Ok(similar)))
+    }
+
+    /// Scores the genres the smart radio's own data gives an artist none of whose `plays` names
+    /// one, each under the spelling the listener's own genres already use.
+    fn add_own_genres(&self, tags: &mut TagScores, artist: &str, plays: &[LastFmRadioPlay]) {
+        let Some(sources) = &self.sources else {
+            return;
+        };
+        let name = artist_key(artist);
+        let tagged = plays.iter().any(|play| {
+            play.genre.as_deref().is_some_and(|genre| !dotnet::is_blank(genre))
+                && dotnet::eq_ignore_case(&artist_key(&play.artist), &name)
+        });
+        if tagged {
+            return;
+        }
+        for (rank, genre) in sources
+            .artist_genres(artist, OWN_GENRES_EACH)
+            .into_iter()
+            .enumerate()
+        {
+            let spelled = tags
+                .iter()
+                .find(|(tag, _)| norm_text(tag) == norm_text(&genre))
+                .map(|(tag, _)| tag.to_string())
+                .unwrap_or(genre);
+            tags.add(&spelled, 1.0 / (rank as f64 + 1.0));
+        }
     }
 }
 

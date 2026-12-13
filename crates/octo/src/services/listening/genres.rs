@@ -1,4 +1,5 @@
-//! A play's genre: the song's own tag, else its album's, else the artist's top tags on Last.fm.
+//! A play's genre: the song's own tag, else its album's, else the artist's top tags on Last.fm,
+//! else the genre the smart radio's own data gives the artist.
 //! Album and artist answers are kept in the listening log's meta file, so each is asked once.
 
 use indexmap::IndexMap;
@@ -132,6 +133,22 @@ pub async fn artist_genre_from_last_fm(
     }
 }
 
+/// The artist's genre from Last.fm, or the smart radio's own when Last.fm names none or cannot
+/// be asked.
+pub async fn artist_genre(
+    log: &ListeningLog,
+    last_fm: &LastFmService,
+    artist: &str,
+) -> Result<Option<String>, LookupFailed> {
+    let answer = artist_genre_from_last_fm(last_fm, artist).await;
+    if matches!(answer, Ok(Some(_))) || is_various(artist) {
+        return answer;
+    }
+    log.own_genre(&main_artist(artist))
+        .map(|genre| display_genre(&genre))
+        .map_or(answer, |genre| Ok(Some(genre)))
+}
+
 fn is_genre(tag: &str) -> bool {
     if tag.is_empty() || NOT_GENRES.contains(&tag) {
         return false;
@@ -171,7 +188,7 @@ pub async fn resolve(
         return kept;
     }
     // Only a real answer is kept: a lookup that failed is asked again next time.
-    let found = artist_genre_from_last_fm(last_fm, artist).await.ok()?;
+    let found = artist_genre(log, last_fm, artist).await.ok()?;
     log.remember_artist_genre(artist, found.as_deref());
     found
 }

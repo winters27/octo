@@ -5,6 +5,7 @@
 pub mod last_fm_radio_source;
 pub mod library_radio;
 pub mod listen_brainz_radio_source;
+mod open_music_graph_genres;
 pub mod open_music_graph_radio_source;
 pub mod open_music_graph_store;
 pub mod radio_outcome_store;
