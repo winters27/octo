@@ -136,7 +136,7 @@ body:has(.hz:not([hidden])) > .ambient { display: none; }
 }
 .hz[hidden] { display: none; }
 .hz *, .hz *::before, .hz *::after { box-sizing: border-box; }
-.hz:has(.hz-help + .hz-help) { --hz-more: 50px; }
+.hz:has(.hz-help:not([hidden]) + .hz-help) { --hz-more: 50px; }
 .hz:has(.hz-fields:not([hidden]) .hz-row:nth-child(3)) { --hz-rows: 64px; }
 .hz:has(.hz-fields:not([hidden]) .hz-row:nth-child(4)) { --hz-rows: 128px; }
 .hz:has(.hz-steps) { --hz-more: 82px; --hz-title-gap: 54px; }
@@ -305,8 +305,11 @@ body:has(.hz:not([hidden])) > .ambient { display: none; }
   background: var(--hz-row-on);
   color: var(--hz-strong);
   font: 500 0.9em ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
   overflow-wrap: anywhere;
 }
+@media (min-width: 701px) { .hz-sub code { white-space: nowrap; } }
 .hz-help {
   margin: var(--hz-help-gap) 0 0;
   max-width: 340px;
@@ -315,7 +318,7 @@ body:has(.hz:not([hidden])) > .ambient { display: none; }
   text-wrap: balance;
   color: var(--hz-ink-3);
 }
-.hz-help + .hz-help { margin-top: 10px; }
+.hz-help:not([hidden]) + .hz-help { margin-top: 10px; }
 .hz a:not([class]), .hz-quiet {
   color: var(--hz-strong);
   font-weight: 550;
@@ -459,6 +462,7 @@ body:has(.hz:not([hidden])) > .ambient { display: none; }
 
 /* A quiet line about the fields, with room kept for it so it never moves the button. */
 .hz-hint { display: block; min-height: 18px; margin: 10px 0 0; font-size: 13px; font-weight: 400; line-height: 18px; text-align: center; color: var(--hz-ink-3); }
+.hz-hint[hidden] { display: none; }
 .hz-hint.weak { color: var(--hz-bad); }
 .hz-hint.good, .hz-hint.strong { color: var(--hz-good); }
 
