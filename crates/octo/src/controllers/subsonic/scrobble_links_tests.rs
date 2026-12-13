@@ -19,7 +19,7 @@ use octo_core::common::Clock;
 use octo_core::settings::{AppSettings, ServerMode, ServerSettings};
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
 use parking_lot::Mutex;
-use serde_json::Value;
+use serde_json::{Value, json};
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -475,6 +475,81 @@ async fn a_bad_listen_brainz_token_is_refused_and_never_kept() {
     assert_eq!(links["valid"], true);
     assert_eq!(links["account"], "lee_lb");
     assert_eq!(f.links(SAM).await["listenBrainz"]["linked"], false);
+}
+
+#[tokio::test]
+async fn a_person_links_the_households_own_listen_server_and_can_name_no_other() {
+    let f = Fixture::new(true).await;
+    let koito = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/apis/listenbrainz/1/validate-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"valid":true,"user_name":"home"}"#))
+        .mount(&koito)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/apis/listenbrainz/1/submit-listens"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"status": "ok"}"#))
+        .mount(&koito)
+        .await;
+    let before = f.links(LEE).await["listenBrainz"].clone();
+    assert_eq!(before["servers"], json!(["ListenBrainz"]));
+
+    let mut settings = (*f.state.settings.current()).clone();
+    settings.listen_brainz.url = koito.uri();
+    f.state.settings.set(settings);
+    let name = koito.uri().trim_start_matches("http://").to_string();
+    assert_eq!(
+        f.links(LEE).await["listenBrainz"]["servers"],
+        json!(["ListenBrainz", name])
+    );
+
+    let elsewhere = f
+        .post(
+            &format!("/rest/linkListenBrainz?{LEE}"),
+            "token=k&server=http%3A%2F%2F127.0.0.1%3A1",
+        )
+        .await;
+    assert_eq!(elsewhere.envelope()["status"], "failed", "{}", elsewhere.text());
+    assert!(received(&koito).await.is_empty());
+
+    let linked = f
+        .post(
+            &format!("/rest/linkListenBrainz?{LEE}"),
+            &format!("token=lee-key&server={name}"),
+        )
+        .await;
+    let envelope = linked.envelope();
+    assert_eq!(envelope["status"], "ok", "{}", linked.text());
+    assert_eq!(envelope["scrobbleLink"]["server"], json!(name));
+    assert_eq!(
+        f.state.settings.current().listen_brainz.user_url("lee"),
+        koito.uri()
+    );
+    assert_eq!(f.links(LEE).await["listenBrainz"]["server"], json!(name));
+
+    let song = f.outside_song("Be Nice 2 Me");
+    f.scrobble(LEE, &song).await;
+    f.when_idle().await;
+    assert!(f.listen_brainz_submissions().await.is_empty());
+    assert!(
+        received(&koito)
+            .await
+            .iter()
+            .any(|request| request.url.path().ends_with("/submit-listens"))
+    );
+
+    let unlinked = f.post(&format!("/rest/unlinkListenBrainz?{LEE}"), "").await;
+    assert_eq!(
+        unlinked.envelope()["scrobbleLink"]["message"],
+        json!(format!("Unlinked. Your plays are no longer sent to {name}."))
+    );
+    let settings = f.state.settings.current();
+    assert!(settings.listen_brainz.user_urls.is_empty());
+    assert!(settings.listen_brainz.user_token("lee").is_none());
+}
+
+async fn received(server: &MockServer) -> Vec<wiremock::Request> {
+    server.received_requests().await.unwrap_or_default()
 }
 
 #[tokio::test]

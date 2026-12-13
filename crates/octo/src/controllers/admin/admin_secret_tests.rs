@@ -7,13 +7,13 @@ use std::collections::BTreeSet;
 
 use indexmap::IndexMap;
 use octo_core::json::dom::Node;
-use octo_core::settings::{AppSettings, JsonObject, LastFmUserSession};
+use octo_core::settings::{AppSettings, JsonObject, LastFmUserSession, ListenBrainzSettings};
 use serde_json::Value;
 
 use super::plumbing::SECRET_PLACEHOLDER;
 use super::secrets::{
-    SECRET_FIELDS, SECRET_MAPS, keep_saved_secrets, redact_secrets, restore_secret_placeholders,
-    secret_sent_elsewhere,
+    LeftOut, SECRET_FIELDS, SECRET_MAPS, keep_saved_secrets, listen_token_sent_elsewhere, redact_secrets,
+    restore_secret_placeholders, secret_sent_elsewhere,
 };
 use super::test_app::{app, get};
 use crate::app::{AppState, TestServices};
@@ -256,6 +256,51 @@ fn a_saved_credential_never_follows_a_new_address_it_was_not_typed_for() {
             current
         ),
         None
+    );
+}
+
+#[test]
+fn a_saved_listen_token_never_follows_an_address_it_was_not_typed_for() {
+    let p = SECRET_PLACEHOLDER;
+    let saved = ListenBrainzSettings {
+        token: "household".into(),
+        url: "http://koito.lan:4110".into(),
+        user_tokens: [("alice".to_string(), "alices".to_string())].into(),
+        ..Default::default()
+    };
+    let moved = |patch: &str, left_out: LeftOut| {
+        listen_token_sent_elsewhere(&obj(&patch.replace("$p", p)), &saved, left_out)
+    };
+    let refused = Some("Retype the token for the new address.".to_string());
+    let refused_for_alice = Some("Retype alice's token for the new address.".to_string());
+
+    for kept_token in [
+        r#"{"ListenBrainz": {"Url": "http://elsewhere", "Token": "$p"}}"#,
+        r#"{"ListenBrainz": {"Url": ""}}"#,
+    ] {
+        assert_eq!(moved(kept_token, LeftOut::Stays), refused, "{kept_token}");
+    }
+    for fine in [
+        r#"{"ListenBrainz": {"Url": "http://elsewhere", "Token": "typed"}}"#,
+        r#"{"ListenBrainz": {"Url": "http://koito.lan:4110/", "Token": "$p"}}"#,
+        r#"{"ListenBrainz": {"Token": "$p", "UserTokens": {"alice": "$p"}}}"#,
+        r#"{"ListenBrainz": {"UserTokens": {"alice": "typed"}, "UserUrls": {"alice": "http://elsewhere"}}}"#,
+        r#"{"ListenBrainz": {"UserTokens": {}, "UserUrls": {}}}"#,
+        r#"{"Lidarr": {}}"#,
+    ] {
+        assert_eq!(moved(fine, LeftOut::Stays), None, "{fine}");
+    }
+    assert_eq!(
+        moved(
+            r#"{"ListenBrainz": {"UserTokens": {"Alice": "$p"}, "UserUrls": {"Alice": "http://elsewhere"}}}"#,
+            LeftOut::Stays
+        ),
+        refused_for_alice
+    );
+    assert_eq!(
+        moved(r#"{"ListenBrainz": {"Token": "$p"}}"#, LeftOut::Goes),
+        refused,
+        "a settings file without the address sends the token to ListenBrainz"
     );
 }
 

@@ -31,6 +31,25 @@ impl HttpAnswer {
         })
     }
 
+    /// Reads a response up to `most` bytes of its body, for a server Octo does not know: the rest
+    /// is left unread.
+    pub async fn read_up_to(mut response: reqwest::Response, most: usize) -> reqwest::Result<HttpAnswer> {
+        let status = response.status();
+        let retry_after = retry_after_delta(response.headers());
+        let mut body = Vec::new();
+        while body.len() < most
+            && let Some(chunk) = response.chunk().await?
+        {
+            let room = most - body.len();
+            body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        }
+        Ok(HttpAnswer {
+            status,
+            body: Bytes::from(body),
+            retry_after,
+        })
+    }
+
     /// An answer the client made up itself, with no body (the limiters' 429).
     pub fn empty(status: StatusCode) -> HttpAnswer {
         HttpAnswer {

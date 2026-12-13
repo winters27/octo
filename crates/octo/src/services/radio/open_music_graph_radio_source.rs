@@ -1,6 +1,5 @@
 use std::error::Error as _;
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +13,6 @@ use octo_core::radio::radio_provider::OPEN_MUSIC_GRAPH;
 use octo_core::radio::{RadioAnswer, RadioMatch, RadioSeed};
 use octo_core::settings::{RadioSourceSettings, SettingsStore};
 use parking_lot::Mutex;
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -24,6 +22,7 @@ use super::open_music_graph_store::{
     SnapshotEncoding, is_update_address_note, peek_built_unix_s, utc_100ns,
 };
 use super::radio_source::IRadioSource;
+use crate::services::address_guard::{GuardedResolver, names_blocked_host, was_blocked};
 use crate::services::gate::gated_fs;
 use crate::services::http_client_factory;
 
@@ -64,53 +63,13 @@ impl fmt::Display for BlockedGraphUrlError {
 
 impl std::error::Error for BlockedGraphUrlError {}
 
-struct SafeDnsResolver;
-
-impl Resolve for SafeDnsResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_string();
-        Box::pin(async move {
-            if is_blocked_metadata_host(&host) {
-                warn!("Blocked Open Music Graph DNS lookup for metadata host '{host}'");
-                let err: Box<dyn std::error::Error + Send + Sync> =
-                    Box::new(BlockedGraphUrlError(ERR_BLOCKED_ADDRESS.to_string()));
-                return Err(err);
-            }
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?
-                .collect();
-            if addrs.is_empty() {
-                let err: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
-                    std::io::ErrorKind::AddrNotAvailable,
-                    format!("Host '{host}' did not resolve to any address."),
-                ));
-                return Err(err);
-            }
-            for addr in &addrs {
-                if is_blocked_ssrf_ip(addr.ip()) {
-                    warn!(
-                        "Blocked Open Music Graph host '{host}' resolving to {}",
-                        addr.ip()
-                    );
-                    let err: Box<dyn std::error::Error + Send + Sync> =
-                        Box::new(BlockedGraphUrlError(ERR_BLOCKED_ADDRESS.to_string()));
-                    return Err(err);
-                }
-            }
-            let iter: Addrs = Box::new(addrs.into_iter());
-            Ok(iter)
-        })
-    }
-}
-
 pub fn build_graph_http_client() -> reqwest::Client {
     http_client_factory::builder()
         .no_gzip()
         .no_deflate()
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
-        .dns_resolver(Arc::new(SafeDnsResolver))
+        .dns_resolver(Arc::new(GuardedResolver))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() > MAX_REDIRECT_HOPS {
                 return attempt.error("too many redirects");
@@ -837,40 +796,15 @@ fn map_request_error(err: &reqwest::Error, url: &str) -> String {
         }
         source = cause.source();
     }
+    if was_blocked(err) {
+        return ERR_BLOCKED_ADDRESS.to_string();
+    }
     if err.is_timeout() {
         warn!("Open Music Graph request timed out for {url}: {err}");
         return ERR_DOWNLOAD_TIMEOUT.to_string();
     }
     warn!("Open Music Graph request failed for {url}: {err}");
     ERR_DOWNLOAD_FAILED.to_string()
-}
-
-fn is_blocked_metadata_host(host: &str) -> bool {
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    lower == "metadata.google.internal"
-        || lower == "metadata.goog"
-        || lower == "instance-data"
-        || lower.ends_with(".metadata.google.internal")
-}
-
-fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast(),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped()
-                && (mapped.is_link_local()
-                    || mapped.is_unspecified()
-                    || mapped.is_multicast()
-                    || mapped.is_broadcast())
-            {
-                return true;
-            }
-            let segs = v6.segments();
-            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-            let is_aws_imds = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
-            is_link_local || is_aws_imds || v6.is_unspecified() || v6.is_multicast()
-        }
-    }
 }
 
 pub fn validate_graph_url(raw: &str) -> Result<url::Url, String> {
@@ -882,31 +816,11 @@ pub fn validate_graph_url(raw: &str) -> Result<url::Url, String> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(ERR_URL_CREDENTIALS.to_string());
     }
-    let Some(host) = parsed.host() else {
+    if parsed.host().is_none() {
         return Err(ERR_INVALID_URL.to_string());
-    };
-    match host {
-        url::Host::Ipv4(v4) => {
-            if is_blocked_ssrf_ip(IpAddr::V4(v4)) {
-                return Err(ERR_BLOCKED_ADDRESS.to_string());
-            }
-        }
-        url::Host::Ipv6(v6) => {
-            if is_blocked_ssrf_ip(IpAddr::V6(v6)) {
-                return Err(ERR_BLOCKED_ADDRESS.to_string());
-            }
-        }
-        url::Host::Domain(domain) => {
-            if is_blocked_metadata_host(domain) {
-                return Err(ERR_BLOCKED_ADDRESS.to_string());
-            }
-            let bare = domain.trim_start_matches('[').trim_end_matches(']');
-            if let Ok(ip) = bare.parse::<IpAddr>()
-                && is_blocked_ssrf_ip(ip)
-            {
-                return Err(ERR_BLOCKED_ADDRESS.to_string());
-            }
-        }
+    }
+    if names_blocked_host(&parsed) {
+        return Err(ERR_BLOCKED_ADDRESS.to_string());
     }
     Ok(parsed)
 }

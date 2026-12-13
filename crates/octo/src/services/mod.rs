@@ -3,6 +3,7 @@
 //! building blocks they share.
 
 pub mod accounts;
+pub mod address_guard;
 pub mod admin;
 pub mod album_notes;
 pub mod apple;

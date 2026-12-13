@@ -85,7 +85,11 @@ impl ListenBrainzRadioClient {
     }
 
     fn token(&self) -> String {
-        self.settings.current().listen_brainz.token.clone()
+        self.settings
+            .current()
+            .listen_brainz
+            .listen_brainz_token()
+            .to_string()
     }
 
     pub fn has_token(&self) -> bool {

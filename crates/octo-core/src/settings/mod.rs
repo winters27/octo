@@ -55,7 +55,7 @@ pub use library_action::{
     NoticeKind, UpgradeSourceChoice,
 };
 pub use lidarr::{LidarrCompletionMode, LidarrSettings};
-pub use listen_brainz::ListenBrainzSettings;
+pub use listen_brainz::{ListenBrainzSettings, ListenDestination, is_listen_brainz_itself};
 pub use listening::ListeningSettings;
 pub use metadata::{AnimatedArtMode, LyricsSaveTo, MetadataSettings};
 pub use mornye_place::{MornyePlace, MornyeWrite, finish_mornye_write, prepare_mornye_write};

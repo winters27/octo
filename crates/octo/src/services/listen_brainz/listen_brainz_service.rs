@@ -7,17 +7,17 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use octo_core::common::{dotnet, octo_user_agent};
 use octo_core::json::element::{get_boolean, get_string, try_get_property};
-use octo_core::settings::SettingsStore;
+use octo_core::settings::{ListenDestination, SettingsStore};
 use parking_lot::Mutex;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tracing::{info, warn};
 
+use super::listen_server;
 use crate::services::family::MemberCredentials;
 use crate::services::framework::HttpAnswer;
 use crate::services::framework::http::client_builder;
-use crate::services::http_client_factory::{connect_failure_message, timeout_message};
 
 /// The last submission failure seen for one listener, cleared as soon as a submission or
 /// token update succeeds.
@@ -68,6 +68,58 @@ struct ListenerQueue {
     next_at: Option<Instant>,
 }
 
+/// One listener's server, with the address its calls go to.
+struct Server {
+    to: ListenDestination,
+    base: String,
+    /// What people read for it: "ListenBrainz", or a host.
+    name: String,
+}
+
+impl Server {
+    fn is_listen_brainz(&self) -> bool {
+        self.to.url.is_empty()
+    }
+
+    fn timeout(&self) -> Duration {
+        if self.is_listen_brainz() {
+            ListenBrainzService::CLIENT_TIMEOUT
+        } else {
+            listen_server::OTHER_SERVER_TIMEOUT
+        }
+    }
+
+    /// What a refusal said, for the log; nothing for a server Octo does not know.
+    fn said(&self, answer: &HttpAnswer) -> String {
+        if self.is_listen_brainz() {
+            answer.text().trim().to_string()
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// Why a listener's server cannot be sent to: it did not answer (worth another try), or the
+/// address needs changing.
+enum SendProblem {
+    NoAnswer(String),
+    Unusable(String),
+}
+
+impl SendProblem {
+    fn into_words(self) -> String {
+        match self {
+            SendProblem::NoAnswer(words) | SendProblem::Unusable(words) => words,
+        }
+    }
+}
+
+struct Sent {
+    answer: reqwest::Result<HttpAnswer>,
+    reset_in: Option<Duration>,
+    remaining: Option<u32>,
+}
+
 enum BatchOutcome {
     Done(Duration),
     Retry { status: Option<u16>, wait: Duration },
@@ -95,8 +147,11 @@ impl Drop for DrainGuard<'_> {
 /// reaches the client, because a listen is a record of something that already happened.
 pub struct ListenBrainzService {
     http: reqwest::Client,
-    submit_url: String,
-    validate_url: String,
+    api_base: String,
+    /// For the servers listeners have of their own (see [`listen_server`]).
+    others: reqwest::Client,
+    /// Where each of those servers was found to answer, by the address it was given as.
+    bases: Mutex<HashMap<String, String>>,
     /// The ListenBrainz settings: read at every use.
     settings: Arc<SettingsStore>,
     version: &'static str,
@@ -121,6 +176,10 @@ impl ListenBrainzService {
 
     /// Most completed listens packed into a single `import` request.
     pub const MAX_BATCH: usize = 50;
+    /// The same for a server of the listener's own: Koito looks each song up before it answers.
+    pub const MAX_BATCH_ELSEWHERE: usize = 10;
+    /// Addresses remembered with where they answer; past it they are all found again.
+    const MOST_BASES: usize = 256;
     /// Queued listens kept per listener while ListenBrainz is limiting or unreachable.
     pub const MAX_QUEUED_PER_USER: usize = 500;
     /// Tries per queued listen before giving up.
@@ -147,11 +206,11 @@ impl ListenBrainzService {
     /// A service that talks to another host: a test's mock server. `api_base` is the part
     /// before `/1/submit-listens`.
     pub fn with_parts(http: reqwest::Client, api_base: &str, settings: Arc<SettingsStore>) -> Self {
-        let base = api_base.trim_end_matches('/');
         Self {
             http,
-            submit_url: format!("{base}/1/submit-listens"),
-            validate_url: format!("{base}/1/validate-token"),
+            api_base: api_base.trim_end_matches('/').to_string(),
+            others: listen_server::other_server_client(),
+            bases: Mutex::new(HashMap::new()),
             settings,
             // The assembly's informational version, without its +sha.
             version: octo_user_agent::version(),
@@ -280,13 +339,137 @@ impl ListenBrainzService {
         let _ = self.members.set(members);
     }
 
-    /// The token for this listener.
-    fn token_for(&self, username: &str) -> Option<String> {
+    /// Where this listener's plays go, and the token for it.
+    fn destination(&self, username: &str) -> Option<ListenDestination> {
         let managed = self.members.get().is_some_and(|m| m.is_member(username));
         self.settings
             .current()
             .listen_brainz
-            .token_for_listener(username, managed)
+            .destination_for_listener(username, managed)
+    }
+
+    fn token_for(&self, username: &str) -> Option<String> {
+        self.destination(username).map(|to| to.token)
+    }
+
+    fn most_per_batch(&self, username: &str) -> usize {
+        match self.destination(username) {
+            Some(to) if !to.url.is_empty() => Self::MAX_BATCH_ELSEWHERE,
+            _ => Self::MAX_BATCH,
+        }
+    }
+
+    /// What people read for this listener's server.
+    fn server_name(&self, username: &str) -> String {
+        listen_server::server_name(&self.destination(username).map(|to| to.url).unwrap_or_default())
+    }
+
+    /// The server behind a destination, its address found first when it is not ListenBrainz
+    /// itself.
+    async fn server(&self, to: ListenDestination) -> Result<Server, SendProblem> {
+        if to.url.is_empty() {
+            return Ok(Server {
+                base: self.api_base.clone(),
+                name: listen_server::server_name(""),
+                to,
+            });
+        }
+        let known = self.bases.lock().get(&to.url).cloned();
+        let base = match known {
+            Some(base) => base,
+            None => self.find(&to).await?.0,
+        };
+        Ok(Server {
+            base,
+            name: listen_server::server_name(&to.url),
+            to,
+        })
+    }
+
+    /// Where a typed address takes ListenBrainz's calls, and what it says of the token.
+    async fn find(&self, to: &ListenDestination) -> Result<(String, TokenValidation), SendProblem> {
+        let address = listen_server::typed_address(&to.url)
+            .map_err(|words| SendProblem::Unusable(words.to_string()))?;
+        let name = listen_server::server_name(&address);
+        let no_answer = |error: reqwest::Error| {
+            SendProblem::NoAnswer(listen_server::no_answer_message(
+                &error,
+                listen_server::OTHER_SERVER_TIMEOUT,
+            ))
+        };
+        for base in listen_server::possible_bases(&address) {
+            let response = self
+                .others
+                .get(format!("{base}/1/validate-token"))
+                .header(AUTHORIZATION, format!("Token {}", to.token))
+                .send()
+                .await
+                .map_err(no_answer)?;
+            if response.status().is_redirection() {
+                if let Some(onward) = listen_server::onward_server(&response) {
+                    return Err(SendProblem::Unusable(format!(
+                        "{name} sends callers on to {onward}. Use that address instead."
+                    )));
+                }
+                continue;
+            }
+            let answer = HttpAnswer::read_up_to(response, listen_server::MOST_ANSWER_BYTES)
+                .await
+                .map_err(no_answer)?;
+            if listen_server::answers_like_listen_brainz(&answer) {
+                let mut bases = self.bases.lock();
+                if bases.len() >= Self::MOST_BASES {
+                    bases.clear();
+                }
+                bases.insert(to.url.clone(), base.clone());
+                return Ok((base, read_check(&answer, &name)));
+            }
+            if answer.status.is_server_error() {
+                return Err(SendProblem::NoAnswer(format!(
+                    "{name} answered with an error ({}). Check that it is running.",
+                    answer.status.as_u16()
+                )));
+            }
+        }
+        Err(SendProblem::Unusable(format!(
+            "{name} answered, but not the way ListenBrainz does. Check the address."
+        )))
+    }
+
+    async fn post_listens(&self, server: &Server, body: String) -> Sent {
+        let client = if server.is_listen_brainz() {
+            &self.http
+        } else {
+            &self.others
+        };
+        let sent = client
+            .post(format!("{}/1/submit-listens", server.base))
+            .header(CONTENT_TYPE, "application/json; charset=utf-8")
+            .header(AUTHORIZATION, format!("Token {}", server.to.token))
+            .body(body)
+            .send()
+            .await;
+        match sent {
+            Ok(response) => {
+                let (reset_in, remaining) = rate_limit_headers(response.headers());
+                let answer = HttpAnswer::read_up_to(response, listen_server::MOST_ANSWER_BYTES).await;
+                if !server.is_listen_brainz()
+                    && answer.as_ref().is_ok_and(|answer| is_no_such_call(answer.status))
+                {
+                    self.bases.lock().remove(&server.to.url);
+                }
+                Sent {
+                    answer,
+                    reset_in,
+                    remaining,
+                }
+            }
+            Err(error) => Sent {
+                answer: Err(error),
+                reset_in: None,
+                remaining: None,
+            },
+        }
     }
 
     /// True when this listener has a token and submission is switched on.
@@ -435,6 +618,7 @@ impl ListenBrainzService {
         };
         loop {
             if batch.is_empty() {
+                let most = self.most_per_batch(&key);
                 let wait = {
                     let mut queues = self.queues.lock();
                     let Some(entry) = queues.get_mut(&key) else {
@@ -462,7 +646,7 @@ impl ListenBrainzService {
                             entry
                                 .pending
                                 .iter()
-                                .take(Self::MAX_BATCH)
+                                .take(most)
                                 .take_while(|item| !item.solo)
                                 .count()
                                 .max(1)
@@ -543,19 +727,18 @@ impl ListenBrainzService {
                     }
                     self.record_eviction(&username, evicted);
                     if dropped > 0 {
+                        let name = self.server_name(&username);
                         let message = match status {
                             Some(429) => {
-                                "Plays sent while ListenBrainz was limiting requests were not saved there."
-                                    .to_string()
+                                format!("Plays sent while {name} was limiting requests were not saved there.")
                             }
-                            _ => {
-                                "ListenBrainz was unavailable, so plays from that time were not saved there."
-                                    .to_string()
-                            }
+                            _ => format!(
+                                "{name} was unavailable, so plays from that time were not saved there."
+                            ),
                         };
                         self.record_trouble(&username, status, "lost", message);
                         warn!(
-                            "ListenBrainz dropped {dropped} listen(s) for {username} after {} tries",
+                            "{name} did not take {dropped} listen(s) for {username} after {} tries",
                             Self::MAX_ATTEMPTS
                         );
                     }
@@ -569,10 +752,24 @@ impl ListenBrainzService {
             return BatchOutcome::Done(Duration::ZERO);
         };
         let username = first.username.as_str();
-        let Some(token) = self.token_for(username) else {
+        let Some(to) = self.destination(username) else {
             return BatchOutcome::Done(Duration::ZERO);
         };
         let attempt = batch.iter().map(|item| item.attempts).max().unwrap_or(0);
+        let server = match self.server(to).await {
+            Ok(server) => server,
+            Err(SendProblem::NoAnswer(words)) => {
+                let wait = self.transient_backoff(attempt);
+                warn!("Listens for {username} wait {wait:?}: {words}");
+                return BatchOutcome::Retry { status: None, wait };
+            }
+            Err(SendProblem::Unusable(words)) => {
+                warn!("Listens for {username} could not be sent: {words}");
+                self.record_trouble(username, None, "listen", words);
+                return BatchOutcome::Done(self.min_interval);
+            }
+        };
+        let name = server.name.as_str();
         let listen_type = if batch.len() == 1 { "single" } else { "import" };
         let payload: Vec<Value> = batch
             .iter()
@@ -595,32 +792,21 @@ impl ListenBrainzService {
             "payload": payload,
         }));
 
-        let sent = self
-            .http
-            .post(&self.submit_url)
-            .header(CONTENT_TYPE, "application/json; charset=utf-8")
-            .header(AUTHORIZATION, format!("Token {token}"))
-            .body(body)
-            .send()
-            .await;
-        let (rate_limits, answer) = match sent {
-            Ok(response) => {
-                let limits = rate_limit_headers(response.headers());
-                (limits, HttpAnswer::read(response).await)
-            }
-            Err(e) => ((None, None), Err(e)),
-        };
-        let (reset_in, remaining) = rate_limits;
+        let Sent {
+            answer,
+            reset_in,
+            remaining,
+        } = self.post_listens(&server, body).await;
         match answer {
-            Ok(answer) if answer.is_success() => {
+            Ok(answer) if answer.is_success() || (already_there(&answer) && batch.len() == 1) => {
                 self.clear_trouble_for_kind(username, "listen");
                 if batch.len() == 1 {
                     info!(
-                        "ListenBrainz listen submitted for {username}: {} - {}",
+                        "{name} listen submitted for {username}: {} - {}",
                         first.artist, first.title
                     );
                 } else {
-                    info!("ListenBrainz imported {} listens for {username}", batch.len());
+                    info!("{name} imported {} listens for {username}", batch.len());
                 }
                 let wait = if remaining == Some(0) {
                     reset_in
@@ -638,7 +824,7 @@ impl ListenBrainzService {
                     .max(self.min_interval)
                     .min(Self::MAX_RETRY_WAIT);
                 warn!(
-                    "ListenBrainz rate-limited {} listen(s) for {username}; retrying in {:?}",
+                    "{name} rate-limited {} listen(s) for {username}; retrying in {:?}",
                     batch.len(),
                     wait
                 );
@@ -655,7 +841,7 @@ impl ListenBrainzService {
                     .min(Self::MAX_RETRY_WAIT);
                 warn!(
                     status = code,
-                    "ListenBrainz temporarily refused {} listen(s) for {username}; retrying in {:?}",
+                    "{name} temporarily refused {} listen(s) for {username}; retrying in {:?}",
                     batch.len(),
                     wait
                 );
@@ -664,9 +850,12 @@ impl ListenBrainzService {
                     wait,
                 }
             }
-            Ok(answer) if answer.status == reqwest::StatusCode::BAD_REQUEST && batch.len() > 1 => {
+            Ok(answer)
+                if (answer.status == reqwest::StatusCode::BAD_REQUEST || already_there(&answer))
+                    && batch.len() > 1 =>
+            {
                 warn!(
-                    "ListenBrainz rejected an import batch of {} listens for {username}; retrying individually",
+                    "{name} rejected an import batch of {} listens for {username}; retrying individually",
                     batch.len()
                 );
                 BatchOutcome::SplitToSingle(self.min_interval)
@@ -676,35 +865,35 @@ impl ListenBrainzService {
                 let (kind, message) = match answer.status {
                     reqwest::StatusCode::UNAUTHORIZED => (
                         "listen",
-                        "ListenBrainz rejected this token. Check or regenerate it.".to_string(),
+                        format!("{name} rejected this token. Check or regenerate it."),
                     ),
                     reqwest::StatusCode::BAD_REQUEST => (
                         "lost",
                         format!(
-                            "ListenBrainz refused a play ({} - {}), so it was not saved there.",
+                            "{name} refused a play ({} - {}), so it was not saved there.",
                             first.artist.trim(),
                             first.title.trim()
                         ),
                     ),
                     _ => (
                         "listen",
-                        "ListenBrainz could not accept recent submissions. Try again later.".to_string(),
+                        format!("{name} could not accept recent submissions. Try again later."),
                     ),
                 };
                 self.record_trouble(username, Some(code), kind, message);
                 warn!(
                     status = code,
-                    "ListenBrainz rejected a listen batch for {username}: {}",
-                    answer.text().trim()
+                    "{name} rejected a listen batch for {username}: {}",
+                    server.said(&answer)
                 );
                 BatchOutcome::Done(self.min_interval)
             }
             Err(e) => {
-                let detail = failure_message(&e);
+                let detail = listen_server::no_answer_message(&e, server.timeout());
                 let wait = self.transient_backoff(attempt);
                 warn!(
                     error = %detail,
-                    "ListenBrainz listen batch submission failed for {username}; retrying in {:?}",
+                    "{name} listen batch submission failed for {username}; retrying in {:?}",
                     wait
                 );
                 BatchOutcome::Retry { status: None, wait }
@@ -746,7 +935,7 @@ impl ListenBrainzService {
         duration_seconds: Option<i32>,
         proven: Option<&octo_core::soulseek::ProvenIds>,
     ) -> bool {
-        let Some(token) = self.token_for(username) else {
+        let Some(to) = self.destination(username) else {
             return false;
         };
         if dotnet::is_blank(artist) || dotnet::is_blank(title) {
@@ -759,7 +948,7 @@ impl ListenBrainzService {
                 "track_metadata": Value::Object(metadata),
             }],
         }));
-        self.post_submission(username, &token, artist, title, "playing_now", body)
+        self.post_submission(username, to, artist, title, "playing_now", body)
             .await
     }
 
@@ -776,7 +965,7 @@ impl ListenBrainzService {
         listened_at_utc: DateTime<Utc>,
         proven: Option<&octo_core::soulseek::ProvenIds>,
     ) -> bool {
-        let Some(token) = self.token_for(username) else {
+        let Some(to) = self.destination(username) else {
             return false;
         };
         if dotnet::is_blank(artist) || dotnet::is_blank(title) {
@@ -790,7 +979,7 @@ impl ListenBrainzService {
                 "track_metadata": Value::Object(metadata),
             }],
         }));
-        self.post_submission(username, &token, artist, title, "listen", body)
+        self.post_submission(username, to, artist, title, "listen", body)
             .await
     }
 
@@ -834,18 +1023,70 @@ impl ListenBrainzService {
     async fn post_submission(
         &self,
         username: &str,
-        token: &str,
+        to: ListenDestination,
         artist: &str,
         title: &str,
         kind: &str,
         body: String,
     ) -> bool {
+        let server = match self.server(to).await {
+            Ok(server) => server,
+            Err(problem) => {
+                let words = problem.into_words();
+                warn!("A {kind} for {username} could not be sent: {words}");
+                self.record_trouble(username, None, kind, words);
+                return false;
+            }
+        };
+        let name = server.name.as_str();
+        match self.post_listens(&server, body).await.answer {
+            Ok(answer) if answer.is_success() || already_there(&answer) => {
+                self.clear_trouble_for_kind(username, kind);
+                info!("{name} {kind} submitted for {username}: {artist} - {title}");
+                true
+            }
+            Ok(answer) => {
+                let code = answer.status.as_u16();
+                let message = match answer.status {
+                    reqwest::StatusCode::UNAUTHORIZED => {
+                        format!("{name} rejected this token. Check or regenerate it.")
+                    }
+                    reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                        format!("Plays sent while {name} was limiting requests were not saved there.")
+                    }
+                    _ => format!("{name} could not accept recent submissions. Try again later."),
+                };
+                self.record_trouble(username, Some(code), kind, message);
+                warn!(
+                    "{name} rejected a {kind} for {username} with HTTP {code}: {}",
+                    server.said(&answer)
+                );
+                false
+            }
+            Err(e) => {
+                let message = listen_server::no_answer_message(&e, server.timeout());
+                self.record_trouble(username, None, kind, message.clone());
+                warn!(error = %message, "{name} {kind} submission failed for {username}");
+                false
+            }
+        }
+    }
+
+    /// Asks the server a token belongs to whether it is valid and whose it is.
+    pub async fn validate(&self, to: &ListenDestination) -> TokenValidation {
+        if dotnet::is_blank(&to.token) {
+            return TokenValidation::refused("No token configured.");
+        }
+        if !to.url.is_empty() {
+            return match self.find(to).await {
+                Ok((_, check)) => check,
+                Err(problem) => TokenValidation::refused(problem.into_words()),
+            };
+        }
         let sent = self
             .http
-            .post(&self.submit_url)
-            .header(CONTENT_TYPE, "application/json; charset=utf-8")
-            .header(AUTHORIZATION, format!("Token {token}"))
-            .body(body)
+            .get(format!("{}/1/validate-token", self.api_base))
+            .header(AUTHORIZATION, format!("Token {}", to.token))
             .send()
             .await;
         let answer = match sent {
@@ -853,99 +1094,64 @@ impl ListenBrainzService {
             Err(e) => Err(e),
         };
         match answer {
-            Ok(answer) if answer.is_success() => {
-                self.clear_trouble_for_kind(username, kind);
-                info!("ListenBrainz {kind} submitted for {username}: {artist} - {title}");
-                true
-            }
-            Ok(answer) => {
-                let code = answer.status.as_u16();
-                let message = match answer.status {
-                    reqwest::StatusCode::UNAUTHORIZED => {
-                        "ListenBrainz rejected this token. Check or regenerate it.".to_string()
-                    }
-                    reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                        "Plays sent while ListenBrainz was limiting requests were not saved there."
-                            .to_string()
-                    }
-                    _ => "ListenBrainz could not accept recent submissions. Try again later.".to_string(),
-                };
-                self.record_trouble(username, Some(code), kind, message);
-                warn!(
-                    "ListenBrainz rejected a {kind} for {username} with HTTP {}: {}",
-                    code,
-                    answer.text().trim()
-                );
-                false
-            }
-            Err(e) => {
-                let message = failure_message(&e);
-                self.record_trouble(username, None, kind, message.clone());
-                warn!(error = %message, "ListenBrainz {kind} submission failed for {username}");
-                false
-            }
+            Ok(answer) => read_check(&answer, &listen_server::server_name("")),
+            Err(e) => TokenValidation::refused(listen_server::no_answer_message(&e, Self::CLIENT_TIMEOUT)),
         }
     }
+}
 
-    /// Asks ListenBrainz whether a token is valid and whose it is.
-    pub async fn validate_token(&self, token: &str) -> TokenValidation {
-        if dotnet::is_blank(token) {
-            return TokenValidation::refused("No token configured.");
-        }
-        let sent = self
-            .http
-            .get(&self.validate_url)
-            .header(AUTHORIZATION, format!("Token {}", token.trim()))
-            .send()
-            .await;
-        let answer = match sent {
-            Ok(response) => HttpAnswer::read(response).await,
-            Err(e) => Err(e),
-        };
-        let answer = match answer {
-            Ok(answer) => answer,
-            Err(e) => return TokenValidation::refused(failure_message(&e)),
-        };
-        if !answer.is_success() {
-            let detail = match answer.status {
-                reqwest::StatusCode::UNAUTHORIZED => {
-                    "ListenBrainz rejected this token. Check or regenerate it."
-                }
-                reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                    "ListenBrainz rate-limited this check. Try again in a moment."
-                }
-                _ => "ListenBrainz had an error. Try again in a while.",
-            };
-            return TokenValidation::refused(detail);
-        }
-        let read = || -> anyhow::Result<TokenValidation> {
-            let root = answer.json()?;
-            let valid = match try_get_property(&root, "valid")? {
-                Some(element) => get_boolean(element)?,
-                None => false,
-            };
-            let user = match try_get_property(&root, "user_name")? {
-                Some(element) => get_string(element)?.map(str::to_string),
-                None => None,
-            };
-            let detail = if valid {
-                match user.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
-                    Some(name) => format!("Valid, belongs to {name}."),
-                    None => "Valid token.".to_string(),
-                }
-            } else {
-                "ListenBrainz says this token is not valid.".to_string()
-            };
-            Ok(TokenValidation {
-                valid,
-                user_name: user,
-                detail,
-            })
-        };
-        read().unwrap_or_else(|_| {
-            TokenValidation::refused("ListenBrainz returned an unreadable answer. Try again in a while.")
-        })
+/// The longest account name shown from a token check.
+const MOST_NAME_CHARS: usize = 100;
+
+/// What the server `name`'s answer to a token check says.
+fn read_check(answer: &HttpAnswer, name: &str) -> TokenValidation {
+    if !answer.is_success() {
+        return TokenValidation::refused(match answer.status {
+            reqwest::StatusCode::UNAUTHORIZED => {
+                format!("{name} rejected this token. Check or regenerate it.")
+            }
+            reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                format!("{name} rate-limited this check. Try again in a moment.")
+            }
+            _ => format!("{name} had an error. Try again in a while."),
+        });
     }
+    let read = || -> anyhow::Result<TokenValidation> {
+        let root = answer.json()?;
+        let valid = match try_get_property(&root, "valid")? {
+            Some(element) => get_boolean(element)?,
+            None => false,
+        };
+        let user = match try_get_property(&root, "user_name")? {
+            Some(element) => {
+                get_string(element)?.map(|user| user.chars().take(MOST_NAME_CHARS).collect::<String>())
+            }
+            None => None,
+        };
+        let detail = if valid {
+            match user.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+                Some(user) => format!("Valid, belongs to {user}."),
+                None => "Valid token.".to_string(),
+            }
+        } else {
+            format!("{name} says this token is not valid.")
+        };
+        Ok(TokenValidation {
+            valid,
+            user_name: user,
+            detail,
+        })
+    };
+    read().unwrap_or_else(|_| {
+        TokenValidation::refused(format!(
+            "{name} returned an unreadable answer. Try again in a while."
+        ))
+    })
+}
+
+/// Maloja's answer to a play it already has at that very second.
+fn already_there(answer: &HttpAnswer) -> bool {
+    answer.status == reqwest::StatusCode::CONFLICT
 }
 
 impl Drop for ListenBrainzService {
@@ -997,13 +1203,11 @@ fn rate_limit_headers(headers: &reqwest::header::HeaderMap) -> (Option<Duration>
     (reset_in, remaining)
 }
 
-/// What a failed call says: its timeout, or why the connection failed.
-fn failure_message(error: &reqwest::Error) -> String {
-    if error.is_timeout() {
-        timeout_message(ListenBrainzService::CLIENT_TIMEOUT)
-    } else {
-        connect_failure_message(error)
-    }
+/// An answer that says the address no longer takes ListenBrainz's calls.
+fn is_no_such_call(status: reqwest::StatusCode) -> bool {
+    status.is_redirection()
+        || status == reqwest::StatusCode::NOT_FOUND
+        || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
 }
 
 #[cfg(test)]
@@ -1012,7 +1216,7 @@ mod tests {
     use crate::services::test_support::received;
     use chrono::TimeZone;
     use octo_core::settings::{AppSettings, ListenBrainzSettings};
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn service(server: &MockServer, settings: ListenBrainzSettings) -> ListenBrainzService {
@@ -1024,6 +1228,261 @@ mod tests {
                 ..Default::default()
             })),
         )
+    }
+
+    impl ListenBrainzService {
+        async fn validate_token(&self, token: &str) -> TokenValidation {
+            self.validate(&ListenDestination::new(token, "")).await
+        }
+    }
+
+    /// A stand-in for Koito: ListenBrainz's two calls below `/apis/listenbrainz`, a web page
+    /// everywhere else.
+    async fn koito(submit: ResponseTemplate) -> MockServer {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("GET"))
+            .and(path("/apis/listenbrainz/1/validate-token"))
+            .and(header("authorization", "Token koito-key"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(
+                    r#"{"code":200,"message":"Token valid.","valid":true,"user_name":"admin"}"#,
+                ),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/apis/listenbrainz/1/validate-token"))
+            .respond_with(ResponseTemplate::new(401).set_body_string(r#"{"error":"unauthorized"}"#))
+            .with_priority(10)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/apis/listenbrainz/1/submit-listens"))
+            .respond_with(submit)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<!doctype html><title>Koito</title>"))
+            .with_priority(20)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn sent_to_koito(koito: &MockServer) -> ListenBrainzSettings {
+        ListenBrainzSettings {
+            token: "koito-key".into(),
+            url: koito.uri(),
+            user_tokens: [("alex".to_string(), "alexs-own".to_string())].into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn plays_go_to_the_server_the_token_belongs_to_and_never_to_the_other_one() {
+        let koito = koito(ResponseTemplate::new(200).set_body_string(r#"{"status": "ok"}"#)).await;
+        let listen_brainz = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"status":"ok"}"#))
+            .mount(&listen_brainz)
+            .await;
+        let service = service(&listen_brainz, sent_to_koito(&koito));
+
+        assert!(
+            service
+                .submit_playing_now("owner", "Air", "La Femme d'argent", None, None, None)
+                .await
+        );
+        assert!(
+            service
+                .submit_listen("owner", "Air", "La Femme d'argent", None, None, Utc::now())
+                .await
+        );
+        assert!(
+            service
+                .submit_listen("alex", "Air", "Kelly Watch the Stars", None, None, Utc::now())
+                .await
+        );
+
+        let asked: Vec<(String, String)> = received(&koito)
+            .await
+            .iter()
+            .map(|request| {
+                (
+                    request.url.path().to_string(),
+                    request.headers["authorization"].to_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        let call = |name: &str| {
+            (
+                format!("/apis/listenbrainz/1/{name}"),
+                "Token koito-key".to_string(),
+            )
+        };
+        assert_eq!(
+            asked,
+            [
+                call("validate-token"),
+                call("submit-listens"),
+                call("submit-listens")
+            ]
+        );
+        let elsewhere = received(&listen_brainz).await;
+        assert_eq!(elsewhere.len(), 1);
+        assert_eq!(elsewhere[0].headers["authorization"], "Token alexs-own");
+    }
+
+    #[tokio::test]
+    async fn a_check_finds_the_server_below_the_typed_address_and_names_it_when_it_refuses() {
+        let koito = koito(ResponseTemplate::new(200)).await;
+        let listen_brainz = MockServer::builder().start().await;
+        let service = service(&listen_brainz, ListenBrainzSettings::default());
+        let name = listen_server::server_name(&koito.uri());
+        let check = |token: &str, url: String| {
+            let to = ListenDestination::new(token, &url);
+            let service = &service;
+            async move { service.validate(&to).await }
+        };
+
+        for typed in [
+            koito.uri(),
+            format!("{}/", koito.uri()),
+            format!("{}/apis/listenbrainz", koito.uri()),
+        ] {
+            let found = check("koito-key", typed).await;
+            assert!(found.valid, "{}", found.detail);
+            assert_eq!(found.detail, "Valid, belongs to admin.");
+        }
+        assert_eq!(
+            check("wrong", koito.uri()).await.detail,
+            format!("{name} rejected this token. Check or regenerate it.")
+        );
+        assert_eq!(
+            check("koito-key", "http://169.254.169.254".into()).await.detail,
+            listen_server::BLOCKED_ADDRESS
+        );
+        assert!(received(&listen_brainz).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_address_that_is_no_listen_server_says_so_without_showing_what_it_answered() {
+        let page = MockServer::builder().start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("router admin page"))
+            .mount(&page)
+            .await;
+        let moved = MockServer::builder().start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(301).insert_header("location", "https://koito.example/x"))
+            .mount(&moved)
+            .await;
+        let down = MockServer::builder().start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(502).set_body_string("upstream secrets"))
+            .mount(&down)
+            .await;
+        let service = service(&page, ListenBrainzSettings::default());
+        let said = |server: &MockServer| {
+            let to = ListenDestination::new("t", &server.uri());
+            let service = &service;
+            async move { service.validate(&to).await.detail }
+        };
+        let name = |server: &MockServer| listen_server::server_name(&server.uri());
+
+        assert_eq!(
+            said(&page).await,
+            format!(
+                "{} answered, but not the way ListenBrainz does. Check the address.",
+                name(&page)
+            )
+        );
+        assert_eq!(
+            said(&moved).await,
+            format!(
+                "{} sends callers on to https://koito.example. Use that address instead.",
+                name(&moved)
+            )
+        );
+        assert_eq!(
+            said(&down).await,
+            format!(
+                "{} answered with an error (502). Check that it is running.",
+                name(&down)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_play_the_server_already_has_counts_as_sent_and_a_wrong_address_shows_on_the_page() {
+        let maloja =
+            koito(ResponseTemplate::new(409).set_body_string(r#"{"error":"Scrobble exists"}"#)).await;
+        let listen_brainz = MockServer::builder().start().await;
+        let known = service(&listen_brainz, sent_to_koito(&maloja));
+        assert!(
+            known
+                .submit_listen("owner", "Air", "Sexy Boy", None, None, Utc::now())
+                .await
+        );
+        assert!(known.trouble_for("owner").is_none());
+
+        let wrong = Arc::new(
+            service(
+                &listen_brainz,
+                ListenBrainzSettings {
+                    token: "t".into(),
+                    url: "http://169.254.169.254".into(),
+                    ..Default::default()
+                },
+            )
+            .with_pacing(Duration::from_millis(1)),
+        );
+        wrong.enqueue_listen("owner", "Air", "Sexy Boy", None, None, Utc::now(), None);
+        while !wrong.is_idle() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(
+            wrong.trouble_for("owner").expect("the page says why").message,
+            listen_server::BLOCKED_ADDRESS
+        );
+    }
+
+    #[tokio::test]
+    async fn a_backlog_goes_to_a_server_of_ones_own_in_small_batches() {
+        let koito = koito(ResponseTemplate::new(200).set_body_string(r#"{"status": "ok"}"#)).await;
+        let listen_brainz = MockServer::builder().start().await;
+        let service =
+            Arc::new(service(&listen_brainz, sent_to_koito(&koito)).with_pacing(Duration::from_millis(1)));
+        for index in 0..25 {
+            service.enqueue_listen(
+                "owner",
+                "Air",
+                &format!("Song {index}"),
+                None,
+                None,
+                Utc::now(),
+                None,
+            );
+        }
+        while !service.is_idle() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let sizes: Vec<usize> = received(&koito)
+            .await
+            .iter()
+            .filter(|request| request.url.path().ends_with("/submit-listens"))
+            .map(|request| {
+                let body: Value = serde_json::from_slice(&request.body).expect("a JSON body");
+                body["payload"].as_array().expect("a payload").len()
+            })
+            .collect();
+        assert_eq!(sizes.iter().sum::<usize>(), 25);
+        assert!(
+            sizes
+                .iter()
+                .all(|size| *size <= ListenBrainzService::MAX_BATCH_ELSEWHERE),
+            "{sizes:?}"
+        );
     }
 
     /// A listen of a proven video carries the recording, its artists and its one ISRC; two ISRCs

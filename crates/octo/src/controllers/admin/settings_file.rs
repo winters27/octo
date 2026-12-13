@@ -18,9 +18,9 @@ use tracing::{error, info, warn};
 use super::json_body::body_text;
 use super::plumbing::{SECRET_PLACEHOLDER, error_json, object_result};
 use super::secrets::{
-    SECRET_FIELDS, SECRET_MAPS, normalize_saved_addresses, redact_secrets, restore_secret_placeholders,
-    running_secrets, secret_sent_elsewhere, secret_typed_into_placeholder,
-    session_key_typed_into_placeholder,
+    LeftOut, SECRET_FIELDS, SECRET_MAPS, listen_token_sent_elsewhere, normalize_listen_servers,
+    normalize_saved_addresses, redact_secrets, restore_secret_placeholders, running_secrets,
+    secret_sent_elsewhere, secret_typed_into_placeholder, session_key_typed_into_placeholder,
 };
 use crate::app::AppState;
 use crate::http::error::json_ok;
@@ -181,6 +181,14 @@ pub async fn put_settings_file(
             if let Some(elsewhere) = secret_sent_elsewhere(&next, |section, name| {
                 settings_store.raw(&format!("{section}:{name}"))
             }) {
+                return Err(elsewhere);
+            }
+            normalize_listen_servers(&mut next)?;
+            if let Some(elsewhere) = listen_token_sent_elsewhere(
+                &next,
+                &settings_store.current().listen_brainz,
+                LeftOut::Goes,
+            ) {
                 return Err(elsewhere);
             }
             restore_secret_placeholders(&mut next, &existing);

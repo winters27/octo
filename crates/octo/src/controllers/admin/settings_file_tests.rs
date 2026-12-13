@@ -1053,6 +1053,76 @@ async fn concurrent_star_put_and_card_secret_save_never_clobbers_new_secret() {
 }
 
 #[tokio::test]
+async fn a_listen_server_address_is_kept_tidy_checked_and_gone_once_cleared() {
+    let app = FileApp::new(Some("{}"), &[]);
+    let answer = |uri: &'static str, body: String| {
+        let app = &app.app;
+        async move {
+            send(
+                app,
+                Method::POST,
+                uri,
+                &[("X-Octo-Admin", "1")],
+                Some(body.as_str()),
+            )
+            .await
+        }
+    };
+    for (address, words) in [
+        ("koito", "Type the whole address"),
+        (
+            "http://169.254.169.254/latest/meta-data",
+            "can't send plays to that address",
+        ),
+    ] {
+        let body = json!({ "ListenBrainz": { "Url": address, "Token": "key" } }).to_string();
+        let refused = answer("/api/admin/settings", body).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{address}");
+        assert!(refused.text().contains(words), "{}", refused.text());
+        let check = answer(
+            "/api/admin/listenbrainz/validate",
+            json!({ "token": "key", "url": address }).to_string(),
+        )
+        .await;
+        assert_eq!(check.json()["valid"], json!(false));
+        assert!(check.text().contains(words), "{}", check.text());
+    }
+
+    save(
+        &app.app,
+        r#"{"ListenBrainz": {"Token": "key", "Url": " http://koito.lan:4110/apis/listenbrainz/1/ ", "UserTokens": {"alice": "a"}, "UserUrls": {"alice": "https://maloja.example/", "bob": ""}}}"#,
+    )
+    .await;
+    let shown = get(&app.app, "/api/admin/settings").await.json()["ListenBrainz"].clone();
+    assert_eq!(shown["Url"], json!("http://koito.lan:4110/apis/listenbrainz"));
+    assert_eq!(shown["UserUrls"], json!({ "alice": "https://maloja.example" }));
+
+    let moved = answer(
+        "/api/admin/settings",
+        json!({ "ListenBrainz": { "Url": "http://other.lan", "Token": SECRET_PLACEHOLDER } }).to_string(),
+    )
+    .await;
+    assert_eq!(moved.status, StatusCode::BAD_REQUEST);
+    assert!(moved.text().contains("Retype the token"), "{}", moved.text());
+    let checked = answer(
+        "/api/admin/listenbrainz/validate",
+        json!({ "token": SECRET_PLACEHOLDER, "url": "http://other.lan" }).to_string(),
+    )
+    .await;
+    assert!(checked.text().contains("Retype the token"), "{}", checked.text());
+
+    save(
+        &app.app,
+        r#"{"ListenBrainz": {"Token": "lb", "Url": "", "UserTokens": {"alice": "b"}, "UserUrls": {}}}"#,
+    )
+    .await;
+    let settings = app.state.settings.current();
+    assert_eq!(settings.listen_brainz.url, "");
+    assert!(settings.listen_brainz.user_urls.is_empty());
+    assert_eq!(settings.listen_brainz.user_token("alice"), Some("b"));
+}
+
+#[tokio::test]
 async fn admin_listen_brainz_token_save_writes_submit_library_plays_and_survives_restart() {
     let app = FileApp::new(Some("{}"), &[]);
     save(

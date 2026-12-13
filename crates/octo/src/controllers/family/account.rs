@@ -10,7 +10,7 @@ use octo_core::common::dotnet::{eq_ignore_case, is_blank};
 use octo_core::family::abilities::{RequestQuality, Role};
 use octo_core::family::quality::{DeviceQualityMode, QualityPreference, StreamQuality};
 use octo_core::json::dom::Node;
-use octo_core::settings::ServerMode;
+use octo_core::settings::{JsonObject, ListenDestination, ServerMode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -21,6 +21,7 @@ use crate::services::admin::{SessionKind, SignInThrottle};
 use crate::services::family::FamilyService;
 use crate::services::family::family_service::{NewRequest, quality_json};
 use crate::services::last_fm::LastFmConnectError;
+use crate::services::listen_brainz::listen_server;
 use crate::services::notifications::notification_service::is_member_topic;
 
 #[derive(Debug, Default, Deserialize)]
@@ -874,6 +875,9 @@ pub async fn last_fm_action(State(state): State<AppState>, web: Web, Path(action
 #[serde(default)]
 pub struct ListenBrainzTokenBody {
     pub token: Option<String>,
+    /// The name of the server the token is from, one of the GET's `servers`; left out, the one
+    /// the member has now.
+    pub server: Option<String>,
 }
 
 /// `GET /api/family/me/listenbrainz`: whether the signed-in member has their own ListenBrainz
@@ -890,8 +894,14 @@ pub async fn my_listen_brainz(State(state): State<AppState>, web: Web) -> Respon
         .saved_token_for_listener(signed.user(), true)
         .is_some();
     let trouble = state.listen_brainz.trouble_for(signed.user());
+    let servers: Vec<String> = listen_server::servers_for(&settings.listen_brainz, signed.user())
+        .into_iter()
+        .map(|server| server.name)
+        .collect();
     ok(&json!({
         "configured": configured,
+        "server": listen_server::current_server(&settings.listen_brainz, signed.user()).name,
+        "servers": servers,
         "enabled": settings.listen_brainz.submit_external_plays,
         "libraryPlays": settings.listen_brainz.submit_library_plays,
         "trouble": trouble,
@@ -914,11 +924,20 @@ pub async fn set_my_listen_brainz(State(state): State<AppState>, web: Web, body:
     if token.is_empty() {
         return remove_member_listen_brainz_token(&state, &user).await;
     }
-    let check = state.listen_brainz.validate_token(&token).await;
+    let server = match listen_server::chosen_server(
+        &state.settings.current().listen_brainz,
+        &user,
+        input.server.as_deref(),
+    ) {
+        Ok(server) => server,
+        Err(words) => return refusal(StatusCode::BAD_REQUEST, &words),
+    };
+    let destination = ListenDestination::new(&token, &server.url);
+    let check = state.listen_brainz.validate(&destination).await;
     if !check.valid {
         return refusal(StatusCode::BAD_REQUEST, &check.detail);
     }
-    match save_member_listen_brainz_token(&state, &user, Some(&token)).await {
+    match save_member_listen_brainz_token(&state, &user, Some(&destination)).await {
         Ok(true) => {}
         Ok(false) => {
             warn!("FAMILY ListenBrainz token for {user} was not persisted");
@@ -970,23 +989,28 @@ pub async fn validate_my_listen_brainz(State(state): State<AppState>, web: Web, 
         }
     };
     let typed = input.token.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let settings = state.settings.current();
     let candidate = match typed {
-        Some(token) => token.to_string(),
-        None => state
-            .settings
-            .current()
-            .listen_brainz
-            .saved_token_for_listener(signed.user(), true)
-            .unwrap_or_default(),
+        Some(token) => {
+            match listen_server::chosen_server(
+                &settings.listen_brainz,
+                signed.user(),
+                input.server.as_deref(),
+            ) {
+                Ok(server) => Some(ListenDestination::new(token, &server.url)),
+                Err(words) => return refusal(StatusCode::BAD_REQUEST, &words),
+            }
+        }
+        None => settings.listen_brainz.saved_destination(signed.user(), true),
     };
-    if candidate.is_empty() {
+    let Some(candidate) = candidate else {
         return ok(&json!({
             "configured": false,
             "valid": false,
             "detail": "No token configured.",
         }));
-    }
-    let check = state.listen_brainz.validate_token(&candidate).await;
+    };
+    let check = state.listen_brainz.validate(&candidate).await;
     if check.valid && typed.is_none() {
         state.listen_brainz.clear_trouble(signed.user());
     }
@@ -1015,15 +1039,38 @@ async fn remove_member_listen_brainz_token(state: &AppState, user: &str) -> Resp
     }))
 }
 
+/// Writes the address a listener's token belongs to beside it, or takes the saved one away when
+/// the token is ListenBrainz's own or gone.
+fn set_listener_address(section: &mut JsonObject, user: &str, address: &str) {
+    let map_key = section
+        .keys()
+        .find(|key| eq_ignore_case(key, "UserUrls"))
+        .cloned()
+        .unwrap_or_else(|| "UserUrls".to_string());
+    let mut addresses = match section.shift_remove(&map_key) {
+        Some(Node::Object(addresses)) => addresses,
+        _ => JsonObject::new(),
+    };
+    addresses.retain(|key, _| !eq_ignore_case(key, user));
+    if !address.is_empty() {
+        addresses.insert(user.to_string(), Node::String(address.to_string()));
+    }
+    if !addresses.is_empty() {
+        section.insert(map_key, Node::Object(addresses));
+    }
+}
+
+/// Keeps a listener's own token with the server it belongs to, or removes both.
 pub(crate) async fn save_member_listen_brainz_token(
     state: &AppState,
     user: &str,
-    token: Option<&str>,
+    destination: Option<&ListenDestination>,
 ) -> Result<bool, String> {
     let writer = std::sync::Arc::clone(&state.settings_writer);
     let settings_store = std::sync::Arc::clone(&state.settings);
     let user = user.to_string();
-    let token = token.map(str::to_string);
+    let token = destination.map(|to| to.token.clone());
+    let address = destination.map(|to| to.url.clone()).unwrap_or_default();
     tokio::task::spawn_blocking(move || -> Result<bool, String> {
         let mut shape_error: Option<&'static str> = None;
         let changed = writer
@@ -1091,6 +1138,7 @@ pub(crate) async fn save_member_listen_brainz_token(
                                 Node::Bool(settings_store.current().listen_brainz.submit_library_plays),
                             );
                         }
+                        set_listener_address(section, &user, &address);
                         true
                     }
                     None => {
@@ -1103,6 +1151,7 @@ pub(crate) async fn save_member_listen_brainz_token(
                         if tokens.is_empty() {
                             section.shift_remove(&map_key);
                         }
+                        set_listener_address(section, &user, "");
                         if section.is_empty() {
                             root.shift_remove(&section_key);
                         }
@@ -1123,6 +1172,16 @@ pub(crate) async fn save_member_listen_brainz_token(
                     .listen_brainz
                     .user_tokens
                     .retain(|k, _| !eq_ignore_case(k, &user));
+                settings
+                    .listen_brainz
+                    .user_urls
+                    .retain(|k, _| !eq_ignore_case(k, &user));
+                if !address.is_empty() {
+                    settings
+                        .listen_brainz
+                        .user_urls
+                        .insert(user.clone(), address.clone());
+                }
                 if let Some(value) = token.as_deref() {
                     settings
                         .listen_brainz

@@ -28,7 +28,8 @@ use super::plumbing::{
     n_str_array,
 };
 use super::secrets::{
-    keep_saved_secrets, mask_tokens, normalize_saved_addresses, redact_secrets, secret_sent_elsewhere,
+    LeftOut, keep_saved_secrets, listen_token_sent_elsewhere, mask_tokens, normalize_listen_servers,
+    normalize_saved_addresses, redact_secrets, secret_sent_elsewhere,
 };
 use crate::app::AppState;
 use crate::http::error::{AppError, AppResult};
@@ -692,6 +693,17 @@ pub fn render(
                 Node::Bool(listen_brainz.submit_library_plays),
             ),
             ("UserTokens", mask_tokens(&listen_brainz.user_tokens)),
+            ("Url", n_str(listen_brainz.url.trim())),
+            (
+                "UserUrls",
+                Node::Object(
+                    listen_brainz
+                        .user_urls
+                        .iter()
+                        .map(|(user, url)| (user.clone(), n_str(url.trim())))
+                        .collect(),
+                ),
+            ),
         ]),
     );
     let imports = &current.imports;
@@ -1626,6 +1638,13 @@ pub async fn save_settings(
 
     drop_untouched_answer_actions(&mut patch);
 
+    if let Err(words) = normalize_listen_servers(&mut patch) {
+        return Ok(error_json(StatusCode::BAD_REQUEST, &words));
+    }
+    if let Some(elsewhere) = listen_token_sent_elsewhere(&patch, &current.listen_brainz, LeftOut::Stays) {
+        return Ok(error_json(StatusCode::BAD_REQUEST, &elsewhere));
+    }
+
     // A saved credential never follows a new address it was not typed again for: with the admin
     // API open to the LAN, that would hand it to whatever server the address names.
     if let Some(elsewhere) = secret_sent_elsewhere(&patch, |section, name| {
@@ -1765,10 +1784,12 @@ pub async fn save_settings(
         remove_paths.push("Spotiflac:Placement".to_string());
     }
 
-    // UserTokens is a dictionary: merged, a user removed in the dashboard would stay.
-    let written = state
-        .settings_writer
-        .merge_and_remove(&patch, &["ListenBrainz.UserTokens"], &remove_paths);
+    // Dictionaries: merged, a user removed in the dashboard would stay.
+    let written = state.settings_writer.merge_and_remove(
+        &patch,
+        &["ListenBrainz.UserTokens", "ListenBrainz.UserUrls"],
+        &remove_paths,
+    );
     match written {
         Ok(merged) => {
             // The file watcher reads the file again only 250 ms after it settles, and a request
@@ -1777,7 +1798,7 @@ pub async fn save_settings(
             // here means whatever comes after the answer sees the save. A file that does not read
             // back keeps the last good settings, and the reader logs why.
             let _ = state.settings.reload_now();
-            if saving_lb_token {
+            if saving_lb_token || state.settings.current().listen_brainz != current.listen_brainz {
                 state.listen_brainz.clear_all_troubles();
             }
             let keys: Vec<&str> = patch.keys().map(String::as_str).collect();

@@ -10,7 +10,9 @@ use octo_core::common::dotnet::{eq_ignore_case, is_blank};
 use octo_core::last_fm::last_fm_radio_recommendation_service::carried_note;
 use octo_core::last_fm::last_fm_radio_refresh_policy::FAILURE_RETRY_DELAY;
 use octo_core::last_fm::last_fm_scrobble_service::LastFmScrobbleException;
-use octo_core::settings::{ListenBrainzSettings, SettingsWriteError};
+use octo_core::settings::{
+    ListenBrainzSettings, ListenDestination, SettingsWriteError, is_listen_brainz_itself,
+};
 use serde::Deserialize;
 use serde_json::json;
 use tracing::warn;
@@ -23,6 +25,7 @@ use crate::http::error::validation_problem;
 use crate::middleware::admin_sign_in_gate::{Caller, caller_of};
 use crate::services::admin::AdminCallerKind;
 use crate::services::last_fm::last_fm_scrobble_service::{LastFmConnectError, LastFmScrobbleService};
+use crate::services::listen_brainz::listen_server::typed_address;
 
 /// `GET /api/admin/lastfm/radio`: the radio's switches, its listeners, and the selected
 /// listener's learning progress and stations (the first known listener when none is asked for).
@@ -154,8 +157,11 @@ pub const ARTIST_MIX_NOTE: &str = "Without a Last.fm key, an artist mix is that 
 /// station notes, no ListenBrainz token (the default or a listener's) is set; each is null
 /// otherwise.
 fn radio_notes(knows_artists: bool, listen_brainz: &ListenBrainzSettings) -> serde_json::Value {
-    let has_token =
-        !is_blank(&listen_brainz.token) || listen_brainz.user_tokens.values().any(|token| !is_blank(token));
+    let has_token = !listen_brainz.listen_brainz_token().is_empty()
+        || listen_brainz
+            .user_tokens
+            .iter()
+            .any(|(user, token)| !is_blank(token) && is_listen_brainz_itself(listen_brainz.user_url(user)));
     let station = |note: &'static str| (!knows_artists && !has_token).then_some(note);
     json!({
         "tag": station(RADIO_TAG_NOTE),
@@ -165,31 +171,55 @@ fn radio_notes(knows_artists: bool, listen_brainz: &ListenBrainzSettings) -> ser
     })
 }
 
-/// Checks the ListenBrainz token that applies to a listener (or the default) against
-/// ListenBrainz, so a mistyped token shows up before a play is lost.
-async fn validate_listen_brainz(state: &AppState, user: Option<&str>, token: Option<&str>) -> Response {
+/// Checks the ListenBrainz token that applies to a listener (or the default) against the server
+/// it belongs to, so a mistyped token or address shows up before a play is lost. A saved token is
+/// only ever checked with the server it was saved for.
+async fn validate_listen_brainz(state: &AppState, request: &ListenBrainzValidateRequest) -> Response {
+    let refused = |detail: &str| {
+        ok(&json!({
+            "configured": true,
+            "valid": false,
+            "detail": detail,
+        }))
+    };
+    let user = request.user.as_deref();
     // The page only ever holds the placeholder for a saved token; checking it means the saved one.
-    let typed = token.filter(|t| !is_blank(t) && *t != SECRET_PLACEHOLDER);
-    let candidate = match typed {
-        Some(token) => token.to_string(),
-        None => {
-            let user = user.unwrap_or("");
-            state
-                .settings
-                .current()
-                .listen_brainz
-                .saved_token_for_listener(user, state.family_credentials.is_member(user))
-                .unwrap_or_default()
+    let typed = request
+        .token
+        .as_deref()
+        .filter(|t| !is_blank(t) && *t != SECRET_PLACEHOLDER);
+    let address = match request.url.as_deref().map(typed_address).transpose() {
+        Ok(address) => address,
+        Err(words) => return refused(words),
+    };
+    let saved = {
+        let user = user.unwrap_or("");
+        state
+            .settings
+            .current()
+            .listen_brainz
+            .saved_destination(user, state.family_credentials.is_member(user))
+    };
+    let destination = match (typed, saved) {
+        (Some(token), saved) => {
+            let url = address.or(saved.map(|saved| saved.url)).unwrap_or_default();
+            ListenDestination::new(token, &url)
+        }
+        (None, Some(saved)) => {
+            if address.is_some_and(|address| address != saved.url) {
+                return refused("Retype the token to check it with the new address.");
+            }
+            saved
+        }
+        (None, None) => {
+            return ok(&json!({
+                "configured": false,
+                "valid": false,
+                "detail": "No token configured.",
+            }));
         }
     };
-    if candidate.is_empty() {
-        return ok(&json!({
-            "configured": false,
-            "valid": false,
-            "detail": "No token configured.",
-        }));
-    }
-    let check = state.listen_brainz.validate_token(&candidate).await;
+    let check = state.listen_brainz.validate(&destination).await;
     if check.valid && typed.is_none() {
         if let Some(user) = user.filter(|u| !is_blank(u)) {
             state.listen_brainz.clear_trouble(user);
@@ -245,22 +275,28 @@ pub async fn validate_listen_brainz_get(
     State(state): State<AppState>,
     RawQuery(query): RawQuery,
 ) -> Response {
-    let user = query_value(query.as_deref(), "user");
-    let token = query_value(query.as_deref(), "token");
-    validate_listen_brainz(&state, user.as_deref(), token.as_deref()).await
+    let request = ListenBrainzValidateRequest {
+        user: query_value(query.as_deref(), "user"),
+        token: query_value(query.as_deref(), "token"),
+        url: None,
+    };
+    validate_listen_brainz(&state, &request).await
 }
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ListenBrainzValidateRequest {
     pub user: Option<String>,
     pub token: Option<String>,
+    /// The address in the form, saved or not; left out, the saved one.
+    pub url: Option<String>,
 }
 
 impl FromBody for ListenBrainzValidateRequest {
     const SHAPE: &'static Shape = text_record!(
         "Octo.Controllers.AdminController+ListenBrainzValidateRequest",
         "user",
-        "token"
+        "token",
+        "url"
     );
 }
 
@@ -276,7 +312,7 @@ pub async fn validate_listen_brainz_post(
         Ok(request) => request,
         Err(res) => return res,
     };
-    validate_listen_brainz(&state, request.user.as_deref(), request.token.as_deref()).await
+    validate_listen_brainz(&state, &request).await
 }
 
 /// `GET /api/admin/lastfm/scrobble`: who can scrobble outside plays to Last.fm: every

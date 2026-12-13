@@ -231,6 +231,7 @@ const CONFIG_SOURCE_KEYS: &[&str] = &[
     "Notifications:NotifyDownloadFailed",
     "Notifications:NotifyAlbumCompleted",
     "ListenBrainz:Token",
+    "ListenBrainz:Url",
     "ListenBrainz:SubmitExternalPlays",
     "ListenBrainz:SubmitLibraryPlays",
     "Imports:SongsPerHour",

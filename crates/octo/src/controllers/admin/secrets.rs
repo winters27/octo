@@ -6,11 +6,12 @@
 use indexmap::IndexMap;
 use octo_core::common::dotnet::eq_ignore_case;
 use octo_core::json::dom::Node;
-use octo_core::settings::JsonObject;
+use octo_core::settings::{JsonObject, ListenBrainzSettings};
 
 use super::plumbing::{SECRET_PLACEHOLDER, child, child_mut, key_of, mask_secret, n_obj};
 use super::settings::string_value;
 use crate::app::AppState;
+use crate::services::listen_brainz::listen_server::typed_address;
 
 /// Every credential among the settings, by section and key, with its name in words for "Retype
 /// the whole ...". `every_credential_in_the_settings_is_one_the_admin_api_masks` walks the
@@ -110,6 +111,93 @@ pub fn secret_sent_elsewhere(
         }
     }
     None
+}
+
+/// What an address left out of a save means.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LeftOut {
+    /// A patch: the saved address stays.
+    Stays,
+    /// The whole settings file: the address is gone.
+    Goes,
+}
+
+/// [`secret_sent_elsewhere`] for the listen tokens, the household's and each listener's own: the
+/// words to refuse a save with when it moves the address of a token it keeps. A listener missing
+/// from the posted addresses sends to ListenBrainz itself.
+pub fn listen_token_sent_elsewhere(
+    patch: &JsonObject,
+    saved: &ListenBrainzSettings,
+    left_out: LeftOut,
+) -> Option<String> {
+    let text = |object: &JsonObject, name: &str| {
+        key_of(object, name)
+            .and_then(|key| string_value(object.get(&key)))
+            .map(str::to_string)
+    };
+    let section = child(patch, "ListenBrainz")?;
+    let gone = (left_out == LeftOut::Goes).then(String::new);
+
+    if !saved.token.trim().is_empty()
+        && let Some(address) = text(section, "Url").or_else(|| gone.clone())
+        && text(section, "Token").is_none_or(|token| token.starts_with(SECRET_PLACEHOLDER))
+        && !same_listen_server(&address, &saved.url)
+    {
+        return Some("Retype the token for the new address.".to_string());
+    }
+
+    let addresses = child(section, "UserUrls");
+    if addresses.is_none() && left_out == LeftOut::Stays {
+        return None;
+    }
+    let tokens = child(section, "UserTokens");
+    saved
+        .user_tokens
+        .iter()
+        .filter(|(_, token)| !token.trim().is_empty())
+        .find(|(user, _)| {
+            let address = addresses
+                .and_then(|addresses| text(addresses, user))
+                .unwrap_or_default();
+            let keeps_token = tokens.is_none_or(|tokens| {
+                text(tokens, user).is_some_and(|token| token.starts_with(SECRET_PLACEHOLDER))
+            });
+            keeps_token && !same_listen_server(&address, saved.user_url(user))
+        })
+        .map(|(user, _)| format!("Retype {user}'s token for the new address."))
+}
+
+fn same_listen_server(one: &str, other: &str) -> bool {
+    let kept = |address: &str| typed_address(address).unwrap_or_else(|_| address.trim().to_string());
+    kept(one) == kept(other)
+}
+
+/// The listen server addresses of a patch as they are kept (see [`typed_address`]), or the words
+/// to refuse the save with. A listener's blank address is left out.
+pub fn normalize_listen_servers(patch: &mut JsonObject) -> Result<(), String> {
+    let Some(section) = child_mut(patch, "ListenBrainz") else {
+        return Ok(());
+    };
+    if let Some(key) = key_of(section, "Url")
+        && let Some(address) = string_value(section.get(&key))
+    {
+        let kept = typed_address(address)?;
+        section.insert(key, Node::String(kept));
+    }
+    let Some(addresses) = child_mut(section, "UserUrls") else {
+        return Ok(());
+    };
+    let users: Vec<String> = addresses.keys().cloned().collect();
+    for user in users {
+        let kept = typed_address(string_value(addresses.get(&user)).unwrap_or(""))
+            .map_err(|words| format!("{user}: {words}"))?;
+        if kept.is_empty() {
+            addresses.shift_remove(&user);
+        } else {
+            addresses.insert(user, Node::String(kept));
+        }
+    }
+    Ok(())
 }
 
 /// A settings patch with every echoed placeholder taken out, so what is saved stays: a

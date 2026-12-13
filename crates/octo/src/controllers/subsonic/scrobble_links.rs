@@ -10,7 +10,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use octo_core::common::dotnet::{eq_ignore_case, is_blank};
-use octo_core::settings::{AppSettings, ServerMode};
+use octo_core::settings::{AppSettings, ListenDestination, ServerMode};
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
@@ -23,6 +23,7 @@ use crate::controllers::family::account::save_member_listen_brainz_token;
 use crate::http::routes::RouteSet;
 use crate::services::accounts::Principal;
 use crate::services::last_fm::LastFmConnectError;
+use crate::services::listen_brainz::listen_server;
 use crate::services::manage::errors::ManageError;
 
 /// Where last.fm sends a person back to once they have approved Octo.
@@ -177,7 +178,8 @@ fn own_listen_brainz_token(settings: &AppSettings, user: &str) -> Option<String>
 }
 
 /// `getScrobbleLinks`: what the signed-in person has linked. With `verify=true`, their own
-/// ListenBrainz token is checked with ListenBrainz too, which names its account.
+/// ListenBrainz token is checked with the server it belongs to, which names its account.
+/// `listenBrainz.servers` names the servers `linkListenBrainz` takes a token for.
 pub async fn get_scrobble_links(State(state): State<AppState>, req: Request) -> Response {
     let person = match person(&state, req).await {
         Ok(person) => person,
@@ -192,9 +194,20 @@ pub async fn get_scrobble_links(State(state): State<AppState>, req: Request) -> 
         .call
         .param("verify")
         .is_some_and(|value| value.eq_ignore_ascii_case("true") || value == "1");
+    let servers: Vec<String> = listen_server::servers_for(&settings.listen_brainz, user)
+        .into_iter()
+        .map(|server| server.name)
+        .collect();
+    let server = if shared {
+        listen_server::server_name(&settings.listen_brainz.url)
+    } else {
+        listen_server::current_server(&settings.listen_brainz, user).name
+    };
     let mut listen_brainz = json!({
         "linked": own.is_some(),
         "sharedToken": shared,
+        "server": server,
+        "servers": servers,
         "sending": settings.listen_brainz.submit_external_plays,
         "trouble": state.listen_brainz.trouble_for(user),
         "tokenPage": LISTEN_BRAINZ_TOKEN_PAGE,
@@ -203,7 +216,8 @@ pub async fn get_scrobble_links(State(state): State<AppState>, req: Request) -> 
         "detail": Value::Null,
     });
     if verify && let Some(token) = &own {
-        let check = state.listen_brainz.validate_token(token).await;
+        let destination = ListenDestination::new(token, settings.listen_brainz.user_url(user));
+        let check = state.listen_brainz.validate(&destination).await;
         if check.valid {
             state.listen_brainz.clear_trouble(user);
             listen_brainz["trouble"] = Value::Null;
@@ -311,8 +325,10 @@ pub async fn unlink_last_fm(State(state): State<AppState>, req: Request) -> Resp
     )
 }
 
-/// `linkListenBrainz` (POST, `token` in the body): checks the token with ListenBrainz and keeps
-/// it for the signed-in person only when ListenBrainz says it is valid.
+/// `linkListenBrainz` (POST, `token` in the body): checks the token with the server it is from and
+/// keeps it for the signed-in person only when that server says it is valid. `server` is one of
+/// the names in `getScrobbleLinks`; left out, the server the person is linked to now, else
+/// ListenBrainz.
 pub async fn link_listen_brainz(State(state): State<AppState>, req: Request) -> Response {
     let person = match person(&state, req).await {
         Ok(person) => person,
@@ -328,11 +344,20 @@ pub async fn link_listen_brainz(State(state): State<AppState>, req: Request) -> 
     if token.is_empty() {
         return refuse(&person.call, 10, octo_code::TOKEN_MISSING, TOKEN_MISSING);
     }
-    let check = state.listen_brainz.validate_token(&token).await;
+    let server = match listen_server::chosen_server(
+        &state.settings.current().listen_brainz,
+        &user,
+        person.call.param("server"),
+    ) {
+        Ok(server) => server,
+        Err(words) => return refuse(&person.call, 0, octo_code::TOKEN_REFUSED, &words),
+    };
+    let destination = ListenDestination::new(&token, &server.url);
+    let check = state.listen_brainz.validate(&destination).await;
     if !check.valid {
         return refuse(&person.call, 0, octo_code::TOKEN_REFUSED, &check.detail);
     }
-    match save_member_listen_brainz_token(&state, &user, Some(&token)).await {
+    match save_member_listen_brainz_token(&state, &user, Some(&destination)).await {
         Ok(true) => {}
         Ok(false) => {
             warn!("The ListenBrainz token {user} linked was not saved");
@@ -351,6 +376,7 @@ pub async fn link_listen_brainz(State(state): State<AppState>, req: Request) -> 
         json!({
             "service": "listenbrainz",
             "linked": true,
+            "server": server.name,
             "account": check.user_name,
             "detail": check.detail,
         }),
@@ -379,6 +405,7 @@ pub async fn unlink_listen_brainz(State(state): State<AppState>, req: Request) -
         Err(refused) => return refused,
     };
     let user = person.username.clone();
+    let left = listen_server::current_server(&state.settings.current().listen_brainz, &user).name;
     if let Err(error) = save_member_listen_brainz_token(&state, &user, None).await {
         warn!("The ListenBrainz token of {user} could not be removed: {error}");
         return refuse(&person.call, 0, octo_code::NOT_SAVED, NOT_SAVED.to(person.admin));
@@ -388,9 +415,12 @@ pub async fn unlink_listen_brainz(State(state): State<AppState>, req: Request) -
     let settings = state.settings.current();
     let shared = !state.family_credentials.is_member(&user) && !is_blank(&settings.listen_brainz.token);
     let message = if shared {
-        "Unlinked. Your plays now go to the ListenBrainz account set for this server."
+        format!(
+            "Unlinked. Your plays now go to the {} account set for this server.",
+            listen_server::server_name(&settings.listen_brainz.url)
+        )
     } else {
-        "Unlinked. Your plays are no longer sent to ListenBrainz."
+        format!("Unlinked. Your plays are no longer sent to {left}.")
     };
     manage_ok(
         &person.call,
