@@ -20,11 +20,12 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use super::navidrome_admin::NdLibrary;
 use super::store_file;
 use super::vault::SEALED_PREFIX;
 
-/// Which shared (non-personal) Navidrome libraries a member sees: every one, including those
-/// added later, or a fixed list. Written as `"All"` or a list of ids.
+/// Which shared (non-personal) libraries a member sees: every one but those added for admins
+/// only, including those added later, or the named ones. Written as `"All"` or a list of ids.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SharedLibraries {
     #[default]
@@ -60,10 +61,18 @@ impl<'de> Deserialize<'de> for SharedLibraries {
 
 impl SharedLibraries {
     /// The ids this member sees out of `shared` (every non-personal library there is now).
-    pub fn resolve(&self, shared: &[i64]) -> Vec<i64> {
+    pub fn resolve(&self, shared: &[NdLibrary]) -> Vec<i64> {
         match self {
-            SharedLibraries::All => shared.to_vec(),
-            SharedLibraries::Ids(ids) => ids.iter().copied().filter(|id| shared.contains(id)).collect(),
+            SharedLibraries::All => shared
+                .iter()
+                .filter(|library| !library.admins_only)
+                .map(|library| library.id)
+                .collect(),
+            SharedLibraries::Ids(ids) => ids
+                .iter()
+                .copied()
+                .filter(|id| shared.iter().any(|library| library.id == *id))
+                .collect(),
         }
     }
 }
@@ -835,8 +844,17 @@ mod tests {
             "\"All\""
         );
         assert!(serde_json::from_str::<SharedLibraries>("\"some\"").is_err());
-        assert_eq!(SharedLibraries::All.resolve(&[1, 5]), vec![1, 5]);
-        assert_eq!(SharedLibraries::Ids(vec![1, 9]).resolve(&[1, 5]), vec![1]);
+        let shared: Vec<NdLibrary> = [(1, false), (5, false), (7, true)]
+            .into_iter()
+            .map(|(id, admins_only)| NdLibrary {
+                id,
+                admins_only,
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(SharedLibraries::All.resolve(&shared), vec![1, 5]);
+        assert_eq!(SharedLibraries::Ids(vec![1, 9]).resolve(&shared), vec![1]);
+        assert_eq!(SharedLibraries::Ids(vec![1, 7]).resolve(&shared), vec![1, 7]);
     }
 
     #[test]

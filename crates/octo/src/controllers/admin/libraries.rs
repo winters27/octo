@@ -24,6 +24,7 @@ use crate::app::AppState;
 use crate::http::routes::RouteSet;
 use crate::services::accounts::{UpdateUserInput, UserSummary};
 use crate::services::admin::{AdminCaller, AdminCallerKind};
+use crate::services::family::FamilyService;
 use crate::services::family::family_service::MemberAccounts;
 use crate::services::family::members_place;
 use crate::services::family::navidrome_admin::AdminError;
@@ -73,6 +74,8 @@ pub struct LibraryView {
     pub state: &'static str,
     /// Accounts that are not admins and can play it, by username.
     pub people: Vec<String>,
+    /// Added for admins only: an account gets it only when an admin names it for them.
+    pub admins_only: bool,
 }
 
 fn octo_mode(state: &AppState) -> bool {
@@ -161,11 +164,12 @@ fn kind_of(state: &AppState, record: &LibraryRecord) -> (LibraryKind, Option<Str
     }
 }
 
-/// The ids of the libraries everyone may be given: every library but members' own.
+/// The ids of the libraries everyone gets: every library but members' own and the ones added for
+/// admins only.
 pub fn shared_ids(state: &AppState, records: &[LibraryRecord]) -> Vec<i64> {
     records
         .iter()
-        .filter(|record| kind_of(state, record).0 != LibraryKind::Member)
+        .filter(|record| !record.admins_only && kind_of(state, record).0 != LibraryKind::Member)
         .map(|record| record.id)
         .collect()
 }
@@ -181,8 +185,8 @@ pub fn family_user_ids(state: &AppState) -> Vec<String> {
         .collect()
 }
 
-/// The libraries a new account gets when none are named: every library but Family members' own,
-/// as Navidrome's default is every library (library 1 when Octo's library is not open).
+/// The libraries a new account gets when none are named: [`shared_ids`] (library 1 when Octo's
+/// library is not open).
 pub async fn default_library_ids(state: &AppState) -> Vec<i64> {
     let Some(store) = live_store(state).await.ok() else {
         return vec![MAIN_LIBRARY_ID];
@@ -265,9 +269,10 @@ fn view_of(state: &AppState, record: &LibraryRecord, users: &[UserSummary]) -> L
         state: scan_word(found, state.own_library.library_state(record.id)),
         people: users
             .iter()
-            .filter(|user| !user.is_admin && user.library_ids.contains(&record.id))
+            .filter(|user| !user.is_admin && !user.disabled && user.library_ids.contains(&record.id))
             .map(|user| user.username.clone())
             .collect(),
+        admins_only: record.admins_only,
     }
 }
 
@@ -366,8 +371,9 @@ async fn give_everyone(state: &AppState, id: i64) -> usize {
 
 /// `POST /api/admin/libraries` `{"name", "path", "everyone": true}`: checks the folder and the
 /// name, adds the library, starts its scan and watcher, and with `everyone` gives it to every
-/// account that is not an admin (admins have every library; Family members follow the Family
-/// page).
+/// account that is not an admin, Family members included (admins have every library). Without
+/// `everyone` the library is marked for admins only before anyone is looked at, so a step that
+/// fails later gives it to nobody.
 async fn add(State(state): State<AppState>, caller: Option<Extension<AdminCaller>>, body: Bytes) -> Response {
     if let Some(refused) = refuse_recovery(caller.as_ref().map(|Extension(c)| c)) {
         return refused;
@@ -398,7 +404,11 @@ async fn add(State(state): State<AppState>, caller: Option<Extension<AdminCaller
         Err(refusal) => return error_json(StatusCode::BAD_REQUEST, &refusal.words(&asked.path)),
     };
     let folder_text = folder.to_string_lossy().into_owned();
-    let id = match member_accounts(&state).create_library(&name, &folder_text).await {
+    let named = FamilyService::named_library_ids(&state);
+    let made = member_accounts(&state)
+        .add_library(&name, &folder_text, !asked.everyone, &named)
+        .await;
+    let id = match made {
         Ok(id) => id,
         Err(error) => {
             return error_json(
@@ -412,8 +422,10 @@ async fn add(State(state): State<AppState>, caller: Option<Extension<AdminCaller
     } else {
         0
     };
-    if !state.family_store.members().is_empty() {
-        let _ = state.family.sync_libraries(&state).await;
+    if !state.family_store.members().is_empty()
+        && let Err(error) = state.family.library_added(&state, id, asked.everyone).await
+    {
+        warn!("FAMILY members' libraries were not set after library {id} was added: {error:?}");
     }
     info!(
         "{} added library {id} ({name}) at {folder_text}, given to {given} accounts",
@@ -545,6 +557,11 @@ async fn remove(
                 &format!("Octo could not remove the library: {other}"),
             ),
         };
+    }
+    if !state.family_store.members().is_empty()
+        && let Err(error) = state.family.library_removed(&state, id).await
+    {
+        warn!("FAMILY members' libraries were not set after library {id} was removed: {error:?}");
     }
     info!(
         "{} removed library {id} ({}) with {} songs; files left in {}",

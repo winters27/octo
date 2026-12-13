@@ -54,7 +54,7 @@ use tracing::{info, warn};
 use super::family_playlist_store::FamilyPlaylistStore;
 use super::family_pool_store::{FamilyPoolStore, MISSED_KEPT, PoolFile};
 use super::family_service::valid_username;
-use super::family_store::{FamilyStore, Member, SharedLibraries};
+use super::family_store::{FamilyStore, Member};
 use super::library_index::{IndexedSong, LibraryIndex};
 use super::member_credentials::MemberCredentials;
 use crate::services::common::acquisition_tracker::key_of;
@@ -3631,7 +3631,7 @@ impl FamilyPool {
                 || self
                     .family
                     .member(user)
-                    .is_none_or(|member| sees_shared_library(&member, shared_library))
+                    .is_none_or(|member| self.index.member_sees(&member, shared_library))
         });
         let stars = self.stars_before(pool_path, &seers).await;
 
@@ -3843,7 +3843,7 @@ impl FamilyPool {
     pub fn sees_shared_file(&self, user: &str, path: &str) -> bool {
         self.family
             .member(user)
-            .is_none_or(|member| sees_shared_library(&member, self.shared_library_of(path)))
+            .is_none_or(|member| self.index.member_sees(&member, self.shared_library_of(path)))
     }
 
     /// A shared file's path inside the pool, before it is settled there: its path under the
@@ -5403,7 +5403,7 @@ impl MemberCopies for FamilyPool {
         // A shared song they cannot see: their copy, found by its record, else where the pool
         // would put it now.
         let song = self.index.song(library_id)?;
-        if !self.is_shared_file(&song.path) || sees_shared_library(&member, library) {
+        if !self.is_shared_file(&song.path) || self.index.member_sees(&member, library) {
             return None;
         }
         if let Some(copy) = self.store.find_by_source(&song.path) {
@@ -5468,7 +5468,7 @@ impl MemberCopies for FamilyPool {
         };
         match self.family.member(who) {
             Some(member) => {
-                member.personal_library_id == Some(library) || sees_shared_library(&member, Some(library))
+                member.personal_library_id == Some(library) || self.index.member_sees(&member, Some(library))
             }
             None => !self
                 .family
@@ -5483,15 +5483,6 @@ impl MemberCopies for FamilyPool {
 /// from lossy audio.
 fn better(new: &PoolFile, old: &PoolFile) -> bool {
     new.is_real_flac() && !old.is_real_flac()
-}
-
-/// Whether `member` sees the shared library `library`. One Octo cannot name is seen only by a
-/// member who sees every shared library.
-pub fn sees_shared_library(member: &Member, library: Option<i64>) -> bool {
-    match &member.shared_libraries {
-        SharedLibraries::All => true,
-        SharedLibraries::Ids(ids) => library.is_some_and(|id| ids.contains(&id)),
-    }
 }
 
 /// The record of a pool file Octo knows nothing more about than where it is.

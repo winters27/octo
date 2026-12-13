@@ -981,6 +981,7 @@ impl FamilyService {
                         "path": library.path,
                         "personal": owner.is_some() || under_members(&library.path, &members_path),
                         "owner": owner,
+                        "adminsOnly": library.admins_only,
                     })
                 })
                 .collect(),
@@ -990,7 +991,7 @@ impl FamilyService {
     // --- members ---------------------------------------------------------------------------
 
     /// The shared (non-personal) libraries out of `libraries`.
-    fn shared_library_ids(state: &AppState, libraries: &[NdLibrary]) -> Vec<i64> {
+    fn shared_of(state: &AppState, libraries: &[NdLibrary]) -> Vec<NdLibrary> {
         let personal: Vec<i64> = state
             .family_store
             .members()
@@ -1001,12 +1002,12 @@ impl FamilyService {
         libraries
             .iter()
             .filter(|l| !personal.contains(&l.id) && !under_members(&l.path, &members_path))
-            .map(|l| l.id)
+            .cloned()
             .collect()
     }
 
     /// The libraries a member sees: their shared choice plus their own.
-    fn member_library_ids(shared: &[i64], member: &Member) -> Vec<i64> {
+    fn member_library_ids(shared: &[NdLibrary], member: &Member) -> Vec<i64> {
         let mut ids = member.shared_libraries.resolve(shared);
         if let Some(own) = member.personal_library_id
             && !ids.contains(&own)
@@ -1176,9 +1177,9 @@ impl FamilyService {
             suspended: false,
             ntfy_topic: String::new(),
         };
-        let shared = Self::shared_library_ids(state, &libraries)
+        let shared = Self::shared_of(state, &libraries)
             .into_iter()
-            .filter(|id| *id != library_id)
+            .filter(|library| library.id != library_id)
             .collect::<Vec<_>>();
         let ids = Self::member_library_ids(&shared, &member);
         if let Err(e) = hooks.accounts.set_user_libraries(&user_id, &ids).await {
@@ -1268,7 +1269,7 @@ impl FamilyService {
         if libraries_changed {
             let hooks = self.hooks(state);
             let libraries = hooks.accounts.libraries().await?;
-            let shared = Self::shared_library_ids(state, &libraries);
+            let shared = Self::shared_of(state, &libraries);
             let ids = Self::member_library_ids(&shared, &member);
             if ids.is_empty() {
                 return Err(FamilyError::Invalid(
@@ -1348,7 +1349,7 @@ impl FamilyService {
             let libraries = hooks.accounts.libraries().await?;
             let ids = member
                 .shared_libraries
-                .resolve(&Self::shared_library_ids(state, &libraries));
+                .resolve(&Self::shared_of(state, &libraries));
             if ids.is_empty() {
                 return Err(FamilyError::Conflict(format!(
                     "{} sees no shared library, so their account would have nothing to play. Give them one first.",
@@ -1504,7 +1505,7 @@ impl FamilyService {
         member.navidrome_password = sealed;
         state.family_store.upsert_member(member.clone());
         if let Ok(libraries) = hooks.accounts.libraries().await {
-            let shared = Self::shared_library_ids(state, &libraries);
+            let shared = Self::shared_of(state, &libraries);
             let ids = Self::member_library_ids(&shared, &member);
             if !ids.is_empty() {
                 hooks
@@ -1525,7 +1526,7 @@ impl FamilyService {
     pub async fn sync_libraries(&self, state: &AppState) -> FamilyResult<usize> {
         let hooks = self.hooks(state);
         let libraries = hooks.accounts.libraries().await?;
-        let shared = Self::shared_library_ids(state, &libraries);
+        let shared = Self::shared_of(state, &libraries);
         let mut changed = 0;
         for member in state.family_store.members() {
             if member.navidrome_user_id.trim().is_empty() {
@@ -1549,6 +1550,59 @@ impl FamilyService {
             }
         }
         Ok(changed)
+    }
+
+    /// Has the next sync set every member's libraries again, whatever they were last given.
+    pub fn forget_applied_libraries(&self) {
+        self.applied_libraries.lock().clear();
+    }
+
+    /// Brings every member's libraries up to date after library `id` was added, for `everyone`
+    /// or for admins only. One for everyone is also named for the members whose shared libraries
+    /// are picked one by one, as the dashboard promises.
+    pub async fn library_added(&self, state: &AppState, id: i64, everyone: bool) -> FamilyResult<usize> {
+        if everyone {
+            self.edit_named_libraries(state, |ids| {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            });
+        }
+        self.forget_applied_libraries();
+        self.sync_libraries(state).await
+    }
+
+    /// Takes removed library `id` out of every member's picks, so a later library with the same
+    /// id is not theirs, and brings their libraries up to date.
+    pub async fn library_removed(&self, state: &AppState, id: i64) -> FamilyResult<usize> {
+        self.edit_named_libraries(state, |ids| ids.retain(|named| *named != id));
+        self.forget_applied_libraries();
+        self.sync_libraries(state).await
+    }
+
+    /// Every shared library id a member's picks name, there now or not.
+    pub fn named_library_ids(state: &AppState) -> Vec<i64> {
+        state
+            .family_store
+            .members()
+            .into_iter()
+            .flat_map(|member| match member.shared_libraries {
+                SharedLibraries::All => Vec::new(),
+                SharedLibraries::Ids(ids) => ids,
+            })
+            .collect()
+    }
+
+    fn edit_named_libraries(&self, state: &AppState, edit: impl Fn(&mut Vec<i64>)) {
+        for mut member in state.family_store.members() {
+            if let SharedLibraries::Ids(ids) = &mut member.shared_libraries {
+                let before = ids.clone();
+                edit(ids);
+                if *ids != before {
+                    state.family_store.upsert_member(member);
+                }
+            }
+        }
     }
 
     // --- joining and signing in ------------------------------------------------------------

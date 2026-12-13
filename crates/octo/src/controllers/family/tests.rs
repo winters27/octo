@@ -128,6 +128,7 @@ impl MemberAccounts for FakeAccounts {
             id,
             name: name.to_string(),
             path: path.to_string(),
+            ..Default::default()
         });
         self.log(format!("create_library {name} {path}"));
         Ok(id)
@@ -596,16 +597,19 @@ async fn fam_on_with(
             id: 1,
             name: "Music".into(),
             path: "/music".into(),
+            ..Default::default()
         },
         NdLibrary {
             id: 3,
             name: "Alex's library".into(),
             path: "/members/alex".into(),
+            ..Default::default()
         },
         NdLibrary {
             id: 4,
             name: "Sam's library".into(),
             path: "/members/sam".into(),
+            ..Default::default()
         },
     ];
     let folders = Arc::new(FakeFolders::default());
@@ -2421,7 +2425,7 @@ async fn libraries_are_listed_for_managers() {
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(
         r.json()[0],
-        json!({ "id": 1, "name": "Music", "path": "/music", "personal": false, "owner": null })
+        json!({ "id": 1, "name": "Music", "path": "/music", "personal": false, "owner": null, "adminsOnly": false })
     );
     assert_eq!(r.json()[1]["owner"], "alex");
     assert_eq!(

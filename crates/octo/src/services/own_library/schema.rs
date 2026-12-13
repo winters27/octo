@@ -3,7 +3,7 @@
 
 use octo_store::{Migration, Schema};
 
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 pub const MIN_READER_VERSION: u32 = 1;
 
 /// Version 1. Times are milliseconds since the Unix epoch, file times nanoseconds, paths the raw
@@ -586,6 +586,12 @@ pub const SCHEMA_V5: &str = r#"
 CREATE INDEX album_album_artist ON album(album_artist_id);
 "#;
 
+/// Version 6: the libraries added for admins only. One of them reaches another account only when
+/// an admin names it for that account.
+pub const SCHEMA_V6: &str = r#"
+ALTER TABLE library ADD COLUMN admins_only INTEGER NOT NULL DEFAULT 0 CHECK (admins_only IN (0, 1));
+"#;
+
 /// The schema the store opens the library database with.
 pub fn schema() -> Schema {
     Schema {
@@ -611,6 +617,10 @@ pub fn schema() -> Schema {
             Migration {
                 to_version: 5,
                 sql: SCHEMA_V5,
+            },
+            Migration {
+                to_version: 6,
+                sql: SCHEMA_V6,
             },
         ],
     }

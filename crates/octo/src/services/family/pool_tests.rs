@@ -8,6 +8,7 @@ use serde_json::json;
 
 use super::*;
 use crate::services::common::base_download_service::PLACEMENT;
+use crate::services::family::SharedLibraries;
 use crate::services::family::family_playlist_store::FamilyPlaylistEntry;
 use crate::services::family::test_support::{World, eventually, navidrome_with_songs, song_row, write_file};
 

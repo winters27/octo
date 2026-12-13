@@ -24,7 +24,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use super::family_store::FamilyStore;
+use super::family_store::{FamilyStore, Member, SharedLibraries};
 use crate::services::common::MusicFolder;
 use crate::services::library::navidrome_song_list::{combine, each_song, full_path};
 use crate::services::library::navidrome_song_walk::{READER_RETRY_AFTER_DEEP, WalkStep};
@@ -110,6 +110,8 @@ impl Default for IndexTiming {
 pub(crate) struct Songs {
     by_id: HashMap<String, Arc<IndexedSong>>,
     by_path: HashMap<String, Arc<IndexedSong>>,
+    /// Octo's libraries added for admins only, read with the songs.
+    admins_only: Vec<i64>,
 }
 
 impl Songs {
@@ -351,8 +353,12 @@ impl LibraryIndex {
             .opened_store(REQUEST_OPEN_WAIT)
             .await
             .map_err(|refusal| anyhow::anyhow!(refusal.words()))?;
-        let rows = store
+        let (rows, admins_only) = store
             .read(|conn| {
+                let admins_only = conn
+                    .prepare("SELECT lib FROM library WHERE admins_only = 1")?
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<i64>>>()?;
                 let mut stmt = conn.prepare(
                     "SELECT s.id, s.album_id, s.artist_id, s.album_artist_id, s.lib,
                             s.explicit_status, l.root, COALESCE(s.rel_path, s.last_rel_path),
@@ -393,12 +399,15 @@ impl LibraryIndex {
                         ))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(list)
+                Ok((list, admins_only))
             })
             .await
             .map_err(|e| anyhow::anyhow!("Could not read library.db for Family index: {e}"))?;
 
-        let mut songs = Songs::default();
+        let mut songs = Songs {
+            admins_only,
+            ..Songs::default()
+        };
         for (
             id,
             album_id,
@@ -516,6 +525,16 @@ impl LibraryIndex {
     /// The library a song is in, when the index knows the song.
     pub fn library_of(&self, id: &str) -> Option<i64> {
         self.songs.read().by_id.get(id).and_then(|song| song.library_id)
+    }
+
+    /// Whether `member` sees the shared library `library`. One Octo cannot name is seen only by
+    /// a member who sees every shared library, and one added for admins only by a member it was
+    /// given to by name.
+    pub fn member_sees(&self, member: &Member, library: Option<i64>) -> bool {
+        match &member.shared_libraries {
+            SharedLibraries::All => library.is_none_or(|id| !self.songs.read().admins_only.contains(&id)),
+            SharedLibraries::Ids(ids) => library.is_some_and(|id| ids.contains(&id)),
+        }
     }
 
     /// The library whose songs sit under `folder` (any one of them tells); None when the index
@@ -898,8 +917,6 @@ pub(crate) fn scope_for_tests(family_on: bool, members: &[(&str, i64)]) -> Scope
     use octo_core::family::abilities::Preset;
     use octo_core::settings::AppSettings;
 
-    use super::family_store::{Member, SharedLibraries};
-
     let mut app = AppSettings::default();
     app.family.enabled = family_on;
     app.family.members_path = "/members".into();
@@ -955,8 +972,6 @@ mod tests {
     use serde_json::json;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    use crate::services::family::family_store::{Member, SharedLibraries};
 
     fn song(id: &str, library: i64, library_path: &str, rel: &str, explicit: &str, size: u64) -> Value {
         json!({

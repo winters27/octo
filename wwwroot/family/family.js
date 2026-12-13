@@ -1563,32 +1563,50 @@
   async function librariesPicker(current, onChange) {
     var reply = await api('GET', '/libraries');
     var shared = reply.ok ? reply.data.filter(function (l) { return !l.personal; }) : [];
-    var all = current === 'All' || current === undefined;
-    var chosen = Array.isArray(current) ? current.slice() : [];
+    var picked = pickedLibraries(shared, current);
     var box = el('div', { class: 'set-card fam-rows' });
-    var allSwitch = switchControl(all, 'Every shared library');
-    var ids = el('div', { hidden: all });
+    var allSwitch = switchControl(picked.every, 'Every shared library');
+    var ids = el('div', { hidden: picked.every });
+    var apart = el('div');
     var changed = function () { if (onChange) onChange(); };
     shared.forEach(function (l) {
-      var check = switchControl(chosen.indexOf(l.id) >= 0 || all, l.name);
+      var check = switchControl(picked.ids.indexOf(l.id) >= 0, l.name);
       check.input.setAttribute('data-id', l.id);
       check.input.addEventListener('change', changed);
-      ids.appendChild(setRow(l.name, l.path, check.node));
+      (l.adminsOnly ? apart : ids).appendChild(setRow(l.name, l.adminsOnly ? 'Only for the people you turn it on for. ' + l.path : l.path, check.node));
     });
+    var inputs = function (part) { return Array.prototype.slice.call(part.querySelectorAll('input')); };
+    var isOn = function (input) { return input.checked; };
+    var idOf = function (input) { return Number(input.getAttribute('data-id')); };
     allSwitch.input.addEventListener('change', function () { ids.hidden = allSwitch.input.checked; changed(); });
-    box.appendChild(setRow('Every shared library', 'Libraries you add later are shared too.', allSwitch.node));
+    box.appendChild(setRow('Every shared library', 'Libraries you add for everyone later are shared too.', allSwitch.node));
     box.appendChild(ids);
-    // Whether every shared library there is now is on, however it was chosen.
+    if (apart.childNodes.length) box.appendChild(apart);
+    // Whether every library shared with everyone now is on, however it was chosen.
     box.seesEvery = function () {
-      return allSwitch.input.checked || Array.prototype.every.call(ids.querySelectorAll('input'), function (i) { return i.checked; });
+      return allSwitch.input.checked || inputs(ids).every(isOn);
     };
     box.value = function () {
-      if (allSwitch.input.checked) return 'All';
-      return Array.prototype.filter.call(ids.querySelectorAll('input'), function (i) { return i.checked; })
-        .map(function (i) { return Number(i.getAttribute('data-id')); });
+      var extra = inputs(apart).filter(isOn).map(idOf);
+      if (allSwitch.input.checked && !extra.length) return 'All';
+      return inputs(ids).filter(function (i) { return allSwitch.input.checked || i.checked; }).map(idOf).concat(extra);
     };
     return box;
   }
+
+  // ── Picked libraries
+  // What the picker shows for a member's stored choice. "All" leaves out libraries kept for admins,
+  // so giving one of those to a member stores ids; with every other library among them, the
+  // member still reads as seeing every shared library.
+  function pickedLibraries(shared, current) {
+    var open = shared.filter(function (l) { return !l.adminsOnly; }).map(function (l) { return l.id; });
+    if (!Array.isArray(current)) return { every: true, ids: open };
+    var has = function (id) { return current.indexOf(id) >= 0; };
+    var extra = shared.some(function (l) { return l.adminsOnly && has(l.id); });
+    var every = extra && open.every(has);
+    return { every: every, ids: every ? open.concat(current) : current.slice() };
+  }
+  // ── end Picked libraries
 
   async function addMemberSheet() {
     var preset = 'Listener';

@@ -71,12 +71,15 @@ impl NdUser {
     }
 }
 
-/// A Navidrome library.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A library, Navidrome's or Octo's own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NdLibrary {
     pub id: i64,
     pub name: String,
     pub path: String,
+    /// Added in Octo mode for admins only: "every shared library" leaves it out. Never set on
+    /// Navidrome's libraries.
+    pub admins_only: bool,
 }
 
 /// A Navidrome player (one app on one device, as Navidrome tells them apart).
@@ -296,6 +299,7 @@ impl NavidromeAdmin {
                     id: as_id(item.get("id"))?,
                     name: item.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
                     path: item.get("path").and_then(Value::as_str).unwrap_or("").to_string(),
+                    admins_only: false,
                 })
             })
             .collect())
@@ -765,7 +769,8 @@ pub(crate) mod tests {
             NdLibrary {
                 id: 3,
                 name: "Alex's library".into(),
-                path: "/members/alex".into()
+                path: "/members/alex".into(),
+                admins_only: false,
             }
         );
     }

@@ -59,7 +59,7 @@ use tracing::{info, warn};
 use super::family_playlist_store::FamilyPlaylistStore;
 use super::family_store::{FamilyStore, Member};
 use super::personal_library::PersonalLibrary;
-use super::pool::{FamilyPool, LinkMode, MemberStars, PoolMoveOutcome, ScanCheck, sees_shared_library};
+use super::pool::{FamilyPool, LinkMode, MemberStars, PoolMoveOutcome, ScanCheck};
 use super::request_store::RequestStore;
 use crate::services::common::MusicFolder;
 use crate::services::common::acquisition_tracker::key_of;
@@ -837,8 +837,8 @@ impl RequestService {
 
     /// Whether `member` sees the shared library a shared song is in (by its library song id).
     fn sees_copy(&self, member: &Member, navidrome_id: Option<&str>) -> bool {
-        let library = navidrome_id.and_then(|id| self.pool().index().library_of(id));
-        sees_shared_library(member, library)
+        let index = self.pool().index();
+        index.member_sees(member, navidrome_id.and_then(|id| index.library_of(id)))
     }
 
     /// A pool file holding the song at a quality that will do: for a FLAC request, only a real

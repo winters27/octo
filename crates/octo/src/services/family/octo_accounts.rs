@@ -81,6 +81,80 @@ impl OctoMemberAccounts {
             .map_err(|refusal| AdminError::Http(format!("{failed}: {}", refusal.reason())))
     }
 
+    /// Adds the folder `path` as a library and starts its scanner, or answers the library already
+    /// on that folder. `admins_only` is kept on the library in the same write that makes it, so
+    /// no moment passes in which a member who sees every shared library gets it.
+    ///
+    /// Ids are given again after a delete, so a new library never takes an id an account still
+    /// holds or one in `named` (ids kept elsewhere): nobody gets it by an old grant. When the
+    /// accounts cannot be read, nothing is added.
+    pub async fn add_library(
+        &self,
+        name: &str,
+        path: &str,
+        admins_only: bool,
+        named: &[i64],
+    ) -> Result<i64, AdminError> {
+        let store = self.store("Could not create library").await?;
+        self.accounts.open_store().await.map_err(Self::map_account_err)?;
+        let accounts = self.accounts.list_users().await.map_err(Self::map_account_err)?;
+        let held: BTreeSet<i64> = accounts
+            .into_iter()
+            .flat_map(|account| account.library_ids)
+            .chain(named.iter().copied())
+            .collect();
+        let lib_name = name.trim().to_string();
+        let norm_path = path.trim().trim_end_matches(['/', '\\']).to_string();
+        let now_ms = self.clock.now().timestamp_millis();
+
+        let lib_id = store
+            .write(move |tx| {
+                let mut stmt = tx.prepare("SELECT lib, root FROM library ORDER BY lib ASC")?;
+                let existing = stmt
+                    .query_map([], |row| {
+                        let id: i64 = row.get(0)?;
+                        let root: Vec<u8> = row.get(1)?;
+                        Ok((id, String::from_utf8_lossy(&root).into_owned()))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                drop(stmt);
+
+                for (id, existing_path) in &existing {
+                    let trimmed = existing_path.trim().trim_end_matches(['/', '\\']);
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
+                    let same = trimmed.eq_ignore_ascii_case(&norm_path);
+                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                    let same = trimmed == norm_path;
+                    if same {
+                        return Ok(Some(*id));
+                    }
+                }
+                if libraries::no_room(existing.len()).is_some() {
+                    return Ok(None);
+                }
+
+                let mut next_lib: i64 = existing.iter().map(|(id, _)| id + 1).max().unwrap_or(1);
+                while held.contains(&next_lib) {
+                    next_lib += 1;
+                }
+                tx.execute(
+                    "INSERT INTO library (lib, navidrome_library_id, navidrome_prefix, name, root, created_utc, admins_only)
+                     VALUES (?1, ?2, x'', ?3, ?4, ?5, ?6)",
+                    params![next_lib, next_lib, lib_name, norm_path.as_bytes(), now_ms, admins_only],
+                )?;
+                Ok(Some(next_lib))
+            })
+            .await
+            .map_err(|e| AdminError::Http(format!("Could not create library: {e}")))?;
+        let Some(lib_id) = lib_id else {
+            return Err(libraries::limit_refusal());
+        };
+
+        let own = Arc::clone(&self.own_library);
+        own.sync_secondary_libraries().await;
+        Ok(lib_id)
+    }
+
     /// Settles, before library `id` is deleted, every open move or replacement that touches it
     /// (its old or new path is there, or one of the songs it replaces is): the door of the
     /// library the new path is in settles it from the disk, forward when the file is there and
@@ -197,7 +271,8 @@ impl MemberAccounts for OctoMemberAccounts {
         let store = self.store("Could not read libraries").await?;
         let mut libs = store
             .read(|conn| {
-                let mut stmt = conn.prepare("SELECT lib, name, root FROM library ORDER BY lib ASC")?;
+                let mut stmt =
+                    conn.prepare("SELECT lib, name, root, admins_only FROM library ORDER BY lib ASC")?;
                 let rows = stmt
                     .query_map([], |row| {
                         let id: i64 = row.get(0)?;
@@ -207,6 +282,7 @@ impl MemberAccounts for OctoMemberAccounts {
                             id,
                             name,
                             path: String::from_utf8_lossy(&root).into_owned(),
+                            admins_only: row.get(3)?,
                         })
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -235,6 +311,7 @@ impl MemberAccounts for OctoMemberAccounts {
                     id: 1,
                     name: "Music Library".to_string(),
                     path: root_str,
+                    admins_only: false,
                 });
             }
         }
@@ -242,60 +319,7 @@ impl MemberAccounts for OctoMemberAccounts {
     }
 
     async fn create_library(&self, name: &str, path: &str) -> Result<i64, AdminError> {
-        let store = self.store("Could not create library").await?;
-        let lib_name = name.trim().to_string();
-        let norm_path = path.trim().trim_end_matches(['/', '\\']).to_string();
-        let now_ms = self.clock.now().timestamp_millis();
-
-        let lib_id = store
-            .write(move |tx| {
-                // Return existing library if one already covers this path.
-                let mut stmt = tx.prepare("SELECT lib, root FROM library ORDER BY lib ASC")?;
-                let existing = stmt
-                    .query_map([], |row| {
-                        let id: i64 = row.get(0)?;
-                        let root: Vec<u8> = row.get(1)?;
-                        Ok((id, String::from_utf8_lossy(&root).into_owned()))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                drop(stmt);
-
-                for (id, existing_path) in &existing {
-                    let trimmed = existing_path.trim().trim_end_matches(['/', '\\']);
-                    #[cfg(any(target_os = "windows", target_os = "macos"))]
-                    let same = trimmed.eq_ignore_ascii_case(&norm_path);
-                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-                    let same = trimmed == norm_path;
-                    if same {
-                        return Ok(Some(*id));
-                    }
-                }
-                if libraries::no_room(existing.len()).is_some() {
-                    return Ok(None);
-                }
-
-                let next_lib: i64 = existing
-                    .iter()
-                    .map(|(id, _)| *id)
-                    .max()
-                    .unwrap_or(0)
-                    .saturating_add(1);
-                tx.execute(
-                    "INSERT INTO library (lib, navidrome_library_id, navidrome_prefix, name, root, created_utc)
-                     VALUES (?1, ?2, x'', ?3, ?4, ?5)",
-                    params![next_lib, next_lib, lib_name, norm_path.as_bytes(), now_ms],
-                )?;
-                Ok(Some(next_lib))
-            })
-            .await
-            .map_err(|e| AdminError::Http(format!("Could not create library: {e}")))?;
-        let Some(lib_id) = lib_id else {
-            return Err(libraries::limit_refusal());
-        };
-
-        let own = Arc::clone(&self.own_library);
-        own.sync_secondary_libraries().await;
-        Ok(lib_id)
+        self.add_library(name, path, false, &[]).await
     }
 
     async fn delete_library(&self, id: i64) -> Result<(), AdminError> {

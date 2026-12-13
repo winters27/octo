@@ -63,6 +63,8 @@ pub struct LibraryRecord {
     pub path: String,
     pub songs: i64,
     pub albums: i64,
+    /// Nobody but admins gets it unless an admin names it for them.
+    pub admins_only: bool,
 }
 
 /// Every library in the store, oldest first, with its present song and album counts.
@@ -72,7 +74,8 @@ pub async fn records(store: &Store) -> Result<Vec<LibraryRecord>, StoreError> {
             let mut statement = conn.prepare(
                 "SELECT l.lib, l.name, l.root,
                         (SELECT COUNT(*) FROM song s WHERE s.lib = l.lib AND s.missing_since IS NULL),
-                        (SELECT COUNT(*) FROM album a WHERE a.lib = l.lib AND a.missing_since IS NULL)
+                        (SELECT COUNT(*) FROM album a WHERE a.lib = l.lib AND a.missing_since IS NULL),
+                        l.admins_only
                    FROM library l
                   ORDER BY l.lib ASC",
             )?;
@@ -85,6 +88,7 @@ pub async fn records(store: &Store) -> Result<Vec<LibraryRecord>, StoreError> {
                         path: String::from_utf8_lossy(&root).into_owned(),
                         songs: row.get(3)?,
                         albums: row.get(4)?,
+                        admins_only: row.get(5)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -313,6 +317,7 @@ mod tests {
             path: path.to_string_lossy().into_owned(),
             songs: 0,
             albums: 0,
+            admins_only: false,
         }
     }
 
