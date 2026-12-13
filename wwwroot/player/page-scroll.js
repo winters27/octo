@@ -232,7 +232,7 @@
       win.addEventListener?.('keydown', ev => { if (SCROLL_KEYS.has(ev.key)) finish(); });
     }
 
-    return { fresh, arrive, step, adopt, top, hold, begin, forget, sync, target: () => pending?.y || 0 };
+    return { fresh, arrive, step, adopt, top, hold, begin, forget, sync, stay: finish, target: () => pending?.y || 0 };
   }
 
   root.OctoPageScroll = { createPageScroll };

@@ -106,12 +106,12 @@ function menuPage({ song, queue = [] }) {
     requestAddSong: id => done.push(['add', id]),
   };
   const context = vm.createContext(scope);
-  vm.runInContext(`${['openTrackMenu', 'favoriteFromMenu'].map(appFunction).join('\n')}\nthis.open = openTrackMenu;`, context);
+  vm.runInContext(`${['openTrackMenu', 'keepMenuPlace', 'keepTrackMenu', 'queuePlaceOf', 'favoriteFromMenu'].map(appFunction).join('\n')}\nthis.open = openTrackMenu;`, context);
   return {
     done,
     said,
     open: opts => { context.open({ song, ...opts }); return [...menu.innerHTML.matchAll(/data-track-menu-action="(\w+)"/g)].map(m => m[1]); },
-    act: id => context.trackMenuState.actions.get(id)(),
+    act: (id, from) => context.trackMenuState.actions.get(id)(from),
   };
 }
 
@@ -142,9 +142,23 @@ test('a queued song\'s menu removes it and moves it, only where it can go', () =
   assert.ok(!p.open({ queueIndex: 2 }).includes('queueDown'));
 });
 
+test('a queued song\'s menu acts on that song after the queue changed under it', () => {
+  const queue = [{ id: 'a' }, { id: 'b' }, { id: 'c' }, { id: 'b' }];
+  const p = menuPage({ song: { id: 'b', title: 'B' }, queue });
+  p.open({ queueIndex: 1 });
+  queue.unshift({ id: 'new' });
+  p.act('queueRemove', { dataset: { qMenu: '2' } });
+  queue.splice(2, 1);
+  p.act('queueRemove', { dataset: { qMenu: '2' } });
+  queue.splice(3, 1);
+  p.act('queueRemove');
+  assert.deepEqual(p.done, [['remove', 2], ['remove', 3]]);
+});
+
 test('a page\'s More holds its other actions in order, with their icons, and pressing one presses the real button', () => {
   const pressed = [];
   const button = (text, icon, danger = false) => ({
+    dataset: { [text]: '1' },
     textContent: ` ${text} `,
     classList: { contains: c => danger && c === 'btn-danger' },
     querySelector: () => (icon ? { getAttribute: () => icon } : null),
@@ -153,16 +167,21 @@ test('a page\'s More holds its other actions in order, with their icons, and pre
   const menu = { innerHTML: '' };
   const stage = { querySelector: sel => (sel.includes('h1') ? { textContent: 'In Rainbows' } : null) };
   const scope = {
-    esc, trackMenuState: null, placeTrackMenu: () => {}, $: id => (id === 'track-menu' ? menu : stage),
+    ui: {}, esc, trackMenuState: null, placeTrackMenu: () => {}, $: id => (id === 'track-menu' ? menu : stage),
   };
   const context = vm.createContext(scope);
-  vm.runInContext(`${appFunction('openPageMenu')}\nthis.open = openPageMenu;`, context);
-  const list = [button('Start radio', '#pi-radio'), button('Share', '#pi-share'), button('Delete', '', true)];
+  vm.runInContext(`${['openPageMenu', 'keepMenuPlace', 'keepTrackMenu'].map(appFunction).join('\n')}\nthis.open = openPageMenu;`, context);
+  let list = [button('Start radio', '#pi-radio'), button('Share', '#pi-share'), button('Delete', '', true)];
   context.open({ closest: () => ({ querySelectorAll: () => list }), setAttribute() {} });
   assert.deepEqual([...menu.innerHTML.matchAll(/href="(#pi-[a-z]+)"\/><\/svg><span>([^<]+)</g)].map(m => [m[1], m[2]]), [['#pi-radio', 'Start radio'], ['#pi-share', 'Share'], ['#pi-trash', 'Delete']]);
   assert.match(menu.innerHTML, /menu-sep" role="separator"><\/div><button[^>]*is-danger/);
   context.trackMenuState.actions.get('1')();
   assert.deepEqual(pressed, ['Share']);
+  const share = button('Share', '#pi-share');
+  share.click = () => pressed.push('Share, drawn again');
+  list = [button('Edit tags', '#pi-pencil'), share];
+  context.trackMenuState.actions.get('1')({ closest: () => ({ querySelectorAll: () => list }) });
+  assert.equal(pressed[1], 'Share, drawn again');
 });
 
 test('album, artist and playlist pages keep Play, Shuffle, the heart and More; Add to library stays out of More', () => {

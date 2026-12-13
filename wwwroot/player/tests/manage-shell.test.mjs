@@ -327,7 +327,7 @@ function shell(tools) {
   for (const name of ['showSongs', 'showAlbums', 'showAlbumDetail', 'showArtists', 'showManaged', 'showSmart', 'showArtistDetail', 'showPlaylists', 'showPlaylistDetail', 'showFavorites', 'showExplore', 'showGenreDetail', 'showSearch', 'showHome']) {
     scope[name] = opener(name);
   }
-  return { ...runApp(['navigateRoute', 'openRoute'], scope), opened };
+  return { ...runApp(['navigateRoute', 'openRoute', 'drawRoute'], scope), opened };
 }
 
 test('a click away from the library tools drops the selection bar, ends a mounted view and asks about unsaved tags', async () => {
@@ -2495,7 +2495,7 @@ test('item context menu renders Octo library tools for managers, hides them for 
     itemMenuState,
   };
   const { openItemContextMenu, closeItemContextMenu, onStageContextMenu } = runApp(
-    ['isItemContextMenuOpen', 'closeItemContextMenu', 'openItemContextMenu', 'onStageContextMenu'],
+    ['isItemContextMenuOpen', 'closeItemContextMenu', 'openItemContextMenu', 'keepMenuPlace', 'onStageContextMenu'],
     scope,
   );
 
@@ -2867,7 +2867,7 @@ test('multi-selected artist context menu omits Change artist picture and empty O
     $: id => (id === 'item-context-menu' ? menu : null),
     itemMenuState: null,
   };
-  const { openItemContextMenu } = runApp(['isItemContextMenuOpen', 'closeItemContextMenu', 'openItemContextMenu'], scope);
+  const { openItemContextMenu } = runApp(['isItemContextMenuOpen', 'closeItemContextMenu', 'openItemContextMenu', 'keepMenuPlace'], scope);
 
   openItemContextMenu({
     kind: 'artist',
@@ -3018,7 +3018,7 @@ test('completed standalone manage run invalidates viewCache and silently refresh
     loadCapabilities: () => {},
     $: id => hosts[id] || null,
   };
-  const { startLibraryTools, openRoute } = runApp(['startLibraryTools', 'openRoute'], scope);
+  const { startLibraryTools, openRoute } = runApp(['startLibraryTools', 'openRoute', 'drawRoute'], scope);
   scope.openRoute = openRoute;
   startLibraryTools();
 

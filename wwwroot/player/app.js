@@ -1441,6 +1441,14 @@
     const ui = {
       backLayers: root.OctoBackLayers?.createBackLayers({ win: window }) || null,
       pages: root.OctoPageScroll?.createPageScroll({ win: window, stage: () => $('main-stage'), storage: tabStorage() }) || null,
+      keeper: root.OctoStageKeeper?.createStageKeeper({
+        win: window,
+        areas: () => ['main-stage', 'queue-drawer-list', 'imm-queue-panel', 'sidebar-playlist-list'].map($).filter(Boolean),
+        bring: (id, top) => Boolean(manage?.bringTo?.(id, top)),
+      }) || null,
+      stagePage: '',
+      stageKept: false,
+      stageEntered: false,
       view: 'home', // home | albums | album | artists | artist | playlists | playlist | favorites | explore | genre | search
       albumSort: 'newest',
       albumOffset: 0,
@@ -2398,10 +2406,12 @@
     }
 
     function beginViewLoad() {
-      if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
-      ui.stageTracks?.clear?.();
-      ui.stageAlbums?.clear?.();
-      ui.stageArtists?.clear?.();
+      if (!ui.stageKept) {
+        if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
+        ui.stageTracks?.clear?.();
+        ui.stageAlbums?.clear?.();
+        ui.stageArtists?.clear?.();
+      }
       if (typeof stopInitialLibraryScanWatch === 'function') stopInitialLibraryScanWatch();
       if (ui.viewAbort) {
         try { ui.viewAbort.abort(); } catch {}
@@ -2521,6 +2531,10 @@
       const stage = $('main-stage');
       if (stage && typeof stage._octoStageAnimCleanup === 'function') {
         stage._octoStageAnimCleanup();
+      }
+      if (typeof ui !== 'undefined') {
+        if (ui.stageEntered) return;
+        ui.stageEntered = true;
       }
       if (prefersReducedMotion() || !stage) return;
       stage.classList.remove('is-entering');
@@ -3239,12 +3253,26 @@
 
     function openRoute(route, opts = { updateHash: false }) {
       const r = route || { name: 'home' };
-      if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
-      if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
-      if (typeof closeTrackMenu === 'function') closeTrackMenu();
-      if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
+      const page = JSON.stringify(r);
+      if (page !== ui.stagePage) {
+        if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
+        if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
+        if (typeof closeTrackMenu === 'function') closeTrackMenu();
+        if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
+        ui.keeper?.forgetFocus();
+        ui.stagePage = page;
+        ui.stageKept = false;
+        ui.stageEntered = false;
+      }
       if (typeof ui.closeSongsFilterMenu === 'function') ui.closeSongsFilterMenu();
       if (manage && !opts?.preserveManage) manage.routeChanged(r);
+      const before = $('main-stage')?.firstElementChild;
+      const opening = drawRoute(r, opts);
+      if ($('main-stage')?.firstElementChild !== before) ui.stageKept = true;
+      return opening;
+    }
+
+    function drawRoute(r, opts) {
       if (r.name === 'songs') return showSongs({ ...opts, route: r });
       if (r.name === 'albums') return showAlbums(r.sort || ui.albumSort, { ...opts, route: r });
       if (r.name === 'album' && r.id) return showAlbumDetail(r.id, opts);
@@ -3624,7 +3652,7 @@
       if (immMore) {
         const hideMore = Boolean(radio || !track);
         immMore.hidden = hideMore;
-        if (hideMore && typeof isTrackMenuOpen === 'function' && isTrackMenuOpen()) {
+        if (hideMore && typeof isTrackMenuOpen === 'function' && isTrackMenuOpen() && trackMenuState?.triggerEl === immMore) {
           closeTrackMenu();
         }
       }
@@ -3768,7 +3796,7 @@
           return;
         }
         container.innerHTML = hist.map((t, i) => `
-          <div class="q-item" data-h-play="${i}" tabindex="0" role="button">
+          <div class="q-item" data-h-play="${i}" data-q-song="${esc(t.id)}" tabindex="0" role="button">
             <div class="track-thumb">${artImgTag(t.coverArt || t.albumId || t.id, 96)}</div>
             <div class="q-item-meta">
               <div class="q-item-title">${esc(t.title)}</div>
@@ -3796,7 +3824,7 @@
           </div>`;
       })() : '';
       container.innerHTML = immBarHtml + snap.queue.map((t, i) => `
-        <div class="q-item${i === snap.index ? ' is-current' : ''}" data-q-jump="${i}" tabindex="0" role="button">
+        <div class="q-item${i === snap.index ? ' is-current' : ''}" data-q-jump="${i}" data-q-song="${esc(t.id)}" tabindex="0" role="button">
           <div class="track-thumb">${artImgTag(t.coverArt || t.albumId || t.id, 96)}</div>
           <div class="q-item-meta">
             <div class="q-item-title">${esc(t.title)}${t.autoRadio ? '<span class="q-autoradio-tag">Radio</span>' : ''}</div>
@@ -4538,6 +4566,7 @@
         playNextItems,
         enqueueItems,
         openItemMenu: opts => openItemContextMenu(opts),
+        keeper: ui.keeper,
         nowPlaying: () => {
           const snap = engine.getSnapshot();
           return { id: snap.track?.id, playing: snap.playing };
@@ -4677,8 +4706,15 @@
         </div>`;
     }
 
+    function keepsStage() {
+      return Boolean(ui.stageKept && root.OctoStageKeeper?.holdsRows($('main-stage')));
+    }
+
     // Loading shows the shape of what is coming: a grid of ghost covers, or a quiet spinner
     function setLoading(label = 'Loading…', kind = 'grid') {
+      if (keepsStage()) return;
+      ui.stageKept = true;
+      ui.stageEntered = false;
       ui.pages?.hold();
       const sr = `<span class="sr-only" role="status">${esc(label)}</span>`;
       if (kind === 'grid') {
@@ -4689,7 +4725,12 @@
       $('main-stage').innerHTML = `<div class="state-card is-loading">${sr}<div class="state-mark" aria-hidden="true"></div></div>`;
     }
 
-    function setError(message, onRetry = null) {
+    function setError(problem, onRetry = null) {
+      const message = typeof problem === 'string' ? problem : problem?.message || 'Something went wrong.';
+      if (onRetry && Number(problem?.code) !== 70 && keepsStage()) {
+        toast(`This page could not be refreshed. ${message}`, 'error', { showArt: false, actionLabel: 'Try again', onAction: onRetry });
+        return;
+      }
       $('main-stage').innerHTML = stateCard('Could not load this page', message, {
         icon: 'pi-signal',
         tone: 'error',
@@ -5255,7 +5296,7 @@
         if (!fresh.scanStatus?.scanning) schedulePrewarm();
       } catch (err) {
         if (err?.aborted || nonce !== ui.viewNonce) return;
-        setError(err.message, () => showHome({ updateHash: false }));
+        setError(err, () => showHome({ updateHash: false }));
       }
     }
 
@@ -5271,6 +5312,7 @@
       const ttl = typeof CACHE_TTL !== 'undefined' ? CACHE_TTL.songs : 180000;
       const renderStep = typeof SONGS_RENDER_STEP === 'number' && SONGS_RENDER_STEP > 0 ? SONGS_RENDER_STEP : 150;
 
+      if (forceRefresh) ui.stageKept = false;
       if (forceRefresh && cache) {
         if (cache.songsInFlight) {
           try { cache.songsInFlight.abort(); } catch {}
@@ -6010,7 +6052,7 @@
         mountSongsStage(true);
       } catch (err) {
         if (err?.aborted || nonce !== ui.viewNonce) return;
-        setError(err.message, () => showSongs({ updateHash: false, forceRefresh: true }));
+        setError(err, () => showSongs({ updateHash: false, forceRefresh: true }));
       }
     }
 
@@ -6207,7 +6249,7 @@
         mountAlbumsStage(nextItems, nextHasMore, !append);
       } catch (err) {
         if (err?.aborted || nonce !== ui.viewNonce) return;
-        setError(err.message, () => showAlbums(ui.albumSort, { updateHash: false }));
+        setError(err, () => showAlbums(ui.albumSort, { updateHash: false }));
       }
     }
 
@@ -6335,7 +6377,7 @@
         }
       } catch (err) {
         if (err?.aborted || nonce !== ui.viewNonce) return;
-        setError(err.message, () => showAlbumDetail(albumId, { updateHash: false }));
+        setError(err, () => showAlbumDetail(albumId, { updateHash: false }));
       }
     }
 
@@ -6542,7 +6584,7 @@
         mountArtistsStage(fresh, true);
       } catch (err) {
         if (err?.aborted || nonce !== ui.viewNonce) return;
-        setError(err.message, () => showArtists({ updateHash: false }));
+        setError(err, () => showArtists({ updateHash: false }));
       }
     }
 
@@ -6596,7 +6638,7 @@
         if (typeof animateStage === 'function') animateStage();
       } catch (err) {
         if (err?.aborted || nonce !== ui.viewNonce) return;
-        setError(err.message, () => showArtistDetail(artistId, { updateHash: false }));
+        setError(err, () => showArtistDetail(artistId, { updateHash: false }));
       }
     }
 
@@ -6669,7 +6711,7 @@
         renderPlaylistsStage(list, true);
       } catch (err) {
         if (err?.aborted || nonce !== ui.viewNonce) return;
-        setError(err.message, () => showPlaylists({ updateHash: false }));
+        setError(err, () => showPlaylists({ updateHash: false }));
       }
     }
 
@@ -6731,7 +6773,7 @@
         }
       } catch (err) {
         if (err?.aborted || nonce !== ui.viewNonce) return;
-        setError(err.message, () => showPlaylistDetail(playlistId, { updateHash: false }));
+        setError(err, () => showPlaylistDetail(playlistId, { updateHash: false }));
       }
     }
 
@@ -6817,7 +6859,7 @@
         renderFavoritesStage(fav, true);
       } catch (err) {
         if (err?.aborted || nonce !== ui.viewNonce) return;
-        setError(err.message, () => showFavorites(ui.favTab, { updateHash: false }));
+        setError(err, () => showFavorites(ui.favTab, { updateHash: false }));
       }
     }
 
@@ -6878,7 +6920,7 @@
         if (typeof animateStage === 'function') animateStage();
       } catch (err) {
         if (err?.aborted || nonce !== ui.viewNonce) return;
-        setError(err.message, () => showGenres({ updateHash: false }));
+        setError(err, () => showGenres({ updateHash: false }));
       }
     }
 
@@ -6936,7 +6978,7 @@
         if (typeof animateStage === 'function') animateStage();
       } catch (err) {
         if (err?.aborted || nonce !== ui.viewNonce) return;
-        setError(err.message, () => showRecent({ updateHash: false }));
+        setError(err, () => showRecent({ updateHash: false }));
       }
     }
 
@@ -6989,7 +7031,7 @@
         if (typeof animateStage === 'function') animateStage();
       } catch (err) {
         if (err?.aborted || nonce !== ui.viewNonce) return;
-        setError(err.message, () => showExplore({ updateHash: false }));
+        setError(err, () => showExplore({ updateHash: false }));
       }
     }
 
@@ -7019,7 +7061,7 @@
         if (typeof animateStage === 'function') animateStage();
       } catch (err) {
         if (err?.aborted || nonce !== ui.viewNonce) return;
-        setError(err.message, () => showGenreDetail(genre, { updateHash: false }));
+        setError(err, () => showGenreDetail(genre, { updateHash: false }));
       }
     }
 
@@ -7049,7 +7091,7 @@
         if (typeof animateStage === 'function') animateStage();
       } catch (err) {
         if (err?.aborted || nonce !== ui.viewNonce) return;
-        setError(err.message, () => showSearch(query, { updateHash: false }));
+        setError(err, () => showSearch(query, { updateHash: false }));
       }
     }
 
@@ -7397,6 +7439,7 @@
       const menu = $('track-menu');
       const prev = trackMenuState;
       trackMenuState = null;
+      ui.keeper?.release('track-menu');
       if (prev?.triggerEl && typeof prev.triggerEl.setAttribute === 'function') {
         prev.triggerEl.setAttribute('aria-expanded', 'false');
       }
@@ -7408,6 +7451,38 @@
       if (restoreFocus && prev?.returnFocusTo && typeof prev.returnFocusTo.focus === 'function') {
         try { prev.returnFocusTo.focus({ preventScroll: true }); } catch {}
       }
+    }
+
+    function keepMenuPlace(menu, trigger, { moved, lost }) {
+      if (!ui.keeper || !trigger) return;
+      const stage = $('main-stage');
+      if (stage?.contains?.(trigger)) {
+        stage._octoStageAnimCleanup?.();
+        ui.pages?.stay();
+      }
+      ui.keeper.hold(menu.id, {
+        trigger,
+        moved,
+        lost,
+        shift: by => { menu.style.top = `${Math.round(parseFloat(menu.style.top) + by)}px`; },
+      });
+    }
+
+    function keepTrackMenu(menu, trigger) {
+      keepMenuPlace(menu, trigger, {
+        moved: again => {
+          trackMenuState.triggerEl = again;
+          trackMenuState.returnFocusTo = again;
+          again.setAttribute('aria-expanded', 'true');
+        },
+        lost: () => closeTrackMenu(),
+      });
+    }
+
+    function queuePlaceOf(song, near) {
+      const places = engine.getSnapshot().queue.map((t, i) => (t.id === song.id ? i : -1)).filter(i => i >= 0);
+      if (!places.length) return -1;
+      return places.reduce((best, i) => (Math.abs(i - near) < Math.abs(best - near) ? i : best));
     }
 
     function openTrackMenu({ song, trigger = null, isRadio = false, fromImmersive = false, queueIndex = -1 } = {}) {
@@ -7445,15 +7520,19 @@
         }
       }
       if (inQueue) {
-        addItem('queueRemove', W.menuQueueRemove, 'pi-close', () => engine.removeAt(queueIndex));
-        if (queueIndex > 0) addItem('queueUp', W.menuQueueUp, 'pi-chev-up', () => engine.moveTrack(queueIndex, queueIndex - 1));
-        if (queueIndex < engine.getSnapshot().queue.length - 1) addItem('queueDown', W.menuQueueDown, 'pi-chev-down', () => engine.moveTrack(queueIndex, queueIndex + 1));
+        const atPlace = act => from => {
+          const at = queuePlaceOf(song, Number(from?.dataset?.qMenu ?? queueIndex));
+          if (at >= 0) act(at);
+        };
+        addItem('queueRemove', W.menuQueueRemove, 'pi-close', atPlace(at => engine.removeAt(at)));
+        if (queueIndex > 0) addItem('queueUp', W.menuQueueUp, 'pi-chev-up', atPlace(at => engine.moveTrack(at, at - 1)));
+        if (queueIndex < engine.getSnapshot().queue.length - 1) addItem('queueDown', W.menuQueueDown, 'pi-chev-down', atPlace(at => engine.moveTrack(at, at + 1)));
       }
       if (canFix) {
-        addItem('fix', W.menuFix, 'pi-wrench', () => openSongFixModal(song, { trigger: returnFocusTo }));
+        addItem('fix', W.menuFix, 'pi-wrench', from => openSongFixModal(song, { trigger: from || returnFocusTo }));
       }
       if (!isRadio) {
-        addItem('details', W.menuDetails, 'pi-info', () => openSongDetailsModal(song, { trigger: returnFocusTo, isRadio }));
+        addItem('details', W.menuDetails, 'pi-info', from => openSongDetailsModal(song, { trigger: from || returnFocusTo, isRadio }));
       }
 
       if (!isRadio) {
@@ -7536,6 +7615,7 @@
         trigger.setAttribute('aria-expanded', 'true');
       }
 
+      keepTrackMenu(menu, trigger);
       placeTrackMenu(menu, trigger);
     }
 
@@ -7587,7 +7667,11 @@
       const rows = buttons.map((btn, i) => {
         const danger = btn.classList.contains('btn-danger');
         const icon = btn.querySelector('use')?.getAttribute('href') || '#pi-trash';
-        actions.set(String(i), () => btn.click());
+        const kind = Object.keys(btn.dataset).sort().join();
+        actions.set(String(i), from => {
+          const now = [...(from?.closest?.('.detail-actions')?.querySelectorAll('.in-more') || [])];
+          (now.find(b => Object.keys(b.dataset).sort().join() === kind) || btn).click();
+        });
         return `${danger && i ? '<div class="menu-sep" role="separator"></div>' : ''}<button type="button" class="menu-item${danger ? ' is-danger' : ''}" role="menuitem" data-track-menu-action="${i}"><svg class="ic" aria-hidden="true"><use href="${esc(icon)}"/></svg><span>${esc(btn.textContent.trim())}</span></button>`;
       });
       menu.innerHTML = `
@@ -7602,6 +7686,7 @@
         <div class="track-menu-list">${rows.join('')}</div>`;
       trackMenuState = { actions, returnFocusTo: trigger, triggerEl: trigger, song: null };
       trigger.setAttribute('aria-expanded', 'true');
+      keepTrackMenu(menu, trigger);
       placeTrackMenu(menu, trigger);
     }
 
@@ -9959,6 +10044,8 @@
       if (manage) manage.destroy();
       manage = null;
       if (capabilities) capabilities.reset();
+      ui.stagePage = '';
+      ui.stageKept = false;
       ui.userProfile = null;
       ui.dashboardPort = null;
       ui.extensions = [];
@@ -10377,8 +10464,9 @@
       if (!btn) return;
       ev.stopPropagation();
       const handler = trackMenuState?.actions?.get(btn.dataset.trackMenuAction);
+      const from = trackMenuState?.triggerEl || null;
       closeTrackMenu();
-      if (typeof handler === 'function') handler();
+      if (typeof handler === 'function') handler(from);
     });
 
     $('track-menu')?.addEventListener('keydown', ev => {
@@ -10413,11 +10501,15 @@
       const menu = $('item-context-menu');
       const prev = itemMenuState;
       itemMenuState = null;
+      ui.keeper?.release('item-context-menu');
       if (menu && !menu.hidden) {
         closeOverlay(menu, 140);
       }
       if (restoreFocus && prev?.triggerEl && typeof prev.triggerEl.focus === 'function') {
-        try { prev.triggerEl.focus({ preventScroll: true }); } catch {}
+        try {
+          prev.triggerEl.focus({ preventScroll: true });
+          if (doc.activeElement !== prev.triggerEl) prev.triggerEl.closest?.('[data-m-grid]')?.focus({ preventScroll: true });
+        } catch {}
       }
     }
 
@@ -10685,6 +10777,13 @@
         <div class="menu-sep" role="separator"></div>
         <div class="item-menu-list">${rows.join('')}</div>`;
       itemMenuState = { actions, triggerEl: opts.triggerEl || null };
+      keepMenuPlace(menu, opts.triggerEl, {
+        moved: again => {
+          itemMenuState.triggerEl = again;
+          opts.triggerEl = again;
+        },
+        lost: () => closeItemContextMenu(),
+      });
 
       openOverlay(menu);
       const winW = window.innerWidth || 1280;
@@ -10897,6 +10996,7 @@
         pop.hidden = false;
         if (ui.backLayers) openBackLayer('radio-mix-popover');
         clampPopoverToViewport(pop, liveTrigger, 320);
+        ui.keeper?.hold('radio-mix-popover', { trigger: liveTrigger, moved: again => again.setAttribute('aria-expanded', 'true') });
         if (liveTrigger) liveTrigger.setAttribute('aria-expanded', 'true');
         pop.querySelector('[data-rmp-slider]')?.focus();
       } else {
@@ -10906,6 +11006,7 @@
         rmpDragging = false;
         const liveTrigger = getRadioMixTrigger();
         pop.hidden = true;
+        ui.keeper?.release('radio-mix-popover');
         ui.backLayers?.closed('radio-mix-popover');
         if (liveTrigger) liveTrigger.setAttribute('aria-expanded', 'false');
         radioMixTriggerSource = '';
@@ -11506,6 +11607,7 @@
     // The top bar gains its glass only once the page has scrolled under it
     const syncScrolled = () => {
       doc.body.classList.toggle('is-scrolled', window.scrollY > 4);
+      if (ui.keeper?.stays()) return;
       if (isItemContextMenuOpen()) closeItemContextMenu();
       if (typeof isTrackMenuOpen === 'function' && isTrackMenuOpen()) closeTrackMenu();
       if ($('track-action-menu') && !$('track-action-menu').hidden) setTrackMenuOpen(false);

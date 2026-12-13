@@ -5901,6 +5901,9 @@ test('T-W1g: modal-fix class cleanup within 190ms, #imm-more radio visibility, #
   currentSnap = { ...currentSnap, track: null, activeRadio: { name: 'Jazz FM', streamUrl: 'https://radio.example/stream' } };
   api.renderPlayerChrome(currentSnap);
   assert.equal(immMore.hidden, true);
+  assert.equal(trackMenu.hidden, false, 'a row\'s menu is not the player bar\'s to close');
+  api.openTrackMenu({ song: { id: 's1', title: 'Wick Man' }, trigger: immMore });
+  api.renderPlayerChrome(currentSnap);
   assert.equal(trackMenu.hidden, true);
 
   currentSnap = { ...currentSnap, track: { id: 's1', title: 'Wick Man', artist: 'Drake', album: 'FATD' }, activeRadio: null };

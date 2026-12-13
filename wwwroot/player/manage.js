@@ -557,6 +557,15 @@
       hosts.pop.appendChild(el);
       pop = { el, kind, anchor };
       if (anchor?.setAttribute) anchor.setAttribute('aria-expanded', 'true');
+      deps.keeper?.hold('manage-pop', {
+        trigger: anchor,
+        steady: false,
+        moved: again => {
+          pop.anchor = again;
+          again.setAttribute('aria-expanded', 'true');
+        },
+        lost: () => closePop(),
+      });
       if (!isPhone() && anchor?.getBoundingClientRect) {
         const r = anchor.getBoundingClientRect();
         const width = el.offsetWidth || 320;
@@ -580,6 +589,7 @@
       if (!pop) return;
       const p = pop;
       pop = null;
+      deps.keeper?.release('manage-pop');
       if (typeof p.cleanup === 'function') p.cleanup();
       if (p.anchor?.setAttribute) p.anchor.setAttribute('aria-expanded', 'false');
       p.el.remove();
@@ -1441,6 +1451,14 @@
         }
       }
 
+      function bringTo(id, top) {
+        const at = findIndexById(id);
+        if (at < 0) return false;
+        win.scrollBy({ top: spacer.getBoundingClientRect().top + heights.topOf(Math.floor(at / perRow)) - top, left: 0, behavior: 'instant' });
+        paint(true);
+        return true;
+      }
+
       function continueScroll() {
         if (pendingScroll === null) return;
         const returnTo = deps.returnScroll?.();
@@ -1927,8 +1945,8 @@
           anchor,
           triggerEl,
           canSelectMultiple: true,
-          onSelectRow: () => pick(i, { toggle: true }),
-          onPlay: () => (isMultiSelection ? playSelection() : playAt(i)),
+          onSelectRow: () => pick(findIndexById(id), { toggle: true }),
+          onPlay: () => (isMultiSelection ? playSelection() : playAt(findIndexById(id))),
           onPlayNext: () => deps.playNextItems?.(kind, isMultiSelection ? menuItems : [item]),
           onAddToQueue: () => deps.enqueueItems?.(kind, isMultiSelection ? menuItems : [item]),
           onAddToPlaylist: isMultiSelection ? () => addToPlaylist() : undefined,
@@ -2429,6 +2447,7 @@
             || (ae && ae === doc.body)
           );
         },
+        bringTo,
         memory: () => ({ scrollY: win.scrollY || 0, selection: sel.save(), active, layout: layoutKey, heights: heights.snapshot() }),
         teardown() {
           alive = false;
@@ -2546,6 +2565,7 @@
       splitTarget,
       buildSingleTarget,
       decoratePlaylistDetail,
+      bringTo: (id, top) => Boolean(list?.bringTo?.(id, top)),
       isSheetOpen: () => Boolean(inspector?.isSheetOpen() || smart?.isOpen()),
       backSheets,
       hasUnsaved: () => Boolean(inspector?.hasUnsaved() || smart?.hasUnsaved()),

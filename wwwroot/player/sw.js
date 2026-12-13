@@ -24,6 +24,7 @@ const SHELL_ASSETS = [
   '/player/scrobble-links.css',
   '/player/back-layers.js',
   '/player/page-scroll.js',
+  '/player/stage-keeper.js',
   '/player/queue-drag.js',
   '/player/phone-rows.css',
   '/player/player-pages.js',
