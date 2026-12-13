@@ -203,6 +203,7 @@ impl Move {
                     from_year: None,
                     to_year: None,
                     genre: None,
+                    seed: 0,
                 },
                 QueryScope::All,
             )
