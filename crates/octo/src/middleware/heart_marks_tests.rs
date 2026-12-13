@@ -20,7 +20,7 @@ fn marks() -> Vec<(String, DateTime<Utc>)> {
 fn a_marked_song_anywhere_in_a_json_answer_reads_as_a_favorite() {
     let body = br#"{"subsonic-response":{"status":"ok","album":{"id":"al-1","song":[{"id":"ext-a","title":"A"},{"id":"nd-b","title":"B"}]}}}"#;
 
-    let marked = mark(body, &marks()).expect("changed");
+    let marked = mark(body, &marks(), None).expect("changed");
     let value: Value = serde_json::from_slice(&marked).expect("JSON");
     let songs = &value["subsonic-response"]["album"]["song"];
     assert_eq!(songs[0]["starred"], "2026-10-14T22:00:00.000Z");
@@ -31,14 +31,14 @@ fn a_marked_song_anywhere_in_a_json_answer_reads_as_a_favorite() {
 #[test]
 fn a_single_song_and_xml_answers_are_marked_too() {
     let json = br#"{"subsonic-response":{"status":"ok","song":{"id":"ext-a","title":"A"}}}"#;
-    let marked: Value = serde_json::from_slice(&mark(json, &marks()).expect("changed")).expect("JSON");
+    let marked: Value = serde_json::from_slice(&mark(json, &marks(), None).expect("changed")).expect("JSON");
     assert_eq!(
         marked["subsonic-response"]["song"]["starred"],
         "2026-10-14T22:00:00.000Z"
     );
 
     let xml = br#"<subsonic-response xmlns="http://subsonic.org/restapi" status="ok"><searchResult3><song id="ext-a" title="A"></song><song id="nd-b" title="B"></song></searchResult3></subsonic-response>"#;
-    let marked = String::from_utf8(mark(xml, &marks()).expect("changed")).expect("UTF-8");
+    let marked = String::from_utf8(mark(xml, &marks(), None).expect("changed")).expect("UTF-8");
     assert!(
         marked.contains(r#"id="ext-a" title="A" starred="2026-10-14T22:00:00.000Z""#),
         "{marked}"
@@ -50,13 +50,13 @@ fn a_single_song_and_xml_answers_are_marked_too() {
 fn a_song_that_says_when_it_was_starred_keeps_it_and_nothing_else_changes() {
     let starred =
         br#"{"subsonic-response":{"status":"ok","song":{"id":"ext-a","starred":"2020-01-01T00:00:00Z"}}}"#;
-    assert!(mark(starred, &marks()).is_none());
+    assert!(mark(starred, &marks(), None).is_none());
     let folder =
         br#"{"subsonic-response":{"status":"ok","directory":{"child":[{"id":"ext-a","isDir":true}]}}}"#;
-    assert!(mark(folder, &marks()).is_none());
+    assert!(mark(folder, &marks(), None).is_none());
     let failed = br#"{"subsonic-response":{"status":"failed","song":{"id":"ext-a"}}}"#;
-    assert!(mark(failed, &marks()).is_none());
-    assert!(mark(b"not an answer", &marks()).is_none());
+    assert!(mark(failed, &marks(), None).is_none());
+    assert!(mark(b"not an answer", &marks(), None).is_none());
 }
 
 /// The body's length as the handler read it, up to 70 MB.
@@ -92,4 +92,30 @@ async fn a_large_import_reaches_its_handler_while_a_mark_waits() {
         let read = response.into_body().collect().await.expect("body").to_bytes();
         assert_eq!(read.as_ref(), size.to_string().as_bytes(), "{path}");
     }
+}
+
+fn likes() -> LikedIndex {
+    let rows = [r#"{"id":"nd-angel","title":"Angel","artist":"Massive Attack","duration":379,"starred":"2024-03-01T10:00:00Z"}"#]
+        .map(|row| octo_core::json::dom::Node::parse(row).expect("a row"));
+    LikedIndex::new(&rows)
+}
+
+#[test]
+fn an_online_row_of_a_song_they_like_shows_its_heart_and_a_library_row_is_left_alone() {
+    let body = br#"{"subsonic-response":{"status":"ok","searchResult3":{"song":[
+        {"id":"ext-1","isDir":false,"title":"Angel","artist":"Massive Attack","duration":380,"isExternal":true},
+        {"id":"ext-2","isDir":false,"title":"Angel","artist":"Massive Attack","duration":380,"isExternal":false},
+        {"id":"ext-3","isDir":false,"title":"Teardrop","artist":"Massive Attack","duration":331,"isExternal":true}],
+        "album":[{"id":"ext-al","isDir":true,"title":"Angel","artist":"Massive Attack","isExternal":true}]}}}"#;
+    let marked = mark(body, &[], Some(&likes())).expect("changed");
+    let value: Value = serde_json::from_slice(&marked).expect("JSON");
+    let found = &value["subsonic-response"]["searchResult3"];
+    assert_eq!(found["song"][0]["starred"], "2024-03-01T10:00:00Z");
+    assert!(found["song"][1].get("starred").is_none());
+    assert!(found["song"][2].get("starred").is_none());
+    assert!(found["album"][0].get("starred").is_none());
+
+    let xml = br#"<subsonic-response xmlns="http://subsonic.org/restapi" status="ok"><searchResult3><song id="ext-1" isDir="false" title="Angel" artist="Massive Attack" duration="380" isExternal="true"></song></searchResult3></subsonic-response>"#;
+    let marked = String::from_utf8(mark(xml, &[], Some(&likes())).expect("changed")).expect("UTF-8");
+    assert!(marked.contains(r#"starred="2024-03-01T10:00:00Z""#), "{marked}");
 }

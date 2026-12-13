@@ -1,6 +1,7 @@
 //! `star`, `unstar`, `getStarred`, `getStarred2`, `setRating`, `scrobble` and `reportPlayback`.
 
 use std::net::IpAddr;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -13,7 +14,7 @@ use octo_core::common::dotnet::is_blank;
 use octo_core::common::playlist_id_helper;
 use octo_core::last_fm::last_fm_radio_refresh_policy;
 use octo_core::last_fm::last_fm_scrobble_service::LastFmTrack;
-use octo_core::models::domain::Song;
+use octo_core::models::domain::{Song, explicit_status};
 use octo_core::models::radio::LastFmRadioPlay;
 use octo_core::settings::{HeartDownloadStep, LibraryAction, LibraryRatingScope};
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
@@ -46,6 +47,7 @@ use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::last_fm::LastFmRadioTrackResolver;
 use crate::services::last_fm::last_fm_radio_track_resolver::ScrobbleDetails;
 use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
+use crate::services::library::liked_songs::Listed;
 use crate::services::library::{IgnoredRating, RatingActionRequest, RatingIgnored};
 use crate::services::listening::{self, AlbumLookup, Play as ListeningPlay};
 use crate::services::outside_music::{OUTSIDE_OFF, action_saves_outside, outside_saves};
@@ -425,6 +427,64 @@ async fn landed_holder(state: &AppState, call: &SubsonicCall) -> Option<String> 
     let credential = SubsonicCredential::from(&call.parameters)?;
     let who = signed_in_user(state, call).await.ok()?;
     Some(StarOnArrival::holder_name(&credential, Some(&who)))
+}
+
+/// How long taking a heart back waits for the listener's likes, when none are kept.
+const LIKES_WAIT: Duration = Duration::from_secs(5);
+
+/// The library songs the caller likes that are the same recordings as the outside songs among
+/// `ids`. Lists show those outside songs with the library copy's heart, so taking the heart back
+/// on one takes it back on the copy. An outside song with a heart of its own only loses that.
+async fn liked_copies(state: &AppState, call: &SubsonicCall, ids: &[(&str, String)]) -> Vec<String> {
+    let mut listed: Vec<(&str, Listed)> = ids
+        .iter()
+        .filter(|(key, _)| *key == "id")
+        .filter_map(|(_, id)| {
+            let routing = state.external_id_registry.lookup(id)?.snapshot();
+            (routing.kind == RoutingKind::Song).then(|| {
+                let listed = Listed {
+                    title: routing.title.unwrap_or_default(),
+                    artist: routing.artist.unwrap_or_default(),
+                    seconds: routing.shown_duration.or(routing.duration).map(f64::from),
+                    isrcs: routing.isrc.into_iter().collect(),
+                    words: explicit_status::for_clients(routing.explicit_content).to_string(),
+                };
+                (id.as_str(), listed)
+            })
+        })
+        .collect();
+    if listed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(who) = signed_in_user(state, call).await else {
+        return Vec::new();
+    };
+    let own_hearts = SubsonicCredential::from(&call.parameters)
+        .map(|credential| {
+            let holder = StarOnArrival::holder_name(&credential, Some(&who));
+            state.star_on_arrival.marks(&holder)
+        })
+        .unwrap_or_default();
+    listed.retain(|(id, _)| {
+        !own_hearts.iter().any(|(hearted, _)| hearted == id) && !state.family_saved.is_saved(&who, id)
+    });
+    if listed.is_empty() {
+        return Vec::new();
+    }
+    let likes = match state.generated_playlists.likes(&who, &call.parameters) {
+        (Some(kept), _) => Some(kept),
+        (None, Some(reading)) => tokio::time::timeout(LIKES_WAIT, reading).await.ok().flatten(),
+        (None, None) => None,
+    };
+    let Some(likes) = likes else {
+        return Vec::new();
+    };
+    listed
+        .iter()
+        .filter(|(id, _)| likes.by_id(id).is_none())
+        .filter_map(|(_, listed)| likes.same_recording(listed))
+        .map(|liked| liked.id.clone())
+        .collect()
 }
 
 /// The outside songs and albums one star carried, with what a heart does for this person and
@@ -911,6 +971,11 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
                 taken_back.push(id);
             }
             None => outside.push((key, id)),
+        }
+    }
+    for copy in liked_copies(&state, &call, &outside).await {
+        if !library.iter().any(|(_, id)| *id == copy) {
+            library.push(("id", copy));
         }
     }
     let mapped = !taken_back.is_empty();

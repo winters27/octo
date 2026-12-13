@@ -54,6 +54,7 @@ pub use octo_core::library::generated_playlist_service::GeneratedPlaylist;
 
 use super::artist_country::CountryLibrary;
 use super::for_you_lists::{CatalogSeed, Entry, NewReleasesBuilder, mint};
+use super::liked_songs::{LikedIndex, LikedSongs, Reading};
 use crate::services::family::{FamilyStore, kid_filter};
 use crate::services::framework::{DotnetDictionary, MemoryCache};
 use crate::services::last_fm::{LastFmService, OperationCanceled};
@@ -283,6 +284,8 @@ pub struct GeneratedPlaylistService {
     marks: MemoryCache<Arc<MarksById>>,
     /// The same read's songs, as Navidrome described them, for Liked Songs.
     starred_songs: MemoryCache<Arc<Vec<Node>>>,
+    /// The same songs, ready to be told from a song found online.
+    liked_songs: Arc<LikedSongs>,
     /// Ratings set through Octo, per listener, with when: Navidrome lists ratings only on
     /// hearted songs, so these keep the rest of a list current for as long as a read of the
     /// hearts is (a rating changed in another app since is not seen here).
@@ -342,6 +345,7 @@ impl GeneratedPlaylistService {
             draw_gate: OnceLock::new(),
             marks: MemoryCache::new(256),
             starred_songs: MemoryCache::new(256),
+            liked_songs: Arc::default(),
             rated: Mutex::new(HashMap::new()),
             state: Mutex::new(Mixes::default()),
             for_you: None,
@@ -2084,6 +2088,29 @@ impl GeneratedPlaylistService {
     pub fn forget_marks(&self, username: &str) {
         self.marks.forget(&marks_key(username));
         self.starred_songs.forget(&marks_key(username));
+        self.liked_songs.forget(username);
+    }
+
+    /// What the listener likes, for telling which songs found online they already like: what is
+    /// kept, and the read that brings it up to date when one is needed. Call it only for a
+    /// caller who is signed in, or with a sign-in the read itself puts to the proof.
+    pub fn likes(
+        self: &Arc<Self>,
+        username: &str,
+        auth: &IndexMap<String, String>,
+    ) -> (Option<Arc<LikedIndex>>, Option<Reading>) {
+        if dotnet::is_blank(username) {
+            return (None, None);
+        }
+        self.liked_songs.look(username, || {
+            let (service, username, auth) = (Arc::clone(self), username.to_string(), auth.clone());
+            Box::pin(async move {
+                match service.starred_songs.get(&marks_key(&username)) {
+                    Some(songs) => Some(songs),
+                    None => Some(service.read_starred(&username, &auth).await?.1),
+                }
+            })
+        })
     }
 
     /// Drops all cached and persisted playlist state for a removed person without affecting anyone else.
@@ -2095,6 +2122,7 @@ impl GeneratedPlaylistService {
         let marks = marks_key(username);
         self.marks.forget(&marks);
         self.starred_songs.forget(&marks);
+        self.liked_songs.forget(username);
         self.last_liked.lock().shift_remove(&user);
         self.rated.lock().remove(&user);
         self.listener_songs.lock().remove(&user);

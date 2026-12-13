@@ -34,6 +34,7 @@ pub mod library_tag_edits;
 pub mod library_walk;
 pub mod library_write_gate;
 pub mod library_youtube_check;
+pub mod liked_songs;
 pub mod missing_rows;
 pub mod navidrome_playlist_api;
 pub mod navidrome_song_list;

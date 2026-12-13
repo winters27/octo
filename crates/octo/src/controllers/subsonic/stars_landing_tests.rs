@@ -47,8 +47,7 @@ impl Respond for LandingNavidrome {
             navidrome_json(&json!({ "subsonic-response": response }).to_string())
         };
         let song = |id: &str, starred: bool| {
-            let mut song =
-                json!({"id": id, "title": "Teardrop", "artist": "Massive Attack", "albumId": "al-1"});
+            let mut song = json!({"id": id, "title": "Teardrop", "artist": "Massive Attack", "albumId": "al-1", "duration": 331});
             if starred {
                 song["starred"] = json!("2026-10-14T22:00:00.000Z");
             }
@@ -421,4 +420,79 @@ async fn hearts_sent_again_while_it_downloads_end_as_one_favorite() {
     assert_eq!(t.calls_to("star").await.len(), 1);
     assert_eq!(t.starred2_ids(&alice).await, [LANDED]);
     assert!(t.song_starred(&alice, &song).await.is_some());
+}
+
+/// The online row of a song someone already likes in the library shows that heart, read once for
+/// all their rows, and only theirs; taking the heart back on it takes it off the library copy.
+#[tokio::test]
+async fn the_online_row_of_a_song_they_already_like_shows_the_heart_and_takes_it_back() {
+    let t = Landing::new(false).await;
+    let song = t.teardrop();
+    let alice = arpeggi("alice");
+    t.star(&alice, LANDED).await;
+
+    for _ in 0..3 {
+        assert_eq!(
+            t.song_starred(&alice, &song).await.as_deref(),
+            Some("2026-10-14T22:00:00.000Z")
+        );
+    }
+    assert_eq!(t.calls_to("getStarred2").await.len(), 1);
+    let refused = get(
+        &t.app,
+        &format!(
+            "/rest/getSong.view?{}&f=json&id={song}",
+            auth("alice", "bad", "Arpeggi")
+        ),
+    )
+    .await;
+    assert!(!refused.text().contains("starred"), "{}", refused.text());
+
+    t.unstar(&alice, &song).await;
+    assert_eq!(
+        t.calls_to("unstar").await,
+        [("alice".to_string(), vec![LANDED.to_string()])]
+    );
+    assert!(t.song_starred(&alice, &song).await.is_none());
+    assert!(t.state.acquisition_tracker.all().is_empty(), "nothing is fetched");
+}
+
+/// Likes an import brought for someone Octo cannot sign in as wait for their own next request,
+/// go in as them, oldest first, and fetch nothing.
+#[tokio::test]
+async fn imported_likes_wait_for_their_owner_and_go_in_as_them() {
+    use crate::services::imports::import_likes::LikedSong;
+    let t = Landing::new(true).await;
+    let likes = t.state.imports.likes();
+    let songs = || {
+        [("new", "nd-new", "2024"), ("old", LANDED, "2020")]
+            .map(|(key, id, year)| LikedSong {
+                key: key.into(),
+                library_id: Some(id.into()),
+                liked_utc: format!("{year}-01-01T00:00:00.000Z"),
+            })
+            .to_vec()
+    };
+    likes.follow("alice", songs, chrono::Utc::now()).await;
+    assert!(likes.wants_sign_in("alice"));
+    let ping = |sign_in: String| format!("/rest/ping.view?{sign_in}&f=json");
+    get(&t.app, &ping(arpeggi("carol"))).await;
+    get(&t.app, &ping(auth("alice", "bad", "Arpeggi"))).await;
+    assert!(likes.wants_sign_in("alice"), "only alice herself will do");
+    assert!(t.calls_to("star").await.is_empty());
+
+    get(&t.app, &ping(arpeggi("alice"))).await;
+    assert!(!likes.wants_sign_in("alice"));
+    likes.follow("alice", songs, chrono::Utc::now()).await;
+    let given = [LANDED, "nd-new"].map(|id| ("alice".to_string(), vec![id.to_string()]));
+    assert_eq!(t.calls_to("star").await, given);
+
+    t.unstar(&arpeggi("alice"), LANDED).await;
+    likes.follow("alice", songs, chrono::Utc::now()).await;
+    assert_eq!(
+        t.calls_to("star").await.len(),
+        2,
+        "a heart taken back stays taken back"
+    );
+    assert!(t.state.acquisition_tracker.all().is_empty(), "nothing is fetched");
 }
