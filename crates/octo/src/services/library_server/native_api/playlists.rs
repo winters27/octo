@@ -14,6 +14,7 @@ use super::super::LibraryServer;
 use super::super::query::{LibraryScope, SongItem};
 use super::catalog::{PRESENT_SONG, scope_sql, song_value, unique};
 use super::{CHUNK, Call, Page, Reply, RowPlan, Viewer, flag, sort_of, user_data_reply, value, values};
+use crate::services::accounts::Principal;
 use crate::services::user_data::{ItemType, PlaylistRecord, UpdatePlaylistPatch};
 
 /// Most albums, artists and discs one add names, Navidrome's `maxContainerIDs`.
@@ -90,17 +91,24 @@ impl LibraryServer {
     async fn playlist_value(
         &self,
         record: &PlaylistRecord,
+        principal: &Principal,
         scope: &LibraryScope,
         owner_ids: &HashMap<String, String>,
     ) -> Value {
         let summary = if record.is_smart() {
-            self.summarize_smart_playlist(record, scope).await
+            self.summarize_smart_playlist(record, principal, scope).await
         } else {
-            self.summarize_manual_playlist(record, scope).await
+            self.summarize_manual_playlist(record, principal, scope).await
         };
-        let (song_count, duration, rules) = match summary {
-            Ok(view) => (view.song_count, view.duration, view.smart_rules),
-            Err(_) => (0, 0, None),
+        let (song_count, duration, rules, changed, from_file) = match summary {
+            Ok(view) => (
+                view.song_count,
+                view.duration,
+                view.smart_rules,
+                view.changed,
+                view.from_file,
+            ),
+            Err(_) => (0, 0, None, record.updated_utc.clone(), false),
         };
         json!({
             "id": record.id,
@@ -113,12 +121,12 @@ impl LibraryServer {
             "ownerId": owner_ids.get(&record.owner.to_ascii_lowercase()).cloned().unwrap_or_default(),
             "public": record.public,
             "path": "",
-            "sync": false,
+            "sync": from_file,
             "rules": rules,
-            "evaluatedAt": if record.is_smart() { json!(record.updated_utc) } else { Value::Null },
+            "evaluatedAt": if record.is_smart() { json!(changed) } else { Value::Null },
             "uploadedImage": "",
             "createdAt": record.created_utc,
-            "updatedAt": record.updated_utc,
+            "updatedAt": changed,
         })
     }
 
@@ -150,7 +158,10 @@ impl LibraryServer {
         let scope = call.scope();
         let mut items = Vec::with_capacity(records.len());
         for record in &records {
-            items.push(self.playlist_value(record, &scope, &owner_ids).await);
+            items.push(
+                self.playlist_value(record, &call.principal, &scope, &owner_ids)
+                    .await,
+            );
         }
         let (sort, desc) = sort_of(params);
         let text_key = |item: &Value, key: &str| item[key].as_str().unwrap_or("").to_lowercase();
@@ -180,7 +191,7 @@ impl LibraryServer {
     async fn native_playlist_detail(&self, call: &Call<'_>, id: &str) -> Reply {
         match self.readable_playlist(call, id).await {
             Ok(record) => Reply::json(
-                self.playlist_value(&record, &call.scope(), &self.owner_ids().await)
+                self.playlist_value(&record, &call.principal, &call.scope(), &self.owner_ids().await)
                     .await,
             ),
             Err(reply) => reply,
@@ -245,7 +256,7 @@ impl LibraryServer {
             .await
         {
             Ok(updated) => Reply::json(
-                self.playlist_value(&updated, &call.scope(), &self.owner_ids().await)
+                self.playlist_value(&updated, &call.principal, &call.scope(), &self.owner_ids().await)
                     .await,
             ),
             Err(error) => user_data_reply(&error),

@@ -2,13 +2,13 @@
 //!
 //! Embedded art is read from audio files via `octo_media::tags::TagFile` (with a `lofty` fallback
 //! for containers `TagFile` does not open) on Tokio's blocking pool so worker threads never wait
-//! on disk I/O or image decoding. Sidecar images in the track's or album's folder act as fallback
-//! (or primary for albums without embedded art). Real artwork always returns `Last-Modified` and
+//! on disk I/O or image decoding. A [`CoverTarget`] names the images and songs to try, best first,
+//! and the first readable picture is served. Real artwork always returns `Last-Modified` and
 //! `ETag` headers; missing artwork returns `None` so callers can answer with a stand-in that
 //! carries no `Last-Modified` header and is never cached as real art.
 
 use std::io::BufReader;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,7 +22,7 @@ use tokio::sync::Semaphore;
 
 use crate::services::gate::file_lock::with_header_lock;
 
-use super::query::CoverTarget;
+use super::query::{CoverSource, CoverTarget};
 
 /// Allowed bounds for the Subsonic `size` cover parameter (pixels on the longer side).
 const MIN_COVER_SIZE: u32 = 32;
@@ -38,29 +38,6 @@ static COVER_EXTRACT_SEMAPHORE: LazyLock<Arc<Semaphore>> =
 pub fn available_cover_extract_permits() -> usize {
     COVER_EXTRACT_SEMAPHORE.available_permits()
 }
-
-/// Standard sidecar cover filenames checked when `folder.images` is empty or unavailable.
-const FALLBACK_SIDECAR_NAMES: &[&str] = &[
-    "cover.jpg",
-    "cover.jpeg",
-    "cover.png",
-    "cover.webp",
-    "folder.jpg",
-    "folder.jpeg",
-    "folder.png",
-    "folder.webp",
-    "front.jpg",
-    "front.jpeg",
-    "front.png",
-    "album.jpg",
-    "album.jpeg",
-    "album.png",
-    "artwork.jpg",
-    "artwork.png",
-];
-
-/// Preferred sidecar filename stems in priority order when selecting from `folder.images`.
-const PREFERRED_STEMS: &[&str] = &["cover", "folder", "front", "album", "artwork", "thumb"];
 
 /// Extracted (and optionally resized) artwork ready to send as an HTTP image response.
 #[derive(Debug, Clone)]
@@ -97,16 +74,13 @@ fn extract_cover_sync(target: &CoverTarget, requested_size: Option<i32>) -> Opti
         .filter(|&sz| sz > 0)
         .map(|sz| (sz as u32).clamp(MIN_COVER_SIZE, MAX_COVER_SIZE));
 
-    let found = if target.prefer_embedded {
-        read_embedded_from_target(target).or_else(|| read_sidecar_from_target(target))
-    } else {
-        read_sidecar_from_target(target).or_else(|| read_embedded_from_target(target))
-    };
-
-    let (raw_bytes, source_path) = found?;
-    if raw_bytes.is_empty() {
-        return None;
-    }
+    let (raw_bytes, source_path) = target.sources.iter().find_map(|source| {
+        let (bytes, path) = match source {
+            CoverSource::Image(path) => (read_bounded_sidecar(path)?, path),
+            CoverSource::Embedded(path) => (read_embedded_picture(path)?, path),
+        };
+        Some((bytes, path.clone()))
+    })?;
 
     let (final_bytes, content_type) = match clamped_size {
         Some(max_side) => match cover_image::shrink_to(&raw_bytes, max_side, RESIZE_JPEG_QUALITY) {
@@ -129,12 +103,6 @@ fn extract_cover_sync(target: &CoverTarget, requested_size: Option<i32>) -> Opti
         last_modified,
         etag,
     })
-}
-
-fn read_embedded_from_target(target: &CoverTarget) -> Option<(Vec<u8>, PathBuf)> {
-    let path = target.audio_path.as_deref()?;
-    let data = read_embedded_picture(path)?;
-    Some((data, path.to_path_buf()))
 }
 
 fn read_embedded_picture(path: &Path) -> Option<Vec<u8>> {
@@ -185,46 +153,6 @@ fn read_bounded_sidecar(path: &Path) -> Option<Vec<u8>> {
     (!bytes.is_empty()).then_some(bytes)
 }
 
-fn read_sidecar_from_target(target: &CoverTarget) -> Option<(Vec<u8>, PathBuf)> {
-    let dir = target.folder_dir.as_deref()?;
-    if !dir.is_dir() {
-        return None;
-    }
-    if !target.folder_images.is_empty() {
-        let mut candidates: Vec<&str> = target.folder_images.iter().map(String::as_str).collect();
-        candidates.sort_by_key(|name| sidecar_rank(name));
-        for name in candidates {
-            let candidate = dir.join(name);
-            if let Some(bytes) = read_bounded_sidecar(&candidate) {
-                return Some((bytes, candidate));
-            }
-        }
-    }
-    if target.folder_indexed {
-        return None;
-    }
-    for name in FALLBACK_SIDECAR_NAMES {
-        let candidate = dir.join(name);
-        if let Some(bytes) = read_bounded_sidecar(&candidate) {
-            return Some((bytes, candidate));
-        }
-    }
-    None
-}
-
-fn sidecar_rank(filename: &str) -> (usize, String) {
-    let lower = filename.to_ascii_lowercase();
-    let stem = Path::new(&lower)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    let pos = PREFERRED_STEMS
-        .iter()
-        .position(|&p| p == stem)
-        .unwrap_or(PREFERRED_STEMS.len());
-    (pos, lower)
-}
-
 fn cache_headers_for(path: &Path, byte_len: usize, size: Option<u32>) -> (String, String) {
     let modified = std::fs::metadata(path)
         .and_then(|meta| meta.modified())
@@ -262,11 +190,10 @@ mod tests {
         std::fs::write(&small, jpeg_stub).expect("write fallback sidecar");
 
         let target = CoverTarget {
-            audio_path: None,
-            folder_dir: Some(dir.path().to_path_buf()),
-            folder_images: vec!["cover.jpg".to_string(), "folder.jpg".to_string()],
-            folder_indexed: true,
-            prefer_embedded: false,
+            sources: vec![
+                CoverSource::Image(dir.path().join("cover.jpg")),
+                CoverSource::Image(dir.path().join("folder.jpg")),
+            ],
         };
         let extracted = extract_cover_with_semaphore(Arc::clone(&sem), target, None)
             .await
@@ -290,11 +217,7 @@ mod tests {
             .expect("acquire exclusive header lock");
 
         let target = CoverTarget {
-            audio_path: Some(audio),
-            folder_dir: None,
-            folder_images: Vec::new(),
-            folder_indexed: false,
-            prefer_embedded: true,
+            sources: vec![CoverSource::Embedded(audio)],
         };
         let task = tokio::spawn(extract_cover_with_semaphore(Arc::clone(&sem), target, None));
 

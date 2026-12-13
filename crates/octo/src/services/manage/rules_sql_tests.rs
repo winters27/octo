@@ -73,6 +73,7 @@ async fn fields_lib() -> TestLib {
             explicit: "c".into(),
             compilation: true,
             has_cover_art: true,
+            lyrics: "[]".into(),
             created_ms: CREATED_MS + 10 * DAY_MS,
             ..TestSong::new("s02", "hello there")
         },
@@ -96,7 +97,9 @@ async fn fields_lib() -> TestLib {
             date: "2010-01-02".into(),
             duration: 300.0,
             explicit: "explicit".into(),
-            lyrics: "embedded words".into(),
+            lyrics:
+                r#"[{"lang":"xxx","line":[{"value":"Embedded words"},{"value":"last line"}],"synced":false}]"#
+                    .into(),
             tags: r#"{"mood":["sad"]}"#.into(),
             created_ms: CREATED_MS + 30 * DAY_MS,
             ..TestSong::new("s04", "Ünïcode Title")
@@ -254,6 +257,9 @@ async fn each_field_and_comparison_matches_its_songs() {
         (one("hascover", "is", json!(false)), vec!["s04", "s07", "s08"]),
         (one("haslyrics", "is", json!(true)), vec!["s03", "s04"]),
         (one("haslyrics", "is", json!(false)), vec!["s01", "s02"]),
+        (one("lyrics", "contains", json!("embedded WORDS")), vec!["s04"]),
+        (one("lyrics", "contains", json!("value")), vec![]),
+        (one("lyrics", "ispresent", json!("")), vec!["s04"]),
         (one("explicitstatus", "is", json!("explicit")), vec!["s01", "s04"]),
         (one("explicitstatus", "is", json!("clean")), vec!["s02"]),
         (

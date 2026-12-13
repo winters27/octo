@@ -688,3 +688,197 @@ async fn reread_candidates_handles_racy_deadline_overlap_and_returns_full_limit(
     assert_eq!(unique_sks.len(), 3);
     kit.close().await;
 }
+
+async fn newest_albums(kit: &Kit) -> Vec<String> {
+    use crate::services::library_server::query::{AlbumListQuery, AlbumListSort, LibraryQuery, LibraryScope};
+    LibraryQuery::new(kit.store.clone())
+        .get_album_list(
+            AlbumListQuery {
+                sort: AlbumListSort::Newest,
+                size: 50,
+                offset: 0,
+                from_year: None,
+                to_year: None,
+                genre: None,
+                seed: 0,
+            },
+            LibraryScope::All,
+        )
+        .await
+        .expect("the newest albums")
+        .into_iter()
+        .map(|album| album.name)
+        .collect()
+}
+
+async fn added_at(kit: &Kit, path: &str) -> i64 {
+    kit.query_with(
+        "SELECT created_utc FROM song WHERE rel_path = ?1",
+        path.as_bytes().to_vec(),
+        |row| row.get(0),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_first_scan_orders_recently_added_by_the_files_times() {
+    const YEAR_MS: i64 = 365 * 86_400_000;
+    let kit = Kit::new().await;
+    for n in 1..=30u32 {
+        let made = if n == 30 { 5 } else { 1 } * YEAR_MS;
+        kit.fs.write(
+            &format!("A/{n:02}.flac"),
+            &song(&format!("Song {n}"), "Oldest", "Ar", n),
+            ns(KIT_START_MS - made),
+        );
+    }
+    for (folder, album, years) in [("B", "Newest", 1), ("C", "Middle", 3)] {
+        kit.fs.write(
+            &format!("{folder}/1.flac"),
+            &song("One", album, "Ar", 1),
+            ns(KIT_START_MS - years * YEAR_MS + 1),
+        );
+    }
+    kit.whole_pass().await;
+    assert_eq!(newest_albums(&kit).await, ["Newest", "Middle", "Oldest"]);
+    assert_eq!(added_at(&kit, "C/1.flac").await, KIT_START_MS - 3 * YEAR_MS + 1);
+
+    kit.fs.write(
+        "D/1.flac",
+        &song("One", "Found later", "Ar", 1),
+        ns(KIT_START_MS - 9 * YEAR_MS),
+    );
+    kit.whole_pass().await;
+    assert!(
+        added_at(&kit, "D/1.flac").await >= KIT_START_MS,
+        "a file found later counts as added now"
+    );
+    assert_eq!(newest_albums(&kit).await[0], "Found later");
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn a_first_scan_takes_the_birth_time_over_the_modification_time() {
+    let kit = Kit::with(KitOptions {
+        birth_times: true,
+        ..KitOptions::default()
+    })
+    .await;
+    kit.fs.write(
+        "Z/1.flac",
+        &song("One", "Copied first", "Ar", 1),
+        ns(KIT_START_MS),
+    );
+    kit.fs
+        .write("A/1.flac", &song("One", "Copied second", "Ar", 1), ns(1_000_000));
+    kit.whole_pass().await;
+    assert_eq!(newest_albums(&kit).await, ["Copied second", "Copied first"]);
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn a_first_scan_that_was_stopped_goes_on_with_the_files_times() {
+    let kit = Kit::new().await;
+    for n in 1..=3u32 {
+        kit.fs.write(
+            &format!("A/{n}.flac"),
+            &song(&format!("Song {n}"), "Al", "Ar", n),
+            ns(1_600_000_000_000 + i64::from(n)),
+        );
+    }
+    kit.whole_pass_stopped_after_reads().await;
+    kit.fs
+        .write("B/1.flac", &song("One", "Other", "Ar", 1), ns(1_500_000_000_000));
+    kit.whole_pass().await;
+    assert_eq!(added_at(&kit, "A/2.flac").await, 1_600_000_000_002);
+    assert_eq!(added_at(&kit, "B/1.flac").await, 1_500_000_000_000);
+    assert_eq!(newest_albums(&kit).await, ["Al", "Other"]);
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn songs_and_albums_are_found_by_everyone_credited_on_them() {
+    let kit = Kit::new().await;
+    let tagged = |composer: &str| format!("{};composer={composer}", song("Air", "Suites", "Orchestra", 1));
+    kit.fs.write("A/1.flac", &tagged("Johann Sebastian Bach"), ns(1));
+    kit.whole_pass().await;
+    let found = async |table: &str, name: &str| -> i64 {
+        kit.query_with(
+            &format!("SELECT COUNT(*) FROM {table}_fts WHERE {table}_fts MATCH ?1"),
+            name.to_string(),
+            |row| row.get(0),
+        )
+        .await
+    };
+    for table in ["song", "album"] {
+        assert_eq!(found(table, "bach").await, 1, "{table}");
+        assert_eq!(found(table, "orchestra").await, 1, "{table}");
+    }
+    kit.fs.write("A/1.flac", &tagged("Edvard Grieg"), ns(5_000));
+    kit.whole_pass().await;
+    for table in ["song", "album"] {
+        assert_eq!(found(table, "grieg").await, 1, "{table}");
+        assert_eq!(found(table, "bach").await, 0, "{table}");
+    }
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn an_artist_keeps_the_sort_name_one_of_their_songs_gives() {
+    let kit = Kit::new().await;
+    let plain = song("One", "Al", "Glenn Gould", 1);
+    let sorted = format!("{};artistsort=Gould, Glenn", song("Two", "Al", "Glenn Gould", 2));
+    kit.fs.write("A/1.flac", &sorted, ns(1));
+    kit.fs.write("A/2.flac", &plain, ns(1));
+    kit.whole_pass().await;
+    let sort_name: String = kit
+        .query(
+            "SELECT sort_artist_name FROM artist WHERE name = 'Glenn Gould'",
+            |row| row.get(0),
+        )
+        .await;
+    assert_eq!(sort_name, "Gould, Glenn");
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn a_first_scan_keeps_a_date_from_navidrome_and_never_dates_a_file_ahead_of_now() {
+    let kit = Kit::new().await;
+    kit.fs.write(
+        "A/1.flac",
+        &song("One", "Al", "Ar", 1),
+        ns(KIT_START_MS + 86_400_000),
+    );
+    kit.fs.write("B/1.flac", &song("One", "Old", "Ar", 1), 0);
+    kit.whole_pass().await;
+    let now = kit.clock.now_ms();
+    assert!(
+        added_at(&kit, "A/1.flac").await <= now,
+        "a wrong clock never dates ahead"
+    );
+    assert!(
+        added_at(&kit, "B/1.flac").await >= KIT_START_MS,
+        "a file with no time counts as added now"
+    );
+    kit.store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE album SET created_utc = 5000, created_source = 'adopted'",
+                [],
+            )?;
+            tx.execute("UPDATE song SET created_utc = 1000", [])?;
+            let songs: Vec<i64> = tx
+                .prepare("SELECT sk FROM song")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            rows::date_albums_by_songs(tx, &songs).expect("dates");
+            Ok(())
+        })
+        .await
+        .expect("writes");
+    let dates: i64 = kit
+        .query("SELECT MIN(created_utc) FROM album", |row| row.get(0))
+        .await;
+    assert_eq!(dates, 5_000);
+    kit.close().await;
+}

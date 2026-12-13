@@ -59,6 +59,7 @@ fn row(starred: bool, rating: i32, plays: i64) -> AnnRow {
         rating,
         play_count: plays,
         last_played_utc: (plays > 0).then(|| "2026-01-02T00:00:00Z".to_owned()),
+        rated_utc: (rating > 0).then(|| format!("2026-02-0{rating}T00:00:00.000Z")),
     }
 }
 

@@ -10,6 +10,7 @@
 pub mod artist_info;
 pub mod cover;
 pub mod folder_scope;
+mod from_library;
 mod idle_cutoff;
 pub mod in_process;
 pub mod lyrics;
@@ -18,6 +19,8 @@ mod native_api;
 pub mod os_fields;
 pub mod query;
 pub mod response;
+mod shuffles;
+mod smart_changes;
 pub mod transcode;
 mod zip_download;
 
@@ -51,18 +54,21 @@ use crate::services::accounts::{
     AccountAuthOutcome, AccountService, CreateUserInput, Principal, UpdateUserInput, UserRoles,
     decode_subsonic_password, extract_bearer_header,
 };
+use crate::services::common::StarOnArrival;
+use crate::services::family::public_address::normalize_address;
 use crate::services::i_download_service::DirectStreamInfo;
 use crate::services::manage::service::{ManageClock, SystemClock};
 use crate::services::manage::smart::{SmartRead, duration_of, matching};
 use crate::services::outside_music::OUTSIDE_OFF;
 use crate::services::own_library::service::OwnLibraryService;
+use crate::services::playlist_files;
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::subsonic::subsonic_proxy_service::{
     LocalUpstream, RawRelayResult, RelayError, RelayResponse,
 };
 use crate::services::user_data::{
-    ExternalTrackRecord, ItemType, PlayQueueRecord, PlaylistRecord, UpdatePlaylistPatch, UserDataError,
-    UserDataService, format_utc,
+    ExternalTrackRecord, ItemType, NowPlayingSnapshot, PlayQueueRecord, PlaylistRecord, UpdatePlaylistPatch,
+    UserDataError, UserDataService, format_utc,
 };
 
 use self::query::{
@@ -72,11 +78,30 @@ use self::query::{
 use self::response::{PlayQueueView, PlaylistView, RenderedReply, ShareView, WireFormat};
 use self::transcode::{StreamPlan, TranscodeClientInfo};
 
+/// How long a share lasts when the app that makes it names no end, as in Navidrome. Octo's own
+/// apps ask, and name none for "Never".
+const SHARE_LASTS: chrono::Duration = chrono::Duration::days(365);
+
 /// The deepest `songOffset` a search reads, so a walk of a whole library reaches its last page.
 pub const MAX_SONG_OFFSET: usize = 1_000_000;
 
 /// A smart playlist's rules for `octoRules`: the stored rules in the widened form, or the stored
 /// JSON as it is when it can't be read as rules. None for a manual playlist.
+/// Whether a song someone started has played to its end, with Navidrome's five seconds to spare.
+fn has_ended(seconds: i64, playing: &NowPlayingSnapshot) -> bool {
+    seconds > 0 && playing.minutes_ago.saturating_mul(60) > seconds + 5
+}
+
+/// Whether `principal` cannot change a playlist's songs: its rules pick them, a file in the music
+/// folder does, or it is someone else's.
+fn is_readonly(pl: &PlaylistRecord, from_file: bool, principal: &Principal) -> bool {
+    pl.is_smart()
+        || from_file
+        || !principal
+            .username()
+            .is_some_and(|name| name.eq_ignore_ascii_case(&pl.owner))
+}
+
 fn smart_rules_of(pl: &PlaylistRecord) -> Option<serde_json::Value> {
     match pl.rules()? {
         Ok(rules) => Some(rules.to_value()),
@@ -117,6 +142,7 @@ pub struct LibraryServer {
     artist_images: std::sync::OnceLock<std::path::PathBuf>,
     zip_slots: zip_download::ZipSlots,
     artist_info: std::sync::OnceLock<Arc<artist_info::ArtistInfoService>>,
+    shuffles: shuffles::Shuffles,
 }
 
 impl LibraryServer {
@@ -135,6 +161,7 @@ impl LibraryServer {
             artist_images: std::sync::OnceLock::new(),
             zip_slots: zip_download::ZipSlots::default(),
             artist_info: std::sync::OnceLock::new(),
+            shuffles: shuffles::Shuffles::default(),
         })
     }
 
@@ -156,6 +183,7 @@ impl LibraryServer {
             artist_images: std::sync::OnceLock::new(),
             zip_slots: zip_download::ZipSlots::default(),
             artist_info: std::sync::OnceLock::new(),
+            shuffles: shuffles::Shuffles::default(),
         })
     }
 
@@ -212,14 +240,7 @@ impl LibraryServer {
                 live
             };
             self.artist_in_scope(&live, scope).await.as_ref()?;
-            let name = format!("{live}.jpg");
-            let target = query::CoverTarget {
-                audio_path: None,
-                folder_dir: Some(dir.clone()),
-                folder_images: vec![name],
-                folder_indexed: true,
-                prefer_embedded: false,
-            };
+            let target = query::CoverTarget::image(dir.join(format!("{live}.jpg")));
             return cover::extract_cover(target, size).await;
         }
         None
@@ -439,7 +460,10 @@ impl LibraryServer {
                 self.handle_create_playlist(&principal, &scope, params, &fmt)
                     .await
             }
-            "updateplaylist" => self.handle_update_playlist(&principal, params, &fmt).await,
+            "updateplaylist" => {
+                self.handle_update_playlist(&principal, &scope, params, &fmt)
+                    .await
+            }
             "deleteplaylist" => self.handle_delete_playlist(&principal, params, &fmt).await,
 
             // Play queues.
@@ -498,9 +522,15 @@ impl LibraryServer {
             }
             "getalbuminfo" => response::ok_empty_element(&fmt, "albumInfo"),
             "getalbuminfo2" => response::ok_empty_element(&fmt, "albumInfo"),
-            "getsimilarsongs" => response::ok_empty_element(&fmt, "similarSongs"),
-            "getsimilarsongs2" => response::ok_empty_element(&fmt, "similarSongs2"),
-            "gettopsongs" => response::ok_empty_element(&fmt, "topSongs"),
+            "getsimilarsongs" => {
+                self.library_similar_songs(&principal, &scope, params, "similarSongs", &fmt)
+                    .await
+            }
+            "getsimilarsongs2" => {
+                self.library_similar_songs(&principal, &scope, params, "similarSongs2", &fmt)
+                    .await
+            }
+            "gettopsongs" => self.library_top_songs(&principal, &scope, params, &fmt).await,
 
             _ => response::error(&fmt, 0, &format!("Endpoint not supported: {action}")),
         }
@@ -517,17 +547,52 @@ impl LibraryServer {
         if songs.is_empty() {
             return;
         }
-        let Ok(map) = self.user_data.annotations_map(username, ItemType::Song).await else {
-            return;
-        };
-        if map.is_empty() {
-            return;
-        }
+        let map = self
+            .user_data
+            .annotations_map(username, ItemType::Song)
+            .await
+            .unwrap_or_default();
+        let averages = self
+            .average_ratings(ItemType::Song, songs.iter().map(|song| song.id.as_str()))
+            .await;
+        let places: HashMap<String, i64> = self
+            .user_data
+            .list_bookmarks(username)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|bookmark| (bookmark.song_id, bookmark.position_ms))
+            .collect();
         for song in songs {
             if let Some(ann) = map.get(&song.id) {
                 song.apply_annotation(ann);
             }
+            song.os.average_rating = averages.get(&song.id).copied();
+            song.os.bookmark_ms = places.get(&song.id).copied().unwrap_or(0);
         }
+    }
+
+    /// What everyone here rated these items on average, to a hundredth. One nobody rated has none.
+    async fn average_ratings(&self, kind: ItemType, ids: impl Iterator<Item = &str>) -> HashMap<String, f64> {
+        let ids = serde_json::to_string(&ids.collect::<Vec<_>>()).unwrap_or_else(|_| "[]".to_string());
+        if !self.user_data.exists_or_open() {
+            return HashMap::new();
+        }
+        let Some(store) = self.user_data.live_store() else {
+            return HashMap::new();
+        };
+        store
+            .read(move |conn| {
+                conn.prepare_cached(
+                    "SELECT a.item_id, ROUND(AVG(a.rating), 2) FROM json_each(?2) j
+                     CROSS JOIN annotation a ON a.item_type = ?1 AND a.item_id = j.value
+                     WHERE a.rating > 0 GROUP BY a.item_id",
+                )?
+                .query_map([kind.as_str(), &ids], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+            })
+            .await
+            .unwrap_or_default()
     }
 
     async fn enrich_song(&self, principal: &Principal, song: &mut SongItem) {
@@ -541,6 +606,19 @@ impl LibraryServer {
         {
             song.apply_annotation(&ann);
         }
+        song.os.average_rating = self
+            .average_ratings(ItemType::Song, std::iter::once(song.id.as_str()))
+            .await
+            .get(&song.id)
+            .copied();
+        song.os.bookmark_ms = self
+            .user_data
+            .list_bookmarks(username)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .find(|bookmark| bookmark.song_id == song.id)
+            .map_or(0, |bookmark| bookmark.position_ms);
     }
 
     async fn enrich_albums(&self, principal: &Principal, albums: &mut [AlbumItem]) {
@@ -550,16 +628,19 @@ impl LibraryServer {
         if albums.is_empty() {
             return;
         }
-        let Ok(map) = self.user_data.annotations_map(username, ItemType::Album).await else {
-            return;
-        };
-        if map.is_empty() {
-            return;
-        }
+        let map = self
+            .user_data
+            .annotations_map(username, ItemType::Album)
+            .await
+            .unwrap_or_default();
+        let averages = self
+            .average_ratings(ItemType::Album, albums.iter().map(|album| album.id.as_str()))
+            .await;
         for album in albums {
             if let Some(ann) = map.get(&album.id) {
                 album.apply_annotation(ann);
             }
+            album.os.average_rating = averages.get(&album.id).copied();
         }
     }
 
@@ -574,25 +655,33 @@ impl LibraryServer {
         {
             album.apply_annotation(&ann);
         }
+        album.os.average_rating = self
+            .average_ratings(ItemType::Album, std::iter::once(album.id.as_str()))
+            .await
+            .get(&album.id)
+            .copied();
     }
 
-    async fn enrich_artists(&self, principal: &Principal, artists: &mut [ArtistItem]) {
+    async fn enrich_artists(&self, principal: &Principal, artists: Vec<&mut ArtistItem>) {
         let Some(username) = principal.username() else {
             return;
         };
         if artists.is_empty() {
             return;
         }
-        let Ok(map) = self.user_data.annotations_map(username, ItemType::Artist).await else {
-            return;
-        };
-        if map.is_empty() {
-            return;
-        }
+        let map = self
+            .user_data
+            .annotations_map(username, ItemType::Artist)
+            .await
+            .unwrap_or_default();
+        let averages = self
+            .average_ratings(ItemType::Artist, artists.iter().map(|artist| artist.id.as_str()))
+            .await;
         for artist in artists {
             if let Some(ann) = map.get(&artist.id) {
                 artist.apply_annotation(ann);
             }
+            artist.average_rating = averages.get(&artist.id).copied();
         }
     }
 
@@ -607,6 +696,11 @@ impl LibraryServer {
         {
             artist.apply_annotation(&ann);
         }
+        artist.average_rating = self
+            .average_ratings(ItemType::Artist, std::iter::once(artist.id.as_str()))
+            .await
+            .get(&artist.id)
+            .copied();
     }
 
     // -------------------------------------------------------------------------
@@ -701,22 +795,12 @@ impl LibraryServer {
         fmt: &WireFormat,
     ) -> RenderedReply {
         let Some(query) = self.query_engine() else {
-            return response::artists(fmt, &query::ArtistsResult { buckets: Vec::new() });
+            return response::artists(fmt, &query::ArtistsResult::default());
         };
         match query.get_artists(scope.clone()).await {
             Ok(mut res) => {
-                if let Some(username) = principal.username()
-                    && let Ok(map) = self.user_data.annotations_map(username, ItemType::Artist).await
-                    && !map.is_empty()
-                {
-                    for (_, bucket) in &mut res.buckets {
-                        for artist in bucket {
-                            if let Some(ann) = map.get(&artist.id) {
-                                artist.apply_annotation(ann);
-                            }
-                        }
-                    }
-                }
+                let every = res.buckets.iter_mut().flat_map(|(_, bucket)| bucket);
+                self.enrich_artists(principal, every.collect()).await;
                 response::artists(fmt, &res)
             }
             Err(e) => map_query_error(fmt, e),
@@ -865,19 +949,22 @@ impl LibraryServer {
                 Err(e) => return map_user_data_error(fmt, e),
             };
             let ids: Vec<String> = ranked.iter().map(|a| a.item_id.clone()).collect();
-            let mut albums = match query.get_albums_by_ids(ids, scope.clone()).await {
-                Ok(a) => a,
+            let page = match query.album_page(ids, offset, size, scope.clone()).await {
+                Ok(page) => page,
                 Err(e) => return map_query_error(fmt, e),
             };
-            let ann_by_id: HashMap<&str, &crate::services::user_data::UserAnnotation> =
-                ranked.iter().map(|a| (a.item_id.as_str(), a)).collect();
-            for album in &mut albums {
-                if let Some(ann) = ann_by_id.get(album.id.as_str()) {
-                    album.apply_annotation(ann);
-                }
-            }
-            let page: Vec<AlbumItem> = albums.into_iter().skip(offset).take(size).collect();
-            return response::album_list(fmt, v2, &page);
+            let averages = self
+                .average_ratings(ItemType::Album, page.iter().map(|(_, album)| album.id.as_str()))
+                .await;
+            let albums: Vec<AlbumItem> = page
+                .into_iter()
+                .map(|(place, mut album)| {
+                    album.apply_annotation(&ranked[place]);
+                    album.os.average_rating = averages.get(&album.id).copied();
+                    album
+                })
+                .collect();
+            return response::album_list(fmt, v2, &albums);
         }
 
         let req = AlbumListQuery {
@@ -887,6 +974,14 @@ impl LibraryServer {
             from_year,
             to_year,
             genre,
+            seed: match sort {
+                AlbumListSort::Random => self.shuffles.seed(
+                    principal.username(),
+                    param_non_empty(params, "c").unwrap_or_default(),
+                    offset == 0,
+                ),
+                _ => 0,
+            },
         };
         match query.get_album_list(req, scope.clone()).await {
             Ok(mut albums) => {
@@ -963,7 +1058,8 @@ impl LibraryServer {
         };
         match query.search(req, scope.clone()).await {
             Ok(mut results) => {
-                self.enrich_artists(principal, &mut results.artists).await;
+                self.enrich_artists(principal, results.artists.iter_mut().collect())
+                    .await;
                 self.enrich_albums(principal, &mut results.albums).await;
                 self.enrich_songs(principal, &mut results.songs).await;
                 response::search_results(fmt, version, &results)
@@ -1162,7 +1258,7 @@ impl LibraryServer {
                 Err(e) => return map_query_error(fmt, e),
             };
 
-            self.enrich_artists(principal, &mut artists).await;
+            self.enrich_artists(principal, artists.iter_mut().collect()).await;
             self.enrich_albums(principal, &mut albums).await;
             self.enrich_songs(principal, &mut songs).await;
         }
@@ -1231,17 +1327,11 @@ impl LibraryServer {
                 .and_then(DateTime::<Utc>::from_timestamp_millis)
                 .map(format_utc);
             let album_id = song.as_ref().map(|s| s.album_id.as_str());
-            let artist_ids: Vec<String> = song.as_ref().map(|s| s.artist_id.clone()).into_iter().collect();
+            let singers = song.as_ref().map(os_fields::singer_ids).unwrap_or_default();
 
             if let Err(e) = self
                 .user_data
-                .record_scrobble(
-                    username,
-                    canonical_id,
-                    album_id,
-                    &artist_ids,
-                    played_utc.as_deref(),
-                )
+                .record_scrobble(username, canonical_id, album_id, &singers, played_utc.as_deref())
                 .await
             {
                 return map_user_data_error(fmt, e);
@@ -1315,7 +1405,9 @@ impl LibraryServer {
         let by_id: HashMap<String, SongItem> = songs.into_iter().map(|s| (s.id.clone(), s)).collect();
         let mut entries = Vec::new();
         for snap in active {
-            if let Some(song) = by_id.get(&snap.song_id) {
+            if let Some(song) = by_id.get(&snap.song_id)
+                && !has_ended(song.duration, &snap)
+            {
                 entries.push((song.clone(), snap));
             }
         }
@@ -1326,6 +1418,14 @@ impl LibraryServer {
     // Playlists (manual & smart)
     // -------------------------------------------------------------------------
 
+    /// Whether a playlist changes only when its file in the music folder does.
+    async fn is_from_file(&self, pl: &PlaylistRecord) -> bool {
+        matches!(
+            playlist_files::store::file_of(self.user_data.store(), &pl.id).await,
+            Ok(Some((_, true)))
+        )
+    }
+
     async fn hydrate_playlist(
         &self,
         pl: &PlaylistRecord,
@@ -1333,10 +1433,12 @@ impl LibraryServer {
         scope: &LibraryScope,
     ) -> Result<(PlaylistView, Vec<SongItem>), QueryError> {
         let shows_outside = self.shows_outside();
+        let mut changed = pl.updated_utc.clone();
         let songs = match self.query_engine() {
             Some(query) => {
                 if pl.is_smart() {
                     let ids = self.smart_playlist_ids(pl, scope).await;
+                    changed = self.smart_changed(pl, scope, &ids).await;
                     let mut songs = query.get_songs_by_ids(ids, scope.clone()).await?;
                     self.enrich_songs(principal, &mut songs).await;
                     songs
@@ -1354,10 +1456,13 @@ impl LibraryServer {
                             None => Some(id.clone()),
                         })
                         .collect();
-                    let mut local_songs = query.get_songs_by_ids(local_lookup_ids, scope.clone()).await?;
+                    let (asked, mut local_songs): (Vec<String>, Vec<SongItem>) = query
+                        .songs_by_asked_id(local_lookup_ids, scope.clone())
+                        .await?
+                        .into_iter()
+                        .unzip();
                     self.enrich_songs(principal, &mut local_songs).await;
-                    let local_by_id: HashMap<String, SongItem> =
-                        local_songs.into_iter().map(|s| (s.id.clone(), s)).collect();
+                    let local_by_id: HashMap<String, SongItem> = asked.into_iter().zip(local_songs).collect();
 
                     let pending_map: HashMap<String, (Option<String>, i32)> = match principal.username() {
                         Some(u) => self
@@ -1426,16 +1531,19 @@ impl LibraryServer {
             .first()
             .map(|s| s.cover_art.clone())
             .unwrap_or_else(|| format!("pl-{}", pl.id));
+        let from_file = self.is_from_file(pl).await;
         let view = PlaylistView {
             id: pl.id.clone(),
             name: pl.name.clone(),
             comment: pl.comment.clone(),
             owner: pl.owner.clone(),
             public: pl.public,
+            readonly: is_readonly(pl, from_file, principal),
+            from_file,
             song_count: songs.len(),
             duration,
             created: pl.created_utc.clone(),
-            changed: pl.updated_utc.clone(),
+            changed,
             cover_art,
             smart_rules: smart_rules_of(pl),
         };
@@ -1491,11 +1599,15 @@ impl LibraryServer {
     async fn summarize_smart_playlist(
         &self,
         pl: &PlaylistRecord,
+        principal: &Principal,
         scope: &LibraryScope,
     ) -> Result<PlaylistView, QueryError> {
+        let mut changed = pl.updated_utc.clone();
         let (song_count, duration, cover_art) =
             if let (Some(query), Some(store)) = (self.query_engine(), self.own_library.live_store()) {
                 let pairs = self.smart_playlist_matches(pl, scope).await;
+                let ids: Vec<String> = pairs.iter().map(|(_, id)| id.clone()).collect();
+                changed = self.smart_changed(pl, scope, &ids).await;
                 let song_count = pairs.len();
                 let duration = if pairs.is_empty() {
                     0
@@ -1527,16 +1639,19 @@ impl LibraryServer {
             } else {
                 (0, 0, format!("pl-{}", pl.id))
             };
+        let from_file = self.is_from_file(pl).await;
         Ok(PlaylistView {
             id: pl.id.clone(),
             name: pl.name.clone(),
             comment: pl.comment.clone(),
             owner: pl.owner.clone(),
             public: pl.public,
+            readonly: is_readonly(pl, from_file, principal),
+            from_file,
             song_count,
             duration,
             created: pl.created_utc.clone(),
-            changed: pl.updated_utc.clone(),
+            changed,
             cover_art,
             smart_rules: smart_rules_of(pl),
         })
@@ -1553,6 +1668,7 @@ impl LibraryServer {
     async fn summarize_manual_playlist(
         &self,
         pl: &PlaylistRecord,
+        principal: &Principal,
         scope: &LibraryScope,
     ) -> Result<PlaylistView, QueryError> {
         let fallback_cover = || format!("pl-{}", pl.id);
@@ -1628,12 +1744,15 @@ impl LibraryServer {
                 (count, total_dur, first_cover.unwrap_or_else(fallback_cover))
             }
         };
+        let from_file = self.is_from_file(pl).await;
         Ok(PlaylistView {
             id: pl.id.clone(),
             name: pl.name.clone(),
             comment: pl.comment.clone(),
             owner: pl.owner.clone(),
             public: pl.public,
+            readonly: is_readonly(pl, from_file, principal),
+            from_file,
             song_count,
             duration,
             created: pl.created_utc.clone(),
@@ -1665,9 +1784,9 @@ impl LibraryServer {
         let views = match stream::iter(records)
             .map(|pl| async move {
                 if pl.is_smart() {
-                    self.summarize_smart_playlist(&pl, scope).await
+                    self.summarize_smart_playlist(&pl, principal, scope).await
                 } else {
-                    self.summarize_manual_playlist(&pl, scope).await
+                    self.summarize_manual_playlist(&pl, principal, scope).await
                 }
             })
             .buffered(8)
@@ -1779,9 +1898,61 @@ impl LibraryServer {
         }
     }
 
+    /// Where each song a person sees in a playlist is in the saved one: songs that are gone, held
+    /// back or outside their libraries keep their saved place and are not shown.
+    async fn shown_places(
+        &self,
+        playlist_id: &str,
+        scope: &LibraryScope,
+        fmt: &WireFormat,
+    ) -> Result<Vec<usize>, Box<RenderedReply>> {
+        let found = self.user_data.get_playlist(playlist_id).await;
+        let Some(pl) = found.map_err(|error| Box::new(map_user_data_error(fmt, error)))? else {
+            return Ok(Vec::new());
+        };
+        let shows_outside = self.shows_outside();
+        let ext_map = self
+            .user_data
+            .get_external_tracks_by_ids(&pl.song_ids)
+            .await
+            .unwrap_or_default();
+        let wanted: Vec<String> = pl
+            .song_ids
+            .iter()
+            .filter_map(|id| match ext_map.get(id) {
+                Some(ext) => ext.bound_song_id.clone(),
+                None => Some(id.clone()),
+            })
+            .collect();
+        let local = match self.query_engine() {
+            Some(query) => query
+                .summarize_songs_by_ids(wanted, scope.clone())
+                .await
+                .map_err(|error| Box::new(map_query_error(fmt, error)))?,
+            None => HashMap::new(),
+        };
+        Ok(pl
+            .song_ids
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| match ext_map.get(*id) {
+                Some(ext) => {
+                    shows_outside
+                        || ext
+                            .bound_song_id
+                            .as_ref()
+                            .is_some_and(|id| local.contains_key(id))
+                }
+                None => local.contains_key(*id),
+            })
+            .map(|(place, _)| place)
+            .collect())
+    }
+
     async fn handle_update_playlist(
         &self,
         principal: &Principal,
+        scope: &LibraryScope,
         params: &[(String, String)],
         fmt: &WireFormat,
     ) -> RenderedReply {
@@ -1812,10 +1983,22 @@ impl LibraryServer {
             };
             add_song_ids.push(resolved);
         }
-        let remove_indexes: Vec<usize> = param_values(params, "songIndexToRemove")
+        let places: Vec<usize> = param_values(params, "songIndexToRemove")
             .into_iter()
             .filter_map(|v| v.parse::<usize>().ok())
             .collect();
+        let remove_indexes = if places.is_empty() {
+            places
+        } else {
+            let shown = match self.shown_places(playlist_id, scope, fmt).await {
+                Ok(shown) => shown,
+                Err(reply) => return *reply,
+            };
+            places
+                .into_iter()
+                .filter_map(|place| shown.get(place).copied())
+                .collect()
+        };
 
         let patch = UpdatePlaylistPatch {
             name: param_non_empty(params, "name").map(str::to_string),
@@ -2127,7 +2310,7 @@ impl LibraryServer {
             Ok(v) => v,
             Err(e) => return map_user_data_error(fmt, e),
         };
-        let base_url = base_url_from_headers(headers);
+        let base_url = share_base_url(&self.settings.current().server.public_url, headers);
         let mut views = Vec::with_capacity(records.len());
         for sh in &records {
             match self.hydrate_share_view(sh, principal, scope, &base_url).await {
@@ -2202,11 +2385,13 @@ impl LibraryServer {
         }
 
         let description = param_raw(params, "description").unwrap_or("");
-        let expires_utc = parse_i64(params, "expires")
-            .filter(|&ms| ms > 0)
-            .and_then(DateTime::<Utc>::from_timestamp_millis)
-            .map(format_utc);
-        let downloadable = parse_bool(params, "downloadable").unwrap_or(true);
+        let expires_utc = match parse_i64(params, "expires") {
+            Some(ms) => DateTime::<Utc>::from_timestamp_millis(ms).filter(|_| ms > 0),
+            None if StarOnArrival::is_octo_app(param_raw(params, "c")) => None,
+            None => Some(self.user_data.now_utc() + SHARE_LASTS),
+        }
+        .map(format_utc);
+        let downloadable = parse_bool(params, "downloadable").unwrap_or(false);
 
         let created = match self
             .user_data
@@ -2216,7 +2401,7 @@ impl LibraryServer {
             Ok(s) => s,
             Err(e) => return map_user_data_error(fmt, e),
         };
-        let base_url = base_url_from_headers(headers);
+        let base_url = share_base_url(&self.settings.current().server.public_url, headers);
         match self
             .hydrate_share_view(&created, principal, scope, &base_url)
             .await
@@ -3371,6 +3556,16 @@ fn parse_library_ids(params: &[(String, String)]) -> Option<Vec<i64>> {
         }
     }
     (!ids.is_empty()).then_some(ids)
+}
+
+/// Where a share link points: the public address the owner set, else the address asked.
+fn share_base_url(public_url: &str, headers: &HeaderMap) -> String {
+    let set = normalize_address(public_url);
+    if set.is_empty() {
+        base_url_from_headers(headers)
+    } else {
+        set
+    }
 }
 
 fn base_url_from_headers(headers: &HeaderMap) -> String {

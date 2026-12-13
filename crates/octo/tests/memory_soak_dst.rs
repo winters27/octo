@@ -24,7 +24,7 @@ use octo::services::library::own_library_api::LibraryStore;
 use octo::services::library_server::cover::{
     MAX_CONCURRENT_COVER_EXTRACTS, available_cover_extract_permits, extract_cover,
 };
-use octo::services::library_server::query::{CoverTarget, LibraryQuery, LibraryScope};
+use octo::services::library_server::query::{CoverSource, CoverTarget, LibraryQuery, LibraryScope};
 use octo::services::manage::io::{Also, Expanded, FileOutcome, FileTask, Place, RunIo, SongAt};
 use octo::services::manage::ledger::{run_kind, run_state};
 use octo::services::manage::runs::{EngineParts, RunEngine, SongRun};
@@ -860,13 +860,14 @@ async fn memory_soak_dst_suite() {
                 );
             }
             7 => {
-                let target = CoverTarget {
-                    audio_path: Some(track_paths[op % track_paths.len()].clone()),
-                    folder_dir: Some(album_dir.clone()),
-                    folder_images: vec!["cover.png".to_string()],
-                    folder_indexed: true,
-                    prefer_embedded: op % 2 == 0,
-                };
+                let mut sources = vec![
+                    CoverSource::Image(album_dir.join("cover.png")),
+                    CoverSource::Embedded(track_paths[op % track_paths.len()].clone()),
+                ];
+                if op % 2 == 0 {
+                    sources.reverse();
+                }
+                let target = CoverTarget { sources };
                 let size = if op % 3 == 0 { Some(128) } else { None };
                 let task = tokio::spawn(extract_cover(target, size));
                 if op % 20 == 7 {

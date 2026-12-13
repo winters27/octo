@@ -35,6 +35,11 @@ pub struct PlaylistView {
     pub comment: String,
     pub owner: String,
     pub public: bool,
+    /// Whether the caller cannot change its songs: a smart playlist, one a file keeps in step, or
+    /// someone else's.
+    pub readonly: bool,
+    /// Whether a file in the music folder decides its songs.
+    pub from_file: bool,
     pub song_count: usize,
     pub duration: i64,
     pub created: String,
@@ -444,7 +449,9 @@ pub fn genres(fmt: &WireFormat, list: &[GenreItem]) -> RenderedReply {
 pub fn artists(fmt: &WireFormat, data: &ArtistsResult) -> RenderedReply {
     match fmt {
         WireFormat::Xml => {
-            let mut wrap = ns_el("artists").attr("ignoredArticles", IGNORED_ARTICLES);
+            let mut wrap = ns_el("artists")
+                .attr("lastModified", data.last_modified_ms)
+                .attr("ignoredArticles", IGNORED_ARTICLES);
             for (letter, items) in &data.buckets {
                 let mut idx = ns_el("index").attr("name", letter.as_str());
                 for artist in items {
@@ -467,6 +474,7 @@ pub fn artists(fmt: &WireFormat, data: &ArtistsResult) -> RenderedReply {
             root.insert(
                 "artists".into(),
                 json!({
+                    "lastModified": data.last_modified_ms,
                     "ignoredArticles": IGNORED_ARTICLES,
                     "index": idx_list,
                 }),
@@ -1343,6 +1351,7 @@ fn playlist_to_map(pl: &PlaylistView) -> Map<String, Value> {
     obj.insert("created".into(), pl.created.clone().into());
     obj.insert("changed".into(), pl.changed.clone().into());
     obj.insert("coverArt".into(), pl.cover_art.clone().into());
+    obj.insert("readonly".into(), pl.readonly.into());
     if let Some(rules) = &pl.smart_rules {
         obj.insert("octoSmart".into(), true.into());
         obj.insert("octoRules".into(), rules.clone());
@@ -1363,6 +1372,9 @@ fn playlist_to_xml(pl: &PlaylistView) -> XElement {
         .attr("coverArt", pl.cover_art.as_str());
     if !pl.comment.is_empty() {
         el.set_attr("comment", pl.comment.as_str());
+    }
+    if pl.readonly {
+        el.set_attr("readonly", "true");
     }
     if let Some(rules) = &pl.smart_rules {
         el.set_attr("octoSmart", "true");
@@ -1432,6 +1444,9 @@ fn artist_to_map(artist: &ArtistItem) -> Map<String, Value> {
     if artist.user_rating > 0 {
         obj.insert("userRating".into(), artist.user_rating.into());
     }
+    if let Some(average) = artist.average_rating {
+        obj.insert("averageRating".into(), average.into());
+    }
     if artist.play_count > 0 {
         obj.insert("playCount".into(), artist.play_count.into());
     }
@@ -1463,6 +1478,9 @@ fn artist_to_xml(tag: &str, artist: &ArtistItem) -> XElement {
     if artist.user_rating > 0 {
         el.set_attr("userRating", artist.user_rating);
     }
+    if let Some(average) = artist.average_rating {
+        el.set_attr("averageRating", average.to_string());
+    }
     if artist.play_count > 0 {
         el.set_attr("playCount", artist.play_count);
     }
@@ -1475,10 +1493,11 @@ fn artist_to_xml(tag: &str, artist: &ArtistItem) -> XElement {
 fn album_to_map(album: &AlbumItem, legacy_child: bool) -> Map<String, Value> {
     let mut obj = Map::new();
     obj.insert("id".into(), album.id.clone().into());
-    obj.insert("name".into(), album.name.clone().into());
+    let name = os_fields::full_name(album);
+    obj.insert("name".into(), name.clone().into());
     if legacy_child {
-        obj.insert("title".into(), album.name.clone().into());
-        obj.insert("album".into(), album.name.clone().into());
+        obj.insert("title".into(), name.clone().into());
+        obj.insert("album".into(), name.into());
         obj.insert("isDir".into(), true.into());
     }
     obj.insert("artist".into(), album.artist.clone().into());
@@ -1501,6 +1520,9 @@ fn album_to_map(album: &AlbumItem, legacy_child: bool) -> Map<String, Value> {
     if album.user_rating > 0 {
         obj.insert("userRating".into(), album.user_rating.into());
     }
+    if let Some(average) = album.os.average_rating {
+        obj.insert("averageRating".into(), average.into());
+    }
     if album.play_count > 0 {
         obj.insert("playCount".into(), album.play_count.into());
     }
@@ -1515,12 +1537,13 @@ fn album_to_json(album: &AlbumItem, legacy_child: bool) -> Value {
 }
 
 fn album_to_xml(tag: &str, album: &AlbumItem, legacy_child: bool) -> XElement {
+    let name = os_fields::full_name(album);
     let mut el = ns_el(tag)
         .attr("id", album.id.as_str())
-        .attr("name", album.name.as_str());
+        .attr("name", name.as_str());
     if legacy_child {
-        el.set_attr("title", album.name.as_str());
-        el.set_attr("album", album.name.as_str());
+        el.set_attr("title", name.as_str());
+        el.set_attr("album", name.as_str());
         el.set_attr("isDir", "true");
     }
     el.set_attr("artist", album.artist.as_str());
@@ -1543,6 +1566,9 @@ fn album_to_xml(tag: &str, album: &AlbumItem, legacy_child: bool) -> XElement {
     if album.user_rating > 0 {
         el.set_attr("userRating", album.user_rating);
     }
+    if let Some(average) = album.os.average_rating {
+        el.set_attr("averageRating", average.to_string());
+    }
     if album.play_count > 0 {
         el.set_attr("playCount", album.play_count);
     }
@@ -1559,8 +1585,8 @@ fn song_to_map(song: &SongItem) -> Map<String, Value> {
         obj.insert("parent".into(), song.parent.clone().into());
     }
     obj.insert("isDir".into(), false.into());
-    obj.insert("title".into(), song.title.clone().into());
-    obj.insert("album".into(), song.album.clone().into());
+    obj.insert("title".into(), os_fields::full_title(song).into());
+    obj.insert("album".into(), os_fields::full_album(song).into());
     obj.insert("artist".into(), song.artist.clone().into());
     if song.track > 0 {
         obj.insert("track".into(), song.track.into());
@@ -1596,6 +1622,12 @@ fn song_to_map(song: &SongItem) -> Map<String, Value> {
     if song.user_rating > 0 {
         obj.insert("userRating".into(), song.user_rating.into());
     }
+    if let Some(average) = song.os.average_rating {
+        obj.insert("averageRating".into(), average.into());
+    }
+    if song.os.bookmark_ms > 0 {
+        obj.insert("bookmarkPosition".into(), song.os.bookmark_ms.into());
+    }
     if song.play_count > 0 {
         obj.insert("playCount".into(), song.play_count.into());
     }
@@ -1615,8 +1647,8 @@ fn song_to_xml(tag: &str, song: &SongItem) -> XElement {
         el.set_attr("parent", song.parent.as_str());
     }
     el.set_attr("isDir", "false");
-    el.set_attr("title", song.title.as_str());
-    el.set_attr("album", song.album.as_str());
+    el.set_attr("title", os_fields::full_title(song));
+    el.set_attr("album", os_fields::full_album(song));
     el.set_attr("artist", song.artist.as_str());
     if song.track > 0 {
         el.set_attr("track", song.track);
@@ -1651,6 +1683,12 @@ fn song_to_xml(tag: &str, song: &SongItem) -> XElement {
     }
     if song.user_rating > 0 {
         el.set_attr("userRating", song.user_rating);
+    }
+    if let Some(average) = song.os.average_rating {
+        el.set_attr("averageRating", average.to_string());
+    }
+    if song.os.bookmark_ms > 0 {
+        el.set_attr("bookmarkPosition", song.os.bookmark_ms);
     }
     if song.play_count > 0 {
         el.set_attr("playCount", song.play_count);

@@ -189,6 +189,9 @@ fn the_schema_applies_in_one_transaction_and_reopens_clean() {
         "pending_move",
         "report",
         "song_fts",
+        "album_fts",
+        "artist_fts",
+        "smart_playlist_seen",
     ] {
         let found: i64 = conn
             .query_row(
@@ -206,7 +209,7 @@ fn the_schema_applies_in_one_transaction_and_reopens_clean() {
             |row| row.get(0),
         )
         .expect("counts");
-    assert_eq!(triggers, 21);
+    assert_eq!(triggers, 27);
     let sql = format!(
         "SELECT {} FROM song WHERE sk = ?1",
         columns_sql(SONG_FACT_COLUMNS)
@@ -907,7 +910,10 @@ fn v3_adds_the_run_tables_and_their_indexes() {
             .any(|migration| migration.to_version == 3 && migration.sql == SCHEMA_V3)
     );
     let triggers = test_db::count(&conn, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger'");
-    assert_eq!(triggers, 21, "v3 adds no trigger");
+    assert_eq!(
+        triggers, 27,
+        "v3 adds no trigger: 21 before it, and v7's six for album and artist search"
+    );
 }
 
 fn v3_run(conn: &Connection, run: &str) {

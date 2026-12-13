@@ -12,8 +12,12 @@ use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Map, Value, json};
 
-use super::super::LibraryServer;
-use super::super::query::{LibraryQuery, LibraryScope, SongItem, artist_album_count_sql, format_ms_utc};
+use super::super::query::search::{self, Wanted};
+use super::super::query::{
+    ALBUM_ADDED, ALBUM_FIRST_YEAR, ALBUM_YEAR, ALBUM_YEAR_ORDER, LibraryQuery, LibraryScope, SONG_ADDED,
+    SongItem, artist_album_count_sql, format_ms_utc,
+};
+use super::super::{LibraryServer, os_fields};
 use super::{Call, Page, Reply, RowPlan, Viewer, flag, sort_of, value, values};
 use crate::services::accounts::Principal;
 use crate::services::user_data::{ItemType, UserAnnotation};
@@ -22,9 +26,9 @@ fn read_failed(error: impl std::fmt::Display) -> Reply {
     Reply::error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string())
 }
 
-/// A present, readable song row, as every Subsonic song read requires.
-pub(super) const PRESENT_SONG: &str =
-    "s.missing_since IS NULL AND s.outside_root = 0 AND s.rel_path IS NOT NULL";
+/// A present, readable song row, as every Subsonic song read requires: a row has a path exactly
+/// while it is not missing, and the `song_present` index holds these rows.
+pub(super) const PRESENT_SONG: &str = "s.missing_since IS NULL AND s.outside_root = 0";
 const IN_LIST: &str = "(SELECT value FROM json_each(?))";
 
 /// `<alias>.lib` held to `scope`, or none when the scope sees no library.
@@ -33,7 +37,7 @@ pub(super) fn scope_sql(scope: &LibraryScope, alias: &str) -> Option<String> {
         LibraryScope::All => Some("1 = 1".to_string()),
         LibraryScope::Only(ids) if ids.is_empty() => None,
         LibraryScope::Only(ids) => Some(format!(
-            "{alias}.lib IN ({})",
+            "+{alias}.lib IN ({})",
             ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
         )),
     }
@@ -45,19 +49,6 @@ fn json_list(ids: &[String]) -> SqlValue {
 
 fn json_numbers(keys: &[i64]) -> SqlValue {
     SqlValue::Text(serde_json::to_string(keys).unwrap_or_else(|_| "[]".to_string()))
-}
-
-fn like_word(word: &str) -> SqlValue {
-    let mut pattern = String::with_capacity(word.len() + 2);
-    pattern.push('%');
-    for c in word.chars() {
-        if matches!(c, '%' | '_' | '\\') {
-            pattern.push('\\');
-        }
-        pattern.push(c);
-    }
-    pattern.push('%');
-    SqlValue::Text(pattern)
 }
 
 /// The `WHERE` of one list query and its bound values, in order.
@@ -79,12 +70,11 @@ impl Filter {
         self.binds.push(json_list(ids));
     }
 
-    /// Every word of `text` found in `haystack` (Navidrome's full-text filter).
-    fn words(&mut self, haystack: &str, text: &str) {
-        for word in text.split_whitespace() {
-            self.conditions.push(format!("{haystack} LIKE ? ESCAPE '\\'"));
-            self.binds.push(like_word(word));
-        }
+    /// The rows a search for `text` finds (Navidrome's full-text filter), by `key`.
+    fn words(&mut self, wanted: Wanted, key: &str, haystack: &str, text: &str) {
+        let (condition, binds) = search::condition(wanted, key, haystack, text);
+        self.conditions.push(condition);
+        self.binds.extend(binds);
     }
 
     fn sql(&self) -> String {
@@ -206,23 +196,32 @@ fn order_terms(terms: &[&str], desc: bool, tie: &str) -> String {
     out.join(", ")
 }
 
-/// Where a list reads its rows: the `FROM` clause and the id column it pages.
+/// Where a list reads its rows: the `FROM` clause, the key and id it pages, and the table they
+/// are in.
 struct Source {
     from: &'static str,
+    key: &'static str,
     id: &'static str,
+    table: &'static str,
 }
 
 const SONGS: Source = Source {
     from: "FROM song s LEFT JOIN album a ON a.ak = s.album_fk",
+    key: "s.sk",
     id: "s.id",
+    table: "song s",
 };
 const ALBUMS: Source = Source {
     from: "FROM album a",
+    key: "a.ak",
     id: "a.id",
+    table: "album a",
 };
 const ARTISTS: Source = Source {
     from: "FROM artist ar",
+    key: "ar.rk",
     id: "ar.id",
+    table: "artist ar",
 };
 
 /// One page of ids from `source` matching `filter`, in `order`, and the count of all of them;
@@ -240,7 +239,7 @@ async fn page_ids(
     }
     let where_sql = filter.sql();
     let binds = filter.binds;
-    let (from, id) = (source.from, source.id);
+    let Source { from, key, id, table } = *source;
     store
         .read(move |conn| {
             let count_sql = format!("SELECT COUNT(*) {from} WHERE {where_sql}");
@@ -261,8 +260,15 @@ async fn page_ids(
                 }
                 None => "",
             };
-            let ids_sql = format!("SELECT {id} {from} WHERE {where_sql} ORDER BY {order}{limit_sql}");
-            let ids = select_ids(conn, &ids_sql, list_binds)?;
+            let keys_sql = format!("SELECT {key} {from} WHERE {where_sql} ORDER BY {order}{limit_sql}");
+            let keys: Vec<i64> = conn
+                .prepare(&keys_sql)?
+                .query_map(rusqlite::params_from_iter(list_binds.iter()), |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let ids_sql = format!(
+                "SELECT {id} FROM json_each(?) k CROSS JOIN {table} ON {key} = k.value ORDER BY k.key"
+            );
+            let ids = select_ids(conn, &ids_sql, vec![json_numbers(&keys)])?;
             Ok((ids, usize::try_from(total).unwrap_or(0)))
         })
         .await
@@ -325,7 +331,7 @@ impl Lookups {
     fn genre(&self, name: &str) -> Value {
         let id = self
             .genre_ids
-            .get(name)
+            .get(&name.to_lowercase())
             .cloned()
             .unwrap_or_else(|| name.to_string());
         json!({ "id": id, "name": name })
@@ -396,7 +402,9 @@ impl LibraryServer {
             .read(|conn| {
                 let mut stmt = conn.prepare("SELECT name, id FROM genre")?;
                 let rows = stmt
-                    .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?.to_lowercase(), row.get::<_, String>(1)?))
+                    })?
                     .collect::<rusqlite::Result<HashMap<_, _>>>()?;
                 Ok(rows)
             })
@@ -600,6 +608,8 @@ impl LibraryServer {
         }
         if let Some(text) = value(params, "title") {
             filter.words(
+                Wanted::Song,
+                "s.sk",
                 "(s.title || ' ' || s.artist || ' ' || s.album || ' ' || s.album_artist)",
                 text,
             );
@@ -643,10 +653,13 @@ impl LibraryServer {
             return Vec::new();
         };
         let lookups = self.native_lookups(&library).await;
+        let averages = self
+            .average_ratings(ItemType::Album, ids.iter().map(String::as_str))
+            .await;
         album_rows(&library.store, ids, a_lib, false)
             .await
             .iter()
-            .map(|row| album_value(row, annotations.get(&row.id), &lookups))
+            .map(|row| album_value(row, annotations.get(&row.id), &averages, &lookups))
             .collect()
     }
 
@@ -664,10 +677,13 @@ impl LibraryServer {
         ) else {
             return Vec::new();
         };
+        let averages = self
+            .average_ratings(ItemType::Artist, ids.iter().map(String::as_str))
+            .await;
         artist_rows(&library.store, ids, a_lib, s_lib, false)
             .await
             .iter()
-            .map(|row| artist_value(row, annotations.get(&row.id)))
+            .map(|row| artist_value(row, annotations.get(&row.id), &averages))
             .collect()
     }
 
@@ -729,10 +745,13 @@ impl LibraryServer {
             }
             [_, id] => {
                 let lookups = self.native_lookups(&library).await;
+                let averages = self
+                    .average_ratings(ItemType::Album, std::iter::once(id.as_str()))
+                    .await;
                 album_rows(&library.store, vec![id.clone()], a_lib, true)
                     .await
                     .first()
-                    .map(|row| album_value(row, annotations.get(&row.id), &lookups))
+                    .map(|row| album_value(row, annotations.get(&row.id), &averages, &lookups))
                     .map_or_else(Reply::not_found, Reply::json)
             }
             _ => Reply::not_found(),
@@ -772,11 +791,16 @@ impl LibraryServer {
                     Err(reply) => reply,
                 }
             }
-            [_, id] => artist_rows(&library.store, vec![id.clone()], a_lib, s_lib, true)
-                .await
-                .first()
-                .map(|row| artist_value(row, annotations.get(&row.id)))
-                .map_or_else(Reply::not_found, Reply::json),
+            [_, id] => {
+                let averages = self
+                    .average_ratings(ItemType::Artist, std::iter::once(id.as_str()))
+                    .await;
+                artist_rows(&library.store, vec![id.clone()], a_lib, s_lib, true)
+                    .await
+                    .first()
+                    .map(|row| artist_value(row, annotations.get(&row.id), &averages))
+                    .map_or_else(Reply::not_found, Reply::json)
+            }
             _ => Reply::not_found(),
         }
     }
@@ -883,7 +907,8 @@ fn song_order(sort: &str, desc: bool) -> String {
             title,
         ],
         "random" => vec!["RANDOM()"],
-        "created_at" | "recently_added" => vec!["s.created_utc"],
+        "created_at" => vec!["s.created_utc"],
+        "recently_added" => vec![SONG_ADDED],
         "year" => vec!["s.year"],
         "release_year" => vec!["s.release_year"],
         "genre" => vec!["LOWER(s.genre)"],
@@ -912,7 +937,7 @@ fn album_filter(
         filter.in_list("a.id IN {list}", &ids);
     }
     if let Some(text) = value(params, "name") {
-        filter.words("(a.name || ' ' || a.album_artist)", text);
+        filter.words(Wanted::Album, "a.ak", "(a.name || ' ' || a.album_artist)", text);
     }
     if let Some(compilation) = flag(params, "compilation") {
         filter.when(if compilation {
@@ -934,7 +959,9 @@ fn album_filter(
         filter.binds.push(json_list(&artists));
     }
     if let Some(year) = value(params, "year").and_then(|y| y.parse::<i64>().ok()) {
-        filter.when("(a.min_year = ? OR a.max_year = ?)");
+        filter.when(format!(
+            "(({ALBUM_FIRST_YEAR} > 0 AND ? BETWEEN {ALBUM_FIRST_YEAR} AND {ALBUM_YEAR}) OR {ALBUM_YEAR} = ?)"
+        ));
         filter.binds.push(SqlValue::Integer(year));
         filter.binds.push(SqlValue::Integer(year));
     }
@@ -952,10 +979,11 @@ fn album_filter(
     let terms: Vec<&str> = match sort.as_str() {
         "name" => vec![name, artist],
         "artist" | "album_artist" => vec!["a.compilation", artist, name],
-        "max_year" | "year" => vec!["a.max_year", "a.release_date", name],
+        "max_year" | "year" => vec![ALBUM_YEAR_ORDER, "a.release_date", name],
         "min_year" => vec!["a.min_year", name],
         "random" => vec!["RANDOM()"],
-        "created_at" | "recently_added" => vec!["a.created_utc"],
+        "created_at" => vec!["a.created_utc"],
+        "recently_added" => vec![ALBUM_ADDED],
         "duration" => vec!["a.duration"],
         "song_count" => vec!["a.song_count"],
         "explicit_status" => vec!["a.explicit_status"],
@@ -999,7 +1027,7 @@ fn artist_filter(
         filter.in_list("ar.id IN {list}", &ids);
     }
     if let Some(text) = value(params, "name") {
-        filter.words("ar.name", text);
+        filter.words(Wanted::Artist, "ar.rk", "ar.name", text);
     }
     filter.annotations(params, "ar.id", annotations, &ANNOTATION_FILTERS);
     let (sort, desc) = sort_of(params);
@@ -1078,7 +1106,7 @@ struct AlbumRow {
     tags: String,
     created: i64,
     updated: i64,
-    genres: Vec<(String, String)>,
+    genres: Vec<String>,
 }
 
 /// The album rows for `ids`, in their order, held to the caller's libraries. `resolve`: an id may
@@ -1152,17 +1180,14 @@ async fn album_rows(store: &Store, ids: Vec<String>, a_lib: String, resolve: boo
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let aks: Vec<i64> = rows.iter().map(|row| row.ak).collect();
             let genre_sql = format!(
-                "SELECT ag.ak, g.id, g.name FROM album_genre ag JOIN genre g ON g.gk = ag.gk
+                "SELECT ag.ak, g.name FROM album_genre ag JOIN genre g ON g.gk = ag.gk
                  WHERE ag.ak IN {IN_LIST} ORDER BY ag.ak, ag.position"
             );
             let mut stmt = conn.prepare(&genre_sql)?;
             let mut found = stmt.query([json_numbers(&aks)])?;
-            let mut by_ak: HashMap<i64, Vec<(String, String)>> = HashMap::new();
+            let mut by_ak: HashMap<i64, Vec<String>> = HashMap::new();
             while let Some(row) = found.next()? {
-                by_ak
-                    .entry(row.get(0)?)
-                    .or_default()
-                    .push((row.get(1)?, row.get(2)?));
+                by_ak.entry(row.get(0)?).or_default().push(row.get(1)?);
             }
             for row in &mut rows {
                 row.genres = by_ak.remove(&row.ak).unwrap_or_default();
@@ -1427,7 +1452,10 @@ pub(super) fn song_value(song: &SongItem, extras: Option<&SongExtras>, lookups: 
             &extras.updated
         }),
     );
-    out.insert("bookmarkPosition".into(), json!(0));
+    out.insert("bookmarkPosition".into(), json!(song.os.bookmark_ms));
+    if let Some(average) = song.os.average_rating {
+        out.insert("averageRating".into(), json!(average));
+    }
     insert_annotation(
         &mut out,
         song.starred.as_deref(),
@@ -1438,8 +1466,16 @@ pub(super) fn song_value(song: &SongItem, extras: Option<&SongExtras>, lookups: 
     Value::Object(out)
 }
 
-fn album_value(row: &AlbumRow, ann: Option<&UserAnnotation>, lookups: &Lookups) -> Value {
+fn album_value(
+    row: &AlbumRow,
+    ann: Option<&UserAnnotation>,
+    averages: &HashMap<String, f64>,
+    lookups: &Lookups,
+) -> Value {
     let mut out = Map::new();
+    if let Some(average) = averages.get(&row.id) {
+        out.insert("averageRating".into(), json!(average));
+    }
     let created = format_ms_utc(row.created);
     out.insert("id".into(), json!(row.id));
     out.insert("name".into(), json!(row.name));
@@ -1487,15 +1523,15 @@ fn album_value(row: &AlbumRow, ann: Option<&UserAnnotation>, lookups: &Lookups) 
         out.insert("rgAlbumPeak".into(), json!(peak));
     }
     out.insert("genre".into(), json!(row.genre));
-    let genres: Vec<Value> = if row.genres.is_empty() && !row.genre.is_empty() {
-        vec![lookups.genre(&row.genre)]
-    } else {
-        row.genres
-            .iter()
-            .map(|(id, name)| json!({ "id": id, "name": name }))
-            .collect()
-    };
-    out.insert("genres".into(), Value::Array(genres));
+    let genres = os_fields::own_genres(
+        &os_fields::album_tags_of(&row.tags),
+        Some(row.genres.clone()),
+        &row.genre,
+    );
+    out.insert(
+        "genres".into(),
+        Value::Array(genres.iter().map(|name| lookups.genre(name)).collect()),
+    );
     let tags = serde_json::from_str::<Value>(&row.tags).ok().filter(|tags| {
         tags.as_object()
             .is_some_and(|map| map.values().all(Value::is_array))
@@ -1524,8 +1560,11 @@ fn album_value(row: &AlbumRow, ann: Option<&UserAnnotation>, lookups: &Lookups) 
     Value::Object(out)
 }
 
-fn artist_value(row: &ArtistRow, ann: Option<&UserAnnotation>) -> Value {
+fn artist_value(row: &ArtistRow, ann: Option<&UserAnnotation>, averages: &HashMap<String, f64>) -> Value {
     let mut out = Map::new();
+    if let Some(average) = averages.get(&row.id) {
+        out.insert("averageRating".into(), json!(average));
+    }
     out.insert("id".into(), json!(row.id));
     out.insert("name".into(), json!(row.name));
     out.insert("albumCount".into(), json!(row.album_count));

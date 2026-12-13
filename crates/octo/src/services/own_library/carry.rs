@@ -33,6 +33,7 @@ use super::error::LibraryError;
 use super::id_authority::{self, IdKind};
 use super::id_moves::{self, MergeKind};
 use super::state::WatchCell;
+use crate::services::user_data::utc::{earlier_utc, later_utc};
 use crate::services::user_data::{UserDataError, UserDataService};
 
 /// The most merge or purge rows one `userdata.db` transaction carries.
@@ -47,7 +48,7 @@ const HISTORY_PRUNE_INTERVAL_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// Every person's annotation of one item.
 pub(crate) const ANNOTATIONS_OF: &str =
-    "SELECT username, starred, starred_utc, rating, play_count, last_played_utc
+    "SELECT username, starred, starred_utc, rating, play_count, last_played_utc, rated_utc
      FROM annotation WHERE item_type = ?1 AND item_id = ?2";
 pub(crate) const BOOKMARKS_OF: &str =
     "SELECT username, position_ms, comment, created_utc, updated_utc FROM bookmark WHERE song_id = ?1";
@@ -112,6 +113,8 @@ pub(crate) struct AnnRow {
     pub rating: i32,
     pub play_count: i64,
     pub last_played_utc: Option<String>,
+    #[serde(default)]
+    pub rated_utc: Option<String>,
 }
 
 impl AnnRow {
@@ -711,6 +714,7 @@ fn ann_from(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<AnnRow> {
         rating: row.get(at + 2)?,
         play_count: row.get(at + 3)?,
         last_played_utc: row.get(at + 4)?,
+        rated_utc: row.get(at + 5)?,
     })
 }
 
@@ -731,7 +735,7 @@ pub(crate) fn annotation_of(
     id: &str,
 ) -> rusqlite::Result<Option<AnnRow>> {
     conn.prepare_cached(
-        "SELECT starred, starred_utc, rating, play_count, last_played_utc FROM annotation
+        "SELECT starred, starred_utc, rating, play_count, last_played_utc, rated_utc FROM annotation
          WHERE username = ?1 AND item_type = ?2 AND item_id = ?3",
     )?
     .query_row(params![user, item_type, id], |row| ann_from(row, 0))
@@ -747,12 +751,12 @@ fn write_annotation(
 ) -> rusqlite::Result<()> {
     conn.prepare_cached(
         "INSERT INTO annotation (username, item_type, item_id, starred, starred_utc, rating,
-             play_count, last_played_utc)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             play_count, last_played_utc, rated_utc)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(username, item_type, item_id) DO UPDATE SET
              starred = excluded.starred, starred_utc = excluded.starred_utc,
              rating = excluded.rating, play_count = excluded.play_count,
-             last_played_utc = excluded.last_played_utc",
+             last_played_utc = excluded.last_played_utc, rated_utc = excluded.rated_utc",
     )?
     .execute(params![
         user,
@@ -762,7 +766,8 @@ fn write_annotation(
         row.starred_utc,
         row.rating,
         row.play_count,
-        row.last_played_utc
+        row.last_played_utc,
+        row.rated_utc
     ])?;
     Ok(())
 }
@@ -773,37 +778,27 @@ fn delete_annotation(conn: &Connection, user: &str, item_type: &str, id: &str) -
     Ok(())
 }
 
-fn earlier(a: Option<String>, b: Option<String>) -> Option<String> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(if x <= y { x } else { y }),
-        (x, None) => x,
-        (None, y) => y,
-    }
-}
-
-fn later(a: Option<String>, b: Option<String>) -> Option<String> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(if x >= y { x } else { y }),
-        (x, None) => x,
-        (None, y) => y,
-    }
-}
-
-/// Two rows as one: a star keeps its earliest time, the higher rating wins, plays add and the
-/// later last play stays.
+/// Two rows as one: a star keeps its earliest time, the higher rating wins with the date it was
+/// given, plays add and the later last play stays.
 pub(crate) fn merged(old: &AnnRow, new: &AnnRow) -> AnnRow {
     let starred_utc = match (old.starred, new.starred) {
-        (true, true) => earlier(old.starred_utc.clone(), new.starred_utc.clone()),
+        (true, true) => earlier_utc(old.starred_utc.clone(), new.starred_utc.clone()),
         (true, false) => old.starred_utc.clone(),
         (false, true) => new.starred_utc.clone(),
         (false, false) => None,
+    };
+    let rated_utc = match old.rating.cmp(&new.rating) {
+        std::cmp::Ordering::Greater => old.rated_utc.clone(),
+        std::cmp::Ordering::Less => new.rated_utc.clone(),
+        std::cmp::Ordering::Equal => later_utc(old.rated_utc.clone(), new.rated_utc.clone()),
     };
     AnnRow {
         starred: old.starred || new.starred,
         starred_utc,
         rating: old.rating.max(new.rating),
         play_count: old.play_count.saturating_add(new.play_count),
-        last_played_utc: later(old.last_played_utc.clone(), new.last_played_utc.clone()),
+        last_played_utc: later_utc(old.last_played_utc.clone(), new.last_played_utc.clone()),
+        rated_utc,
     }
 }
 
@@ -1011,6 +1006,7 @@ fn restore(
             }
             if now.rating == carried_in.rating {
                 next.rating = base.rating;
+                next.rated_utc = base.rated_utc.clone();
             }
             if now.last_played_utc == carried_in.last_played_utc {
                 next.last_played_utc = base.last_played_utc.clone();

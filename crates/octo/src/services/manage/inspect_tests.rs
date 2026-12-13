@@ -142,6 +142,10 @@ fn lyrics_come_from_the_file_then_beside_it_then_the_album_lyrics_folder() {
     assert_eq!(read("so-1"), Some("sidecar"));
     assert_eq!(read("so-2"), Some("folder"));
     assert_eq!(read("so-3"), Some("embedded"));
+    conn.execute("UPDATE song SET lyrics = '[]'", [])
+        .expect("read, and none in the file");
+    assert_eq!(read("so-1"), Some("sidecar"));
+    assert_eq!(read("so-3"), None);
 }
 
 #[test]

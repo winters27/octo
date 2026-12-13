@@ -49,10 +49,13 @@ use super::seam_types::{FsStat, SeamError, SlotClass, from_stored};
 use super::skips::SkipRules;
 use super::state::{LibraryStateCell, Mounted, PassEnd, PassNow};
 use super::timer::Timer;
+use super::upkeep;
 use super::walk::{self, Listing, WalkStop};
 use super::witness_copy::WitnessTracker;
 use crate::services::gate::file_lock::{FileKey, file_locks};
 
+/// How long the upkeep waits after a failed write before it goes on.
+const UPKEEP_RETRY: Duration = Duration::from_secs(30);
 /// Rows per read batch.
 pub const BATCH: usize = 500;
 /// Rows one reread pass takes; it queues another when more are due.
@@ -567,6 +570,9 @@ struct Inner {
     timers: Mutex<Timers>,
     /// New files whose parse ran past its deadline, read once more by the next reread pass.
     retry_new: Mutex<BTreeMap<LibPath, FsStat>>,
+    /// Set while the last listing pass is the library's first scan: the songs it finds count as
+    /// added when their files were made, not now.
+    first_scan: AtomicBool,
     /// Shared witness tracker for durable copy updates and Octo-change sequencing.
     witness_tracker: Mutex<Option<Arc<WitnessTracker>>>,
     /// Called after every commit this scanner makes.
@@ -996,6 +1002,7 @@ impl Scanner {
                     probe_turn: 0,
                 }),
                 retry_new: Mutex::new(BTreeMap::new()),
+                first_scan: AtomicBool::new(false),
                 witness_tracker: Mutex::new(None),
                 after_commit: Mutex::new(None),
                 #[cfg(test)]
@@ -1099,9 +1106,28 @@ impl Scanner {
         }
     }
 
-    /// The loop of one root: runs pending passes one at a time, and the quick-scan, hold,
-    /// reread and probe timers, until `cancel`.
+    /// The loop of one root, with the library's upkeep beside it, until `cancel`.
     pub async fn run(&self, cancel: CancellationToken) {
+        tokio::join!(self.keep_up(&cancel), self.run_passes(&cancel));
+    }
+
+    /// Brings the library up to date; one that fails is tried again after [`UPKEEP_RETRY`].
+    async fn keep_up(&self, cancel: &CancellationToken) {
+        let work = async {
+            while let Err(error) = upkeep::run(&self.inner.store, &|| self.committed()).await {
+                tracing::warn!("own library: search and covers are not up to date yet: {error}");
+                tokio::time::sleep(UPKEEP_RETRY).await;
+            }
+        };
+        tokio::select! {
+            () = cancel.cancelled() => {}
+            () = work => {}
+        }
+    }
+
+    /// Runs pending passes one at a time, and the quick-scan, hold, reread and probe timers,
+    /// until `cancel`.
+    async fn run_passes(&self, cancel: &CancellationToken) {
         // A start runs one whole pass; it closes a watcher window a restart left open.
         self.request(PassRequest::Whole {
             full: false,
@@ -1116,7 +1142,7 @@ impl Scanner {
             }
             let next = self.inner.pending.lock().take();
             if let Some(request) = next {
-                let outcome = self.run_pass(request, &cancel).await;
+                let outcome = self.run_pass(request, cancel).await;
                 self.after_pass(&outcome);
                 continue;
             }
@@ -1495,6 +1521,14 @@ impl Scanner {
         }
         let pass = begun.pass;
         let floor = begun.floor;
+        let first_scan = kind == PassKind::Whole
+            && self
+                .inner
+                .store
+                .read(move |conn| rows::holds_no_earlier_pass(conn, lib, pass))
+                .await
+                .map_err(PassError::Store)?;
+        self.inner.first_scan.store(first_scan, Ordering::SeqCst);
         self.inner.state.update(|state| {
             state.pass = Some(PassNow {
                 lib,
@@ -2058,9 +2092,14 @@ impl Scanner {
             held,
         };
         let output: ReconcileOutput = write_lib(&self.inner.store, false, move |conn| {
-            reconcile::apply(conn, &input)
+            let output = reconcile::apply(conn, &input)?;
+            if first_scan && output.inserted > 0 {
+                rows::date_pass_by_files(conn, lib, pass)?;
+            }
+            Ok(output)
         })
         .await?;
+        upkeep::name_genres_if_asked(&self.inner.store).await?;
         self.committed();
         if let Some(tracker) = &tracker {
             if let Some(mut prepared) = prepared_copy {
@@ -2451,6 +2490,7 @@ impl Scanner {
         let pids = Arc::clone(shared_pids);
         let sink = Arc::clone(out);
         let octo_ids = readers.octo_ids;
+        let first_scan = self.inner.first_scan.load(Ordering::SeqCst);
         let pending_key = album_refresh_pending_key(lib);
         // Set once one row of this batch has committed: the album refresh commit below clears
         // it, so a mark left behind means the refresh never ran.
@@ -2477,6 +2517,7 @@ impl Scanner {
                         lib,
                         pass,
                         now,
+                        first_scan,
                         job,
                         result,
                         &pids,
@@ -2528,6 +2569,9 @@ impl Scanner {
                 unit.add(conn, &touched)?;
             }
             rows::refresh_albums_without_artist_prune(conn, &readers_for_albums, lib, &touched, &[], now)?;
+            if first_scan {
+                rows::date_albums_by_songs(conn, &touched)?;
+            }
             if octo_ids {
                 let recorded = id_moves::record(conn, &unit, now)?;
                 id_moves::emptied_albums(conn, &recorded.album_from, &Origin::scan(), now)?;
@@ -2804,6 +2848,7 @@ fn commit_one(
     lib: i64,
     pass: i64,
     now: i64,
+    first_scan: bool,
     job: &ReadJob,
     result: &Result<ReadFile, ReadFailure>,
     shared_pids: &BTreeSet<String>,
@@ -2944,7 +2989,11 @@ fn commit_one(
                     id: &id,
                     id_source: IdOrigin::Minted,
                     created_pass: Some(pass),
-                    now_ms: now,
+                    now_ms: if first_scan {
+                        rows::file_made_ms(&file.stat, now)
+                    } else {
+                        now
+                    },
                     taint: TaintWrite::Set(Taint::Seen, pass),
                 },
             )?;

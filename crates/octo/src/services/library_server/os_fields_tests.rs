@@ -452,6 +452,9 @@ fn song(credits: &[(&str, &str, &str)]) -> SongItem {
                 ("movement".to_string(), strings(&["2"])),
                 ("movementtotal".to_string(), strings(&["x"])),
             ]),
+            shown: super::Shown::default(),
+            average_rating: None,
+            bookmark_ms: 0,
         },
     }
 }
@@ -520,8 +523,20 @@ fn album(discs: &[(i64, &str)]) -> AlbumItem {
                 .iter()
                 .map(|(disc, title)| (*disc, (*title).to_string()))
                 .collect(),
+            shown: super::Shown::default(),
+            average_rating: None,
         },
     }
+}
+
+#[test]
+fn genres_are_spelled_as_the_file_spells_them_and_two_spellings_are_one() {
+    let tags = BTreeMap::from([("genre".to_string(), strings(&["pop", "Jazz", "Pop"]))]);
+    let rows = || Some(strings(&["Pop"]));
+    assert_eq!(super::own_genres(&tags, rows(), "pop"), ["pop", "Jazz"]);
+    assert_eq!(super::own_genres(&BTreeMap::new(), rows(), "pop"), ["Pop"]);
+    assert_eq!(super::own_genres(&BTreeMap::new(), None, "pop"), ["pop"]);
+    assert!(super::own_genres(&BTreeMap::new(), None, "").is_empty());
 }
 
 #[test]
@@ -546,7 +561,7 @@ fn stored_text_that_is_not_json_reads_as_empty() {
     assert!(super::album_artists_of("{").is_empty());
     assert!(super::discs_of("").is_empty());
     assert_eq!(
-        super::album_tags_of(r#"{"mood":["Calm"],"genre":["Ambient"],"recordlabel":[]}"#),
+        super::album_tags_of(r#"{"mood":["Calm"],"catalognumber":["X1"],"recordlabel":[]}"#),
         BTreeMap::from([("mood".to_string(), strings(&["Calm"]))])
     );
 }

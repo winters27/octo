@@ -5,7 +5,7 @@
 //! (`song_alias`, `album_alias`, `artist_alias`), filter strictly to present, in-root rows, and
 //! enforce per-user library grants (`LibraryScope`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -21,9 +21,14 @@ use crate::services::user_data::{ItemType, UserAnnotation};
 
 use super::os_fields::{self, AlbumOs, Credit, SongOs};
 
+mod covers;
+pub(super) mod search;
+
+pub use covers::{CoverSource, CoverTarget};
+use search::Wanted;
+
 /// Articles ignored when grouping artists and folders into alphabetical index buckets.
-pub const IGNORED_ARTICLES: &str = "The El La Los Las Le Les";
-const IGNORED_ARTICLE_PREFIXES: &[&str] = &["the ", "el ", "la ", "los ", "las ", "le ", "les "];
+pub const IGNORED_ARTICLES: &str = "The El La Los Las Le Les Os As O A";
 
 /// Errors from reading `library.db`.
 #[derive(Debug, thiserror::Error)]
@@ -73,14 +78,16 @@ impl LibraryScope {
         matches!(self, LibraryScope::Only(ids) if ids.is_empty())
     }
 
-    /// Returns a SQL predicate restricting `<alias>.lib` to this scope, or `None` when empty.
-    fn sql_clause(&self, alias: &str) -> Option<String> {
+    /// Returns a SQL predicate restricting `<alias>.lib` to this scope, or `None` when empty. The
+    /// unary plus keeps SQLite from reading a whole library by index where the query names the
+    /// rows it wants more narrowly.
+    pub(super) fn sql_clause(&self, alias: &str) -> Option<String> {
         match self {
             LibraryScope::All => Some("1 = 1".to_string()),
             LibraryScope::Only(ids) if ids.is_empty() => None,
             LibraryScope::Only(ids) => {
                 let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-                Some(format!("{alias}.lib IN ({list})"))
+                Some(format!("+{alias}.lib IN ({list})"))
             }
         }
     }
@@ -145,6 +152,7 @@ pub struct ArtistItem {
     pub sort_name: String,
     pub order_name: String,
     pub mbz_artist_id: String,
+    pub average_rating: Option<f64>,
     pub starred: Option<String>,
     pub user_rating: i32,
     pub play_count: i64,
@@ -314,21 +322,6 @@ pub struct ResolvedSongFile {
     pub song: SongItem,
     pub lyrics: String,
     pub raw_lyrics: Option<String>,
-    pub has_cover_art: bool,
-    pub folder_images: Vec<String>,
-}
-
-/// Target resolved for `getCoverArt`: an audio file with embedded art and/or a folder with
-/// sidecar image files.
-#[derive(Debug, Clone)]
-pub struct CoverTarget {
-    pub audio_path: Option<PathBuf>,
-    pub folder_dir: Option<PathBuf>,
-    pub folder_images: Vec<String>,
-    /// True when `folder_images` was loaded from an indexed `folder` row so cover extraction can
-    /// trust the index instead of probing 16 fallback filenames on disk for every coverless album.
-    pub folder_indexed: bool,
-    pub prefer_embedded: bool,
 }
 
 /// Indexes payload (`getIndexes`).
@@ -340,8 +333,9 @@ pub struct IndexesResult {
 }
 
 /// Grouped artists payload (`getArtists`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ArtistsResult {
+    pub last_modified_ms: i64,
     pub buckets: Vec<(String, Vec<ArtistItem>)>,
 }
 
@@ -395,6 +389,8 @@ pub struct AlbumListQuery {
     pub from_year: Option<i64>,
     pub to_year: Option<i64>,
     pub genre: Option<String>,
+    /// The order of a random list: the same seed pages through the same order.
+    pub seed: u64,
 }
 
 /// Filters for `getRandomSongs`.
@@ -441,15 +437,23 @@ pub fn format_ms_utc(ms: i64) -> String {
 
 /// Strips leading ignored articles and computes the Subsonic index bucket (`"A"`..=`"Z"` or `"#"`).
 pub fn index_letter(name: &str) -> String {
-    let mut trimmed = name.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    for prefix in IGNORED_ARTICLE_PREFIXES {
-        if lower.starts_with(prefix) && trimmed.len() > prefix.len() {
-            trimmed = trimmed[prefix.len()..].trim_start();
-            break;
+    let trimmed = name.trim();
+    match trimmed.split_once(' ') {
+        Some((first, rest))
+            if !rest.trim().is_empty()
+                && IGNORED_ARTICLES
+                    .split(' ')
+                    .any(|article| article.eq_ignore_ascii_case(first)) =>
+        {
+            first_letter(rest)
         }
+        _ => first_letter(trimmed),
     }
-    match trimmed.chars().next() {
+}
+
+/// The index bucket of a name whose article is already gone.
+fn first_letter(name: &str) -> String {
+    match name.trim_start().chars().next() {
         Some(ch) if ch.is_ascii_alphabetic() => ch.to_ascii_uppercase().to_string(),
         _ => "#".to_string(),
     }
@@ -472,20 +476,28 @@ fn sort_index_buckets<T>(map: BTreeMap<String, Vec<T>>) -> Vec<(String, Vec<T>)>
     out
 }
 
-/// Builds a safe FTS5 `MATCH` query expression by quoting every whitespace-separated term as a
-/// prefix match so user punctuation never triggers FTS5 syntax errors.
-fn build_fts5_query(raw: &str) -> Option<String> {
-    let tokens: Vec<String> = raw
-        .split_whitespace()
-        .map(|tok| tok.replace('"', ""))
-        .filter(|tok| !tok.is_empty())
-        .map(|tok| format!("\"{tok}\"*"))
-        .collect();
-    if tokens.is_empty() {
-        None
-    } else {
-        Some(tokens.join(" AND "))
-    }
+/// When the libraries of `scope` last changed. Every song that comes, changes or goes has its
+/// album written again, so the albums' times tell it.
+fn last_change_ms(conn: &Connection, scope: &LibraryScope) -> rusqlite::Result<i64> {
+    let held = match scope {
+        LibraryScope::All => "1 = 1".to_string(),
+        LibraryScope::Only(ids) => format!(
+            "lib IN ({})",
+            ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
+        ),
+    };
+    conn.query_row(
+        &format!(
+            "SELECT COALESCE(MAX(at), 0) FROM (
+                 SELECT (SELECT MAX(updated_utc) FROM album WHERE lib = library.lib) AS at
+                 FROM library WHERE {held}
+                 UNION ALL
+                 SELECT (SELECT MAX(missing_since) FROM album WHERE lib = library.lib)
+                 FROM library WHERE {held})"
+        ),
+        [],
+        |row| row.get(0),
+    )
 }
 
 /// `album_count` for an artist row `ar`: the albums it is the album artist of, together with the
@@ -619,18 +631,7 @@ impl LibraryQuery {
         Ok(self
             .store
             .read(move |conn| {
-                let last_modified_ms: i64 = conn
-                    .query_row(
-                        &format!(
-                            "SELECT COALESCE(MAX(s.updated_utc), 0)
-                             FROM song s
-                             WHERE s.missing_since IS NULL AND s.outside_root = 0
-                               AND s.rel_path IS NOT NULL AND {s_lib}"
-                        ),
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
+                let last_modified_ms = last_change_ms(conn, &scope)?;
 
                 // Top-level directories directly under each library root folder (`rel_path = x''`).
                 let folder_sql = format!(
@@ -670,9 +671,8 @@ impl LibraryQuery {
                 let root_song_sql = format!(
                     "SELECT {SONG_SELECT_COLS}
                      {SONG_FROM_SQL}
-                     JOIN folder rf ON rf.fk = s.folder_fk
                      WHERE s.missing_since IS NULL AND s.outside_root = 0
-                       AND s.rel_path IS NOT NULL AND rf.rel_path = x'' AND {s_lib}
+                       AND s.folder_fk IN (SELECT fk FROM folder WHERE rel_path = x'') AND {s_lib}
                      ORDER BY s.disc_number ASC, s.track_number ASC, LOWER(s.title) ASC"
                 );
                 let root_songs = query_songs(conn, &root_song_sql, [])?;
@@ -729,7 +729,7 @@ impl LibraryQuery {
                     };
 
                     let mut child_stmt = conn.prepare(&format!(
-                        "SELECT f.id, f.rel_path
+                        "SELECT f.id, f.rel_path, f.lib, f.cover_v
                          FROM folder f
                          WHERE f.parent_fk = ?1 AND f.missing_since IS NULL AND {f_lib}
                          ORDER BY LOWER(CAST(f.rel_path AS TEXT)) ASC"
@@ -739,13 +739,17 @@ impl LibraryQuery {
                             let cid: String = row.get(0)?;
                             let crel = LibPath::from_bytes(row.get::<_, Vec<u8>>(1)?);
                             let cname = String::from_utf8_lossy(crel.file_name()).into_owned();
+                            let cover_art = match row.get::<_, Option<String>>(3)? {
+                                Some(version) => Some(format!("{cid}_{version}")),
+                                None => covers::id_under(conn, row.get(2)?, &crel)?,
+                            };
                             Ok(DirectoryChildFolder {
                                 id: cid,
                                 title: cname,
                                 parent: Some(folder_id.clone()),
                                 album: None,
                                 artist: None,
-                                cover_art: None,
+                                cover_art,
                                 year: None,
                                 genre: None,
                                 created: None,
@@ -788,10 +792,10 @@ impl LibraryQuery {
                         .albums
                         .into_iter()
                         .map(|al| DirectoryChildFolder {
+                            title: os_fields::full_name(&al),
+                            album: Some(os_fields::full_name(&al)),
                             id: al.id,
-                            title: al.name.clone(),
                             parent: Some(artist_id.clone()),
-                            album: Some(al.name),
                             artist: Some(al.artist),
                             cover_art: Some(al.cover_art),
                             year: (al.year > 0).then_some(al.year),
@@ -830,10 +834,10 @@ impl LibraryQuery {
                          SELECT g.name AS name,
                                 (SELECT COUNT(DISTINCT sg.sk)
                                  FROM song_genre sg
-                                 JOIN song s ON s.sk = sg.sk
+                                 JOIN song s INDEXED BY song_present ON s.sk = sg.sk
                                  WHERE sg.gk = g.gk
                                    AND s.missing_since IS NULL AND s.outside_root = 0
-                                   AND s.rel_path IS NOT NULL AND {s_lib}) AS song_count,
+                                   AND {s_lib}) AS song_count,
                                 (SELECT COUNT(DISTINCT ag.ak)
                                  FROM album_genre ag
                                  JOIN album a ON a.ak = ag.ak
@@ -859,55 +863,47 @@ impl LibraryQuery {
             .await?)
     }
 
-    /// `getArtists`
+    /// `getArtists`: the artists an album or a song names as its album artist, as Navidrome lists
+    /// them. An artist credited only on songs is found by search, by `getArtist` and from its
+    /// songs. `album_count` counts what `getArtist` shows, albums it sings on included.
     pub async fn get_artists(&self, scope: LibraryScope) -> Result<ArtistsResult, QueryError> {
-        let Some(s_lib) = scope.sql_clause("s") else {
-            return Ok(ArtistsResult { buckets: Vec::new() });
-        };
-        let Some(a_lib) = scope.sql_clause("a") else {
-            return Ok(ArtistsResult { buckets: Vec::new() });
-        };
-        let Some(a2_lib) = scope.sql_clause("a2") else {
-            return Ok(ArtistsResult { buckets: Vec::new() });
+        let (Some(s_lib), Some(a_lib)) = (scope.sql_clause("s"), scope.sql_clause("a")) else {
+            return Ok(ArtistsResult::default());
         };
         Ok(self
             .store
             .read(move |conn| {
-                // Single-pass CTE avoids the O(N_artists * N_albums) correlated subquery.
                 let sql = format!(
-                    "WITH active_artists AS (
-                         SELECT DISTINCT sa.rk
-                         FROM song_artist sa
-                         JOIN song s ON s.sk = sa.sk
-                         WHERE s.missing_since IS NULL AND s.outside_root = 0
-                           AND s.rel_path IS NOT NULL AND {s_lib}
+                    "WITH shown(rk, id) AS MATERIALIZED (
+                         SELECT ar.rk, ar.id FROM artist ar
+                         WHERE ar.missing_since IS NULL AND (
+                             EXISTS (SELECT 1 FROM album a INDEXED BY album_album_artist
+                                     WHERE a.album_artist_id = ar.id AND a.missing_since IS NULL AND {a_lib})
+                             OR EXISTS (SELECT 1 FROM song_artist sa
+                                        JOIN song s INDEXED BY song_present ON s.sk = sa.sk
+                                        WHERE sa.rk = ar.rk AND sa.role = 'albumartist'
+                                          AND s.missing_since IS NULL AND s.outside_root = 0 AND {s_lib})
+                         )
                      ),
-                     artist_albums AS (
-                         SELECT a.album_artist_id AS artist_id, a.ak AS ak
-                         FROM album a
-                         WHERE a.missing_since IS NULL AND a.album_artist_id != '' AND {a_lib}
-                         UNION
-                         SELECT ar2.id AS artist_id, s.album_fk AS ak
-                         FROM song s
-                         JOIN song_artist sa ON sa.sk = s.sk
-                         JOIN artist ar2 ON ar2.rk = sa.rk
-                         JOIN album a2 ON a2.ak = s.album_fk
-                         WHERE s.missing_since IS NULL AND s.outside_root = 0
-                           AND s.rel_path IS NOT NULL AND s.album_fk IS NOT NULL AND {s_lib}
-                           AND a2.missing_since IS NULL AND {a2_lib}
-                           AND sa.role IN ('albumartist', 'artist')
-                     ),
-                     album_counts AS (
-                         SELECT artist_id, COUNT(*) AS album_count
-                         FROM artist_albums
-                         GROUP BY artist_id
+                     counts(rk, albums) AS MATERIALIZED (
+                         SELECT rk, COUNT(*) FROM (
+                             SELECT shown.rk AS rk, a.ak AS ak
+                             FROM shown CROSS JOIN album a INDEXED BY album_album_artist
+                             WHERE a.album_artist_id = shown.id AND a.missing_since IS NULL AND {a_lib}
+                             UNION
+                             SELECT shown.rk, s.album_fk
+                             FROM shown
+                             CROSS JOIN song_artist sa INDEXED BY song_artist_artist
+                             CROSS JOIN song s INDEXED BY song_present
+                             WHERE sa.rk = shown.rk AND sa.role IN ('albumartist', 'artist') AND s.sk = sa.sk
+                               AND s.missing_since IS NULL AND s.outside_root = 0
+                               AND s.album_fk IS NOT NULL AND {s_lib}
+                         ) GROUP BY rk
                      )
-                     SELECT ar.id, ar.name, ar.sort_artist_name, ar.order_artist_name, ar.mbz_artist_id,
-                            COALESCE(ac.album_count, 0) AS album_count
-                     FROM artist ar
-                     JOIN active_artists aa ON aa.rk = ar.rk
-                     LEFT JOIN album_counts ac ON ac.artist_id = ar.id
-                     WHERE ar.missing_since IS NULL
+                     SELECT ar.id, ar.name, {ARTIST_SORT_NAME}, ar.order_artist_name, ar.mbz_artist_id,
+                            COALESCE(counts.albums, 0) AS album_count
+                     FROM shown CROSS JOIN artist ar ON ar.rk = shown.rk
+                     LEFT JOIN counts ON counts.rk = shown.rk
                      ORDER BY LOWER(COALESCE(NULLIF(ar.order_artist_name, ''), ar.name)) ASC, ar.rk ASC"
                 );
                 let mut stmt = conn.prepare(&sql)?;
@@ -927,6 +923,7 @@ impl LibraryQuery {
                             sort_name,
                             order_name,
                             mbz_artist_id,
+                            average_rating: None,
                             starred: None,
                             user_rating: 0,
                             play_count: 0,
@@ -937,15 +934,15 @@ impl LibraryQuery {
 
                 let mut grouped: BTreeMap<String, Vec<ArtistItem>> = BTreeMap::new();
                 for artist in artists {
-                    let key_name = if artist.order_name.is_empty() {
-                        &artist.name
+                    let letter = if artist.order_name.is_empty() {
+                        index_letter(&artist.name)
                     } else {
-                        &artist.order_name
+                        first_letter(&artist.order_name)
                     };
-                    let letter = index_letter(key_name);
                     grouped.entry(letter).or_default().push(artist);
                 }
                 Ok(ArtistsResult {
+                    last_modified_ms: last_change_ms(conn, &scope)?,
                     buckets: sort_index_buckets(grouped),
                 })
             })
@@ -1032,20 +1029,21 @@ impl LibraryQuery {
                     AlbumListSort::ByYear => {
                         let from = q.from_year.unwrap_or(0);
                         let to = q.to_year.unwrap_or(9999);
-                        let (lo, hi, order) = if from <= to {
-                            (from, to, "a.max_year ASC, LOWER(a.name) ASC, a.ak ASC")
+                        let (lo, hi, dir) = if from <= to {
+                            (from, to, "ASC")
                         } else {
-                            (to, from, "a.max_year DESC, LOWER(a.name) ASC, a.ak ASC")
+                            (to, from, "DESC")
                         };
                         let sql = format!(
-                            "SELECT {ALBUM_SELECT_COLS}
+                            "SELECT a.ak
                              FROM album a
                              WHERE a.missing_since IS NULL AND {a_lib}
-                               AND a.max_year >= ?1 AND a.max_year <= ?2
-                             ORDER BY {order}
+                               AND ({ALBUM_FIRST_YEAR} BETWEEN ?1 AND ?2 OR {ALBUM_YEAR} BETWEEN ?1 AND ?2)
+                             ORDER BY {ALBUM_YEAR_ORDER} {dir}, a.release_date {dir}, LOWER(a.name) ASC, a.ak ASC
                              LIMIT ?3 OFFSET ?4"
                         );
-                        query_albums(conn, &sql, params![lo, hi, limit, offset])
+                        let keys = query_keys(conn, &sql, params![lo, hi, limit, offset])?;
+                        albums_by_keys(conn, &keys)
                     }
                     AlbumListSort::ByGenre => {
                         let genre = q.genre.unwrap_or_default();
@@ -1053,20 +1051,34 @@ impl LibraryQuery {
                             return Ok(Vec::new());
                         }
                         let sql = format!(
-                            "SELECT DISTINCT {ALBUM_SELECT_COLS}
+                            "SELECT a.ak
                              FROM album a
-                             LEFT JOIN album_genre ag ON ag.ak = a.ak
-                             LEFT JOIN genre g ON g.gk = ag.gk
                              WHERE a.missing_since IS NULL AND {a_lib}
-                               AND (LOWER(g.name) = LOWER(?1) OR LOWER(a.genre) = LOWER(?1))
+                               AND (LOWER(a.genre) = LOWER(?1) OR a.ak IN (
+                                   SELECT ag.ak FROM genre g JOIN album_genre ag ON ag.gk = g.gk
+                                   WHERE LOWER(g.name) = LOWER(?1)))
                              ORDER BY LOWER(COALESCE(NULLIF(a.order_album_name, ''), a.name)) ASC, a.ak ASC
                              LIMIT ?2 OFFSET ?3"
                         );
-                        query_albums(conn, &sql, params![genre.trim(), limit, offset])
+                        let keys = query_keys(conn, &sql, params![genre.trim(), limit, offset])?;
+                        albums_by_keys(conn, &keys)
+                    }
+                    AlbumListSort::Random => {
+                        let sql =
+                            format!("SELECT a.ak FROM album a WHERE a.missing_since IS NULL AND {a_lib}");
+                        let mut keys = query_keys(conn, &sql, [])?;
+                        keys.sort_by_key(|ak| (shuffled(q.seed, *ak), *ak));
+                        let page: Vec<i64> = keys
+                            .into_iter()
+                            .skip(q.offset)
+                            .take(q.size.min(500))
+                            .collect();
+                        albums_by_keys(conn, &page)
                     }
                     other => {
+                        let newest = format!("{ALBUM_ADDED} DESC, a.ak DESC");
                         let order = match other {
-                            AlbumListSort::Newest => "a.created_utc DESC, a.ak DESC",
+                            AlbumListSort::Newest => newest.as_str(),
                             AlbumListSort::Recent | AlbumListSort::Frequent => {
                                 "a.updated_utc DESC, a.ak DESC"
                             }
@@ -1074,22 +1086,26 @@ impl LibraryQuery {
                                 "LOWER(COALESCE(NULLIF(a.order_album_name, ''), a.name)) ASC, a.ak ASC"
                             }
                             AlbumListSort::AlphabeticalByArtist => {
-                                "LOWER(COALESCE(NULLIF(a.order_album_artist_name, ''), a.album_artist)) ASC, \
+                                "a.compilation ASC, \
+                                 LOWER(COALESCE(NULLIF(a.order_album_artist_name, ''), a.album_artist)) ASC, \
                                  LOWER(COALESCE(NULLIF(a.order_album_name, ''), a.name)) ASC, a.ak ASC"
                             }
-                            AlbumListSort::Random => "RANDOM()",
-                            AlbumListSort::ByYear | AlbumListSort::ByGenre | AlbumListSort::Starred => {
+                            AlbumListSort::Random
+                            | AlbumListSort::ByYear
+                            | AlbumListSort::ByGenre
+                            | AlbumListSort::Starred => {
                                 unreachable!()
                             }
                         };
                         let sql = format!(
-                            "SELECT {ALBUM_SELECT_COLS}
+                            "SELECT a.ak
                              FROM album a
                              WHERE a.missing_since IS NULL AND {a_lib}
                              ORDER BY {order}
                              LIMIT ?1 OFFSET ?2"
                         );
-                        query_albums(conn, &sql, params![limit, offset])
+                        let keys = query_keys(conn, &sql, params![limit, offset])?;
+                        albums_by_keys(conn, &keys)
                     }
                 }
             })
@@ -1115,16 +1131,15 @@ impl LibraryQuery {
                 let mut clauses = vec![
                     "s.missing_since IS NULL".to_string(),
                     "s.outside_root = 0".to_string(),
-                    "s.rel_path IS NOT NULL".to_string(),
                     s_lib,
                 ];
                 let mut values: Vec<rusqlite::types::Value> = Vec::new();
                 if let Some(genre) = q.genre.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
                     let idx = values.len() + 1;
                     clauses.push(format!(
-                        "(LOWER(s.genre) = LOWER(?{idx}) OR EXISTS (
-                            SELECT 1 FROM song_genre sg JOIN genre g ON g.gk = sg.gk
-                            WHERE sg.sk = s.sk AND LOWER(g.name) = LOWER(?{idx})
+                        "(LOWER(s.genre) = LOWER(?{idx}) OR s.sk IN (
+                            SELECT sg.sk FROM genre g JOIN song_genre sg ON sg.gk = g.gk
+                            WHERE LOWER(g.name) = LOWER(?{idx})
                         ))"
                     ));
                     values.push(rusqlite::types::Value::Text(genre.to_string()));
@@ -1142,14 +1157,14 @@ impl LibraryQuery {
                 let limit_idx = values.len() + 1;
                 values.push(rusqlite::types::Value::Integer(limit));
                 let sql = format!(
-                    "SELECT {SONG_SELECT_COLS}
-                     {SONG_FROM_SQL}
+                    "SELECT s.sk FROM song s INDEXED BY song_present
                      WHERE {}
                      ORDER BY RANDOM()
                      LIMIT ?{limit_idx}",
                     clauses.join(" AND ")
                 );
-                query_songs(conn, &sql, rusqlite::params_from_iter(values))
+                let keys = query_keys(conn, &sql, rusqlite::params_from_iter(values))?;
+                songs_by_keys(conn, &keys)
             })
             .await?)
     }
@@ -1175,25 +1190,24 @@ impl LibraryQuery {
                 let limit = count.min(500) as i64;
                 let offset = offset as i64;
                 let sql = format!(
-                    "SELECT DISTINCT {SONG_SELECT_COLS}
-                     {SONG_FROM_SQL}
-                     LEFT JOIN song_genre sg ON sg.sk = s.sk
-                     LEFT JOIN genre g ON g.gk = sg.gk
-                     WHERE s.missing_since IS NULL AND s.outside_root = 0
-                       AND s.rel_path IS NOT NULL AND {s_lib}
-                       AND (LOWER(g.name) = LOWER(?1) OR LOWER(s.genre) = LOWER(?1))
+                    "SELECT s.sk FROM song s INDEXED BY song_present
+                     WHERE s.missing_since IS NULL AND s.outside_root = 0 AND {s_lib}
+                       AND (LOWER(s.genre) = LOWER(?1) OR s.sk IN (
+                           SELECT sg.sk FROM genre g JOIN song_genre sg ON sg.gk = g.gk
+                           WHERE LOWER(g.name) = LOWER(?1)))
                      ORDER BY s.sk ASC
                      LIMIT ?2 OFFSET ?3"
                 );
-                query_songs(conn, &sql, params![genre, limit, offset])
+                let keys = query_keys(conn, &sql, params![genre, limit, offset])?;
+                songs_by_keys(conn, &keys)
             })
             .await?)
     }
 
     /// `search` / `search2` / `search3`.
     ///
-    /// Handles both real text queries (FTS5 with safe token quoting + `LIKE` fallback) and
-    /// Symfonium's empty or literal `""` full-sync pagination query.
+    /// Handles both real text queries ([`search::find`]) and Symfonium's empty or literal `""`
+    /// full-sync pagination query.
     pub async fn search(&self, q: SearchQuery, scope: LibraryScope) -> Result<SearchResults, QueryError> {
         let Some(s_lib) = scope.sql_clause("s") else {
             return Ok(SearchResults::default());
@@ -1216,7 +1230,7 @@ impl LibraryQuery {
                 if clean.is_empty() {
                     let artists = if artist_limit > 0 {
                         let sql = format!(
-                            "SELECT ar.id, ar.name, ar.sort_artist_name, ar.order_artist_name, ar.mbz_artist_id,
+                            "SELECT ar.id, ar.name, {ARTIST_SORT_NAME}, ar.order_artist_name, ar.mbz_artist_id,
                                     {album_count}
                              FROM artist ar
                              WHERE ar.missing_since IS NULL
@@ -1250,14 +1264,13 @@ impl LibraryQuery {
 
                     let songs = if song_limit > 0 {
                         let sql = format!(
-                            "SELECT {SONG_SELECT_COLS}
-                             {SONG_FROM_SQL}
-                             WHERE s.missing_since IS NULL AND s.outside_root = 0
-                               AND s.rel_path IS NOT NULL AND {s_lib}
+                            "SELECT s.sk FROM song s INDEXED BY song_present
+                             WHERE s.missing_since IS NULL AND s.outside_root = 0 AND {s_lib}
                              ORDER BY s.sk ASC
                              LIMIT ?1 OFFSET ?2"
                         );
-                        query_songs(conn, &sql, params![song_limit, song_offset])?
+                        let keys = query_keys(conn, &sql, params![song_limit, song_offset])?;
+                        songs_by_keys(conn, &keys)?
                     } else {
                         Vec::new()
                     };
@@ -1269,94 +1282,18 @@ impl LibraryQuery {
                     });
                 }
 
-                let pattern = like_contains(&clean);
-                let fts = build_fts5_query(&clean);
-
-                let artists = if artist_limit > 0 {
-                    let sql = format!(
-                        "SELECT ar.id, ar.name, ar.sort_artist_name, ar.order_artist_name, ar.mbz_artist_id,
-                                {album_count}
-                         FROM artist ar
-                         WHERE ar.missing_since IS NULL
-                           AND (LOWER(ar.name) LIKE LOWER(?1) ESCAPE '\\'
-                                OR LOWER(ar.sort_artist_name) LIKE LOWER(?1) ESCAPE '\\')
-                           AND EXISTS (
-                               SELECT 1 FROM song_artist sa
-                               JOIN song s ON s.sk = sa.sk
-                               WHERE sa.rk = ar.rk
-                                 AND s.missing_since IS NULL AND s.outside_root = 0
-                                 AND s.rel_path IS NOT NULL AND {s_lib}
-                           )
-                         ORDER BY LOWER(ar.name) ASC, ar.rk ASC
-                         LIMIT ?2 OFFSET ?3"
-                    );
-                    query_artists(conn, &sql, params![pattern, artist_limit, artist_offset])?
-                } else {
-                    Vec::new()
-                };
-
-                let albums = if album_limit > 0 {
-                    let sql = format!(
-                        "SELECT {ALBUM_SELECT_COLS}
-                         FROM album a
-                         WHERE a.missing_since IS NULL AND {a_lib}
-                           AND (LOWER(a.name) LIKE LOWER(?1) ESCAPE '\\'
-                                OR LOWER(a.album_artist) LIKE LOWER(?1) ESCAPE '\\')
-                         ORDER BY LOWER(a.name) ASC, a.ak ASC
-                         LIMIT ?2 OFFSET ?3"
-                    );
-                    query_albums(conn, &sql, params![pattern, album_limit, album_offset])?
-                } else {
-                    Vec::new()
-                };
-
-                let songs = if song_limit > 0 {
-                    let mut found = Vec::new();
-                    let mut fts_ran = false;
-                    if let Some(fts_expr) = fts.as_deref() {
-                        let fts_sql = format!(
-                            "SELECT {SONG_SELECT_COLS}
-                             {SONG_FROM_SQL}
-                             JOIN song_fts ON song_fts.rowid = s.sk
-                             WHERE song_fts MATCH ?1
-                               AND s.missing_since IS NULL AND s.outside_root = 0
-                               AND s.rel_path IS NOT NULL AND {s_lib}
-                             ORDER BY bm25(song_fts), s.sk ASC
-                             LIMIT ?2 OFFSET ?3"
-                        );
-                        if let Ok(rows) =
-                            query_songs(conn, &fts_sql, params![fts_expr, song_limit, song_offset])
-                        {
-                            fts_ran = true;
-                            found = rows;
-                        }
-                    }
-                    // Only fall back to LIKE when FTS5 errored or matched 0 rows on page 1; never
-                    // jump into a different LIKE sort order when paging past the end of FTS5 hits.
-                    if found.is_empty() && (!fts_ran || song_offset == 0) {
-                        let like_sql = format!(
-                            "SELECT {SONG_SELECT_COLS}
-                             {SONG_FROM_SQL}
-                             WHERE s.missing_since IS NULL AND s.outside_root = 0
-                               AND s.rel_path IS NOT NULL AND {s_lib}
-                               AND (LOWER(s.title) LIKE LOWER(?1) ESCAPE '\\'
-                                    OR LOWER(s.album) LIKE LOWER(?1) ESCAPE '\\'
-                                    OR LOWER(s.artist) LIKE LOWER(?1) ESCAPE '\\'
-                                    OR LOWER(s.album_artist) LIKE LOWER(?1) ESCAPE '\\')
-                             ORDER BY LOWER(s.title) ASC, s.sk ASC
-                             LIMIT ?2 OFFSET ?3"
-                        );
-                        found = query_songs(conn, &like_sql, params![pattern, song_limit, song_offset])?;
-                    }
-                    found
-                } else {
-                    Vec::new()
-                };
-
+                let find = |wanted, limit, offset| search::find(conn, wanted, &clean, &scope, limit, offset);
+                let artists = find(Wanted::Artist, artist_limit, artist_offset)?;
+                let artists_sql = format!(
+                    "SELECT ar.id, ar.name, {ARTIST_SORT_NAME}, ar.order_artist_name, ar.mbz_artist_id,
+                            {album_count}
+                     FROM json_each(?1) k CROSS JOIN artist ar ON ar.rk = k.value
+                     ORDER BY k.key"
+                );
                 Ok(SearchResults {
-                    artists,
-                    albums,
-                    songs,
+                    artists: query_artists(conn, &artists_sql, [keys_json(&artists)])?,
+                    albums: albums_by_keys(conn, &find(Wanted::Album, album_limit, album_offset)?)?,
+                    songs: songs_by_keys(conn, &find(Wanted::Song, song_limit, song_offset)?)?,
                 })
             })
             .await?)
@@ -1436,7 +1373,7 @@ impl LibraryQuery {
             .await?)
     }
 
-    /// Resolves a `getCoverArt` ID (handling optional `mf-` / `al-` / `ar-` prefixes and `_<tag>`
+    /// Resolves a `getCoverArt` ID (handling optional `mf-` / `al-` / `ar-` / `dc-` prefixes and `_<tag>`
     /// cache-busting suffixes) to an embedded-art audio path and/or folder sidecar images.
     pub async fn resolve_cover_target(
         &self,
@@ -1465,6 +1402,8 @@ impl LibraryQuery {
                     (Some("al"), rest)
                 } else if let Some(rest) = raw_id.strip_prefix("ar-") {
                     (Some("ar"), rest)
+                } else if let Some(rest) = raw_id.strip_prefix("dc-") {
+                    (Some("dc"), rest)
                 } else {
                     (None, raw_id.as_str())
                 };
@@ -1478,36 +1417,22 @@ impl LibraryQuery {
                 }
 
                 for candidate in &candidates {
-                    match kind_hint {
-                        Some("mf") => {
-                            if let Some(target) = cover_for_song(conn, candidate, &s_lib)? {
-                                return Ok(Some(target));
-                            }
-                        }
-                        Some("al") => {
-                            if let Some(target) = cover_for_album(conn, candidate, &a_lib, &s_lib)? {
-                                return Ok(Some(target));
-                            }
-                        }
-                        Some("ar") => {
-                            if let Some(target) = cover_for_artist(conn, candidate, &a_lib, &s_lib)? {
-                                return Ok(Some(target));
-                            }
-                        }
-                        _ => {
-                            if let Some(target) = cover_for_song(conn, candidate, &s_lib)? {
-                                return Ok(Some(target));
-                            }
-                            if let Some(target) = cover_for_album(conn, candidate, &a_lib, &s_lib)? {
-                                return Ok(Some(target));
-                            }
-                            if let Some(target) = cover_for_artist(conn, candidate, &a_lib, &s_lib)? {
-                                return Ok(Some(target));
-                            }
-                            if let Some(target) = cover_for_folder(conn, candidate, &f_lib)? {
-                                return Ok(Some(target));
-                            }
-                        }
+                    let mut found = match kind_hint {
+                        Some("mf") | None => covers::of_song(conn, candidate, &s_lib)?,
+                        Some("dc") => covers::of_disc(conn, candidate, &a_lib)?,
+                        _ => None,
+                    };
+                    if found.is_none() && matches!(kind_hint, Some("al") | None) {
+                        found = covers::of_album(conn, candidate, &a_lib)?;
+                    }
+                    if found.is_none() && matches!(kind_hint, Some("ar") | None) {
+                        found = covers::of_artist(conn, candidate, &a_lib, &s_lib)?;
+                    }
+                    if found.is_none() && kind_hint.is_none() {
+                        found = covers::of_folder(conn, candidate, &f_lib)?;
+                    }
+                    if found.is_some() {
+                        return Ok(found);
                     }
                 }
                 Ok(None)
@@ -1550,23 +1475,49 @@ impl LibraryQuery {
         Ok(self
             .store
             .read(move |conn| {
-                let sql = format!(
-                    "SELECT {SONG_SELECT_COLS}
-                     {SONG_FROM_SQL}
-                     WHERE s.sk = ?1 AND s.missing_since IS NULL
-                       AND s.outside_root = 0 AND s.rel_path IS NOT NULL AND {s_lib}"
-                );
-                let mut out = Vec::with_capacity(ids.len());
-                for id in ids {
-                    let Some(resolved) = id_authority::resolve(conn, IdKind::Song, &id)? else {
-                        continue;
-                    };
-                    let mut rows = query_songs(conn, &sql, [resolved.key])?;
-                    if let Some(song) = rows.pop() {
-                        out.push(song);
-                    }
-                }
-                Ok(out)
+                let keys = visible_songs(conn, &ids, &s_lib)?;
+                let unique: BTreeSet<i64> = keys.iter().map(|(_, sk)| *sk).collect();
+                let unique: Vec<i64> = unique.into_iter().collect();
+                let songs: HashMap<i64, SongItem> = unique
+                    .iter()
+                    .copied()
+                    .zip(songs_by_keys(conn, &unique)?)
+                    .collect();
+                Ok(keys.iter().filter_map(|(_, sk)| songs.get(sk).cloned()).collect())
+            })
+            .await?)
+    }
+
+    /// The songs `ids` name, by the id each was asked for under, which may be an old one.
+    pub async fn songs_by_asked_id(
+        &self,
+        ids: Vec<String>,
+        scope: LibraryScope,
+    ) -> Result<HashMap<String, SongItem>, QueryError> {
+        let Some(s_lib) = scope.sql_clause("s") else {
+            return Ok(HashMap::new());
+        };
+        Ok(self
+            .store
+            .read(move |conn| {
+                let unique: Vec<String> = ids
+                    .into_iter()
+                    .collect::<BTreeSet<String>>()
+                    .into_iter()
+                    .collect();
+                let found = visible_songs(conn, &unique, &s_lib)?;
+                let keys: Vec<i64> = found
+                    .iter()
+                    .map(|(_, sk)| *sk)
+                    .collect::<BTreeSet<i64>>()
+                    .into_iter()
+                    .collect();
+                let songs: HashMap<i64, SongItem> =
+                    keys.iter().copied().zip(songs_by_keys(conn, &keys)?).collect();
+                Ok(found
+                    .into_iter()
+                    .filter_map(|(place, sk)| Some((unique[place].clone(), songs.get(&sk)?.clone())))
+                    .collect())
             })
             .await?)
     }
@@ -1719,22 +1670,40 @@ impl LibraryQuery {
         Ok(self
             .store
             .read(move |conn| {
-                let sql = format!(
-                    "SELECT {ALBUM_SELECT_COLS}
-                     FROM album a
-                     WHERE a.ak = ?1 AND a.missing_since IS NULL AND {a_lib}"
-                );
-                let mut out = Vec::with_capacity(ids.len());
-                for id in ids {
-                    let Some(resolved) = id_authority::resolve(conn, IdKind::Album, &id)? else {
-                        continue;
-                    };
-                    let mut rows = query_albums(conn, &sql, [resolved.key])?;
-                    if let Some(album) = rows.pop() {
-                        out.push(album);
-                    }
-                }
-                Ok(out)
+                let keys: Vec<i64> = visible_albums(conn, &ids, &a_lib)?
+                    .into_iter()
+                    .map(|(_, ak)| ak)
+                    .collect();
+                albums_by_keys(conn, &keys)
+            })
+            .await?)
+    }
+
+    /// One page of the albums `ids` name, in their order, each once and with its place in `ids`:
+    /// only the page's rows are read.
+    pub async fn album_page(
+        &self,
+        ids: Vec<String>,
+        offset: usize,
+        size: usize,
+        scope: LibraryScope,
+    ) -> Result<Vec<(usize, AlbumItem)>, QueryError> {
+        let Some(a_lib) = scope.sql_clause("a") else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .store
+            .read(move |conn| {
+                let mut seen = HashSet::new();
+                let page: Vec<(usize, i64)> = visible_albums(conn, &ids, &a_lib)?
+                    .into_iter()
+                    .filter(|(_, ak)| seen.insert(*ak))
+                    .skip(offset)
+                    .take(size)
+                    .collect();
+                let keys: Vec<i64> = page.iter().map(|(_, ak)| *ak).collect();
+                let albums = albums_by_keys(conn, &keys)?;
+                Ok(page.into_iter().map(|(place, _)| place).zip(albums).collect())
             })
             .await?)
     }
@@ -1827,32 +1796,182 @@ impl LibraryQuery {
 // Internal SQL helpers (executed inside `Store::read` closures)
 // ---------------------------------------------------------------------------------------
 
-const SONG_SELECT_COLS: &str = "\
+/// The newest and oldest year of an album `a`: the years its songs first came out, else the
+/// years of this release.
+macro_rules! album_year {
+    () => {
+        "COALESCE(NULLIF(a.max_original_year, 0), a.max_year)"
+    };
+}
+pub(super) const ALBUM_YEAR: &str = album_year!();
+pub(super) const ALBUM_FIRST_YEAR: &str = "COALESCE(NULLIF(a.min_original_year, 0), a.min_year)";
+/// What albums sort by under a year, the whole original date when they have one.
+pub(super) const ALBUM_YEAR_ORDER: &str = "COALESCE(NULLIF(a.original_date, ''), CAST(a.max_year AS TEXT))";
+
+macro_rules! recently_added_by {
+    () => {
+        "(SELECT CASE WHEN json_valid(value) THEN json_extract(value, '$.recently_added_by') END \
+          FROM meta WHERE key = 'navidrome_rules')"
+    };
+}
+macro_rules! album_added {
+    () => {
+        concat!(
+            "CASE ",
+            recently_added_by!(),
+            " WHEN 'birth' THEN COALESCE((SELECT MIN(b.birth_utc) FROM song b \
+                  WHERE b.album_fk = a.ak AND b.rel_path IS NOT NULL), a.created_utc) \
+              WHEN 'modtime' THEN COALESCE((SELECT MAX(m.mtime_ns) / 1000000 FROM song m \
+                  WHERE m.album_fk = a.ak AND m.rel_path IS NOT NULL), a.created_utc) \
+              ELSE a.created_utc END"
+        )
+    };
+}
+macro_rules! song_added {
+    () => {
+        concat!(
+            "CASE ",
+            recently_added_by!(),
+            " WHEN 'birth' THEN s.birth_utc WHEN 'modtime' THEN s.mtime_ns / 1000000 \
+              ELSE s.created_utc END"
+        )
+    };
+}
+/// Whether names carry their subtitle and their album version (Navidrome's `AppendSubtitle` and
+/// `AppendAlbumVersion`, on unless turned off).
+macro_rules! shown_names {
+    () => {
+        "COALESCE((SELECT CASE WHEN json_valid(value) THEN json_extract(value, '$.append_subtitle') END \
+                   FROM meta WHERE key = 'navidrome_rules'), 1), \
+         COALESCE((SELECT CASE WHEN json_valid(value) THEN json_extract(value, '$.append_album_version') END \
+                   FROM meta WHERE key = 'navidrome_rules'), 1)"
+    };
+}
+/// When an album `a` counts as added, in milliseconds, by Navidrome's `RecentlyAddedBy` the
+/// library was given.
+pub(super) const ALBUM_ADDED: &str = album_added!();
+/// [`ALBUM_ADDED`] for a song `s`.
+pub(super) const SONG_ADDED: &str = song_added!();
+
+const SONG_SELECT_COLS: &str = concat!(
+    "\
     s.sk, s.id, COALESCE(f.id, ''), COALESCE(a.id, s.album_id), \
     s.title, s.album, s.artist, s.artist_id, s.album_artist, \
     s.track_number, s.disc_number, s.year, s.genre, \
     s.size, s.suffix, s.duration, s.bit_rate, s.bit_depth, s.sample_rate, s.channels, \
-    s.rel_path, s.created_utc, s.explicit_status, s.mbz_recording_id, \
+    s.rel_path, ",
+    song_added!(),
+    ", s.explicit_status, s.mbz_recording_id, \
     s.rg_track_gain, s.rg_track_peak, s.rg_album_gain, s.rg_album_peak, \
     s.bpm, s.comment, \
     CASE WHEN (SELECT CASE WHEN json_valid(value) THEN json_extract(value, '$.prefer_sort_tags') END \
                FROM meta WHERE key = 'navidrome_rules') AND s.sort_title != '' \
          THEN s.sort_title ELSE s.order_title END, \
-    s.compilation, s.cover_v, s.tags";
+    s.compilation, s.cover_v, s.tags, ",
+    shown_names!()
+);
+
+/// The name an app sorts an artist by, of `artist ar`: the same rule as a song's and an album's.
+const ARTIST_SORT_NAME: &str = "\
+    CASE WHEN (SELECT CASE WHEN json_valid(value) THEN json_extract(value, '$.prefer_sort_tags') END \
+               FROM meta WHERE key = 'navidrome_rules') AND ar.sort_artist_name != '' \
+         THEN ar.sort_artist_name ELSE ar.order_artist_name END";
 
 const SONG_FROM_SQL: &str = "\
     FROM song s \
     LEFT JOIN folder f ON f.fk = s.folder_fk \
     LEFT JOIN album a ON a.ak = s.album_fk";
 
-const ALBUM_SELECT_COLS: &str = "\
+const ALBUM_SELECT_COLS: &str = concat!(
+    "\
     a.ak, a.id, a.name, a.album_artist, a.album_artist_id, \
-    a.song_count, a.duration, a.created_utc, a.max_year, a.genre, \
+    a.song_count, a.duration, ",
+    album_added!(),
+    ", ",
+    album_year!(),
+    ", a.genre, \
     a.compilation, a.explicit_status, a.mbz_album_id, \
     CASE WHEN (SELECT CASE WHEN json_valid(value) THEN json_extract(value, '$.prefer_sort_tags') END \
                FROM meta WHERE key = 'navidrome_rules') AND a.sort_album_name != '' \
          THEN a.sort_album_name ELSE a.order_album_name END, \
-    a.release_date, a.original_date, a.cover_v, a.tags, a.credits, a.discs";
+    a.release_date, a.original_date, a.cover_v, a.tags, a.credits, a.discs, ",
+    shown_names!()
+);
+
+/// The keys a query picks, in its order; the rows are read after, by [`songs_by_keys`] or
+/// [`albums_by_keys`], so a list sorts keys and not whole rows.
+fn query_keys<P: rusqlite::Params>(conn: &Connection, sql: &str, params: P) -> rusqlite::Result<Vec<i64>> {
+    conn.prepare(sql)?.query_map(params, |row| row.get(0))?.collect()
+}
+
+fn keys_json(keys: &[i64]) -> String {
+    serde_json::to_string(keys).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn songs_by_keys(conn: &Connection, keys: &[i64]) -> rusqlite::Result<Vec<SongItem>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT {SONG_SELECT_COLS}
+         FROM json_each(?1) k CROSS JOIN song s ON s.sk = k.value
+         LEFT JOIN folder f ON f.fk = s.folder_fk
+         LEFT JOIN album a ON a.ak = s.album_fk
+         ORDER BY k.key"
+    );
+    query_songs(conn, &sql, [keys_json(keys)])
+}
+
+fn albums_by_keys(conn: &Connection, keys: &[i64]) -> rusqlite::Result<Vec<AlbumItem>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT {ALBUM_SELECT_COLS}
+         FROM json_each(?1) k CROSS JOIN album a ON a.ak = k.value
+         ORDER BY k.key"
+    );
+    query_albums(conn, &sql, [keys_json(keys)])
+}
+
+/// The keys `ids` name, old ids too, whose row `sql` still answers, each with its place in `ids`.
+fn visible(
+    conn: &Connection,
+    kind: IdKind,
+    ids: &[String],
+    sql: &str,
+) -> rusqlite::Result<Vec<(usize, i64)>> {
+    let mut shown = conn.prepare(sql)?;
+    let mut out = Vec::with_capacity(ids.len());
+    for (place, id) in ids.iter().enumerate() {
+        if let Some(resolved) = id_authority::resolve(conn, kind, id)?
+            && shown.exists([resolved.key])?
+        {
+            out.push((place, resolved.key));
+        }
+    }
+    Ok(out)
+}
+
+fn visible_songs(conn: &Connection, ids: &[String], s_lib: &str) -> rusqlite::Result<Vec<(usize, i64)>> {
+    let sql = format!(
+        "SELECT 1 FROM song s WHERE s.sk = ?1 AND s.missing_since IS NULL AND s.outside_root = 0 AND {s_lib}"
+    );
+    visible(conn, IdKind::Song, ids, &sql)
+}
+
+fn visible_albums(conn: &Connection, ids: &[String], a_lib: &str) -> rusqlite::Result<Vec<(usize, i64)>> {
+    let sql = format!("SELECT 1 FROM album a WHERE a.ak = ?1 AND a.missing_since IS NULL AND {a_lib}");
+    visible(conn, IdKind::Album, ids, &sql)
+}
+
+/// Where `key` falls in the random order of `seed`.
+fn shuffled(seed: u64, key: i64) -> u64 {
+    let mut x = seed ^ (key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
 
 fn read_song_row(row: &Row<'_>) -> rusqlite::Result<(i64, SongItem)> {
     let sk: i64 = row.get(0)?;
@@ -1891,6 +2010,10 @@ fn read_song_row(row: &Row<'_>) -> rusqlite::Result<(i64, SongItem)> {
     let compilation: i64 = row.get(31)?;
     let cover_v: Option<String> = row.get(32)?;
     let tags: String = row.get(33)?;
+    let shown = os_fields::Shown {
+        subtitles: row.get(34)?,
+        album_versions: row.get(35)?,
+    };
 
     let path = rel_bytes
         .map(|b| LibPath::from_bytes(b).display().into_owned())
@@ -1957,6 +2080,9 @@ fn read_song_row(row: &Row<'_>) -> rusqlite::Result<(i64, SongItem)> {
             os: SongOs {
                 credits: Vec::new(),
                 tags: os_fields::song_tags_of(&tags),
+                shown,
+                average_rating: None,
+                bookmark_ms: 0,
             },
         },
     ))
@@ -2027,11 +2153,7 @@ fn query_songs<P: rusqlite::Params>(
 
     let mut out = Vec::with_capacity(rows.len());
     for (sk, mut song) in rows {
-        let mut genres = genres_by_sk.remove(&sk).unwrap_or_default();
-        if genres.is_empty() && !song.genre.is_empty() {
-            genres.push(song.genre.clone());
-        }
-        song.genres = genres;
+        song.genres = os_fields::own_genres(&song.os.tags, genres_by_sk.remove(&sk), &song.genre);
         song.os.credits = credits.remove(&sk).unwrap_or_default();
         out.push(song);
     }
@@ -2061,6 +2183,10 @@ fn read_album_row(row: &Row<'_>) -> rusqlite::Result<(i64, AlbumItem)> {
     let tags: String = row.get(17)?;
     let credits: String = row.get(18)?;
     let discs: String = row.get(19)?;
+    let shown = os_fields::Shown {
+        subtitles: row.get(20)?,
+        album_versions: row.get(21)?,
+    };
     Ok((
         ak,
         AlbumItem {
@@ -2089,6 +2215,8 @@ fn read_album_row(row: &Row<'_>) -> rusqlite::Result<(i64, AlbumItem)> {
                 album_artists: os_fields::album_artists_of(&credits),
                 tags: os_fields::album_tags_of(&tags),
                 discs: os_fields::discs_of(&discs),
+                shown,
+                average_rating: None,
             },
         },
     ))
@@ -2129,11 +2257,7 @@ fn query_albums<P: rusqlite::Params>(
 
     let mut out = Vec::with_capacity(rows.len());
     for (ak, mut album) in rows {
-        let mut genres = genres_by_ak.remove(&ak).unwrap_or_default();
-        if genres.is_empty() && !album.genre.is_empty() {
-            genres.push(album.genre.clone());
-        }
-        album.genres = genres;
+        album.genres = os_fields::own_genres(&album.os.tags, genres_by_ak.remove(&ak), &album.genre);
         out.push(album);
     }
     Ok(out)
@@ -2161,6 +2285,7 @@ fn query_artists<P: rusqlite::Params>(
                 sort_name,
                 order_name,
                 mbz_artist_id,
+                average_rating: None,
                 starred: None,
                 user_rating: 0,
                 play_count: 0,
@@ -2211,9 +2336,11 @@ fn load_artist_detail(
     };
     let artist_row: Option<(String, String, String, String, String)> = conn
         .query_row(
-            "SELECT id, name, sort_artist_name, order_artist_name, mbz_artist_id
-             FROM artist
-             WHERE rk = ?1 AND missing_since IS NULL",
+            &format!(
+                "SELECT ar.id, ar.name, {ARTIST_SORT_NAME}, ar.order_artist_name, ar.mbz_artist_id
+                 FROM artist ar
+                 WHERE ar.rk = ?1 AND ar.missing_since IS NULL"
+            ),
             [resolved.key],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
@@ -2242,15 +2369,15 @@ fn load_artist_detail(
         "SELECT {ALBUM_SELECT_COLS}
          FROM album a
          WHERE a.missing_since IS NULL AND {a_lib}
-           AND (a.album_artist_id = ?1 OR EXISTS (
-               SELECT 1 FROM song s
-               JOIN song_artist sa ON sa.sk = s.sk
-               WHERE s.album_fk = a.ak AND sa.rk = ?2
-                 AND sa.role IN ('albumartist', 'artist')
-                 AND s.missing_since IS NULL AND s.outside_root = 0
-                 AND s.rel_path IS NOT NULL AND {s_lib}
-           ))
-         ORDER BY a.max_year ASC, LOWER(COALESCE(NULLIF(a.order_album_name, ''), a.name)) ASC, a.ak ASC"
+           AND a.ak IN (
+               SELECT ak FROM album WHERE album_artist_id = ?1
+               UNION
+               SELECT s.album_fk FROM song_artist sa
+               JOIN song s INDEXED BY song_present ON s.sk = sa.sk
+               WHERE sa.rk = ?2 AND sa.role IN ('albumartist', 'artist')
+                 AND s.missing_since IS NULL AND s.outside_root = 0 AND {s_lib}
+           )
+         ORDER BY {ALBUM_YEAR_ORDER} ASC, a.release_date ASC, LOWER(COALESCE(NULLIF(a.order_album_name, ''), a.name)) ASC, a.ak ASC"
     );
     let albums = query_albums(conn, &albums_sql, params![live_id, resolved.key])?;
     let album_count = albums.len() as i64;
@@ -2263,6 +2390,7 @@ fn load_artist_detail(
             sort_name,
             order_name,
             mbz_artist_id,
+            average_rating: None,
             starred: None,
             user_rating: 0,
             play_count: 0,
@@ -2287,231 +2415,27 @@ fn load_resolved_song_by_sk(
     let Some(song) = songs.pop() else {
         return Ok(None);
     };
-    let extra: Option<(Vec<u8>, Vec<u8>, String, Option<String>, i64, Option<String>)> = conn
+    let extra: Option<(Vec<u8>, Vec<u8>, String, Option<String>)> = conn
         .query_row(
-            "SELECT l.root, s.rel_path, s.lyrics, s.raw_lyrics, s.has_cover_art, f.images
+            "SELECT l.root, s.rel_path, s.lyrics, s.raw_lyrics
              FROM song s
              JOIN library l ON l.lib = s.lib
-             LEFT JOIN folder f ON f.fk = s.folder_fk
              WHERE s.sk = ?1 AND s.rel_path IS NOT NULL",
             [sk],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
-            },
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    let Some((root_blob, rel_blob, lyrics, raw_lyrics, has_cover_art, images_json)) = extra else {
+    let Some((root_blob, rel_blob, lyrics, raw_lyrics)) = extra else {
         return Ok(None);
     };
     let root = root_from_blob(root_blob);
     let rel = LibPath::from_bytes(rel_blob);
     let path = join_lib_path(&root, &rel);
-    let folder_images: Vec<String> = images_json
-        .as_deref()
-        .and_then(|json| serde_json::from_str(json).ok())
-        .unwrap_or_default();
     Ok(Some(ResolvedSongFile {
         path,
         song,
         lyrics,
         raw_lyrics,
-        has_cover_art: has_cover_art != 0,
-        folder_images,
-    }))
-}
-
-fn cover_for_song(conn: &Connection, id: &str, s_lib: &str) -> rusqlite::Result<Option<CoverTarget>> {
-    let Some(resolved) = id_authority::resolve(conn, IdKind::Song, id)? else {
-        return Ok(None);
-    };
-    let Some(file) = load_resolved_song_by_sk(conn, resolved.key, s_lib)? else {
-        return Ok(None);
-    };
-    let folder_dir = file.path.parent().map(Path::to_path_buf);
-    Ok(Some(CoverTarget {
-        audio_path: Some(file.path),
-        folder_dir,
-        folder_images: file.folder_images,
-        folder_indexed: true,
-        prefer_embedded: file.has_cover_art,
-    }))
-}
-
-fn cover_for_album(
-    conn: &Connection,
-    id: &str,
-    a_lib: &str,
-    s_lib: &str,
-) -> rusqlite::Result<Option<CoverTarget>> {
-    let Some(resolved) = id_authority::resolve(conn, IdKind::Album, id)? else {
-        return Ok(None);
-    };
-    let row: Option<(Vec<u8>, Vec<u8>, Option<Vec<u8>>, String)> = conn
-        .query_row(
-            &format!(
-                "SELECT l.root, l.navidrome_prefix, a.embed_art_path, a.folder_ids
-                 FROM album a
-                 JOIN library l ON l.lib = a.lib
-                 WHERE a.ak = ?1 AND a.missing_since IS NULL AND {a_lib}"
-            ),
-            [resolved.key],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()?;
-    let Some((root_blob, prefix_blob, embed_blob, folder_ids_json)) = row else {
-        return Ok(None);
-    };
-    let root = root_from_blob(root_blob);
-    let prefix = LibPath::from_bytes(prefix_blob);
-
-    let mut audio_path = embed_blob.map(|bytes| {
-        let nav_path = LibPath::from_bytes(bytes);
-        let rel = nav_path.strip_prefix(&prefix).unwrap_or(nav_path);
-        join_lib_path(&root, &rel)
-    });
-    let mut folder_dir = audio_path
-        .as_deref()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf);
-    let mut folder_images: Vec<String> = Vec::new();
-
-    // Check first present song in the album (preferring one with embedded cover art) for both
-    // fallback embedded art and folder sidecar images.
-    let song_row: Option<(Vec<u8>, Option<String>)> = conn
-        .query_row(
-            &format!(
-                "SELECT s.rel_path, f.images
-                 FROM song s
-                 LEFT JOIN folder f ON f.fk = s.folder_fk
-                 WHERE s.album_fk = ?1 AND s.missing_since IS NULL
-                   AND s.outside_root = 0 AND s.rel_path IS NOT NULL AND {s_lib}
-                 ORDER BY s.has_cover_art DESC, s.disc_number ASC, s.track_number ASC, s.sk ASC
-                 LIMIT 1"
-            ),
-            [resolved.key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    if let Some((rel_blob, images_json)) = song_row {
-        let song_path = join_lib_path(&root, &LibPath::from_bytes(rel_blob));
-        if audio_path.is_none() {
-            audio_path = Some(song_path.clone());
-        }
-        if folder_dir.is_none() {
-            folder_dir = song_path.parent().map(Path::to_path_buf);
-        }
-        if let Some(json) = images_json
-            && let Ok(parsed) = serde_json::from_str::<Vec<String>>(&json)
-        {
-            folder_images = parsed;
-        }
-    }
-
-    // Also consult album.folder_ids if folder_images is still empty.
-    if folder_images.is_empty()
-        && let Ok(fids) = serde_json::from_str::<Vec<String>>(&folder_ids_json)
-    {
-        let mut seen = HashSet::new();
-        for fid in fids {
-            if !seen.insert(fid.clone()) {
-                continue;
-            }
-            if let Ok(Some((rel_blob, images_json))) = conn
-                .query_row(
-                    "SELECT rel_path, images FROM folder WHERE id = ?1 AND missing_since IS NULL",
-                    [&fid],
-                    |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?)),
-                )
-                .optional()
-            {
-                if folder_dir.is_none() {
-                    folder_dir = Some(join_lib_path(&root, &LibPath::from_bytes(rel_blob)));
-                }
-                if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&images_json)
-                    && !parsed.is_empty()
-                {
-                    folder_images = parsed;
-                    break;
-                }
-            }
-        }
-    }
-
-    Ok(Some(CoverTarget {
-        audio_path,
-        folder_dir,
-        folder_images,
-        folder_indexed: true,
-        prefer_embedded: false,
-    }))
-}
-
-fn cover_for_artist(
-    conn: &Connection,
-    id: &str,
-    a_lib: &str,
-    s_lib: &str,
-) -> rusqlite::Result<Option<CoverTarget>> {
-    let Some(resolved) = id_authority::resolve(conn, IdKind::Artist, id)? else {
-        return Ok(None);
-    };
-    let album_id: Option<String> = conn
-        .query_row(
-            &format!(
-                "SELECT a.id FROM album a
-                 WHERE a.missing_since IS NULL AND {a_lib}
-                   AND (a.album_artist_id = ?1 OR EXISTS (
-                       SELECT 1 FROM song s
-                       JOIN song_artist sa ON sa.sk = s.sk
-                       WHERE s.album_fk = a.ak AND sa.rk = ?2
-                         AND s.missing_since IS NULL AND s.outside_root = 0
-                         AND s.rel_path IS NOT NULL AND {s_lib}
-                   ))
-                 ORDER BY (a.embed_art_path IS NOT NULL) DESC, a.created_utc DESC, a.ak ASC
-                 LIMIT 1"
-            ),
-            params![resolved.live_id, resolved.key],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(aid) = album_id {
-        return cover_for_album(conn, &aid, a_lib, s_lib);
-    }
-    Ok(None)
-}
-
-fn cover_for_folder(conn: &Connection, id: &str, f_lib: &str) -> rusqlite::Result<Option<CoverTarget>> {
-    let row: Option<(Vec<u8>, Vec<u8>, String)> = conn
-        .query_row(
-            &format!(
-                "SELECT l.root, f.rel_path, f.images
-                 FROM folder f
-                 JOIN library l ON l.lib = f.lib
-                 WHERE f.id = ?1 AND f.missing_since IS NULL AND {f_lib}"
-            ),
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    let Some((root_blob, rel_blob, images_json)) = row else {
-        return Ok(None);
-    };
-    let root = root_from_blob(root_blob);
-    let dir = join_lib_path(&root, &LibPath::from_bytes(rel_blob));
-    let folder_images: Vec<String> = serde_json::from_str(&images_json).unwrap_or_default();
-    Ok(Some(CoverTarget {
-        audio_path: None,
-        folder_dir: Some(dir),
-        folder_images,
-        folder_indexed: true,
-        prefer_embedded: false,
     }))
 }
 

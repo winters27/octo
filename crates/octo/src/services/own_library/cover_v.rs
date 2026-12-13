@@ -13,6 +13,13 @@ use sha2::{Digest, Sha256};
 /// Sidecar image stems in the order `cover.rs` prefers them; any other name ranks after them.
 pub const PREFERRED_STEMS: &[&str] = &["cover", "folder", "front", "album", "artwork", "thumb"];
 
+/// How many of [`PREFERRED_STEMS`] come before the picture inside a song.
+pub const FRONT_KINDS: usize = 3;
+
+/// The meta key of the order of pictures the stored versions follow, and today's order.
+pub const ORDER_KEY: &str = "cover_order";
+pub const ORDER: &str = "2";
+
 /// Sixteen lower-case hex digits over the parts, each length-prefixed.
 fn hex16(parts: &[&[u8]]) -> String {
     let mut hasher = Sha256::new();
@@ -89,15 +96,20 @@ pub fn sidecar_rank(name: &str) -> (usize, String) {
     (position, lower)
 }
 
-/// An album's version over every version its cover can come from (its present songs' and the
-/// sidecars of their folders), each counted once, so a track that adds no new picture leaves it
-/// as it was; none when no part has a version.
+/// Whether an image comes before the picture inside a song.
+pub fn is_front(name: &str) -> bool {
+    sidecar_rank(name).0 < FRONT_KINDS
+}
+
+/// An album's version over the order of pictures and every version its cover can come from (its
+/// present songs' pictures and the sidecars of the folders it shows), each counted once, so a
+/// track that adds no new picture leaves it as it was; none when no part has a version.
 pub fn album<'a>(parts: impl IntoIterator<Item = &'a str>) -> Option<String> {
     let distinct: BTreeSet<&str> = parts.into_iter().filter(|part| !part.is_empty()).collect();
     if distinct.is_empty() {
         return None;
     }
-    let mut items: Vec<&[u8]> = vec![b"album".as_slice()];
+    let mut items: Vec<&[u8]> = vec![b"album".as_slice(), ORDER.as_bytes()];
     items.extend(distinct.iter().map(|part| part.as_bytes()));
     Some(hex16(&items))
 }
