@@ -187,13 +187,12 @@ bold "  Octo · installer"
 bold "═══════════════════════════════════════════════════════════"
 echo
 echo "Sets up your own music service in one Docker Compose stack: Octo"
-echo "(built-in OpenSubsonic music server, web player, search, radio and"
-echo "downloads), a yt-dlp shim, and slskd."
+echo "(search, radio and downloads), a yt-dlp shim, slskd, and, if"
+echo "you don't run one yet, a Navidrome music server."
 echo
 echo "What you'll need handy:"
-echo "  • Your music directory on this machine"
-echo "  • Optionally, an existing Navidrome address (if you want Octo in front of it)"
-echo "  • Optionally, a free Last.fm API key: https://www.last.fm/api/account/create"
+echo "  • Your Navidrome address, if you already run one"
+echo "  • A free Last.fm API key: https://www.last.fm/api/account/create"
 echo "  • Optionally, a free Soulseek (slsknet.org) account; without one, hearts download from YouTube"
 echo "  • Optionally, an existing Lidarr server"
 echo
@@ -202,68 +201,56 @@ green "✓ Docker + Compose v2 ready"
 echo
 
 # ─────────────────────────────────────────────────────────────────
-# Music server mode (Octo built-in by default; existing Navidrome preserved)
+# Required: Navidrome URL + music directory
 # ─────────────────────────────────────────────────────────────────
 bold "─── Your music server ──────────────────────────────────────"
-echo "  Octo includes its own OpenSubsonic music server, accounts, and web player."
-echo "  New installs run standalone with no separate Navidrome container needed."
-EXISTING_MODE="$(existing SERVER_MODE)"
-EXISTING_URL="$(existing SUBSONIC_URL)"
-EXISTING_PROFILES="$(existing COMPOSE_PROFILES)"
+echo "  Octo plays your library through Navidrome, a self-hosted music server."
+echo "  Already run one? Octo sits in front of it. If not, Octo starts one for"
+echo "  you in the same stack, reading the same music folder."
+HAVE_NAVIDROME_DEFAULT="n"
+if [ -n "$(existing SUBSONIC_URL)" ] && [ "$(existing SUBSONIC_URL)" != "http://navidrome:4533" ]; then
+  HAVE_NAVIDROME_DEFAULT="y"
+fi
 STARTER=false
-NAVIDROME_ADMIN_PASSWORD="$(existing NAVIDROME_ADMIN_PASSWORD)"
+NAVIDROME_ADMIN_PASSWORD=""
 SUBSONIC_ADMIN_USERNAME="$(existing SUBSONIC_ADMIN_USERNAME)"
 SUBSONIC_ADMIN_PASSWORD="$(existing SUBSONIC_ADMIN_PASSWORD)"
-SUBSONIC_URL=""
-SERVER_MODE="Octo"
-
-if [ "$EXISTING_URL" = "http://navidrome:4533" ] || [[ ",$EXISTING_PROFILES," == *",navidrome,"* ]]; then
-  if ask_yn "  Keep your existing starter-stack Navidrome container?" "y"; then
-    STARTER=true
-    SERVER_MODE="Navidrome"
-    SUBSONIC_URL="http://navidrome:4533"
-    if [ -z "$NAVIDROME_ADMIN_PASSWORD" ]; then
-      NAVIDROME_ADMIN_PASSWORD="$(random_password)"
-      green "  ✓ generated a password for Navidrome's admin user (saved in .env)"
-    fi
-    SUBSONIC_ADMIN_USERNAME="admin"
-    SUBSONIC_ADMIN_PASSWORD="$NAVIDROME_ADMIN_PASSWORD"
-    green "  ✓ Keeping starter-stack Navidrome beside Octo"
-  else
-    green "  ✓ Using Octo's built-in music server (you can migrate navidrome.db in the Admin Dashboard)"
-  fi
-elif [ "$HAD_ENV" = true ] && [ -z "$EXISTING_MODE" ] && [ -z "$EXISTING_URL" ]; then
-  SERVER_MODE="Navidrome"
-  green "  ✓ Keeping Navidrome mode, as this install had it (its .env names no music server yet)"
-  echo "    Enter your Navidrome address on the dashboard's Music server page, or move to Octo's own server from it."
+if ask_yn "  Do you already run Navidrome?" "$HAVE_NAVIDROME_DEFAULT"; then
+  echo
 else
-  HAVE_NAVIDROME_DEFAULT="n"
-  if [ "$EXISTING_MODE" = "Navidrome" ] || { [ -n "$EXISTING_URL" ] && [ "$EXISTING_URL" != "http://navidrome:4533" ]; }; then
-    HAVE_NAVIDROME_DEFAULT="y"
+  STARTER=true
+fi
+echo
+
+if [ "$STARTER" = true ]; then
+  SUBSONIC_URL="http://navidrome:4533"
+  # Creates Navidrome's "admin" user on its first start; kept on re-runs so it
+  # always matches what Navidrome already has.
+  NAVIDROME_ADMIN_PASSWORD="$(existing NAVIDROME_ADMIN_PASSWORD)"
+  if [ -z "$NAVIDROME_ADMIN_PASSWORD" ]; then
+    NAVIDROME_ADMIN_PASSWORD="$(random_password)"
+    green "  ✓ generated a password for Navidrome's admin user (saved in .env)"
   fi
-  if ask_yn "  Do you want to connect to an existing Navidrome server instead?" "$HAVE_NAVIDROME_DEFAULT"; then
-    SERVER_MODE="Navidrome"
+  SUBSONIC_ADMIN_USERNAME="admin"
+  SUBSONIC_ADMIN_PASSWORD="$NAVIDROME_ADMIN_PASSWORD"
+  green "  ✓ Navidrome will start beside Octo"
+else
+while true; do
+  SUBSONIC_URL=$(ask "Navidrome URL" "$(existing SUBSONIC_URL "http://192.168.1.10:4533")")
+  # localhost trap: containers can't reach the host's loopback by default
+  if [[ "$SUBSONIC_URL" =~ ^https?://(localhost|127\.0\.0\.1) ]]; then
+    yellow "  ⚠ 'localhost' inside the Octo container won't reach Navidrome on the host."
+    echo  "    Use your machine's LAN IP (e.g. http://192.168.1.10:4533) or the special host:"
+    echo  "      • Mac/Windows: http://host.docker.internal:4533"
+    echo  "      • Linux:       use the LAN IP, or add 'extra_hosts' to compose"
+    if ask_yn "  Continue with that URL anyway?" "n"; then break; fi
     echo
-    while true; do
-      SUBSONIC_URL=$(ask "Navidrome URL" "$(existing SUBSONIC_URL "http://192.168.1.10:4533")")
-      # localhost trap: containers can't reach the host's loopback by default
-      if [[ "$SUBSONIC_URL" =~ ^https?://(localhost|127\.0\.0\.1) ]]; then
-        yellow "  ⚠ 'localhost' inside the Octo container won't reach Navidrome on the host."
-        echo  "    Use your machine's LAN IP (e.g. http://192.168.1.10:4533) or the special host:"
-        echo  "      • Mac/Windows: http://host.docker.internal:4533"
-        echo  "      • Linux:       use the LAN IP, or add 'extra_hosts' to compose"
-        if ask_yn "  Continue with that URL anyway?" "n"; then break; fi
-        echo
-        continue
-      fi
-      if probe_navidrome "$SUBSONIC_URL"; then break; fi
-      if ask_yn "  Continue with this URL anyway?" "n"; then break; fi
-      echo
-    done
-  else
-    SERVER_MODE="Octo"
-    green "  ✓ Using Octo's built-in music server and web player (no Navidrome required)"
+    continue
   fi
+  if probe_navidrome "$SUBSONIC_URL"; then break; fi
+  if ask_yn "  Continue with this URL anyway?" "n"; then break; fi
+  echo
+done
 fi
 # The answer above decides only the navidrome profile, and the Mornye question below the
 # spotiflac one; any other profile the old .env named stays (an old sonic is harmless:
@@ -554,7 +541,6 @@ cat > .env <<EOF
 # A re-run keeps every line here it does not ask about, including ones you add.
 
 # === Required ===
-SERVER_MODE=$SERVER_MODE
 SUBSONIC_URL=$SUBSONIC_URL
 DOWNLOAD_PATH=$DOWNLOAD_PATH
 # Navidrome admin login Octo uses for rescans and its own checks.
@@ -692,9 +678,10 @@ folder_release() {
   fi
 }
 
-# What Octo's image is built from (the Dockerfile's COPY lines): the Rust crates (with the cover
-# design and the default settings), the dashboard and the images.
-OCTO_FILES=Dockerfile,Cargo.toml,Cargo.lock,crates,VERSION,wwwroot,Assets
+# What Octo's image is built from (the Dockerfile's COPY lines): the Rust crates, and the files
+# it shares with the C# app that is still in the folder (the dashboard, images, the cover design
+# and the default settings). A change to the C# app alone changes nothing in the image.
+OCTO_FILES=Dockerfile,Cargo.toml,Cargo.lock,crates,VERSION,octo/wwwroot,octo/Assets,octo/Services/CoverArt/Design,octo/appsettings.json,octo/appsettings.Development.json,octo/octo.csproj
 
 echo
 bold "─── Getting images ─────────────────────────────────────────"
@@ -852,31 +839,22 @@ echo
 bold "═══════════════════════════════════════════════════════════"
 green "  Done. Three things to do next:"
 echo
-if [ "$SERVER_MODE" = "Octo" ]; then
-  echo "  1. Open the dashboard to create your owner account and scan your library:"
-  bold  "       http://localhost:${DASHBOARD_PORT}/admin"
+if [ "$STARTER" = true ]; then
+  echo "  Your music server is Navidrome, started beside Octo. Its admin login,"
+  echo "  for the dashboard and your music apps:"
+  bold  "       admin / $NAVIDROME_ADMIN_PASSWORD"
+  echo "     (also in .env as NAVIDROME_ADMIN_PASSWORD)"
   echo
-  echo "  2. Listen right in your browser or point any OpenSubsonic app at:"
-  bold  "       http://<this-host>:${OCTO_PORT}"
-  echo "     Manage accounts and API keys under Users in the Admin Dashboard."
+fi
+echo "  1. Open the dashboard to review settings (sign in with a Navidrome admin):"
+bold  "       http://localhost:${DASHBOARD_PORT}/admin"
+echo
+echo "  2. Point your music apps (Octo's own, Feishin, Arpeggi, Narjo, …) at:"
+bold  "       http://<this-host>:${OCTO_PORT}"
+if [ "$STARTER" = true ]; then
+  echo "     Add the people who listen in Navidrome's own pages: http://<this-host>:4533"
 else
-  if [ "$STARTER" = true ]; then
-    echo "  Your music server is Navidrome, started beside Octo. Its admin login,"
-    echo "  for the dashboard and your music apps:"
-    bold  "       admin / $NAVIDROME_ADMIN_PASSWORD"
-    echo "     (also in .env as NAVIDROME_ADMIN_PASSWORD)"
-    echo
-  fi
-  echo "  1. Open the dashboard to review settings (sign in with a Navidrome admin):"
-  bold  "       http://localhost:${DASHBOARD_PORT}/admin"
-  echo
-  echo "  2. Point your music apps (Octo's own, Feishin, Arpeggi, Narjo, …) at:"
-  bold  "       http://<this-host>:${OCTO_PORT}"
-  if [ "$STARTER" = true ]; then
-    echo "     Add the people who listen in Navidrome's own pages: http://<this-host>:4533"
-  else
-    echo "     Sign in with your Navidrome login; Octo passes it through."
-  fi
+  echo "     Sign in with your Navidrome login; Octo passes it through."
 fi
 echo
 echo "  3. Test it: search for an artist you don't fully own. Owned tracks come"

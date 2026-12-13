@@ -214,14 +214,12 @@ run
 cmp -s "$work/first.env" "$work/octo/.env" \
   && pass "running it again changes nothing" || { fail "a second run changed .env:"; diff "$work/first.env" "$work/octo/.env"; }
 
-# A first install takes the defaults the questions show: Octo's own music server, no Navidrome.
+# A first install takes the defaults the questions show: no Navidrome yet, so the starter stack.
 fresh
 run
 [ ! -e "$work/octo/spotiflac-data" ] \
   && pass "a first install makes no SpotiFLAC folder" || fail "a first install made a SpotiFLAC folder"
-[[ ",$(value_of "$work/octo/.env" COMPOSE_PROFILES)," != *",navidrome,"* ]] \
-  && pass "a first install starts no Navidrome" || fail "a first install turned on the navidrome profile"
-for want in SERVER_MODE=Octo SUBSONIC_URL= SUBSONIC_ADMIN_USERNAME= "DOWNLOAD_PATH=$work/octo/downloads" \
+for want in SUBSONIC_URL=http://navidrome:4533 COMPOSE_PROFILES=navidrome SUBSONIC_ADMIN_USERNAME=admin "DOWNLOAD_PATH=$work/octo/downloads" \
     DOWNLOAD_SOURCE=YouTube SLSKD_ENABLED=false STORAGE_MODE=Stream FOLDER_STRUCTURE=Flat SLSKD_USERNAME=admin \
     LIDARR_QUALITY_PROFILE_ID=0 LIDARR_COMPLETION_MODE=Accepted EXPLICIT_FILTER=All LYRICS_BESIDE_DOWNLOADS=true; do
   grep -qx "$want" "$work/octo/.env" && pass "a first install writes $want" || fail "a first install did not write $want"
@@ -258,18 +256,6 @@ run
 grep -qx 'LIDARR_COMPLETION_MODE=Accepted' "$work/octo/.env" && grep -qx 'SLSKD_USERNAME=admin' "$work/octo/.env" \
   && pass "settings an older installer left empty get their defaults" || fail "empty settings stayed empty"
 
-# An install from before Octo had its own server keeps Navidrome mode on a re-run.
-fresh
-known_navidrome
-run
-grep -qx 'SERVER_MODE=Navidrome' "$work/octo/.env" && grep -qx 'SUBSONIC_URL=http://192.168.1.20:4533' "$work/octo/.env" \
-  && pass "an update of a Navidrome install stays in Navidrome mode" || fail "a Navidrome install changed mode: $(grep -E '^(SERVER_MODE|SUBSONIC_URL)=' "$work/octo/.env" | paste -sd ' ' -)"
-fresh
-printf 'DOWNLOAD_PATH=%s\n' "$work/music" > "$work/octo/.env"
-run
-grep -qx 'SERVER_MODE=Navidrome' "$work/octo/.env" && grep -q 'Keeping Navidrome mode' "$work/out.log" \
-  && pass "an older .env naming no music server keeps Navidrome mode and says so" || fail "an older .env with no music server became: $(grep '^SERVER_MODE=' "$work/octo/.env")"
-
 # Octo and the sidecars are pulled and nothing is built; one that will not pull is built instead.
 fresh
 run
@@ -287,18 +273,17 @@ expect_images "without ghcr.io everything is built" "octo yt-dlp-shim octo-sonic
 
 # In a git checkout, an image whose folder changed since the release the folder names is built,
 # because its published image is not what the folder holds: Octo's own code, its Dockerfile, the
-# dashboard it serves, or a sidecar. A change to a file no image is built from, such as the docs,
-# still pulls Octo. One the user pinned with OCTO_IMAGE_TAG is pulled anyway. The release is the
-# VERSION file's; the old C# project's number (octo/octo.csproj, still in folders from 2026.10.05
-# and earlier) is read only when there is no VERSION.
+# dashboard it serves, or a sidecar. A change to the C# app alone is not in the image, so Octo is
+# still pulled. One the user pinned with OCTO_IMAGE_TAG is pulled anyway. The release is the
+# VERSION file's; the C# project's number is not read once there is one.
 fresh
 (
   cd "$work/octo" || exit 1
-  mkdir -p octo wwwroot crates/octo/src yt-dlp-shim sonic docs
+  mkdir -p octo/wwwroot crates/octo/src yt-dlp-shim sonic
   echo 2026.10.08 > VERSION
   printf '<InformationalVersion>2026.10.05</InformationalVersion>\n' > octo/octo.csproj
-  echo one > crates/octo/src/main.rs && echo one > Dockerfile && echo one > wwwroot/admin.js
-  echo one > docs/notes.md
+  echo one > crates/octo/src/main.rs && echo one > Dockerfile && echo one > octo/wwwroot/admin.js
+  echo one > octo/Program.cs
   echo one > yt-dlp-shim/app.py && echo one > sonic/main.rs
   git init -q . && git config core.autocrlf false && git add -A && git -c user.email=t@example.com -c user.name=t commit -qm release && git tag 2026.10.08
 ) || fail "could not make the test checkout"
@@ -314,14 +299,14 @@ expect_images "Octo changed since the release is built, never pulled over" "yt-d
 grep -q 'octo changed since its release, so it is built from this folder' "$work/out.log" \
   && pass "the installer says why Octo is built" || fail "the installer did not say why Octo is built"
 git -C "$work/octo" checkout -q -- crates
-echo two > "$work/octo/wwwroot/admin.js"
+echo two > "$work/octo/octo/wwwroot/admin.js"
 run
 expect_images "a changed dashboard builds Octo" "yt-dlp-shim octo-sonic | octo-source"
-git -C "$work/octo" checkout -q -- wwwroot
-echo two > "$work/octo/docs/notes.md"
+git -C "$work/octo" checkout -q -- octo
+echo two > "$work/octo/octo/Program.cs"
 run
-expect_images "a change to the docs alone still pulls Octo" "octo yt-dlp-shim octo-sonic | "
-git -C "$work/octo" checkout -q -- docs
+expect_images "a change to the C# app alone still pulls Octo" "octo yt-dlp-shim octo-sonic | "
+git -C "$work/octo" checkout -q -- octo
 echo two > "$work/octo/Dockerfile"
 run
 expect_images "a changed Dockerfile builds Octo" "yt-dlp-shim octo-sonic | octo-source"

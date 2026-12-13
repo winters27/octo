@@ -15,7 +15,7 @@ services:
   # ghcr.io), build octo-source, at the end of this file. Octo is written in Rust; the
   # environment below and the config folder are the ones the C# Octo read, unchanged.
   octo:
-    image: ghcr.io/winters27/octo:${OCTO_IMAGE_TAG:-2026.12.13}
+    image: ghcr.io/winters27/octo:${OCTO_IMAGE_TAG:-2026.12.05}
     container_name: octo
     restart: unless-stopped
     logging: *logging
@@ -36,17 +36,8 @@ services:
       # The server's time zone (for example America/Los_Angeles): listening stats and their
       # week grid use it. Blank is UTC.
       TZ: ${TZ:-}
-      # Only to use a music graph other than the image's: a path inside the container, such as
-      # /app/config/my-graph.octograph. Blank uses the image's.
-      OCTO_MUSIC_GRAPH_FILE: ${OCTO_MUSIC_GRAPH_FILE:-}
 
-      # ----- Music server mode -----
-      # Octo runs as its own OpenSubsonic server and web player when set to Octo
-      # (the default for new install.sh setups). Set to Navidrome (or leave blank
-      # on existing installs) to sit in front of an external or starter Navidrome.
-      Server__Mode: ${SERVER_MODE:-}
-
-      # ----- Subsonic / Navidrome upstream (Navidrome mode only) -----
+      # ----- Subsonic / Navidrome upstream -----
       # Your Navidrome server, reachable from THIS container (a LAN IP or service
       # name, not localhost). With the navidrome profile below (the starter stack)
       # this is http://navidrome:4533. Left blank, Octo looks for a server on the
@@ -90,9 +81,6 @@ services:
       Subsonic__YouTubeDownloadFormat: ${YOUTUBE_DOWNLOAD_FORMAT:-Opus}
       Subsonic__UseLocalStaging: ${USE_LOCAL_STAGING:-false}
       Subsonic__ExplicitFilter: ${EXPLICIT_FILTER:-All}
-      # Songs you don't own: StreamAndSave (search, stream and save them), StreamOnly (search
-      # and stream, never save; hearts keep links), Off (a plain Navidrome proxy for them).
-      Subsonic__OutsideMusic: ${OUTSIDE_MUSIC:-StreamAndSave}
       Subsonic__CacheDurationHours: ${CACHE_DURATION_HOURS:-1}
       Subsonic__EnableExternalPlaylists: ${ENABLE_EXTERNAL_PLAYLISTS:-false}
       Subsonic__EnableSearchDiscovery: ${ENABLE_SEARCH_DISCOVERY:-true}
@@ -226,15 +214,6 @@ services:
       Prefetch__Folder: ${PREFETCH_FOLDER:-}
       Prefetch__KeepMixesReady: ${PREFETCH_KEEP_MIXES_READY:-false}
       Prefetch__KeepReadyCount: ${PREFETCH_KEEP_READY_COUNT:-5}
-
-      # ----- Octo's own library (off by default) -----
-      # Octo's own index of the music folder, in library.db (or a newer copy, library.<n>.db)
-      # beside settings.json. Navidrome keeps serving the music. The first index reads every song once.
-      OwnLibrary__Enabled: ${OWN_LIBRARY_ENABLED:-false}
-      OwnLibrary__ScanThreads: ${OWN_LIBRARY_SCAN_THREADS:-6}
-      OwnLibrary__QuickScanMinutes: ${OWN_LIBRARY_QUICK_SCAN_MINUTES:-15}
-      OwnLibrary__Watch: ${OWN_LIBRARY_WATCH:-true}
-      OwnLibrary__ProofRetrySeconds: ${OWN_LIBRARY_PROOF_RETRY_SECONDS:-30}
 
       # ----- Last.fm radio (core Octo feature; no separate Radio service) -----
       LastFm__ApiKey: ${LASTFM_API_KEY:-}
@@ -466,7 +445,7 @@ services:
   # Pulled, not built, like Octo, and at the same tag, so the two always match.
   # Without access to ghcr.io, build it from this folder with yt-dlp-shim-source (below).
   yt-dlp-shim:
-    image: ghcr.io/winters27/octo-yt-dlp-shim:${OCTO_IMAGE_TAG:-2026.12.13}
+    image: ghcr.io/winters27/octo-yt-dlp-shim:${OCTO_IMAGE_TAG:-2026.12.05}
     container_name: yt-dlp-shim
     restart: unless-stopped
     logging: *logging
@@ -527,7 +506,7 @@ services:
   # Pulled, not built, like the shim: compiling it (Rust and FFmpeg) takes minutes and more
   # memory than a small machine has. octo-sonic-source (below) builds it from this folder.
   octo-sonic:
-    image: ghcr.io/winters27/octo-sonic:${OCTO_IMAGE_TAG:-2026.12.13}
+    image: ghcr.io/winters27/octo-sonic:${OCTO_IMAGE_TAG:-2026.12.05}
     container_name: octo-sonic
     restart: unless-stopped
     logging: *logging
@@ -680,10 +659,10 @@ services:
     # VERSION (CI checks it), so every release gets its own Mornye image ready.
     # SPOTIFLAC_BUILD_CONTEXT builds it from somewhere else, such as ./mornye in a checkout
     # that is not a release yet.
-    image: octo-mornye:2026.12.13
+    image: octo-mornye:2026.12.05
     pull_policy: never
     build:
-      context: ${SPOTIFLAC_BUILD_CONTEXT:-https://github.com/winters27/octo.git#2026.12.13:mornye}
+      context: ${SPOTIFLAC_BUILD_CONTEXT:-https://github.com/winters27/octo.git#2026.12.05:mornye}
       args:
         # Blank: the Mornye image mornye/Dockerfile pins.
         MORNYE_IMAGE: ${SPOTIFLAC_IMAGE:-}
@@ -726,7 +705,7 @@ services:
   # nothing, which is what an older update helper runs; that keeps even the update to this
   # release from compiling anything.
   octo-source:
-    image: ghcr.io/winters27/octo:${OCTO_IMAGE_TAG:-2026.12.13}
+    image: ghcr.io/winters27/octo:${OCTO_IMAGE_TAG:-2026.12.05}
     build:
       context: .
       args:
@@ -735,11 +714,11 @@ services:
         PLACES_REFRESH: ${PLACES_REFRESH:-}
     profiles: ["source"]
   yt-dlp-shim-source:
-    image: ghcr.io/winters27/octo-yt-dlp-shim:${OCTO_IMAGE_TAG:-2026.12.13}
+    image: ghcr.io/winters27/octo-yt-dlp-shim:${OCTO_IMAGE_TAG:-2026.12.05}
     build: ./yt-dlp-shim
     profiles: ["source"]
   octo-sonic-source:
-    image: ghcr.io/winters27/octo-sonic:${OCTO_IMAGE_TAG:-2026.12.13}
+    image: ghcr.io/winters27/octo-sonic:${OCTO_IMAGE_TAG:-2026.12.05}
     build: ./sonic
     profiles: ["source"]
 
