@@ -38,21 +38,23 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
-      - name: Clippy
-        run: cargo clippy --workspace --tests -- -D warnings
+      - name: More swap
+        run: bash .github/scripts/more_swap.sh
 
-      - name: Swap for the test build
-        run: |
-          sudo swapoff -a
-          sudo rm -f /mnt/swapfile
-          sudo fallocate -l 12G /mnt/swapfile
-          sudo chmod 600 /mnt/swapfile
-          sudo mkswap /mnt/swapfile
-          sudo swapon /mnt/swapfile
-          free -h
+      - name: Clippy, the crates
+        run: cargo clippy --workspace --lib -- -D warnings
+
+      - name: Clippy, the tests
+        run: cargo clippy --workspace --tests -j 2 -- -D warnings
+
+      - name: Build the unit tests
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: cargo test --workspace --lib --no-run -j 2
 
       - name: Test
         env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
           OCTO_TESTS_NEED_FFMPEG: "1"
         run: cargo test --workspace -j 2
 

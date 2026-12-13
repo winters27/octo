@@ -180,6 +180,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: More swap
+        if: matrix.image.name == 'octo'
+        run: bash .github/scripts/more_swap.sh
+
       - name: Fetch the place data
         if: matrix.image.places
         uses: actions/download-artifact@v8
