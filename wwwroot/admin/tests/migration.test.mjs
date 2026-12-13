@@ -2618,3 +2618,88 @@ test('Navidrome review sets a password for each person who needs one before the 
   assert.equal(runs[1].switchToOctoMode, false);
   assert.equal(runs[1].passwords, undefined);
 });
+
+test('the done page says what stays in Octo, who is not an admin and what does not come across', () => {
+  const M = loadMigration();
+  assert.deepEqual([...M.reportFollowUps({})], []);
+  const notes = [...M.reportFollowUps({
+    playlistsKept: ['Gym', 'Tea'],
+    adminsToCheck: ['mara'],
+    notCarried: ["Octo couldn't read 1 of 18 playlists in this database, so they don't come across."],
+  })];
+  assert.deepEqual(notes, [
+    '2 playlists were changed or deleted in Octo since the last import, so they stay as they are in Octo: Gym, Tea.',
+    'mara is an admin in Navidrome but not in Octo. Change that on the Users page if you want it.',
+    "Octo couldn't read 1 of 18 playlists in this database, so they don't come across.",
+  ]);
+  assert.match(
+    M.reportFollowUps({ playlistsKept: ['Gym'] })[0],
+    /^1 playlist was changed or deleted in Octo since the last import, so it stays as it is in Octo: Gym\.$/
+  );
+});
+
+test('songs without a match are counted, named, escaped and offered as a list', () => {
+  const M = loadMigration();
+  assert.equal(M.renderUnmatchedMarkup(undefined), '');
+  assert.equal(M.renderUnmatchedMarkup({ songCount: 0, songs: [] }), '');
+  const markup = M.renderUnmatchedMarkup({
+    songCount: 52,
+    wantedCount: 3,
+    missingThereCount: 11,
+    songs: [
+      { artist: 'Harbor Ghosts', title: '<b>Deleted</b> Later', path: 'Harbor Ghosts/04.mp3', wanted: true },
+      { artist: '', title: '', path: 'loose.mp3' },
+    ],
+  });
+  assert.match(markup, /52 Navidrome songs have no match in Octo/);
+  assert.match(markup, /Navidrome had lost the files of 11 of them too\./);
+  assert.match(markup, /3 are starred, rated, played or in a playlist\./);
+  assert.match(markup, /Harbor Ghosts - &lt;b&gt;Deleted&lt;\/b&gt; Later/);
+  assert.match(markup, /50 more in the list you can download\./);
+  assert.match(markup, /href="\/api\/admin\/migration\/unmatched\.csv"/);
+  assert.match(
+    M.renderUnmatchedMarkup({ songCount: 1, missingThereCount: 1, wantedCount: 1, songs: [] }),
+    /1 Navidrome song has no match in Octo[\s\S]*Navidrome had lost its file too\./
+  );
+});
+
+const PEOPLE = [
+  { name: 'Anna', playlists: 3, favorites: 12, played: 240, targetUsername: 'anna' },
+  { name: 'Ben <b>', playlists: 1, favorites: 1, played: 1, targetUsername: null },
+  { name: 'Cleo', playlists: 0, favorites: 0, played: 0, targetUsername: null },
+];
+
+test('the person picker gives each person a row, their own account first, and the rest a choice', () => {
+  const M = loadMigration();
+  const accounts = ['owner', 'anna'];
+  const choices = { ...M.defaultPeopleChoices(PEOPLE, accounts, 'owner') };
+  assert.deepEqual(choices, { Anna: 'anna', 'Ben <b>': 'owner', Cleo: '' });
+  assert.deepEqual({ ...M.defaultPeopleChoices(PEOPLE, ['anna'], 'anna') }, { Anna: 'anna', 'Ben <b>': '', Cleo: '' });
+  const markup = M.renderPeoplePickerMarkup({ people: PEOPLE, accounts, choices, sourceName: 'Plex', iconId: 'b-mig-plex' });
+  assert.equal(markup.match(/data-umig-person="/g).length, 3);
+  assert.equal(markup.match(/Don't bring over/g).length, 3);
+  assert.match(markup, /Who gets whose music/);
+  assert.match(markup, /3 playlists, 12 favorites, 240 songs played/);
+  assert.match(markup, /1 playlist, 1 favorite, 1 song played/);
+  assert.match(markup, /Ben &lt;b&gt;/);
+  assert.match(markup, /2 of 3 people come over\. Cleo stays only in Plex\./);
+});
+
+test('the person picker says when nobody is chosen and when two people share an account', () => {
+  const M = loadMigration();
+  const nobody = M.peopleChoiceNote(PEOPLE, {}, 'Plex');
+  assert.equal(nobody.warn, true);
+  assert.match(nobody.text, /Pick an Octo account for at least one person/);
+  const shared = M.peopleChoiceNote(PEOPLE, { Anna: 'anna', 'Ben <b>': 'anna', Cleo: 'owner' }, 'Plex');
+  assert.equal(shared.warn, false);
+  assert.equal(shared.text, 'All 3 people come over. Anna and Ben <b> both go to anna, so their music joins there.');
+});
+
+test('the result says what else came across', () => {
+  const M = loadMigration();
+  assert.equal(M.alsoCameAcross({}), '');
+  assert.equal(
+    M.alsoCameAcross({ bookmarksImported: 1, playQueuesImported: 2, songsDated: 120, albumsDated: 1 }),
+    'Also came across: 1 bookmark, 2 play queues and the dates you added 120 songs and 1 album.'
+  );
+});

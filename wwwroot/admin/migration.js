@@ -261,6 +261,151 @@
       .join('');
   }
 
+  function defaultPeopleChoices(people, accounts, fallbackAccount) {
+    const choices = {};
+    const taken = new Set();
+    for (const person of people || []) {
+      const same = accounts.find((name) => name === person.targetUsername) || '';
+      choices[person.name] = same;
+      if (same) taken.add(same);
+    }
+    const first = (people || []).find((person) => !choices[person.name]);
+    const spare = accounts.includes(fallbackAccount) ? fallbackAccount : accounts[0];
+    if (first && spare && !taken.has(spare)) choices[first.name] = spare;
+    return choices;
+  }
+
+  function peopleChoiceNote(people, choices, sourceName) {
+    const chosen = (people || []).filter((person) => choices[person.name]);
+    if (chosen.length === 0) {
+      return { warn: true, text: 'Nobody is chosen yet. Pick an Octo account for at least one person.' };
+    }
+    const byAccount = new Map();
+    for (const person of chosen) {
+      const account = choices[person.name];
+      byAccount.set(account, [...(byAccount.get(account) || []), person.name]);
+    }
+    const shared = [...byAccount]
+      .filter(([, names]) => names.length > 1)
+      .map(([account, names]) => `${joinNames(names)} ${names.length === 2 ? 'both' : 'all'} go to ${account}, so their music joins there.`);
+    const left = people.filter((person) => !choices[person.name]);
+    const rest = left.length === 1 ? left[0].name : 'The rest';
+    const count = left.length === 0
+      ? `${people.length === 2 ? 'Both' : `All ${fmtNum(people.length)}`} people come over.`
+      : `${fmtNum(chosen.length)} of ${fmtNum(people.length)} people ${chosen.length === 1 ? 'comes' : 'come'} over. ${rest} ${left.length === 1 ? 'stays' : 'stay'} only in ${sourceName}.`;
+    return { warn: false, text: [count, ...shared].join(' ') };
+  }
+
+  function renderPeoplePickerMarkup({ people, accounts, choices, sourceName, iconId }) {
+    const rows = people
+      .map((person, at) => {
+        const chosen = choices[person.name] || '';
+        const counts = [
+          countOf(person.playlists, 'playlist', 'playlists'),
+          countOf(person.favorites, 'favorite', 'favorites'),
+          `${countOf(person.played, 'song', 'songs')} played`,
+        ].join(', ');
+        return `<li class="mig-person${chosen ? '' : ' is-off'}" data-umig-person-row="${esc(person.name)}">
+            <div class="mig-person-who">
+              <span class="mig-person-name" id="umig-person-${at}">${esc(person.name)}</span>
+              <span class="mig-person-counts">${esc(counts)}</span>
+            </div>
+            <svg class="icon mig-person-arrow" aria-hidden="true"><use href="#i-caret-right"/></svg>
+            <span class="mig-person-to" aria-hidden="true">Octo account</span>
+            <select class="set-input mig-person-account" data-umig-person="${esc(person.name)}" aria-label="Octo account for ${esc(person.name)}" aria-describedby="umig-people-note">
+              <option value="">Don't bring over</option>
+              ${accounts.map((name) => `<option value="${esc(name)}"${name === chosen ? ' selected' : ''}>${esc(name)}</option>`).join('')}
+            </select>
+          </li>`;
+      })
+      .join('');
+    const note = peopleChoiceNote(people, choices, sourceName);
+    return `<div class="mig-group mig-people" id="umig-people">
+        <div class="mig-group-title">Who gets whose music</div>
+        <div class="mig-people-card">
+          <div class="mig-people-sides" aria-hidden="true">
+            <span><svg class="mig-people-logo"><use href="#${esc(iconId)}"/></svg>In ${esc(sourceName)}</span>
+            <span>Octo account</span>
+          </div>
+          <ul class="mig-people-list">${rows}</ul>
+        </div>
+        <p class="mig-people-note${note.warn ? ' is-warn' : ''}" id="umig-people-note" role="status">${esc(note.text)}</p>
+      </div>`;
+  }
+
+  function reportFollowUps(report) {
+    const named = (list) => (Array.isArray(list) ? list.filter(Boolean) : []);
+    const notes = [];
+    const kept = named(report?.playlistsKept);
+    if (kept.length > 0) {
+      notes.push(
+        `${countOf(kept.length, 'playlist was', 'playlists were')} changed or deleted in Octo since the last import, so ${kept.length === 1 ? 'it stays' : 'they stay'} as ${kept.length === 1 ? 'it is' : 'they are'} in Octo: ${kept.join(', ')}.`
+      );
+    }
+    const admins = named(report?.adminsToCheck);
+    if (admins.length > 0) {
+      notes.push(
+        `${joinNames(admins)} ${admins.length === 1 ? 'is an admin' : 'are admins'} in Navidrome but not in Octo. Change that on the Users page if you want it.`
+      );
+    }
+    return notes.concat(named(report?.notCarried));
+  }
+
+  function renderUnmatchedMarkup(unmatched) {
+    const count = Number(unmatched?.songCount || 0);
+    if (count <= 0) return '';
+    const one = count === 1;
+    const wanted = Number(unmatched.wantedCount || 0);
+    const missing = Number(unmatched.missingThereCount || 0);
+    const lines = [];
+    if (missing >= count) {
+      lines.push(one ? 'Navidrome had lost its file too.' : 'Navidrome had lost their files too.');
+    } else if (missing > 0) {
+      lines.push(`Navidrome had lost the files of ${fmtNum(missing)} of them too.`);
+    }
+    lines.push(
+      `${one ? 'It' : 'Each one'} joins your library, with its stars and playlists, when its file turns up in a library folder.`
+    );
+    if (wanted > 0) {
+      lines.push(
+        one
+          ? 'Someone starred, rated or played it, or has it in a playlist.'
+          : `${fmtNum(wanted)} ${wanted === 1 ? 'is' : 'are'} starred, rated, played or in a playlist.`
+      );
+    }
+    const songs = Array.isArray(unmatched.songs) ? unmatched.songs : [];
+    const rows = songs
+      .map((song) => {
+        const name = [song.artist, song.title].filter(Boolean).join(' - ') || song.path;
+        return `<li>${esc(name)}${song.path && song.path !== name ? `<br><span class="mig-status-note">${esc(song.path)}</span>` : ''}</li>`;
+      })
+      .join('');
+    const more = count - songs.length;
+    return `<div class="mig-warn-head">
+        <svg class="icon" aria-hidden="true"><use href="#i-info-fill"/></svg>
+        <span>${fmtNum(count)} Navidrome ${one ? 'song has' : 'songs have'} no match in Octo</span>
+        <a class="btn btn-ghost btn-sm mig-warn-head-action" href="/api/admin/migration/unmatched.csv" download>Download list</a>
+      </div>
+      <p class="mig-done-text">${esc(lines.join(' '))}</p>
+      <details class="mig-disclosure">
+        <summary>Show ${one ? 'the song' : 'the songs'}</summary>
+        <div class="mig-disclosure-body"><ul class="mig-bullet-list">${rows}${more > 0 ? `<li>${fmtNum(more)} more in the list you can download.</li>` : ''}</ul></div>
+      </details>`;
+  }
+
+  function placeUnmatched(doc, beside, unmatched) {
+    if (!beside?.parentNode || typeof doc.createElement !== 'function') return;
+    let box = beside.parentNode.querySelector?.(':scope > .mig-unmatched');
+    if (!box) {
+      box = doc.createElement('div');
+      box.className = 'mig-warn-box is-calm mig-unmatched';
+      beside.parentNode.insertBefore(box, beside);
+    }
+    const markup = renderUnmatchedMarkup(unmatched);
+    box.hidden = markup === '';
+    box.innerHTML = markup;
+  }
+
   const WAL_WARNING_RE = /active\s+(?:wal|journal|-wal)|-wal\b/i;
 
   const SERVICE_SLUGS = {
@@ -735,6 +880,7 @@
 
     let activeHandoff = null;
     let activeProgress = null;
+    let activeUnmatched = null;
 
     function resolvePlayerUrl(statusData) {
       const fromStatus = typeof statusData?.playerUrl === 'string' && statusData.playerUrl.trim()
@@ -777,6 +923,8 @@
     function cancelHandoff() {
       cancelSession(activeHandoff);
       activeHandoff = null;
+      cancelSession(activeUnmatched);
+      activeUnmatched = null;
     }
 
     function cancelProgress() {
@@ -1222,7 +1370,7 @@
       }
       if (Array.isArray(report.lastFmUsersToRelink) && report.lastFmUsersToRelink.length > 0) {
         notes.push(
-          `Last.fm API keys were not provided, so these listeners can relink on the Last.fm page: ${report.lastFmUsersToRelink.join(', ')}.`
+          `A Last.fm link works only with the Last.fm keys Navidrome used, so ${joinNames(report.lastFmUsersToRelink)} can link again on the Last.fm page.`
         );
       }
       if (Array.isArray(report.smartPlaylistsAsManual) && report.smartPlaylistsAsManual.length > 0) {
@@ -1233,9 +1381,28 @@
       if (Array.isArray(report.smartPlaylistsCapped) && report.smartPlaylistsCapped.length > 0) {
         notes.push(`A smart playlist plays up to 2,000 songs. ${report.smartPlaylistsCapped.join(' ')}`);
       }
+      notes.push(...reportFollowUps(report));
       if (doneNotesBox && doneNotesList) {
         doneNotesBox.hidden = notes.length === 0;
         doneNotesList.innerHTML = notes.map((n) => `<li>${esc(n)}</li>`).join('');
+      }
+    }
+
+    async function showUnmatched(beside) {
+      if (!beside?.parentNode) return;
+      cancelSession(activeUnmatched);
+      const session = makeCancelableSession();
+      activeUnmatched = session;
+      try {
+        do {
+          const res = await api('/api/admin/migration/progress');
+          const unmatched = res?.ok ? (await res.json())?.unmatched : null;
+          if (session.cancelled) return;
+          placeUnmatched(doc, beside, unmatched);
+          if (!unmatched?.looking) return;
+        } while (await waitForSession(session, scanPollMs));
+      } catch (_) {
+        toast('Could not check which Navidrome songs have no match. Open Move to Octo again to see them.');
       }
     }
 
@@ -1280,6 +1447,7 @@
         if (doneHeadlineEl) doneHeadlineEl.textContent = 'Octo is live';
         if (doneSummaryEl && readySummary) doneSummaryEl.textContent = readySummary;
         renderNavDoneCta(false, playerHref);
+        showUnmatched(doneNotesBox);
       } else if (doneCtaRowEl) {
         doneCtaRowEl.hidden = true;
       }
@@ -1782,9 +1950,9 @@
 
   const DEFAULT_SOURCES = [
     { kind: 'navidrome', id: 'navidrome', name: 'Navidrome', group: 'servers', iconId: 'b-navidrome', brandAccent: '#3B9EFF', pills: ['Users', 'Playlists', 'Ratings & plays'], inputModes: ['db'], isServer: true, supportsHybridStreaming: false },
-    { kind: 'plex', id: 'plex', name: 'Plex / Plexamp', group: 'servers', iconId: 'b-mig-plex', brandAccent: '#F5B72F', pills: ['Users', 'Playlists', 'Ratings & plays'], inputModes: ['api', 'db'], isServer: true, supportsHybridStreaming: false },
-    { kind: 'jellyfin', id: 'jellyfin', name: 'Jellyfin', group: 'servers', iconId: 'b-mig-jellyfin', brandAccent: '#38BDF8', pills: ['Users', 'Playlists', 'Favorites & plays'], inputModes: ['api', 'db'], isServer: true, supportsHybridStreaming: false },
-    { kind: 'emby', id: 'emby', name: 'Emby', group: 'servers', iconId: 'b-mig-emby', brandAccent: '#6AD063', pills: ['Users', 'Playlists', 'Favorites & plays'], inputModes: ['api', 'db'], isServer: true, supportsHybridStreaming: false },
+    { kind: 'plex', id: 'plex', name: 'Plex / Plexamp', group: 'servers', iconId: 'b-mig-plex', brandAccent: '#F5B72F', pills: ['Each person', 'Playlists', 'Ratings & plays'], inputModes: ['api', 'db'], isServer: true, supportsHybridStreaming: false },
+    { kind: 'jellyfin', id: 'jellyfin', name: 'Jellyfin', group: 'servers', iconId: 'b-mig-jellyfin', brandAccent: '#38BDF8', pills: ['Each person', 'Playlists', 'Favorites & plays'], inputModes: ['api', 'db'], isServer: true, supportsHybridStreaming: false },
+    { kind: 'emby', id: 'emby', name: 'Emby', group: 'servers', iconId: 'b-mig-emby', brandAccent: '#6AD063', pills: ['Each person', 'Playlists', 'Favorites & plays'], inputModes: ['api', 'db'], isServer: true, supportsHybridStreaming: false },
     { kind: 'open-subsonic', id: 'open-subsonic', name: 'OpenSubsonic', group: 'servers', iconId: 'b-mig-opensubsonic', brandAccent: '#FFD147', pills: ['Playlists', 'Favorites', 'Radios'], inputModes: ['api'], isServer: true, supportsHybridStreaming: false },
     { kind: 'youtube-music', id: 'youtube-music', name: 'YouTube Music', group: 'streaming', iconId: 'b-svc-youtube-music', brandAccent: '#FF4444', pills: ['Playlist URL', 'Takeout', 'Zero-Wait Stream'], inputModes: ['url', 'file'], isServer: false, supportsHybridStreaming: true },
     { kind: 'apple-music', id: 'apple-music', name: 'Apple Music / iTunes', group: 'streaming', iconId: 'b-svc-apple-music', brandAccent: '#FF4D63', pills: ['Library.xml', 'Ratings & plays', 'TuneMyMusic'], inputModes: ['file'], isServer: false, supportsHybridStreaming: true },
@@ -1799,18 +1967,19 @@
   const SOURCE_GUIDES = {
     plex: [
       'API mode: Enter your Plex URL (e.g. your LAN IP on port 32400) and X-Plex-Token.',
-      'All Plex Home users: Switch to Database file and point to com.plexapp.plugins.library.db (read-only).',
+      'Plex tells an address and token only what belongs to that account. For everyone in your Plex Home, switch to Database file and point to com.plexapp.plugins.library.db (read-only).',
+      'Smart playlists come over only by address, as regular playlists.',
       '10-point Plex ratings automatically convert to Octo 1-5 stars.',
     ],
     jellyfin: [
       'In Jellyfin Dashboard > API Keys, create a key for Octo and paste your server URL + key.',
-      'Octo reads every user, playlist, favorite, play count, and MusicBrainz ID without touching Jellyfin.',
-      'Already shut down Jellyfin? Switch to Database file and point to jellyfin.db or library.db.',
+      "Octo reads every person's playlists, favorites, ratings and plays, and changes nothing in Jellyfin.",
+      'Already shut down Jellyfin? Switch to Database file and point to jellyfin.db (10.11 or later) or library.db (earlier, with jellyfin.db next to it).',
     ],
     emby: [
       'In Emby Settings > API Keys, create a read key and enter your server URL on the left.',
       'Octo imports playlists, favorites, and play counts cleanly across all users.',
-      'Or switch to Database file if you keep a local copy of library.db.',
+      'Already shut down Emby? Switch to Database file and point to library.db, with users.db next to it.',
     ],
     'open-subsonic': [
       'Works with Subsonic, Airsonic-Advanced, Gonic, Ampache, and LMS.',
@@ -1905,6 +2074,23 @@
       { label: 'Favorites & ratings', value: fmtNum(Number(r.annotationsImported || 0) + Number(r.pendingFavoritesSaved || 0)), sub: `${fmtNum(r.pendingFavoritesSaved)} durable pending hearts` },
       { label: 'History & radios', value: fmtNum(Number(r.playEventsImported || 0) + Number(r.radiosImported || 0)), sub: `${fmtNum(r.playEventsImported)} listens · ${fmtNum(r.radiosImported)} radios` },
     ];
+  }
+
+  function alsoCameAcross(report) {
+    const parts = [
+      [report?.bookmarksImported, 'bookmark', 'bookmarks'],
+      [report?.playQueuesImported, 'play queue', 'play queues'],
+    ]
+      .filter(([count]) => Number(count || 0) > 0)
+      .map(([count, one, many]) => countOf(count, one, many));
+    const dated = [
+      [report?.songsDated, 'song', 'songs'],
+      [report?.albumsDated, 'album', 'albums'],
+    ]
+      .filter(([count]) => Number(count || 0) > 0)
+      .map(([count, one, many]) => countOf(count, one, many));
+    if (dated.length) parts.push(`the dates you added ${joinNames(dated)}`);
+    return parts.length ? `Also came across: ${joinNames(parts)}.` : '';
   }
 
   function mountUniversalHub({
@@ -2059,6 +2245,7 @@
 
     function openSourceStep2(source) {
       hState.selectedSource = source;
+      hState.peopleChoices = null;
       hState.uploadedFiles = [];
       hState.hadWalWarning = false;
       hState.pathPrefixFrom = '';
@@ -2255,6 +2442,49 @@
       renderFileChips();
     }
 
+    function peopleToPlace() {
+      const people = Array.isArray(hState.preview?.people) ? hState.preview.people : [];
+      return people.length > 1 ? people : [];
+    }
+
+    function peopleSourceName() {
+      return String(hState.selectedSource?.name || 'the old server').split(' / ')[0];
+    }
+
+    function octoAccounts() {
+      return hState.users.length || !hState.targetUser ? hState.users : [hState.targetUser];
+    }
+
+    function playlistComesOver(owner) {
+      const named = owner && peopleToPlace().some((person) => person.name === owner);
+      return !named || Boolean(hState.peopleChoices?.[owner]);
+    }
+
+    function choosePerson(name, account) {
+      hState.peopleChoices = { ...hState.peopleChoices, [name]: account };
+      for (const row of Array.from(step3El.querySelectorAll('[data-umig-person-row]'))) {
+        row.classList.toggle('is-off', !hState.peopleChoices[row.dataset.umigPersonRow]);
+      }
+      const rows = Array.from(step3El.querySelectorAll('[data-umig-pl-owner]'));
+      for (const row of rows) row.hidden = !playlistComesOver(row.dataset.umigPlOwner);
+      const coming = rows.filter((row) => !row.hidden).length;
+      const title = doc.getElementById('umig-pl-title');
+      if (title) title.textContent = `Playlists to import (${coming})`;
+      const group = doc.getElementById('umig-pl-group');
+      if (group) group.hidden = coming === 0;
+      showPeopleNote();
+    }
+
+    function showPeopleNote() {
+      const noteEl = doc.getElementById('umig-people-note');
+      const note = peopleChoiceNote(peopleToPlace(), hState.peopleChoices || {}, peopleSourceName());
+      if (noteEl) {
+        noteEl.textContent = note.text;
+        noteEl.classList.toggle('is-warn', note.warn);
+      }
+      return note;
+    }
+
     function renderStep3() {
       const p = hState.preview;
       const s = hState.selectedSource;
@@ -2368,14 +2598,23 @@
           </details>`
         : '';
 
-      const sourceUsersHtml = (p.sourceUsers || []).length > 1
-        ? `
-          <div class="mig-field">
-            <label class="mig-label" for="umig-source-user">Source ${esc(s.name)} account to import</label>
-            <select class="set-input" id="umig-source-user">
-              ${p.sourceUsers.map((u) => `<option value="${esc(u)}">${esc(u)}</option>`).join('')}
-            </select>
-          </div>`
+      const people = peopleToPlace();
+      const accounts = octoAccounts();
+      if (people.length) {
+        const kept = hState.peopleChoices;
+        const defaults = defaultPeopleChoices(people, accounts, hState.targetUser);
+        hState.peopleChoices = Object.fromEntries(
+          people.map(({ name }) => [name, kept && name in kept ? kept[name] : defaults[name]])
+        );
+      }
+      const peopleHtml = people.length
+        ? renderPeoplePickerMarkup({
+            people,
+            accounts,
+            choices: hState.peopleChoices,
+            sourceName: peopleSourceName(),
+            iconId: s.iconId,
+          })
         : '';
 
       const switchModeHtml = !hState.ownServerMode && s.isServer
@@ -2476,12 +2715,14 @@
 
         ${warningsHtml}
 
+        ${peopleHtml}
+
         ${(p.playlists || []).length ? `
-          <div class="mig-group">
-            <div class="mig-group-title">Playlists to import (${p.playlists.length})</div>
+          <div class="mig-group" id="umig-pl-group"${p.playlists.some((pl) => playlistComesOver(pl.owner)) ? '' : ' hidden'}>
+            <div class="mig-group-title" id="umig-pl-title">Playlists to import (${p.playlists.filter((pl) => playlistComesOver(pl.owner)).length})</div>
             <div class="mig-pl-list">
               ${p.playlists.map((pl) => `
-                <label class="mig-pl-row">
+                <label class="mig-pl-row" data-umig-pl-owner="${esc(pl.owner || '')}"${playlistComesOver(pl.owner) ? '' : ' hidden'}>
                   <span class="mig-pl-left">
                     <input type="checkbox" data-umig-pl="${esc(pl.id)}" checked />
                     <span class="mig-pl-name">${esc(pl.name)}${pl.owner ? ` <span class="mig-pl-owner">(${esc(pl.owner)})</span>` : ''}</span>
@@ -2491,9 +2732,7 @@
             </div>
           </div>` : ''}
 
-        ${sourceUsersHtml}
-
-        ${hState.users.length > 1 ? `
+        ${hState.users.length > 1 && !people.length ? `
           <div class="mig-field">
             <label class="mig-label" for="umig-target-user">Import into Octo account</label>
             <select class="set-input" id="umig-target-user">
@@ -2578,14 +2817,16 @@
           : needsRestart
             ? SWITCH_HEADLINE
             : `All set! Your ${s.name} music is now in Octo.`;
-      const notesHtml = (r.notes || []).map((n) => esc(n)).join(' ');
-      let summaryHtml = `Imported for account <strong>${esc(r.targetUsername)}</strong>.${notesHtml ? ` ${notesHtml}` : ''}`;
+      const also = alsoCameAcross(r);
+      const notes = r.notes || [];
+      const forWhom = `${String(r.targetUsername || '').includes(',') ? 'accounts' : 'account'} <strong>${esc(r.targetUsername)}</strong>`;
+      let summaryHtml = `Imported for ${forWhom}.${also ? ` ${esc(also)}` : ''}`;
       if (hState.handoffReady && hState.handoffReadySummary) {
         summaryHtml = esc(hState.handoffReadySummary);
       } else if (needsRestart) {
         const detailText = summarizeImportProgressDetail(r, true);
         const snapText = r.preSnapshotTaken ? ' A safety snapshot was saved first.' : '';
-        summaryHtml = `Imported ${esc(detailText)} for account <strong>${esc(r.targetUsername)}</strong>.${snapText}${notesHtml ? ` ${notesHtml}` : ''} ${esc(switchSummaryTail())}`;
+        summaryHtml = `Imported ${esc(detailText)} for ${forWhom}.${also ? ` ${esc(also)}` : ''}${snapText} ${esc(switchSummaryTail())}`;
       }
       const handoffHtml = hState.handoffView ? renderHandoffMarkup(hState.handoffView) : '';
 
@@ -2610,6 +2851,12 @@
         </div>
 
         <div class="mig-kpi-grid">${renderKpiTiles(summarizeUniversalReportKpis(r))}</div>
+
+        ${notes.length ? `
+          <div class="mig-warn-box is-calm" id="umig-done-notes">
+            <div class="mig-warn-head"><svg class="icon" aria-hidden="true"><use href="#i-info-fill"/></svg><span>Follow-up notes</span></div>
+            <ul class="mig-bullet-list">${notes.map((note) => `<li>${esc(note)}</li>`).join('')}</ul>
+          </div>` : ''}
 
         ${hasErrors ? `
           <div class="mig-warn-box">
@@ -2673,6 +2920,7 @@
         if (progRes?.ok) {
           const pdata = await progRes.json();
           renderHybridStrip(pdata.hybrid);
+          placeUnmatched(doc, hybridStripEl, pdata.unmatched);
         }
       } catch (_) {
         // Fallback DEFAULT_SOURCES already rendered.
@@ -2784,6 +3032,16 @@
 
     async function runUniversalCommit() {
       if (!hState.preview) return null;
+      const people = peopleToPlace()
+        .map(({ name }) => ({ sourceUsername: name, targetUsername: hState.peopleChoices?.[name] || '' }))
+        .filter((person) => person.targetUsername);
+      if (peopleToPlace().length && !people.length) {
+        showPeopleNote();
+        const first = step3El.querySelector('[data-umig-person]');
+        first?.scrollIntoView?.({ block: 'center' });
+        first?.focus?.();
+        return null;
+      }
       cancelHandoff();
       setHubError('');
       const btn = doc.getElementById('umig-run-btn');
@@ -2795,7 +3053,7 @@
       try {
         const plBoxes = Array.from(step3El.querySelectorAll('[data-umig-pl]'));
         const selectedPlaylistIds = plBoxes.length
-          ? plBoxes.filter((cb) => cb.checked).map((cb) => cb.dataset.umigPl)
+          ? plBoxes.filter((cb) => cb.checked && !cb.closest?.('[data-umig-pl-owner]')?.hidden).map((cb) => cb.dataset.umigPl)
           : null;
         const trackOverrides = {};
         for (const sel of Array.from(step3El.querySelectorAll('[data-umig-override]'))) {
@@ -2808,8 +3066,9 @@
         const switchEl = doc.getElementById('umig-switch-octo');
         const payload = {
           sessionId: hState.preview.sessionId,
-          targetUsername: doc.getElementById('umig-target-user')?.value || null,
-          sourceUsername: doc.getElementById('umig-source-user')?.value || null,
+          targetUsername: doc.getElementById('umig-target-user')?.value || people[0]?.targetUsername || null,
+          sourceUsername: null,
+          people,
           selectedPlaylistIds,
           mergePlaylists: doc.getElementById('umig-merge-pl')?.checked !== false,
           keepHighestPlayCount: keepBest,
@@ -3053,6 +3312,10 @@
         hState.targetUser = ev.target.value || '';
         return;
       }
+      if (ev.target?.dataset?.umigPerson !== undefined) {
+        choosePerson(ev.target.dataset.umigPerson, ev.target.value || '');
+        return;
+      }
       if (ev.target?.matches?.('[data-umig-override]') || ev.target?.dataset?.umigOverride !== undefined) {
         updateMatchReviewCounts();
       }
@@ -3167,6 +3430,12 @@
     readScanProgress,
     renderMusicFilesPreflightMarkup,
     renderPauseServerHelpMarkup,
+    renderPeoplePickerMarkup,
+    defaultPeopleChoices,
+    peopleChoiceNote,
+    alsoCameAcross,
+    renderUnmatchedMarkup,
+    reportFollowUps,
     summarizePreviewKpis,
     summarizeReportKpis,
     summarizeUniversalPreviewKpis,
