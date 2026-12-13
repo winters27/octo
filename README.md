@@ -204,6 +204,7 @@ The apps work with Octo on its own server and with Octo in front of Navidrome, a
 | ✅ | [Tempo](https://github.com/CappielloAntonio/tempo) | Android |
 | ✅ | [Audinaut](https://github.com/nvllsvm/Audinaut) | Android |
 | ✅ | [SubTracks](https://github.com/austinried/subtracks) | Android / iOS |
+| ✅ | [Sonor](https://sonor.fi) | Android, iPhone, iPad, Windows, Mac, Linux |
 | ✅ | Tempus | Android |
 | ✅ | most other Subsonic apps | |
 | 🟡 | [Symfonium](https://symfonium.app/) | your stations' tracks, not free-text search (see below) |
