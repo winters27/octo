@@ -135,22 +135,28 @@ impl AlbumFillIn {
     /// first row not yet owned with its title ("Song (feat. X)" and "Song" alike, never "Song
     /// (Live)"), so one file never hides another recording of its title on the album.
     pub fn owned_rows(library: &[LibraryTrack], catalog: &[Song]) -> Vec<bool> {
+        Self::pair_rows(library, catalog).0
+    }
+
+    /// [`Self::owned_rows`] with the pairing it is made from: for each library song, in order, the
+    /// first catalog row it owns, or none when it owns no row.
+    pub fn pair_rows(library: &[LibraryTrack], catalog: &[Song]) -> (Vec<bool>, Vec<Option<usize>>) {
         let mut owned = vec![false; catalog.len()];
+        let mut paired: Vec<Option<usize>> = vec![None; library.len()];
         let mut by_title = Vec::new();
-        for track in library {
-            let mut any = false;
+        for (index, track) in library.iter().enumerate() {
             for (at, row) in catalog.iter().enumerate() {
                 if Self::same_recording(track, row) {
                     owned[at] = true;
-                    any = true;
+                    paired[index].get_or_insert(at);
                 }
             }
-            if !any {
-                by_title.push(track);
+            if paired[index].is_none() {
+                by_title.push(index);
             }
         }
-        for track in by_title {
-            let key = SongIdentity::title_key(track.title.as_deref().unwrap_or(""));
+        for index in by_title {
+            let key = SongIdentity::title_key(library[index].title.as_deref().unwrap_or(""));
             if key.is_empty() {
                 continue;
             }
@@ -158,9 +164,10 @@ impl AlbumFillIn {
                 .find(|&at| !owned[at] && SongIdentity::title_key(&catalog[at].title) == key)
             {
                 owned[at] = true;
+                paired[index] = Some(at);
             }
         }
-        owned
+        (owned, paired)
     }
 
     /// Up to `max` of the library album's ISRCs, each once, in the album's order.
@@ -442,6 +449,28 @@ mod tests {
             ],
         );
         assert_eq!(owned, [true, false, true]);
+    }
+
+    #[test]
+    fn pair_rows_names_the_first_row_each_file_owns() {
+        let catalog = [
+            cat("Theme", Some(200), Some("GBAAA0000001")),
+            cat("Stay", Some(412), None),
+            cat("Theme", Some(200), Some("GBAAA0000001")),
+            cat("Other", Some(100), None),
+        ];
+        let library = [
+            lib("Theme", Some(200), &["GBAAA0000001"]),
+            lib("Stay", Some(382), &[]),
+            lib("Unknown", Some(10), &[]),
+            lib("", None, &[]),
+        ];
+
+        let (owned, paired) = AlbumFillIn::pair_rows(&library, &catalog);
+
+        assert_eq!(owned, [true, true, true, false]);
+        assert_eq!(paired, [Some(0), Some(1), None, None]);
+        assert_eq!(owned, AlbumFillIn::owned_rows(&library, &catalog));
     }
 
     #[test]

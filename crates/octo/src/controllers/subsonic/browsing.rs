@@ -10,7 +10,7 @@ use octo_core::common::dotnet::{self, is_blank};
 use octo_core::common::playlist_id_helper;
 use octo_core::common::{AlbumFillIn, LibraryTrack, SongIdentity};
 use octo_core::fingerprint::heart_gate::AlbumContext;
-use octo_core::models::domain::Album;
+use octo_core::models::domain::{Album, Song};
 use serde_json::Value;
 use tracing::{debug, error};
 
@@ -605,7 +605,13 @@ pub async fn get_album(State(state): State<AppState>, req: Request) -> AppResult
         // Every song on the page is filed under the album it was opened as, so an app that
         // groups songs by their album lists the outside ones with the rest.
         let mut merged_songs = local_songs;
-        let owned = AlbumFillIn::owned_rows(&library, &deezer_album.songs);
+        let local_count = merged_songs.len();
+        let (owned, paired) = AlbumFillIn::pair_rows(&library, &deezer_album.songs);
+        for (song, paired) in merged_songs.iter_mut().zip(&paired) {
+            if let (Some(row), Some(at)) = (song.as_object_mut(), paired) {
+                number_from_catalog(row, &deezer_album.songs[*at]);
+            }
+        }
         for (deezer_song, owned) in deezer_album.songs.iter().zip(owned) {
             if !owned {
                 let mut row = builder.convert_song_to_json(deezer_song);
@@ -621,18 +627,20 @@ pub async fn get_album(State(state): State<AppState>, req: Request) -> AppResult
         }
 
         let mut keyed = Vec::with_capacity(merged_songs.len());
-        for song in merged_songs {
+        for (index, song) in merged_songs.into_iter().enumerate() {
             let disc = song
                 .get("discNumber")
-                .and_then(|value| match value {
-                    Value::String(text) => text.trim().parse().ok(),
-                    _ => value.as_i64().and_then(|disc| i32::try_from(disc).ok()),
-                })
+                .and_then(whole_number)
                 .filter(|&disc| disc > 0)
                 .unwrap_or(1);
             let track = match song.get("track") {
                 Some(track) => convert_to_int32(track)?,
                 None => 0,
+            };
+            let track = if track == 0 && index < local_count {
+                i32::MAX
+            } else {
+                track
             };
             keyed.push(((disc, track), song));
         }
@@ -663,6 +671,43 @@ pub async fn get_album(State(state): State<AppState>, req: Request) -> AppResult
     Ok(builder
         .create_merged_response(&format, "album", &album_data)
         .into_response())
+}
+
+/// A track or disc number as written in Navidrome's JSON: a number, or a string holding one.
+fn whole_number(value: &Value) -> Option<i32> {
+    match value {
+        Value::String(text) => text.trim().parse().ok(),
+        _ => value.as_i64().and_then(|number| i32::try_from(number).ok()),
+    }
+}
+
+/// Gives a library song that has no track number the number of the catalog row it is, and its
+/// disc when it has none. A song with its own number, a catalog row with none, or a song on
+/// another disc than the row's is left as it is. Only this answer changes.
+fn number_from_catalog(row: &mut serde_json::Map<String, Value>, catalog: &Song) {
+    let unnumbered = match row.get("track") {
+        None | Some(Value::Null) => true,
+        Some(value) => whole_number(value) == Some(0),
+    };
+    let Some(track) = catalog.track.filter(|&track| track > 0) else {
+        return;
+    };
+    if !unnumbered {
+        return;
+    }
+    let own_disc = row
+        .get("discNumber")
+        .and_then(whole_number)
+        .filter(|&disc| disc > 0);
+    let catalog_disc = catalog.disc_number.filter(|&disc| disc > 0);
+    match (own_disc, catalog_disc) {
+        (Some(own), other) if own != other.unwrap_or(1) => return,
+        (None, Some(disc)) => {
+            row.insert("discNumber".into(), disc.into());
+        }
+        _ => {}
+    }
+    row.insert("track".into(), track.into());
 }
 
 /// Navidrome's answer untouched, when there is nothing to merge: the JSON already in hand

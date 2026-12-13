@@ -59,12 +59,32 @@ impl Respond for FakeDeezer {
                 r#"{"data":[{"id":30,"title":"Nightcore","record_type":"album","nb_tracks":3,"artist":{"name":"Nightcore"}}]}"#,
             );
         }
+        if path.starts_with("/search/album") && q.contains("Numbering Album") {
+            return json(
+                r#"{"data":[{"id":50,"title":"Numbering Album","record_type":"album","nb_tracks":8,"artist":{"name":"Test Artist"}}]}"#,
+            );
+        }
         if path.starts_with("/search/album") && q.contains("Multidisc Album") {
             return json(
                 r#"{"data":[{"id":40,"title":"Multidisc Album","record_type":"album","nb_tracks":8,"artist":{"name":"Test Artist"}}]}"#,
             );
         }
         match path.as_str() {
+            "/album/50" => json(
+                r#"{"id":50,"title":"Numbering Album","release_date":"2001-01-01","artist":{"name":"Test Artist"}}"#,
+            ),
+            "/album/50/tracks" => json(
+                r#"{"total":8,"data":[
+                  {"title":"Alpha","duration":100,"track_position":1,"disk_number":1},
+                  {"title":"Beta","duration":100,"track_position":2,"disk_number":1},
+                  {"title":"Gamma","duration":100,"track_position":3,"disk_number":1},
+                  {"title":"Delta","duration":100,"track_position":4,"disk_number":1},
+                  {"title":"Theme","duration":100,"track_position":5,"disk_number":1},
+                  {"title":"Theme","duration":100,"track_position":7,"disk_number":1},
+                  {"title":"Echo","duration":100,"track_position":1,"disk_number":2},
+                  {"title":"Mismatch","duration":100,"track_position":2,"disk_number":2}
+                ]}"#,
+            ),
             "/album/40" => json(
                 r#"{"id":40,"title":"Multidisc Album","release_date":"2001-01-01","artist":{"name":"Test Artist"}}"#,
             ),
@@ -192,6 +212,21 @@ impl Respond for FakeNavidrome {
             && let Some(id @ ("al-md-full" | "al-md-partial")) = query.get("id").map(String::as_str)
         {
             return multidisc_library_album(id);
+        }
+        if path.ends_with("/rest/getAlbum") && query.get("id").map(String::as_str) == Some("al-num") {
+            return json(
+                r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","album":{
+                  "id":"al-num","name":"Numbering Album","artist":"Test Artist","songCount":7,
+                  "song":[
+                    {"id":"n-alpha","title":"Alpha","track":1,"duration":100},
+                    {"id":"n-beta","title":"Beta","track":9,"duration":100},
+                    {"id":"n-gamma","title":"Gamma","duration":100},
+                    {"id":"n-zeta","title":"Zeta","track":0,"duration":100},
+                    {"id":"n-mis","title":"Mismatch","discNumber":1,"duration":100},
+                    {"id":"n-theme","title":"Theme","track":null,"duration":100},
+                    {"id":"n-echo","title":"Echo","duration":100}
+                  ]}}}"#,
+            );
         }
         if path.ends_with("/rest/getAlbum") && query.get("id").map(String::as_str) == Some("al-nc") {
             return json(
@@ -457,6 +492,86 @@ async fn get_album_places_an_external_song_on_its_disc_in_json_and_xml() {
     assert_eq!(songs[5].attribute("track"), Some("1"));
     assert_eq!(album.attribute("songCount"), Some("8"));
     assert_eq!(album.attribute("duration"), Some("800"));
+}
+
+async fn numbering_songs(fixture: &Merged) -> HashMap<String, Value> {
+    let json = fixture
+        .json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-num"))
+        .await;
+    json["subsonic-response"]["album"]["song"]
+        .as_array()
+        .expect("songs")
+        .iter()
+        .map(|song| (song["id"].as_str().unwrap_or_default().to_string(), song.clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn get_album_numbers_an_owned_song_without_a_track_as_the_album_does_in_json_and_xml() {
+    let fixture = Merged::new().await;
+    let songs = numbering_songs(&fixture).await;
+    assert_eq!(songs["n-gamma"]["track"], 3);
+    assert_eq!(songs["n-gamma"]["isExternal"], false);
+    assert_eq!(songs["n-theme"]["track"], 5);
+    assert_eq!(songs["n-echo"]["track"], 1);
+    assert_eq!(songs["n-echo"]["discNumber"], 2);
+
+    let xml = fixture
+        .xml(&format!("/rest/getAlbum.view?{AUTH}&id=al-num"))
+        .await;
+    let rows = children(child(&xml, "album"), "song");
+    let row = |id: &str| {
+        *rows
+            .iter()
+            .find(|song| song.attribute("id") == Some(id))
+            .unwrap_or_else(|| panic!("no {id}"))
+    };
+    assert_eq!(row("n-gamma").attribute("track"), Some("3"));
+    assert_eq!(row("n-echo").attribute("track"), Some("1"));
+    assert_eq!(row("n-echo").attribute("discNumber"), Some("2"));
+    let ids: Vec<_> = rows.iter().map(|song| song.attribute("id").unwrap()).collect();
+    assert_eq!(ids[..2], ["n-alpha", "n-gamma"]);
+    assert_eq!(ids[3..], ["n-theme", "n-beta", "n-zeta", "n-mis", "n-echo"]);
+}
+
+#[tokio::test]
+async fn get_album_keeps_the_number_an_owned_song_has_when_the_catalog_disagrees() {
+    let fixture = Merged::new().await;
+    let songs = numbering_songs(&fixture).await;
+    assert_eq!(songs["n-beta"]["track"], 9);
+    assert_eq!(songs["n-alpha"]["track"], 1);
+}
+
+#[tokio::test]
+async fn get_album_puts_an_unpaired_unnumbered_song_after_the_numbered_ones_of_its_disc() {
+    let fixture = Merged::new().await;
+    let json = fixture
+        .json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-num"))
+        .await;
+    let ids = names(&json["subsonic-response"]["album"]["song"], "id");
+    assert_eq!(ids[0], "n-alpha");
+    assert_eq!(ids[1], "n-gamma");
+    assert_eq!(ids[3], "n-theme");
+    assert_eq!(ids[4], "n-beta");
+    assert_eq!(ids[5..7], ["n-zeta", "n-mis"]);
+    assert_eq!(ids[7], "n-echo");
+    assert_eq!(ids.len(), 8);
+}
+
+#[tokio::test]
+async fn get_album_gives_no_number_from_the_wrong_disc() {
+    let fixture = Merged::new().await;
+    let songs = numbering_songs(&fixture).await;
+    assert!(songs["n-mis"].get("track").is_none());
+    assert_eq!(songs["n-mis"]["discNumber"], 1);
+}
+
+#[tokio::test]
+async fn get_album_numbers_a_recording_the_album_lists_twice_by_its_first_position() {
+    let fixture = Merged::new().await;
+    let songs = numbering_songs(&fixture).await;
+    assert_eq!(songs["n-theme"]["track"], 5);
+    assert_eq!(songs.values().filter(|song| song["title"] == "Theme").count(), 1);
 }
 
 #[tokio::test]
