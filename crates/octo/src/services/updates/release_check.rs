@@ -101,6 +101,31 @@ static REPO_PATTERN: LazyLock<Regex> =
 static NOT_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^A-Za-z0-9.\-]").expect("a valid pattern"));
 
+/// Code in release notes, kept as it is: a fenced block (to the end when it is never closed) or
+/// inline code.
+const NOTES_CODE: &str = concat!(
+    r"^[ \t]*`{3,}[^`\n]*\n.*?(?:^[ \t]*`{3,}[ \t\r]*$|\z)",
+    r"|^[ \t]*~{3,}[^\n]*\n.*?(?:^[ \t]*~{3,}[ \t\r]*$|\z)",
+    r"|`[^`\n]+`",
+);
+
+/// Code, or else an HTML comment, a linked picture or a picture.
+static NOTES_UNSHOWABLE: LazyLock<Regex> = LazyLock::new(|| {
+    let picture = r"!\[(?:[^\[\]]|\[[^\[\]]*\])*\]\((?:[^()\n]|\([^()\n]*\))*\)";
+    Regex::new(&format!(
+        r"(?ms)(?P<code>{NOTES_CODE})|<!--.*?-->|\[\s*{picture}\s*\]\([^)\n]*\)|{picture}"
+    ))
+    .expect("a valid pattern")
+});
+
+/// Code, or else the blank lines at the start, or a run of them after a line.
+static NOTES_EXTRA_BLANKS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?ms)(?P<code>{NOTES_CODE})|\A(?:[ \t\r]*\n)+|(?P<one>\n[ \t\r]*\n)(?:[ \t\r]*\n)+"
+    ))
+    .expect("a valid pattern")
+});
+
 impl ReleaseCheck {
     pub const CLIENT_NAME: &'static str = "github-releases";
 
@@ -334,7 +359,8 @@ impl ReleaseCheck {
             if tag.contains('+') {
                 continue;
             }
-            let notes = truncate_utf16(json_text(release, "body").unwrap_or(""), Self::MAX_NOTES_LENGTH);
+            let notes = showable_notes(json_text(release, "body").unwrap_or(""));
+            let notes = truncate_utf16(&notes, Self::MAX_NOTES_LENGTH);
             // `TryGetDateTime` then `ToUniversalTime()`.
             let published = json_text(release, "published_at").and_then(datetime::parse_utc);
             let name = json_text(release, "name")
@@ -434,7 +460,11 @@ impl ReleaseCheck {
             let Some(text) = state_file::read_text(path)? else {
                 return Ok(ReleaseCheckState::default());
             };
-            Ok(serde_json::from_str::<Option<ReleaseCheckState>>(&text)?.unwrap_or_default())
+            let mut state = serde_json::from_str::<Option<ReleaseCheckState>>(&text)?.unwrap_or_default();
+            for release in &mut state.releases {
+                release.notes = showable_notes(&release.notes);
+            }
+            Ok(state)
         })();
         loaded.unwrap_or_else(|e| {
             warn!(
@@ -460,6 +490,14 @@ fn json_bool(element: &Value, name: &str) -> bool {
 /// The property when it is a string.
 fn json_text<'a>(element: &'a Value, name: &str) -> Option<&'a str> {
     element.get(name).and_then(Value::as_str)
+}
+
+/// The notes without what the dashboard and the apps cannot show: HTML comments and pictures, and
+/// the blank lines those leave behind. A comment that never ends stays as text.
+fn showable_notes(markdown: &str) -> String {
+    let shown = NOTES_UNSHOWABLE.replace_all(markdown, "${code}");
+    let tidy = NOTES_EXTRA_BLANKS.replace_all(&shown, "${code}${one}");
+    tidy.trim_end().to_string()
 }
 
 /// The first `max` UTF-16 code units. A surrogate pair the cut would split is left out whole.

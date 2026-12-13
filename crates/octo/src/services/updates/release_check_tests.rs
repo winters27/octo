@@ -447,6 +447,120 @@ fn releases_keep_ten_newest_and_cut_long_notes() {
     assert_eq!(ReleaseCheck::sanitize("+++"), "unknown");
 }
 
+const BANNER: &str = "<!-->\n\n![Octo](https://raw.githubusercontent.com/winters27/octo/2026.12.11/docs/images/octo-banner.webp)\n\n<!-- -->\n\n";
+
+/// The notes a release with this body is kept with.
+fn kept_notes(body: &str) -> String {
+    let root = serde_json::json!([{ "tag_name": "2026.12.11", "body": body }]);
+    ReleaseCheck::server_releases(&root)
+        .expect("a list")
+        .remove(0)
+        .notes
+}
+
+#[test]
+fn notes_lose_the_banner_and_start_at_their_first_words() {
+    let words = "## Octo is now its own music server\n\n- one\n- two";
+    assert_eq!(kept_notes(&format!("{BANNER}{words}\n")), words);
+    let windows = format!("{BANNER}{words}\n").replace('\n', "\r\n");
+    assert_eq!(kept_notes(&windows), words.replace('\n', "\r\n"));
+}
+
+#[test]
+fn a_picture_button_between_the_comments_goes_with_them() {
+    let button = "<!-->\n\n<a href=\"https://octoplayer.app/testflight/\"><img src=\"https://x.test/testflight.png\" alt=\"Join the beta on TestFlight\" height=\"64\"></a>\n\n<!-- -->";
+    assert_eq!(
+        kept_notes(&format!(
+            "{BANNER}## iPhone\n\nAnyone can join.\n\n{button}\n\n## Radio"
+        )),
+        "## iPhone\n\nAnyone can join.\n\n## Radio"
+    );
+}
+
+#[test]
+fn the_footer_block_keeps_its_words_and_loses_its_comments() {
+    assert_eq!(
+        kept_notes(
+            "- last fix\n\n<!-- octo-apps: 1.16.0 -->\n\n## Octo apps\n\nGet **1.16.0**.\n\n<!-- /octo-apps -->\n"
+        ),
+        "- last fix\n\n## Octo apps\n\nGet **1.16.0**."
+    );
+}
+
+#[test]
+fn notes_lose_pictures_and_the_blank_lines_they_leave() {
+    for (body, kept) in [
+        (
+            "one\n\n![A wall](https://x.test/a.webp \"The wall\")\n\ntwo",
+            "one\n\ntwo",
+        ),
+        ("one ![a [b] c](https://x.test/a_(1).png)", "one"),
+        ("[![build](https://x.test/b.svg)](https://x.test)\n\none", "one"),
+        (
+            "one\n\n\n\n- [two](https://x.test)",
+            "one\n\n- [two](https://x.test)",
+        ),
+        ("\n \n  - one\n", "  - one"),
+        ("![only](https://x.test/a.png)", ""),
+    ] {
+        assert_eq!(kept_notes(body), kept, "{body}");
+    }
+}
+
+#[test]
+fn a_comment_with_no_end_stays_as_text() {
+    assert_eq!(kept_notes("one <!-- two\n\nthree"), "one <!-- two\n\nthree");
+    assert_eq!(kept_notes("<!-- a -->one <!-- two"), "one <!-- two");
+}
+
+#[test]
+fn code_in_notes_is_left_alone() {
+    for body in [
+        "Write `<!-- x -->` or `![a](b)` there",
+        "```html\n<!-- x -->\n\n\n\n![a](b)\n```\n\nafter",
+        "~~~\n<!-- x -->\n~~~",
+        "```\n<!-- never closed -->",
+    ] {
+        assert_eq!(kept_notes(body), body);
+    }
+    assert_eq!(
+        kept_notes("```\n<!-- x -->\n```\n<!-- y -->\nafter"),
+        "```\n<!-- x -->\n```\n\nafter"
+    );
+}
+
+#[test]
+fn notes_are_cleaned_before_they_are_cut() {
+    let kept = kept_notes(&format!("{BANNER}{}", "x".repeat(20_005)));
+    assert_eq!(kept, "x".repeat(20_000));
+}
+
+#[tokio::test]
+async fn notes_saved_by_an_older_version_are_answered_clean() {
+    let f = Fixture::new().await;
+    f.answer(ResponseTemplate::new(304)).await;
+    let saved = serde_json::json!({
+        "Repo": "winters27/octo",
+        "CheckedUtc": "2026-10-03T11:00:00Z",
+        "AttemptedUtc": "2026-10-03T11:00:00Z",
+        "Error": null,
+        "ETag": "\"abc\"",
+        "Releases": [{ "Tag": "2026.10.02", "Name": "2026.10.02", "Notes": format!("{BANNER}one"), "Url": "", "PublishedUtc": null }],
+    });
+    std::fs::create_dir_all(f.cache_path.parent().expect("a folder")).expect("made");
+    std::fs::write(&f.cache_path, saved.to_string()).expect("writes");
+
+    let check = f.check("2026.10.01");
+    let view = check.view();
+    assert_eq!(view.latest.expect("a release").notes, "one");
+    assert_eq!(view.newer[0].notes, "one");
+
+    let after = check.check(false).await;
+    assert_eq!(after.newer[0].notes, "one");
+    let rewritten = std::fs::read_to_string(&f.cache_path).expect("saved");
+    assert!(rewritten.contains(r#""Notes":"one""#), "{rewritten}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_worker_waits_then_checks_when_due_and_stops_on_shutdown() {
     let dir = tempfile::tempdir().expect("a temp dir");
