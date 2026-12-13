@@ -255,6 +255,10 @@ mod lastfm_admin_tests;
 mod admin_sign_in_tests;
 
 #[cfg(test)]
+#[path = "not_navidrome_tests.rs"]
+mod not_navidrome_tests;
+
+#[cfg(test)]
 #[path = "app_address_tests.rs"]
 mod app_address_tests;
 

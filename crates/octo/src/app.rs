@@ -2379,6 +2379,7 @@ impl AdminSignIn {
             recovery_code: Arc::new(AdminRecoveryCode::new(config_dir.join("admin-recovery-code"))),
             role_check: Arc::new(AdminRoleCheck::new(
                 navidrome.navidrome_identity.clone(),
+                Arc::clone(navidrome.subsonic_proxy.navidrome_proof()),
                 stores.browse_sessions.clone(),
                 navidrome.http.clone(),
                 settings.clone(),

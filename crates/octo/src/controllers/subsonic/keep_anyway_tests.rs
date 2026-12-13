@@ -33,17 +33,19 @@ impl Respond for KeepNavidrome {
         let query = query_of(request);
         if path.ends_with("/rest/ping") {
             return if query.get("t").map(String::as_str) == Some("good") {
-                navidrome_json(r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#)
+                navidrome_json(
+                    r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome"}}"#,
+                )
             } else {
                 navidrome_json(
-                    r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":40,"message":"Wrong username or password"}}}"#,
+                    r#"{"subsonic-response":{"status":"failed","version":"1.16.1","type":"navidrome","error":{"code":40,"message":"Wrong username or password"}}}"#,
                 )
             };
         }
         if path.ends_with("/rest/getUser") {
             let username = query.get("username").cloned().unwrap_or_default();
             return navidrome_json(
-                &json!({"subsonic-response": {"status": "ok", "version": "1.16.1", "user": {
+                &json!({"subsonic-response": {"status": "ok", "version": "1.16.1", "type": "navidrome", "user": {
                     "username": username, "adminRole": username == "admin",
                 }}})
                 .to_string(),

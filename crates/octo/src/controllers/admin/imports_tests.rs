@@ -28,7 +28,7 @@ async fn navidrome() -> MockServer {
         .await;
     Mock::given(path_regex("/rest/ping(\\.view)?$"))
         .respond_with(json(
-            r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":40,"message":"Wrong username or password"}}}"#,
+            r#"{"subsonic-response":{"status":"failed","version":"1.16.1","type":"navidrome","error":{"code":40,"message":"Wrong username or password"}}}"#,
         ))
         .mount(&server)
         .await;

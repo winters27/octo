@@ -103,9 +103,12 @@ pub async fn library_status(State(state): State<AppState>, mut unlocked: Unlocke
 
     // Cheap when already detected: this is cached inside the service.
     // Skipped in Octo mode because Octo serves its own library directly.
-    if mode != octo_core::settings::ServerMode::Octo {
-        identity.detect_music_folder(false).await;
-    }
+    let proof = state.subsonic_proxy.navidrome_proof();
+    let server = if mode == octo_core::settings::ServerMode::Octo {
+        proof.ask().await
+    } else {
+        tokio::join!(proof.ask(), identity.detect_music_folder(false)).0
+    };
 
     let reported = if mode == octo_core::settings::ServerMode::Octo {
         None
@@ -135,6 +138,7 @@ pub async fn library_status(State(state): State<AppState>, mut unlocked: Unlocke
 
     ok(&json!({
         "serverMode": mode.as_str(),
+        "isNavidrome": server.is_navidrome(),
         "autoDetect": subsonic.auto_detect_download_path,
         "pinnedLibraryPath": subsonic.library_path,
         "navidromeReports": reported,
@@ -497,7 +501,18 @@ async fn probe_navidrome(state: &AppState) -> ServiceProbe {
         url.trim_end_matches('/')
     );
     let answer = probe_get(state, &target).await;
-    navidrome_row(&url, Some(answer))
+    let row = navidrome_row(&url, Some(answer));
+    if row.ok && state.subsonic_proxy.navidrome_proof().ask().await.is_navidrome() == Some(false) {
+        return ServiceProbe::new(
+            true,
+            format!(
+                "Connected to {url}, but it doesn't say it's Navidrome, so its accounts can't open this dashboard."
+            ),
+        )
+        .warning(true)
+        .fix(MUSIC_SERVER_TAB);
+    }
+    row
 }
 
 /// The Music server card for Navidrome at `url`: `answer` is None while no address is set.

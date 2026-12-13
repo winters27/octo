@@ -7323,6 +7323,7 @@ async function saveRawFile(text, match) {
     setRawDirty(false);
     // Every card reloads, so each shows what the file now says.
     await loadSettings();
+    refreshLibraryStatus();
     return true;
   } catch (error) {
     if (rawSavedStatus) rawSavedStatus.textContent = '';
@@ -8985,7 +8986,10 @@ function renderNavidromeAdminLine() {
   const user = currentSettings?.Subsonic?.AdminUsername || '';
   let state;
   let words;
-  if (libraryFacts.rescanAuthenticated && user) {
+  if (libraryFacts.isNavidrome === false) {
+    state = 'bad';
+    words = "The server at this address doesn't say it's Navidrome. Music can still play, but none of its accounts can open this dashboard, only the recovery code.";
+  } else if (libraryFacts.rescanAuthenticated && user) {
     state = 'ok';
     words = `Octo has admin access as ${user}.`;
   } else if (libraryFacts.rescanAuthenticated) {

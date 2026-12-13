@@ -31,12 +31,17 @@ pub struct SignInBody {
     pub password: String,
 }
 
+/// What an admin's sign-in answers while the server behind Octo is not Navidrome.
+pub const NOT_NAVIDROME: &str = "The server Octo uses doesn't say it's Navidrome, so its admins can't manage Family. Whoever runs Octo can check the address on the dashboard's Music server page.";
+
 /// What Navidrome said of a sign-in.
 enum NavidromeSignIn {
     Admin(Bytes),
     NotAdmin,
     Wrong,
     Limited,
+    /// The server calls the account an admin, but has not shown it is Navidrome.
+    NotNavidrome,
     Unreachable(String),
 }
 
@@ -80,7 +85,14 @@ async fn navidrome_sign_in(
             Err(e) => NavidromeSignIn::Unreachable(e.to_string()),
             Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
                 Ok(document) if document.get("isAdmin") == Some(&Value::Bool(true)) => {
-                    NavidromeSignIn::Admin(bytes)
+                    let proof = state.subsonic_proxy.navidrome_proof();
+                    match proof.ask_signing_in(username, password).await.is_navidrome() {
+                        Some(true) => NavidromeSignIn::Admin(bytes),
+                        Some(false) => NavidromeSignIn::NotNavidrome,
+                        None => {
+                            NavidromeSignIn::Unreachable("It did not answer when asked what it is.".into())
+                        }
+                    }
                 }
                 Ok(_) => NavidromeSignIn::NotAdmin,
                 Err(e) => NavidromeSignIn::Unreachable(e.to_string()),
@@ -240,6 +252,7 @@ pub async fn sign_in(State(state): State<AppState>, web: Web, body: Bytes) -> Re
             StatusCode::TOO_MANY_REQUESTS,
             "Navidrome is limiting sign-ins right now. Wait half a minute and try again.",
         ),
+        NavidromeSignIn::NotNavidrome => refusal(StatusCode::FORBIDDEN, NOT_NAVIDROME),
         NavidromeSignIn::Wrong => {
             throttle.failed_all(keys);
             refusal(StatusCode::UNAUTHORIZED, "Wrong username or password.")

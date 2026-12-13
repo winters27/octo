@@ -351,6 +351,7 @@ async fn octos_own_calls_send_no_forwarding_headers() {
 
 async fn login_navidrome(is_admin: bool) -> MockServer {
     let server = MockServer::start().await;
+    crate::services::test_support::says_it_is_navidrome(&server).await;
     Mock::given(method("POST"))
         .and(path("/auth/login"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "isAdmin": is_admin, "token": "x" })))

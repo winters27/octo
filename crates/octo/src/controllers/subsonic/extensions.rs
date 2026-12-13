@@ -15,7 +15,6 @@ use octo_subsonic::subsonic_response_builder::{
     LYRICS_ACTION, LibraryActionsFacts, REMOVE_ACTION, RETAG_ACTION, SubsonicReply, UNDO_ACTION,
     UPGRADE_ACTION,
 };
-use serde_json::Value;
 use tracing::info;
 
 use super::caller_checks::{
@@ -38,6 +37,7 @@ use crate::services::manage::app_runs::{APP_WAIT, AppAsk, AppEdit};
 use crate::services::manage::art::CoverSources;
 use crate::services::outside_music::outside_saves;
 use crate::services::subsonic::SubsonicResponseBuilderExt;
+use crate::services::subsonic::navidrome_admin_role::{self, CallerAdmin};
 
 /// The state of an upgrade job that is running.
 const UPGRADE_WORKING: &str = "working";
@@ -974,44 +974,10 @@ pub(super) async fn is_caller_admin(call: &SubsonicCall, username: &str) -> bool
     caller_admin(call, username).await.admin
 }
 
-/// Whether the caller is an admin, and whether Navidrome could say.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct CallerAdmin {
-    pub admin: bool,
-    /// False when there is no name to ask for, or Navidrome did not answer with a role.
-    pub known: bool,
-}
-
-impl CallerAdmin {
-    /// Read from Navidrome's getUser answer: known only when it carries the role.
-    pub(super) fn of(document: Option<&Value>) -> CallerAdmin {
-        match document.and_then(|document| document.pointer("/subsonic-response/user/adminRole")) {
-            Some(Value::Bool(admin)) => CallerAdmin {
-                admin: *admin,
-                known: true,
-            },
-            _ => CallerAdmin {
-                admin: false,
-                known: false,
-            },
-        }
-    }
-}
-
 /// [`is_caller_admin`], with whether Navidrome could tell: a name Navidrome was not asked about,
 /// or an answer without a role, is not "not an admin".
 pub(super) async fn caller_admin(call: &SubsonicCall, username: &str) -> CallerAdmin {
-    if is_blank(username) {
-        return CallerAdmin::of(None);
-    }
-    let mut auth = call.parameters.clone();
-    auth.insert("f".into(), "json".into());
-    auth.insert("username".into(), username.to_string());
-    let Some(relay) = call.proxy.relay_safe("rest/getUser", &auth).await else {
-        return CallerAdmin::of(None);
-    };
-    let document = serde_json::from_slice::<Value>(&relay.body).ok();
-    CallerAdmin::of(document.as_ref())
+    navidrome_admin_role::caller_admin(&call.proxy, call.parameters.clone(), username).await
 }
 
 /// octoLibraryActions v2: queue a higher quality copy of one song, and answer at once. The same

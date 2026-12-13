@@ -82,7 +82,7 @@ async fn only_real_sign_ins(f: &Fam) {
         .and(path("/rest/ping"))
         .and(OnlyRealSignIns)
         .respond_with(ResponseTemplate::new(200).set_body_raw(
-            r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":40,"message":"Wrong username or password"}}}"#,
+            r#"{"subsonic-response":{"status":"failed","version":"1.16.1","type":"navidrome","error":{"code":40,"message":"Wrong username or password"}}}"#,
             "application/json",
         ))
         .with_priority(1)

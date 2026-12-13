@@ -925,6 +925,7 @@ async fn tag_preview_without_a_session_is_401_and_an_empty_body_is_a_validation_
 
 async fn navidrome_login() -> MockServer {
     let server = MockServer::start().await;
+    crate::services::test_support::says_it_is_navidrome(&server).await;
     Mock::given(method("POST"))
         .and(path("/auth/login"))
         .and(body_json(

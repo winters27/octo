@@ -47,6 +47,7 @@ use crate::services::admin::SessionKind;
 use crate::services::family::family_service::{Actor, FamilyError};
 use crate::services::family::member_bridge::SignIn;
 use crate::services::family::{FamilyService, Member};
+use crate::services::subsonic::ServerProof;
 use octo_subsonic::subsonic_request_parser::{RequestParts, RequestReading, read_request};
 
 /// The Family page's sign-in cookie.
@@ -374,7 +375,13 @@ async fn check_signed_call(
             ));
         }
     }
-    let owner = state.family_store.is_owner(&user);
+    let owner = state.family_store.is_owner(&user)
+        && state
+            .subsonic_proxy
+            .navidrome_proof()
+            .ask_as(Some(&credential))
+            .await
+            == ServerProof::Navidrome;
     Ok(Signed {
         actor: Actor {
             user,
@@ -571,7 +578,7 @@ impl Web {
                         &json!({ "error": SIGN_IN_FIRST, "signIn": true }),
                     ));
                 }
-                if may_own && state.admin_role_check.still_admin(&user).await {
+                if may_own && state.admin_role_check.still_admin(&user, token.as_deref()).await {
                     Role::Owner
                 } else {
                     Role::Unmanaged

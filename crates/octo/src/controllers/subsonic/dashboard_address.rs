@@ -9,15 +9,15 @@ use axum::response::Response;
 use axum::routing::get;
 use octo_subsonic::subsonic_response_builder::SUBSONIC_NAMESPACE;
 use octo_subsonic::xml::XElement;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::accounts::{authenticate_octo_call, subsonic_err, subsonic_ok};
 use super::action_helpers::SubsonicCall;
 use super::caller_checks::listener_name_of;
-use super::extensions::CallerAdmin;
 use crate::app::AppState;
 use crate::http::routes::RouteSet;
 use crate::services::accounts::Principal;
+use crate::services::subsonic::navidrome_admin_role::caller_admin;
 
 const NOT_ADMIN: &str = "Only an admin can open the server dashboard.";
 
@@ -50,17 +50,9 @@ pub(super) async fn may_open_dashboard(state: &AppState, call: &SubsonicCall) ->
 /// False when no name is known or Navidrome cannot say, so an outage never tells anyone the port.
 async fn navidrome_admin(state: &AppState, call: &SubsonicCall) -> bool {
     let name = listener_name_of(state, &call.parameters, &call.proxy, &call.parts.headers).await;
-    if name.trim().is_empty() {
-        return false;
-    }
-    let mut ask = call.parameters.clone();
-    ask.insert("f".into(), "json".into());
-    ask.insert("username".into(), name);
-    let Some(answer) = call.proxy.relay_safe("rest/getUser", &ask).await else {
-        return false;
-    };
-    let document = serde_json::from_slice::<Value>(&answer.body).ok();
-    CallerAdmin::of(document.as_ref()).admin
+    caller_admin(&call.proxy, call.parameters.clone(), &name)
+        .await
+        .admin
 }
 
 async fn get_dashboard_address(State(state): State<AppState>, req: Request) -> Response {

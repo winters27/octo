@@ -38,7 +38,7 @@ impl Respond for WantedNavidrome {
         let path = request.url.path();
         let query = query_of(request);
         let ok = |body: Value| {
-            let mut doc = json!({"status": "ok", "version": "1.16.1"});
+            let mut doc = json!({"status": "ok", "version": "1.16.1", "type": "navidrome"});
             if let (Some(doc), Some(body)) = (doc.as_object_mut(), body.as_object()) {
                 doc.extend(body.clone());
             }

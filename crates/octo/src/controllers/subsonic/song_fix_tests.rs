@@ -68,6 +68,7 @@ impl Respond for SongFixNavidrome {
                     "subsonic-response": {
                         "status": "ok",
                         "version": "1.16.1",
+                        "type": "navidrome",
                         "user": {
                             "username": username,
                             "adminRole": is_admin,

@@ -246,9 +246,10 @@ pub async fn admin_sign_in_gate(State(gate): State<GateState>, mut req: Request,
     let open = is_open(req.method(), &endpoint) && !bootstrap_blocked_in_navidrome;
     let app_call = app_call(req.method(), &endpoint);
 
-    if let Some(user) = state.browse_sessions.user_of(admin_token(&req).as_deref()) {
+    let token = admin_token(&req);
+    if let Some(user) = state.browse_sessions.user_of(token.as_deref()) {
         let recovery = user == BrowseSessionStore::RECOVERY_USER;
-        if !recovery && !state.admin_role_check.still_admin(&user).await {
+        if !recovery && !state.admin_role_check.still_admin(&user, token.as_deref()).await {
             return if open {
                 next.run(req).await
             } else {

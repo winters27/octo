@@ -39,7 +39,7 @@ fn ok_json() -> ResponseTemplate {
 
 fn wrong_password() -> ResponseTemplate {
     navidrome_json(
-        r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":40,"message":"Wrong username or password"}}}"#,
+        r#"{"subsonic-response":{"status":"failed","version":"1.16.1","type":"navidrome","error":{"code":40,"message":"Wrong username or password"}}}"#,
     )
 }
 
@@ -1045,7 +1045,7 @@ impl Respond for LibraryNavidrome {
         }
         if path.ends_with("/rest/getUser") {
             return navidrome_json(
-                &json!({"subsonic-response": {"status": "ok", "version": "1.16.1", "user": {
+                &json!({"subsonic-response": {"status": "ok", "version": "1.16.1", "type": "navidrome", "user": {
                     "username": query.get("username"),
                     "adminRole": self.admin.load(std::sync::atomic::Ordering::SeqCst),
                 }}})
@@ -1632,7 +1632,7 @@ async fn get_library_actions_never_waits_for_the_setting_read_and_leaves_the_rul
 
 #[test]
 fn an_admin_is_known_only_when_navidrome_says_so() {
-    use super::extensions::CallerAdmin;
+    use crate::services::subsonic::navidrome_admin_role::CallerAdmin;
 
     let role = |admin: Value| json!({"subsonic-response": {"status": "ok", "user": {"adminRole": admin}}});
     assert_eq!(

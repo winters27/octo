@@ -71,7 +71,7 @@ impl Respond for Answers {
         }
         if path.ends_with("/rest/getUser") {
             return navidrome_json(
-                &json!({"subsonic-response": {"status": "ok", "version": "1.16.1", "user": {
+                &json!({"subsonic-response": {"status": "ok", "version": "1.16.1", "type": "navidrome", "user": {
                     "username": query.get("username"),
                     "adminRole": fake.admin.load(Ordering::SeqCst),
                 }}})

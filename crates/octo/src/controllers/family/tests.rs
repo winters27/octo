@@ -478,7 +478,7 @@ async fn fam_on_with(
     Mock::given(method("GET"))
         .and(path("/rest/ping"))
         .respond_with(ResponseTemplate::new(200).set_body_raw(
-            r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#,
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome"}}"#,
             "application/json",
         ))
         .mount(&nd)
@@ -2542,7 +2542,7 @@ async fn get_family_answers_me_and_the_manager_view() {
         .and(path("/rest/ping"))
         .and(wiremock::matchers::query_param("u", "mallory"))
         .respond_with(ResponseTemplate::new(200).set_body_raw(
-            r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":40,"message":"Wrong username or password"}}}"#,
+            r#"{"subsonic-response":{"status":"failed","version":"1.16.1","type":"navidrome","error":{"code":40,"message":"Wrong username or password"}}}"#,
             "application/json",
         ))
         .with_priority(1)

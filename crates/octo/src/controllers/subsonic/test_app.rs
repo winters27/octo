@@ -155,7 +155,7 @@ pub(crate) fn navidrome_json(body: &str) -> ResponseTemplate {
 
 pub(crate) const NAVIDROME_OK: &str =
     r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome"}}"#;
-pub(crate) const NAVIDROME_WRONG_PASSWORD: &str = r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":40,"message":"Wrong username or password"}}}"#;
+pub(crate) const NAVIDROME_WRONG_PASSWORD: &str = r#"{"subsonic-response":{"status":"failed","version":"1.16.1","type":"navidrome","error":{"code":40,"message":"Wrong username or password"}}}"#;
 
 /// The query of a request Navidrome received, as a map (a repeated key keeps its last value).
 pub(crate) fn query_of(request: &MockRequest) -> HashMap<String, String> {

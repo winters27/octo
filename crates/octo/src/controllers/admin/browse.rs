@@ -41,6 +41,8 @@ pub type Client = Option<Extension<ClientAddress>>;
 pub const NO_NAVIDROME_ADDRESS: &str = "Octo doesn't know your Navidrome address yet. Sign in with the recovery code from Octo's log, then add the address on Music server.";
 /// What a sign-in answers when Navidrome does not answer.
 pub const NAVIDROME_UNREACHABLE: &str = "Octo can't reach Navidrome to check your sign-in. If Navidrome is down or has moved, use the recovery code.";
+/// What a sign-in answers when the server at the Navidrome address is something else.
+pub const NOT_NAVIDROME: &str = "The server Octo uses doesn't say it's Navidrome, so its accounts can't open this dashboard. Sign in with the recovery code, then check the address on Music server.";
 /// What a sign-in answers when Navidrome refuses the user name and password.
 pub const WRONG_SIGN_IN: &str =
     "That username or password is wrong. Use the one you sign in to Navidrome with.";
@@ -96,7 +98,8 @@ impl FromBody for BrowseAuthRequest {
 /// Credentials arrive in the body, never the query string, so they cannot end up in access
 /// logs or a referrer. Verification is delegated to the Navidrome Octo already fronts: no new
 /// credential store, and admin rights are Navidrome's call rather than something Octo asserts
-/// for itself.
+/// for itself. A server that has not shown it is Navidrome is not asked: others call every
+/// account an admin.
 pub async fn browse_auth(
     State(state): State<AppState>,
     scheme: Option<Extension<RequestScheme>>,
@@ -143,6 +146,19 @@ pub async fn browse_auth(
     let keys = keys.address_and_peer();
     if let Some(wait) = throttle.attempt_all(keys) {
         return too_many(wait, "Too many wrong sign-ins.");
+    }
+
+    let proof = state.subsonic_proxy.navidrome_proof();
+    match proof.ask_signing_in(&username, &password).await.is_navidrome() {
+        Some(true) => {}
+        Some(false) => {
+            throttle.forgive_all(keys);
+            return error_json(StatusCode::FORBIDDEN, NOT_NAVIDROME);
+        }
+        None => {
+            throttle.forgive_all(keys);
+            return error_json(StatusCode::BAD_GATEWAY, NAVIDROME_UNREACHABLE);
+        }
     }
 
     let payload = octo_core::json::to_string(&json!({ "username": username, "password": password }));

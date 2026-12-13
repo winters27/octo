@@ -185,6 +185,12 @@ test('the admin line says what access Octo has, in three cases, and stays hidden
   assert.deepEqual(draw({ rescanAuthenticated: true }, 'admin'), [false, 'status-dot ok', 'Octo has admin access as admin.']);
   assert.deepEqual(draw({ rescanAuthenticated: true }, ''), [false, 'status-dot warn', 'Octo has admin access now, from your sign-in. Save an account here so it keeps it after a restart.']);
   assert.deepEqual(draw({ rescanAuthenticated: false }, ''), [false, 'status-dot bad', 'Octo has no admin access yet, so Navidrome may not notice new songs.']);
+
+  const other = "The server at this address doesn't say it's Navidrome. Music can still play, but none of its accounts can open this dashboard, only the recovery code.";
+  assert.deepEqual(draw({ isNavidrome: false, rescanAuthenticated: true }, 'admin'), [false, 'status-dot bad', other]);
+  assert.deepEqual(draw({ isNavidrome: false, rescanAuthenticated: false }, ''), [false, 'status-dot bad', other]);
+  assert.equal(draw({ isNavidrome: null, rescanAuthenticated: true }, 'admin')[2], 'Octo has admin access as admin.', 'a server that could not be asked is not called wrong');
+  assert.equal(draw({ isNavidrome: true, rescanAuthenticated: true }, 'admin')[2], 'Octo has admin access as admin.');
 });
 
 test('the reverse proxy fold opens for a listed proxy, a warning or the environment, and not for the default', () => {

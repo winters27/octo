@@ -24,6 +24,9 @@ struct Session {
     /// Written to disk. A recovery-code session never is.
     persist: bool,
     kind: SessionKind,
+    /// Signed in, or checked since, with a server that had shown it is Navidrome. False for a
+    /// session written before Octo asked servers that.
+    vouched: bool,
 }
 
 /// Where a session was signed in, and so where it counts.
@@ -44,6 +47,11 @@ impl SessionKind {
     /// Whether this is a dashboard session.
     pub fn is_admin(&self) -> bool {
         *self == SessionKind::Admin
+    }
+
+    /// Whether the session holds because a server called the account an admin.
+    fn rests_on_admin_role(&self) -> bool {
+        matches!(self, SessionKind::Admin | SessionKind::FamilyNavidrome)
     }
 }
 
@@ -67,6 +75,8 @@ struct Saved {
         with = "datetime::utc_option"
     )]
     created_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    vouched: bool,
 }
 
 impl Default for Saved {
@@ -77,6 +87,7 @@ impl Default for Saved {
             expires: datetime::min_value(),
             kind: SessionKind::Admin,
             created_at: None,
+            vouched: false,
         }
     }
 }
@@ -165,6 +176,7 @@ impl BrowseSessionStore {
                                     },
                                     persist: true,
                                     kind: saved.kind,
+                                    vouched: saved.vouched,
                                 },
                             );
                         }
@@ -227,6 +239,7 @@ impl BrowseSessionStore {
                     lifetime,
                     persist,
                     kind,
+                    vouched: true,
                 },
             );
         }
@@ -419,6 +432,43 @@ impl BrowseSessionStore {
         gone
     }
 
+    /// Navidrome said this person is an admin: every sign-in of theirs is vouched for from now on.
+    pub fn vouch_for(&self, user: &str) {
+        let changed = {
+            let mut sessions = self.sessions.lock();
+            let mut changed = false;
+            for session in sessions.values_mut().filter(|session| {
+                !session.vouched && octo_core::common::dotnet::eq_ignore_case(&session.user, user)
+            }) {
+                session.vouched = true;
+                changed = true;
+            }
+            changed
+        };
+        if changed {
+            self.save();
+        }
+    }
+
+    /// Forgets the admin sign-ins of one person that no Navidrome ever vouched for. Answers how
+    /// many were ended.
+    pub fn revoke_unvouched(&self, user: &str) -> usize {
+        let gone = {
+            let mut sessions = self.sessions.lock();
+            let before = sessions.len();
+            sessions.retain(|_, session| {
+                session.vouched
+                    || !session.kind.rests_on_admin_role()
+                    || !octo_core::common::dotnet::eq_ignore_case(&session.user, user)
+            });
+            before - sessions.len()
+        };
+        if gone > 0 {
+            self.save();
+        }
+        gone
+    }
+
     fn touch(&self, token: Option<&str>) -> Option<Session> {
         let token = token.filter(|t| !t.trim().is_empty())?;
         let key = Self::hash(token);
@@ -467,6 +517,7 @@ impl BrowseSessionStore {
                 expires: s.expires,
                 kind: s.kind,
                 created_at: (s.created_at != datetime::min_value()).then_some(s.created_at),
+                vouched: s.vouched,
             })
             .collect();
         if let Err(e) = state_file::save_atomic(path, &octo_core::json::to_string(&saved)) {

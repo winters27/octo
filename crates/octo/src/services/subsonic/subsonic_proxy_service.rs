@@ -22,6 +22,7 @@ use octo_subsonic::subsonic_request_parser::{
 };
 use serde_json::json;
 
+use super::navidrome_proof::NavidromeProof;
 use crate::http::error::{AppError, json_status, problem};
 use crate::middleware::family_gate::GateReading;
 use crate::services::http_client_factory::{
@@ -412,6 +413,7 @@ struct ProxyShared {
     settings: Arc<SettingsStore>,
     /// In-process library server used when `Server:Mode` is `ServerMode::Octo`.
     local_upstream: OnceLock<Arc<dyn LocalUpstream>>,
+    navidrome_proof: Arc<NavidromeProof>,
 }
 
 /// Handles proxying requests to the underlying Subsonic server.
@@ -436,6 +438,7 @@ impl SubsonicProxyService {
     ) -> Self {
         SubsonicProxyService {
             shared: Arc::new(ProxyShared {
+                navidrome_proof: Arc::new(NavidromeProof::new(Arc::clone(&settings), client.clone())),
                 client,
                 stream_client,
                 settings,
@@ -444,6 +447,16 @@ impl SubsonicProxyService {
             incoming: None,
             client: None,
         }
+    }
+
+    /// Whether Octo answers these calls from its own library, with no server behind it.
+    pub fn serves_own_library(&self) -> bool {
+        self.shared.settings.startup_mode().is_octo()
+    }
+
+    /// Whether the server these calls go to has shown it is Navidrome.
+    pub fn navidrome_proof(&self) -> &Arc<NavidromeProof> {
+        &self.shared.navidrome_proof
     }
 
     /// Mounts the in-process `LocalUpstream` used whenever `Server:Mode` is `ServerMode::Octo`.

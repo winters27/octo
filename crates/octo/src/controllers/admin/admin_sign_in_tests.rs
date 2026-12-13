@@ -64,7 +64,7 @@ fn answer(json: String) -> Response {
 
 fn subsonic(inner: &str) -> Response {
     answer(format!(
-        r#"{{"subsonic-response":{{{inner},"version":"1.16.1"}}}}"#
+        r#"{{"subsonic-response":{{{inner},"version":"1.16.1","type":"navidrome"}}}}"#
     ))
 }
 

@@ -20,6 +20,7 @@ use super::plumbing::{SECRET_PLACEHOLDER, error_json, object_result, ok};
 use crate::app::AppState;
 use crate::services::library::navidrome_song_walk::NAVIDROME_HAD_AN_ERROR;
 use crate::services::notifications::SinkFailure;
+use crate::services::subsonic::navidrome_version::ServerInfo;
 
 /// Check 1's failure when nothing answers at the Navidrome address.
 pub(crate) const NAVIDROME_UNREACHABLE: &str = "Nothing answered at this address. If Navidrome runs in Octo's docker-compose, use http://navidrome:4533. Otherwise use the server's network address, such as http://192.168.1.10:4533.";
@@ -269,14 +270,11 @@ pub async fn test_navidrome(State(state): State<AppState>, headers: HeaderMap, b
 /// with an error that still carries `type` and `serverVersion`.
 fn navidrome_version(body: &[u8]) -> Option<Option<String>> {
     let document: Value = serde_json::from_slice(body).ok()?;
-    let answer = document.get("subsonic-response")?;
-    if answer.get("type").and_then(Value::as_str) != Some("navidrome") {
-        return None;
-    }
+    let server = ServerInfo::read(&document).filter(ServerInfo::is_navidrome)?;
     Some(
-        answer
-            .get("serverVersion")
-            .and_then(Value::as_str)
+        server
+            .server_version
+            .as_deref()
             .and_then(|version| version.split_whitespace().next())
             .map(str::to_string),
     )

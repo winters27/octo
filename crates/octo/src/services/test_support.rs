@@ -26,6 +26,21 @@ pub(crate) fn refused_address() -> String {
     address.to_string()
 }
 
+/// Makes `server` say it is Navidrome when asked, as every Navidrome does without a sign-in.
+pub(crate) async fn says_it_is_navidrome(server: &MockServer) {
+    Mock::given(wiremock::matchers::path("/rest/ping"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "subsonic-response": {
+                "status": "failed", "version": "1.16.1", "type": "navidrome",
+                "serverVersion": "0.65.0 (b2debbb3)", "openSubsonic": true,
+                "error": { "code": 10, "message": "missing parameter: 'u'" },
+            },
+        })))
+        .with_priority(9)
+        .mount(server)
+        .await;
+}
+
 /// Lets this process open as many files as the system allows it. One process runs a test per
 /// processor, each with its own servers, stores and runtime, and the 1,024 a shell usually gives is
 /// too few for that on a machine with many processors.
