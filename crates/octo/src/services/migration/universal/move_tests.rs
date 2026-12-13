@@ -408,10 +408,10 @@ async fn a_household_moves_in_one_run_and_everyone_keeps_their_own() {
 
     let opening = octo.song_mark("brandon", "Opening").await;
     assert_eq!((opening.starred, opening.play_count), (true, 2));
-    assert_eq!(opening.starred_utc.as_deref(), Some("2025-02-03T04:05:06Z"));
+    assert_eq!(opening.starred_utc.as_deref(), Some("2025-02-03T04:05:06.000Z"));
     assert_eq!(octo.song_mark("brandon", "Middle Song").await.rating, 4);
     let undated = octo.song_mark("brandon", "Lied Eins").await;
-    assert_eq!(undated.starred_utc.as_deref(), Some("2025-02-03T04:05:05Z"));
+    assert_eq!(undated.starred_utc.as_deref(), Some("2025-02-03T04:05:05.000Z"));
     let solo = octo.song("Solo").await;
     assert_eq!(octo.mark("brandon", ItemType::Song, &solo).await, None);
     assert_eq!(octo.song_mark("anna", "Solo").await.play_count, 1);
@@ -551,7 +551,10 @@ async fn plays_from_a_streaming_history_count_and_the_missing_ones_are_named() {
     let report = octo.run(&preview, How::default()).await;
     let opening = octo.song_mark("brandon", "Opening").await;
     assert_eq!(opening.play_count, 2);
-    assert_eq!(opening.last_played_utc.as_deref(), Some("2025-05-02T10:20:00Z"));
+    assert_eq!(
+        opening.last_played_utc.as_deref(),
+        Some("2025-05-02T10:20:00.000Z")
+    );
     let first_album = octo.album("First Album").await;
     let album = octo
         .mark("brandon", ItemType::Album, &first_album)

@@ -202,8 +202,8 @@ fn assert_jellyfin(bundle: &MigrationBundle, mix: &str, version: &str) {
             "playlist Mix, shared: Solo",
             "song Lied Eins: starred, 0 stars, 0 plays, never",
             "song Middle Song: plain, 4 stars, 0 plays, never",
-            "song Opening: starred, 0 stars, 2 plays, 2025-02-03T04:05:06Z",
-            "song Windy: plain, 0 stars, 1 plays, 2023-01-01T00:00:00Z",
+            "song Opening: starred, 0 stars, 2 plays, 2025-02-03T04:05:06.000Z",
+            "song Windy: plain, 0 stars, 1 plays, 2023-01-01T00:00:00.000Z",
         ],
         "{version}"
     );
@@ -214,7 +214,7 @@ fn assert_jellyfin(bundle: &MigrationBundle, mix: &str, version: &str) {
             "playlist Anna list, shared: Calm, Lied Zwei",
             "playlist Anna private, private: Solo",
             "song Calm: starred, 0 stars, 0 plays, never",
-            "song Solo: plain, 0 stars, 1 plays, 2022-02-02T02:02:02Z",
+            "song Solo: plain, 0 stars, 1 plays, 2022-02-02T02:02:02.000Z",
         ],
         "{version}"
     );
@@ -321,8 +321,8 @@ fn assert_emby(bundle: &MigrationBundle, version: &str) {
             "playlist Mix, private: Closing, Opening, Windy, Closing",
             "playlist Mix, shared: Solo",
             "song Lied Eins: starred, 0 stars, 0 plays, never",
-            "song Opening: starred, 0 stars, 2 plays, 2025-02-03T04:05:06Z",
-            "song Windy: plain, 0 stars, 1 plays, 2023-01-01T00:00:00Z",
+            "song Opening: starred, 0 stars, 2 plays, 2025-02-03T04:05:06.000Z",
+            "song Windy: plain, 0 stars, 1 plays, 2023-01-01T00:00:00.000Z",
         ],
         "{version}"
     );
@@ -333,7 +333,7 @@ fn assert_emby(bundle: &MigrationBundle, version: &str) {
             "playlist Anna list, private: Calm, Lied Zwei",
             "playlist Anna private, private: Solo",
             "song Calm: starred, 0 stars, 0 plays, never",
-            "song Solo: plain, 0 stars, 1 plays, 2022-02-02T02:02:02Z",
+            "song Solo: plain, 0 stars, 1 plays, 2022-02-02T02:02:02.000Z",
         ],
         "{version}"
     );
@@ -383,7 +383,7 @@ const ON_PLEX: [&str; 5] = [
     "artist The Beta Band: starred, 5 stars, 0 plays, never",
     "song Lied Eins: plain, 2 stars, 0 plays, never",
     "song Middle Song: plain, 4 stars, 0 plays, never",
-    "song Opening: starred, 5 stars, 2 plays, 2026-12-13T11:07:05Z",
+    "song Opening: starred, 5 stars, 2 plays, 2026-12-13T11:07:05.000Z",
 ];
 
 #[tokio::test]
@@ -430,7 +430,7 @@ async fn two_people_in_plexs_database_keep_their_own_marks_and_playlists() {
         held_by(&bundle, "anna"),
         [
             "playlist Mix, private: Solo",
-            "song Solo: plain, 3 stars, 7 plays, 2026-12-13T11:07:05Z",
+            "song Solo: plain, 3 stars, 7 plays, 2026-12-13T11:07:05.000Z",
         ]
     );
     let owners = held_by(&bundle, "Administrator");

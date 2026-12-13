@@ -287,10 +287,10 @@ mod tests {
         let mut alone = FavoriteDays::new(now, std::iter::empty());
         assert_eq!(
             [alone.take(), alone.take()],
-            ["2026-12-01T00:00:00Z", "2026-11-30T23:59:59Z"]
+            ["2026-12-01T00:00:00.000Z", "2026-11-30T23:59:59.000Z"]
         );
         let dated = ["2020-05-01T00:00:10Z", "2021-01-01T00:00:00Z"];
         let mut behind = FavoriteDays::new(now, dated.into_iter());
-        assert_eq!(behind.take(), "2020-05-01T00:00:09Z");
+        assert_eq!(behind.take(), "2020-05-01T00:00:09.000Z");
     }
 }
