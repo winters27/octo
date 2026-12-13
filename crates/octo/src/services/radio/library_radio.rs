@@ -294,7 +294,20 @@ fn artist_key(artist: &str) -> String {
 /// recording ("2011 Remaster", "Album Version") left out, a live take kept apart. Empty for no
 /// title.
 fn song_name(title: &str) -> String {
-    let name = SongIdentity::key(&SongIdentity::strip_features(title));
+    let plain = SongIdentity::strip_features(title);
+    song_name_from(title, &plain, &norm_text(&plain))
+}
+
+/// [`song_name`] with the title already read: `plain` without its featured credits, and `norm`,
+/// the `norm_text` of that. An ASCII title's letters and digits in `norm` are its
+/// [`SongIdentity::key`] unless a sign in it stands for a word, so a big library's index reads
+/// each title once.
+fn song_name_from(title: &str, plain: &str, norm: &str) -> String {
+    let name = if plain.is_ascii() && !plain.contains(['&', '+']) && !norm.is_empty() {
+        norm.replace(' ', "")
+    } else {
+        SongIdentity::key(plain)
+    };
     let marked = SongIdentity::NEUTRAL_VERSIONS.iter().any(|marker| {
         let word = marker.split(' ').next().unwrap_or(marker);
         name.contains(word)
@@ -459,7 +472,8 @@ impl LibraryIndex {
                 index.left_out.insert(id_hash);
                 continue;
             }
-            let title = norm_text(&SongIdentity::strip_features(&row.title));
+            let plain = SongIdentity::strip_features(&row.title);
+            let title = norm_text(&plain);
             let recording =
                 graph.recording_by_norm(&credit.artist_norm, key, &title, row.recording_mbid.as_deref());
             let named = *graph_artists
@@ -485,7 +499,7 @@ impl LibraryIndex {
                 id: row.id.into_boxed_str(),
                 artist,
                 album: hash64(&format!("{key}\0{}", norm_text(&row.album))),
-                title: hash64(&song_name(&row.title)),
+                title: hash64(&song_name_from(&row.title, &plain, &title)),
                 recording,
                 graph_artist,
                 plays: if loved {

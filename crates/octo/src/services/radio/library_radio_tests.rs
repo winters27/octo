@@ -308,6 +308,42 @@ fn another_take_or_a_song_with_no_title_is_no_copy() {
 }
 
 #[test]
+fn a_songs_name_is_its_title_key_with_the_signs_of_one_recording_left_out() {
+    for title in [
+        "Near Song",
+        "Don't Stop Me Now!",
+        "R&B",
+        "Me + You",
+        "1+1",
+        "under_score  and   spaces",
+        "A-Punk",
+        "S.O.B.",
+        "Trip-Hop / Electronic",
+        "!!!",
+        "& + &",
+        "Déjà Vu",
+        "It\u{2019}s Over",
+        "夜に駆ける",
+        "Song (Live)",
+        "",
+    ] {
+        assert_eq!(song_name(title), SongIdentity::key(title), "{title}");
+    }
+    for copy in [
+        "Near Song (feat. Guest)",
+        "Near Song - 2011 Remaster",
+        "Near Song (Album Version)",
+        "Near Song (feat. Guest) [Remastered]",
+    ] {
+        assert_eq!(song_name(copy), "nearsong", "{copy}");
+    }
+    assert_eq!(
+        song_name("Near Song (Live) [2011 Remaster]"),
+        song_name("Near Song (Live)")
+    );
+}
+
+#[test]
 fn a_radio_reads_no_file_when_its_seed_is_in_the_index() {
     let dir = tempfile::tempdir().unwrap();
     let store = store(dir.path());
