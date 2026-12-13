@@ -22,8 +22,8 @@
 
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use octo_core::common::Clock;
@@ -228,16 +228,63 @@ use crate::workers::WorkerSupervisor;
 use octo_core::notifications::{NotificationEvent, NotificationEventType};
 
 /// Cheap to clone; handlers and workers receive it by value.
+///
+/// The services are held as a trait object, so that `AppState` is `Send` by that object alone.
+/// Held as `Arc<AppInner>`, the compiler walks every service again for each handler, worker and
+/// trait object that holds a state, and a build of this crate needs gigabytes more memory.
 #[derive(Clone)]
 pub struct AppState {
-    pub inner: Arc<AppInner>,
+    inner: Arc<dyn Services>,
+}
+
+const _: () = assert!(
+    size_of::<AppState>() == size_of::<Arc<dyn Services>>(),
+    "AppState must hold its services as a trait object only"
+);
+
+trait Services: Send + Sync {
+    fn get(&self) -> &AppInner;
+
+    #[cfg(test)]
+    fn get_mut(&mut self) -> &mut AppInner;
+
+    #[cfg(test)]
+    fn take(self: Arc<Self>) -> Option<AppInner>;
+}
+
+impl Services for AppInner {
+    fn get(&self) -> &AppInner {
+        self
+    }
+
+    #[cfg(test)]
+    fn get_mut(&mut self) -> &mut AppInner {
+        self
+    }
+
+    #[cfg(test)]
+    fn take(self: Arc<Self>) -> Option<AppInner> {
+        Arc::into_inner(self)
+    }
 }
 
 impl Deref for AppState {
     type Target = AppInner;
 
     fn deref(&self) -> &AppInner {
-        &self.inner
+        self.inner.get()
+    }
+}
+
+/// An [`AppState`] held weakly, for work that must not keep the server's services alive.
+#[derive(Clone)]
+pub struct WeakAppState {
+    inner: Weak<dyn Services>,
+}
+
+impl WeakAppState {
+    pub fn upgrade(&self) -> Option<AppState> {
+        self.inner.upgrade().map(|inner| AppState { inner })
     }
 }
 
@@ -4278,20 +4325,20 @@ impl AppInner {
 /// Waits until Family is on (its setting changed by any means: the Family page, the dashboard,
 /// or `settings.json` edited by hand), then starts its work. Ends then, when the state is gone,
 /// or on shutdown.
-async fn watch_for_family(state: std::sync::Weak<AppInner>, token: CancellationToken) -> anyhow::Result<()> {
+async fn watch_for_family(state: WeakAppState, token: CancellationToken) -> anyhow::Result<()> {
     #[allow(
         clippy::disallowed_types,
         clippy::disallowed_methods,
         reason = "a settings or lookup broadcast"
     )]
-    let Some(mut changes) = state.upgrade().map(|inner| inner.settings.subscribe()) else {
+    let Some(mut changes) = state.upgrade().map(|state| state.settings.subscribe()) else {
         return Ok(());
     };
     loop {
         match state.upgrade() {
             None => return Ok(()),
-            Some(inner) if inner.settings.current().family.enabled => {
-                AppState::from_inner(inner).start_family();
+            Some(state) if state.settings.current().family.enabled => {
+                state.start_family();
                 return Ok(());
             }
             Some(_) => {}
@@ -4310,6 +4357,32 @@ async fn watch_for_family(state: std::sync::Weak<AppInner>, token: CancellationT
 }
 
 impl AppState {
+    /// The state over `services`.
+    pub(crate) fn over(services: AppInner) -> AppState {
+        AppState {
+            inner: Arc::new(services),
+        }
+    }
+
+    /// A weak hold on this state.
+    pub fn downgrade(&self) -> WeakAppState {
+        WeakAppState {
+            inner: Arc::downgrade(&self.inner),
+        }
+    }
+
+    /// The services, to swap some, while nothing else holds this state.
+    #[cfg(test)]
+    pub(crate) fn services_mut(&mut self) -> Option<&mut AppInner> {
+        Arc::get_mut(&mut self.inner).map(Services::get_mut)
+    }
+
+    /// The services themselves, when nothing else holds this state.
+    #[cfg(test)]
+    pub(crate) fn into_services(self) -> Option<AppInner> {
+        self.inner.take()
+    }
+
     /// Returns the server's placement gate, borrow-checked locks, and root spawner as one bundle.
     pub fn gate_parts(&self) -> GateParts {
         GateParts::new(
@@ -4347,12 +4420,11 @@ impl AppState {
         self.crash_reports
             .set_removed_hook(Arc::new(move |removed| panics.release_removed(removed)));
         if with_worker {
-            let weak = Arc::downgrade(&self.inner);
+            let weak = self.downgrade();
             register_stop_worker(&self.workers, move || {
                 let weak = weak.clone();
                 async move {
-                    if let Some(inner) = weak.upgrade() {
-                        let state = AppState { inner };
+                    if let Some(state) = weak.upgrade() {
                         let _ = crate::controllers::crash_reports::panics::ingest_pending(
                             &state,
                             IngestMode::Stop,
@@ -4440,10 +4512,10 @@ impl AppState {
     /// family work that needs the whole state: the link probe, the new-device notices and
     /// keeping members' libraries in step with Navidrome's.
     pub fn start_family(&self) {
-        if !self.inner.start_family() {
+        if !AppInner::start_family(self) {
             return;
         }
-        let weak = Arc::downgrade(&self.inner);
+        let weak = self.downgrade();
         self.workers.register("FamilyWork", move |token| {
             crate::services::family::family_service::run_family_work(weak.clone(), token)
         });
@@ -4458,9 +4530,9 @@ impl AppState {
             return;
         }
         if self.family_store.has_personal_libraries() {
-            self.inner.start_library_index();
+            self.start_library_index();
         }
-        let weak = Arc::downgrade(&self.inner);
+        let weak = self.downgrade();
         self.workers
             .register("FamilySwitch", move |token| watch_for_family(weak.clone(), token));
     }
@@ -4540,11 +4612,6 @@ impl AppState {
                 service: Arc::downgrade(&self.family_request_service),
             },
         ));
-    }
-
-    /// The state around an existing inner, for work that keeps only a weak hold on it.
-    pub(crate) fn from_inner(inner: Arc<AppInner>) -> AppState {
-        AppState { inner }
     }
 
     /// The production state over a loaded settings store. Workers are registered here but not
@@ -5577,9 +5644,7 @@ impl AppState {
             library_index_started: AtomicBool::new(false),
         };
         inner.use_member_credentials();
-        let state = AppState {
-            inner: Arc::new(inner),
-        };
+        let state = AppState::over(inner);
         state.wire_family();
         state.wire_answers();
         state.wire_bpm();
@@ -6456,9 +6521,7 @@ impl AppState {
             library_index_started: AtomicBool::new(false),
         };
         inner.use_member_credentials();
-        let state = AppState {
-            inner: Arc::new(inner),
-        };
+        let state = AppState::over(inner);
         state.wire_family();
         state.wire_answers();
         state.wire_bpm();
@@ -7227,10 +7290,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let watching = tokio::spawn(watch_for_family(
-            Arc::downgrade(&state.inner),
-            CancellationToken::new(),
-        ));
+        let watching = tokio::spawn(watch_for_family(state.downgrade(), CancellationToken::new()));
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(worker_count(&state, "FamilyStore"), 0);
         let mut on = state.settings.current().as_ref().clone();
@@ -7266,7 +7326,7 @@ mod tests {
             ));
         state.watch_family_switch();
         assert_eq!(worker_count(&state, "LibraryIndex"), 1);
-        state.inner.start_library_index();
+        state.start_library_index();
         assert_eq!(worker_count(&state, "LibraryIndex"), 1, "read once");
     }
 

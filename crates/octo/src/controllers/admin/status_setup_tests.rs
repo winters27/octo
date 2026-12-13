@@ -141,7 +141,9 @@ fn state_at(
     )
     .with_clock(clock);
     {
-        let inner = Arc::get_mut(&mut state.inner).expect("nothing else holds a fresh test state");
+        let inner = state
+            .services_mut()
+            .expect("nothing else holds a fresh test state");
         inner.acoust_id = Arc::new(acoust_id);
         inner.library_folder_check = Arc::new(LibraryFolderCheck::new().with_probe(|_| true));
     }
@@ -1453,7 +1455,8 @@ async fn the_library_folder_is_probed_once_per_ten_minutes_and_always_by_its_pag
     let probes = Arc::new(AtomicUsize::new(0));
     let now = Arc::new(Mutex::new(before_the_date()));
     let (counter, reading) = (probes.clone(), now.clone());
-    Arc::get_mut(&mut state.inner)
+    state
+        .services_mut()
         .expect("nothing else holds a fresh test state")
         .library_folder_check = Arc::new(
         LibraryFolderCheck::new()

@@ -157,7 +157,9 @@ async fn a_list_switched_off_in_the_dashboard_is_gone_from_the_very_next_get_pla
         },
     );
     {
-        let inner = Arc::get_mut(&mut state.inner).expect("nothing else holds the test state yet");
+        let inner = state
+            .services_mut()
+            .expect("nothing else holds the test state yet");
         let lists = GeneratedPlaylistService::new(
             Some(directory.path().join("generated-playlists.json")),
             SubsonicProxyService::new(Arc::clone(&store)),

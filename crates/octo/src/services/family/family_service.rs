@@ -1967,10 +1967,10 @@ pub const LIBRARY_SYNC_EVERY: std::time::Duration = std::time::Duration::from_se
 /// members' libraries in step with the shared libraries Navidrome has.
 /// Holds the state weakly, so a dropped state ends it.
 pub async fn run_family_work(
-    state: std::sync::Weak<crate::app::AppInner>,
+    state: crate::app::WeakAppState,
     token: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
-    let Some(first) = state.upgrade().map(AppState::from_inner) else {
+    let Some(first) = state.upgrade() else {
         return Ok(());
     };
     let mut devices = first.family_devices.subscribe();
@@ -1997,7 +1997,7 @@ pub async fn run_family_work(
                 () = token.cancelled() => return Ok(()),
                 changed = requests.recv() => match changed {
                     Ok(event) => {
-                        let Some(state) = state.upgrade().map(AppState::from_inner) else { return Ok(()) };
+                        let Some(state) = state.upgrade() else { return Ok(()) };
                         if state.settings.current().family.enabled {
                             FamilyService::announce(&state, &event);
                         }
@@ -2009,7 +2009,7 @@ pub async fn run_family_work(
                 },
                 seen = devices.recv() => match seen {
                     Ok(device) => {
-                        let Some(state) = state.upgrade().map(AppState::from_inner) else { return Ok(()) };
+                        let Some(state) = state.upgrade() else { return Ok(()) };
                         if state.settings.current().family.enabled {
                             FamilyService::device_seen(&state, &device);
                         }
@@ -2018,7 +2018,7 @@ pub async fn run_family_work(
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
                 },
                 _ = sync.tick() => {
-                    let Some(state) = state.upgrade().map(AppState::from_inner) else { return Ok(()) };
+                    let Some(state) = state.upgrade() else { return Ok(()) };
                     if state.settings.current().family.enabled
                         && state.navidrome_identity.has_admin_identity()
                         && let Err(e) = state.family.sync_libraries(&state).await

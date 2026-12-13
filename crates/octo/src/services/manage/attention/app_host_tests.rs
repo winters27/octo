@@ -45,13 +45,9 @@ async fn the_key_moves_when_an_upgrade_job_does() {
 async fn a_door_this_server_lacks_says_not_ready_instead_of_nothing() {
     // Built with no Manage whatever mode the test settings start in.
     let state = AppState::for_tests(AppSettings::default()).map(|state| {
-        let Ok(mut inner) = std::sync::Arc::try_unwrap(state.inner) else {
-            panic!("a fresh test state is held once");
-        };
+        let mut inner = state.into_services().expect("a fresh test state is held once");
         inner.manage = None;
-        AppState {
-            inner: std::sync::Arc::new(inner),
-        }
+        AppState::over(inner)
     });
     let host = AppHost::new((*state).clone());
     for effect in [

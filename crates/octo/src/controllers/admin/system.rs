@@ -2490,10 +2490,9 @@ pub async fn restart(State(state): State<AppState>, caller: Option<Extension<Adm
         AdminCaller::describe(caller_of(&caller))
     );
     // Fire-and-forget so the response can be returned first.
-    let inner = state.inner.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        inner.stop_application();
+        state.stop_application();
         tokio::time::sleep(Duration::from_secs(2)).await;
         // Belt and braces: if the graceful stop has not finished in 2s, exit hard so
         // docker-compose treats it as a crash and restarts.

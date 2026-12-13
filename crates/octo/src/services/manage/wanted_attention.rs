@@ -1,7 +1,7 @@
 //! Wanted's failed downloads and not-found import songs in Needs attention: read from Wanted when
 //! the list is built, Retry run as the item's owner, and the list refreshed after each change.
 
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use futures::future::BoxFuture;
 
@@ -9,24 +9,24 @@ use super::attention::host::{FailureRow, FailureSource};
 use super::attention::{Refusal, words};
 use super::wanted::{FailureNote, WantedError};
 use super::wanted_live::wanted_for;
-use crate::app::{AppInner, AppState};
+use crate::app::{AppState, WeakAppState};
 
 pub const RETRY_STARTED: &str = "Trying again. It shows in Wanted while it runs.";
 pub const LOOKING_AGAIN: &str = "Looking again. Octo searches every source from the start.";
 
 pub struct WantedFailures {
-    inner: Weak<AppInner>,
+    server: WeakAppState,
 }
 
 impl WantedFailures {
     pub fn new(state: &AppState) -> Arc<WantedFailures> {
         Arc::new(WantedFailures {
-            inner: Arc::downgrade(&state.inner),
+            server: state.downgrade(),
         })
     }
 
     fn state(&self) -> Option<AppState> {
-        self.inner.upgrade().map(|inner| AppState { inner })
+        self.server.upgrade()
     }
 }
 

@@ -5,7 +5,7 @@
 //! never a sign-in.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use super::wanted::{Asked, PERSON_SEARCHES, PERSON_WAIT, PersonSearch};
 use super::wanted_live::{RelaySearch, matching_album, music_folder_count, octo_mode, search3_album_query};
-use crate::app::{AppInner, AppState};
+use crate::app::{AppState, WeakAppState};
 use crate::services::common::HeartAcquisitionCoordinator;
 use crate::services::common::heart_acquisition_coordinator::HeldStart;
 use crate::services::library::OwnedCopy;
@@ -47,7 +47,7 @@ type HeldEntry = (String, String, bool, Instant);
 /// The live [`PersonAlbums`]: answers waiting for their chains, and each person's held hearts.
 /// Holds the server weakly.
 pub struct LiveHeartCheck {
-    inner: Weak<AppInner>,
+    server: WeakAppState,
     answers: Mutex<HashMap<HeartKey, (Instant, PersonAlbum)>>,
     /// Held hearts by person, oldest first: (provider, album id, saved, held_at).
     held: Mutex<HashMap<String, Vec<HeldEntry>>>,
@@ -91,14 +91,14 @@ fn evict_oldest_held_locked(held: &mut HashMap<String, Vec<HeldEntry>>) -> Optio
 impl LiveHeartCheck {
     pub fn new(state: &AppState) -> Arc<LiveHeartCheck> {
         Arc::new(LiveHeartCheck {
-            inner: Arc::downgrade(&state.inner),
+            server: state.downgrade(),
             answers: Mutex::new(HashMap::new()),
             held: Mutex::new(HashMap::new()),
         })
     }
 
     fn state(&self) -> Option<AppState> {
-        self.inner.upgrade().map(|inner| AppState { inner })
+        self.server.upgrade()
     }
 
     pub fn hold_at(&self, user: &str, provider: &str, album_id: &str, saved: bool, now: Instant) {

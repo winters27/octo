@@ -1923,14 +1923,12 @@ async fn turning_off_live_lyrics_keeps_unset_download_lyrics_on() {
     assert_eq!(store.current().metadata.lyrics_beside_downloads, None);
 
     let state = AppState::for_tests(AppSettings::default()).map(|state| {
-        let Ok(mut inner) = Arc::try_unwrap(state.inner) else {
-            panic!("nothing else holds the test state yet");
-        };
+        let mut inner = state
+            .into_services()
+            .expect("nothing else holds the test state yet");
         inner.settings = Arc::clone(&store);
         inner.settings_writer = Arc::new(SettingsFileWriter::new(&path));
-        AppState {
-            inner: Arc::new(inner),
-        }
+        AppState::over(inner)
     });
     let app = app((*state).clone());
 

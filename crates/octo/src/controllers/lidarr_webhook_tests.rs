@@ -94,7 +94,8 @@ fn with_secret(secret: Option<&str>) -> (octo_gate_ticket::Guarded<crate::http::
         ..Default::default()
     });
     let hearts = Arc::new(Hearts::default());
-    Arc::get_mut(&mut state.inner)
+    state
+        .services_mut()
         .expect("nothing else holds a fresh test state")
         .lidarr_hearts = hearts.clone();
     (state.map(app), hearts)

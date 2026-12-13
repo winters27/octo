@@ -1238,7 +1238,8 @@ async fn the_import_card_says_the_pace_while_octos_own_key_checks_the_songs() {
         TestServices::default(),
     );
     let settings = state.settings.clone();
-    Arc::get_mut(&mut state.inner)
+    state
+        .services_mut()
         .expect("nothing else holds a fresh test state")
         .acoust_id = Arc::new(AcoustIdClient::with_built_in_key(
         Arc::new(AcoustIdRateLimitHandler::new(

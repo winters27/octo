@@ -117,7 +117,8 @@ impl Dashboard {
             },
         );
         let waits = Arc::new(Waits::default());
-        Arc::get_mut(&mut state.inner)
+        state
+            .services_mut()
             .expect("nothing else holds a fresh test state")
             .lidarr_hearts = waits.clone();
         Dashboard {

@@ -2580,7 +2580,8 @@ mod tests {
         let store = SettingsStore::from_env(vec![("Admin__SignIn".into(), "off".into())], Some(path));
 
         let mut state = AppState::for_tests(octo_core::settings::AppSettings::default());
-        Arc::get_mut(&mut state.inner)
+        state
+            .services_mut()
             .expect("nothing else holds the test state yet")
             .settings = Arc::new(store);
         let reply = get(&app((*state).clone()), "/api/admin/settings").await;

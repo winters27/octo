@@ -4,7 +4,7 @@
 //! world holds the server weakly; once the server is gone every answer is "could not ask".
 
 use std::net::IpAddr;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -20,7 +20,7 @@ use tracing::warn;
 
 use super::release_worker::{ReleaseWake, ReleaseWorker, WORKER_NAME};
 use super::wanted::*;
-use crate::app::{AppInner, AppState};
+use crate::app::{AppState, WeakAppState};
 use crate::services::accounts::{AuthUser, Principal};
 use crate::services::common::AcquisitionTarget;
 use crate::services::common::acquisition_tracker::{AcquisitionEnd, WantOutcome};
@@ -42,7 +42,7 @@ const STOPPING: &str = "Octo is stopping. Try again in a moment.";
 const GONE_WORDS: &str = "That download can't be tried again.";
 
 pub struct LiveWorld {
-    inner: Weak<AppInner>,
+    server: WeakAppState,
     wake: Arc<ReleaseWake>,
     /// The ListenBrainz client; only the worker has one.
     fresh: Option<reqwest::Client>,
@@ -53,7 +53,7 @@ impl LiveWorld {
     /// For a request handler: no ListenBrainz client.
     pub fn new(state: &AppState) -> Arc<LiveWorld> {
         Arc::new(LiveWorld {
-            inner: Arc::downgrade(&state.inner),
+            server: state.downgrade(),
             wake: Arc::clone(&state.wanted_wake),
             fresh: None,
             fresh_url: FRESH_URL.to_string(),
@@ -63,7 +63,7 @@ impl LiveWorld {
     /// For the release worker, with its ListenBrainz client.
     pub fn for_worker(state: &AppState) -> Arc<LiveWorld> {
         Arc::new(LiveWorld {
-            inner: Arc::downgrade(&state.inner),
+            server: state.downgrade(),
             wake: Arc::clone(&state.wanted_wake),
             fresh: Some(fresh_client()),
             fresh_url: FRESH_URL.to_string(),
@@ -71,7 +71,7 @@ impl LiveWorld {
     }
 
     fn state(&self) -> Option<AppState> {
-        self.inner.upgrade().map(|inner| AppState { inner })
+        self.server.upgrade()
     }
 }
 
@@ -923,14 +923,13 @@ pub fn wire(state: &AppState, with_worker: bool) {
     state
         .acquisition_tracker
         .subscribe_ended(Arc::new(move |end: &AcquisitionEnd| wake.push_end(end_note(end))));
-    let weak = Arc::downgrade(&state.inner);
+    let weak = state.downgrade();
     state.workers.register(WORKER_NAME, move |token| {
         let weak = weak.clone();
         async move {
-            let Some(inner) = weak.upgrade() else {
+            let Some(state) = weak.upgrade() else {
                 return Ok(());
             };
-            let state = AppState { inner };
             let world = LiveWorld::for_worker(&state);
             let wake = Arc::clone(&state.wanted_wake);
             drop(state);

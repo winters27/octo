@@ -102,16 +102,12 @@ pub(crate) fn state_with(
     change: impl FnOnce(&mut AppInner),
 ) -> octo_gate_ticket::Guarded<AppState> {
     AppState::for_tests(settings).map(|state| {
-        let Ok(mut inner) = Arc::try_unwrap(state.inner) else {
-            panic!("a fresh test state is held once");
-        };
+        let mut inner = state.into_services().expect("a fresh test state is held once");
         change(&mut inner);
         // The held files were built over the stores the state was made with: they are built again
         // over the ones `change` put in.
         inner.held_files = std::sync::OnceLock::new();
-        let state = AppState {
-            inner: Arc::new(inner),
-        };
+        let state = AppState::over(inner);
         state.rewire_held_files();
         state
     })

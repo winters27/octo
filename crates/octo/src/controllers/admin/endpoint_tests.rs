@@ -483,12 +483,10 @@ impl UpdateFixture {
         );
         check.check(false).await;
         let state = state.map(|state| {
-            let mut inner = Arc::into_inner(state.inner).expect("nothing else holds a test state");
+            let mut inner = state.into_services().expect("nothing else holds a test state");
             inner.release_check = Arc::new(check);
             inner.update_host = Arc::new(UpdateHost::for_install(&update_dir, Clock::system(), native));
-            AppState {
-                inner: Arc::new(inner),
-            }
+            AppState::over(inner)
         });
         UpdateFixture { dir, github, state }
     }

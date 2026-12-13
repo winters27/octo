@@ -139,7 +139,9 @@ impl ScrobbleAdminFactory {
 
         let mut state = AppState::for_tests(AppSettings::default());
         {
-            let inner = Arc::get_mut(&mut state.inner).expect("nothing else holds the test state yet");
+            let inner = state
+                .services_mut()
+                .expect("nothing else holds the test state yet");
             inner.settings = Arc::clone(&store);
             inner.settings_writer = writer;
             inner.last_fm_scrobbles = scrobbles;

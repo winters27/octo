@@ -873,9 +873,7 @@ async fn the_streamed_relay_never_sends_on_the_default_client() {
         .build()
         .expect("a client");
     let state = state(&url).map(|state| {
-        let Ok(mut inner) = Arc::try_unwrap(state.inner) else {
-            panic!("a fresh test state is held once");
-        };
+        let mut inner = state.into_services().expect("a fresh test state is held once");
         inner.subsonic_proxy = SubsonicProxyService::with_clients(
             Arc::clone(&inner.settings),
             unusable,
@@ -883,9 +881,7 @@ async fn the_streamed_relay_never_sends_on_the_default_client() {
         );
         // The held files were built over the services the state was made with.
         inner.held_files = std::sync::OnceLock::new();
-        let state = AppState {
-            inner: Arc::new(inner),
-        };
+        let state = AppState::over(inner);
         state.rewire_held_files();
         state
     });

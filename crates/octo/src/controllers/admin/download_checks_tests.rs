@@ -410,7 +410,9 @@ async fn an_install_whose_env_says_verification_is_off_shows_the_line_and_the_sw
     let store = Arc::new(SettingsStore::from_env(env, Some(settings_file.clone())));
     let mut state = AppState::for_tests(quiet(&closed));
     {
-        let inner = Arc::get_mut(&mut state.inner).expect("nothing else holds the test state yet");
+        let inner = state
+            .services_mut()
+            .expect("nothing else holds the test state yet");
         inner.settings = Arc::clone(&store);
         inner.settings_writer = Arc::new(SettingsFileWriter::new(&settings_file));
     }
@@ -599,7 +601,8 @@ async fn a_refused_built_in_key_has_its_own_warning_asking_for_a_key_of_ones_own
         state.settings.clone(),
         Some("octo-key"),
     ));
-    Arc::get_mut(&mut state.inner)
+    state
+        .services_mut()
         .expect("nothing else holds a fresh test state")
         .acoust_id = client.clone();
     let app = app(state.clone());
