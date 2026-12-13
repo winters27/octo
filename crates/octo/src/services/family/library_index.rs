@@ -78,6 +78,9 @@ fn prune_placed(placed: &mut Vec<PlacedEntry>, now: Instant) {
     }
 }
 
+/// The longest wait between two tries of a first read.
+const FIRST_READ_LONGEST_WAIT: Duration = Duration::from_secs(60);
+
 /// How often and how patiently the index is read again.
 #[derive(Debug, Clone, Copy)]
 pub struct IndexTiming {
@@ -92,6 +95,9 @@ pub struct IndexTiming {
     /// After a read that read pages and then failed, the timer, the scan notices and a wait for
     /// a file to show leave Navidrome alone this long. A direct `refresh` never waits.
     pub deep_retry: Duration,
+    /// While the index has never been read, try again after this long, then twice as long each
+    /// time, up to [`FIRST_READ_LONGEST_WAIT`].
+    pub first_retry: Duration,
 }
 
 impl Default for IndexTiming {
@@ -102,6 +108,7 @@ impl Default for IndexTiming {
             poll: Duration::from_secs(3),
             max_wait: Duration::from_secs(10 * 60),
             deep_retry: READER_RETRY_AFTER_DEEP.to_std().unwrap_or_default(),
+            first_retry: Duration::from_millis(500),
         }
     }
 }
@@ -646,7 +653,7 @@ impl LibraryIndex {
         token: CancellationToken,
         library: Arc<dyn ILocalLibraryService>,
     ) -> anyhow::Result<()> {
-        self.refresh_logged().await;
+        self.read_first(&token).await;
         let mut ticker =
             tokio::time::interval_at(tokio::time::Instant::now() + self.timing.every, self.timing.every);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -668,6 +675,21 @@ impl LibraryIndex {
                     () = token.cancelled() => return Ok(()),
                 }
             }
+        }
+    }
+
+    /// Reads the index until it has been read once. A member's own songs stay closed until then,
+    /// so a library still opening, or Navidrome not up yet, is asked again soon.
+    async fn read_first(&self, token: &CancellationToken) {
+        let mut wait = self.timing.first_retry;
+        self.refresh_logged().await;
+        while self.wanted() && !self.is_ready() {
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = token.cancelled() => return,
+            }
+            self.refresh_logged().await;
+            wait = (wait * 2).min(FIRST_READ_LONGEST_WAIT);
         }
     }
 
@@ -1111,6 +1133,7 @@ mod tests {
             poll: Duration::from_millis(10),
             max_wait: Duration::from_secs(2),
             deep_retry: Duration::from_secs(900),
+            first_retry: Duration::from_millis(10),
         }
     }
 
@@ -1152,6 +1175,48 @@ mod tests {
         index.scan_notice().notify_one();
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(song_reads(&server).await, 2, "read again after the scan");
+        token.cancel();
+        running.await.expect("joins").expect("stops cleanly");
+    }
+
+    #[tokio::test]
+    async fn a_first_read_that_fails_is_tried_again_soon_and_then_left_to_the_timer() {
+        let server = navidrome().await;
+        Mock::given(method("GET"))
+            .and(path("/api/song"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(3)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_songs(&server, json!([])).await;
+        let (index, settings) = index_for(&server.uri());
+        turn_family(&settings, true);
+        let index = Arc::new(
+            Arc::into_inner(index)
+                .expect("one owner")
+                .with_timing(IndexTiming {
+                    every: Duration::from_secs(3600),
+                    ..fast()
+                }),
+        );
+        let token = CancellationToken::new();
+        let library: Arc<dyn ILocalLibraryService> = Arc::new(FakeLocalLibrary::default());
+        let running = tokio::spawn(Arc::clone(&index).run(token.clone(), library));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !index.is_ready() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("read without waiting for the timer");
+        let reads = song_reads(&server).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            song_reads(&server).await,
+            reads,
+            "nothing is read again before the timer"
+        );
         token.cancel();
         running.await.expect("joins").expect("stops cleanly");
     }
