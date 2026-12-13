@@ -49,6 +49,17 @@ fn failed(error: &dyn std::fmt::Display) -> MigrationError {
     MigrationError::Failed(format!("Could not read what found no match: {error}"))
 }
 
+/// The libraries Octo has and has not finished looking through.
+pub(super) fn unscanned_libraries(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
+    conn.prepare(
+        "SELECT lib FROM library l
+         WHERE NOT EXISTS (SELECT 1 FROM folder WHERE lib = l.lib)
+            OR EXISTS (SELECT 1 FROM pass_open WHERE lib = l.lib)",
+    )?
+    .query_map([], |row| row.get(0))?
+    .collect()
+}
+
 /// The libraries music still waits for that a look now can settle: each one Octo has scanned, and
 /// each one Octo does not have.
 pub(super) async fn scanned_libraries(
@@ -80,18 +91,11 @@ pub(super) async fn scanned_libraries(
     }
     library
         .read(move |conn| {
-            let mut settled = conn.prepare(
-                "SELECT NOT EXISTS (SELECT 1 FROM library WHERE lib = ?1)
-                     OR (EXISTS (SELECT 1 FROM folder WHERE lib = ?1)
-                         AND NOT EXISTS (SELECT 1 FROM pass_open WHERE lib = ?1))",
-            )?;
-            let mut libraries = Vec::new();
-            for lib in waiting {
-                if settled.query_row([lib], |row| row.get(0))? {
-                    libraries.push(lib);
-                }
-            }
-            Ok(libraries)
+            let unscanned = unscanned_libraries(conn)?;
+            Ok(waiting
+                .into_iter()
+                .filter(|lib| !unscanned.contains(lib))
+                .collect())
         })
         .await
         .map_err(|error| failed(&error))

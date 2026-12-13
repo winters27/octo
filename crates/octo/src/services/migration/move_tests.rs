@@ -637,6 +637,68 @@ async fn a_second_library_moved_before_octos_library_runs_is_added_at_its_first_
 }
 
 #[tokio::test]
+async fn songs_of_a_library_still_to_be_scanned_never_land_on_the_same_path_in_another() {
+    let mut kit = Kit::new("0.65.0");
+    kit.navidrome()
+        .execute_batch(
+            "UPDATE media_file SET path = replace(path, '.flac', '.mp3')
+             WHERE album = 'Discovery';",
+        )
+        .expect("mp3s");
+    let songs = kit.put_the_music_there();
+    let second = kit.dir.path().join("music2");
+    let away = kit.dir.path().join("music2-not-there-yet");
+    std::fs::rename(&second, &away).expect("away");
+    kit.run().await;
+    kit.start_the_library().await;
+    kit.reconcile().await;
+
+    let where_they_landed = "SELECT a.library_id, a.bound_id FROM pending_source_alias a
+         WHERE a.item_type = 'song' AND a.album = 'Discovery' ORDER BY 1";
+    let bound = |rows: &[Row], library: &str| {
+        rows.iter()
+            .filter(|row| row[0].as_deref() == Some(library) && row[1].is_some())
+            .count()
+    };
+    let rows = kit.ask(where_they_landed).await;
+    assert_eq!(
+        (bound(&rows, "1"), bound(&rows, "2")),
+        (4, 0),
+        "library 2's songs wait for their own files"
+    );
+
+    std::fs::rename(&away, &second).expect("back");
+    kit.state.own_library.sync_secondary_libraries().await;
+    kit.wait_for_second_library(songs[&2]).await;
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        kit.state
+            .own_library
+            .state()
+            .wait_for(super::binder::is_reconcile_ready),
+    )
+    .await
+    .expect("scan");
+    kit.reconcile().await;
+    let rows = kit.ask(where_they_landed).await;
+    assert_eq!((bound(&rows, "1"), bound(&rows, "2")), (4, 4));
+    let homes: HashMap<Option<String>, Option<String>> = kit
+        .ask_library("SELECT id, lib FROM song WHERE album = 'Discovery'")
+        .await
+        .into_iter()
+        .map(|row| (row[0].clone(), row[1].clone()))
+        .collect();
+    for row in &rows {
+        assert_eq!(
+            homes.get(&row[1]),
+            Some(&row[0]),
+            "each song is in its own library"
+        );
+    }
+    kit.end().await;
+}
+
+#[tokio::test]
 async fn a_moved_playlist_still_follows_its_file_and_is_not_made_twice() {
     for version in ["0.65.0", "0.52.0"] {
         let mut kit = Kit::new(version);

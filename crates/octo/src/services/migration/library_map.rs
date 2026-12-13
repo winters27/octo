@@ -249,6 +249,17 @@ fn waiting(conn: &Connection) -> rusqlite::Result<Waiting> {
     Ok((libraries, access))
 }
 
+/// The libraries a move left waiting for [`land_waiting`], by Navidrome's number.
+pub(super) async fn libraries_still_to_come(user_data: &UserDataService) -> Result<Vec<i64>, MigrationError> {
+    let Some(kept) = user_data.live_store() else {
+        return Ok(Vec::new());
+    };
+    let (libraries, _) = kept.read(waiting).await.map_err(|error| {
+        MigrationError::Failed(format!("Could not read the libraries still to add: {error}"))
+    })?;
+    Ok(libraries.into_iter().map(|library| library.id).collect())
+}
+
 /// Once Octo's own library runs, adds the libraries a move left waiting, gives each person the
 /// ones they had, and starts their scans. Answers how many libraries were added. Where Octo already
 /// had libraries of its own, nobody has more than the music folder until then, so one of those is

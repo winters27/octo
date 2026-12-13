@@ -218,6 +218,9 @@ pub struct SourceAliasReconcileOutcome {
 
 struct LibraryAccessPolicy {
     active_user_libs: Vec<HashSet<i64>>,
+    /// Libraries whose own files Octo has yet to look at. Until it has, their songs match no other
+    /// library's: a file at the same place in both is not the same song.
+    unscanned: HashSet<i64>,
 }
 
 impl LibraryAccessPolicy {
@@ -227,12 +230,18 @@ impl LibraryAccessPolicy {
             .filter(|u| !u.disabled)
             .map(|u| u.library_ids.into_iter().collect())
             .collect();
-        Self { active_user_libs }
+        Self {
+            active_user_libs,
+            unscanned: HashSet::new(),
+        }
     }
 
     fn can_bind_library(&self, source_lib: i64, target_lib: i64) -> bool {
         if target_lib == source_lib {
             return true;
+        }
+        if self.unscanned.contains(&source_lib) {
+            return false;
         }
         if self.active_user_libs.is_empty() {
             return true;
@@ -352,10 +361,12 @@ async fn bind_unbound_aliases(
         .list_users()
         .await
         .map_err(|e| MigrationError::Failed(format!("Could not verify account list for alias bind: {e}")))?;
-    let policy = LibraryAccessPolicy::from_users(all_users);
+    let mut policy = LibraryAccessPolicy::from_users(all_users);
+    let still_to_come = super::library_map::libraries_still_to_come(user_data).await?;
 
-    let (song_sks, indexed_songs, live_albums, live_artists, homes) = store
+    let (unscanned, song_sks, indexed_songs, live_albums, live_artists, homes) = store
         .read(|conn| {
+            let unscanned = super::unmatched::unscanned_libraries(conn)?;
             let mut song_sks = Vec::new();
             let mut indexed_songs = Vec::new();
             let mut song_homes = Vec::new();
@@ -488,7 +499,14 @@ async fn bind_unbound_aliases(
                 albums: editions::keys_by_id(conn, ItemType::Album)?,
                 artists: editions::keys_by_id(conn, ItemType::Artist)?,
             };
-            Ok((song_sks, indexed_songs, live_albums, live_artists, homes))
+            Ok((
+                unscanned,
+                song_sks,
+                indexed_songs,
+                live_albums,
+                live_artists,
+                homes,
+            ))
         })
         .await
         .map_err(|e| MigrationError::Failed(format!("Could not read library.db for alias bind: {e}")))?;
@@ -496,6 +514,7 @@ async fn bind_unbound_aliases(
     if indexed_songs.is_empty() {
         return Ok(SourceAliasReconcileOutcome::default());
     }
+    policy.unscanned = unscanned.into_iter().chain(still_to_come).collect();
 
     let plan = tokio::task::spawn_blocking(move || {
         build_match_plan(
