@@ -296,6 +296,12 @@
     return { warn: false, text: [count, ...shared].join(' ') };
   }
 
+  function needsMoreAccounts(people, choices, accounts) {
+    const used = new Set(Object.values(choices));
+    const staying = people.filter((person) => !choices[person.name]).length;
+    return staying > accounts.filter((name) => !used.has(name)).length;
+  }
+
   function renderPeoplePickerMarkup({ people, accounts, choices, sourceName, iconId }) {
     const rows = people
       .map((person, at) => {
@@ -330,6 +336,7 @@
           <ul class="mig-people-list">${rows}</ul>
         </div>
         <p class="mig-people-note${note.warn ? ' is-warn' : ''}" id="umig-people-note" role="status">${esc(note.text)}</p>
+        <p class="mig-people-note" id="umig-people-more"${needsMoreAccounts(people, choices, accounts) ? '' : ' hidden'}>Someone has no Octo account yet? <button type="button" class="link-button" data-open-tab="users">Add one on the Users page</button>, then come back here.</p>
       </div>`;
   }
 
@@ -1967,19 +1974,19 @@
   const SOURCE_GUIDES = {
     plex: [
       'API mode: Enter your Plex URL (e.g. your LAN IP on port 32400) and X-Plex-Token.',
-      'Plex tells an address and token only what belongs to that account. For everyone in your Plex Home, switch to Database file and point to com.plexapp.plugins.library.db (read-only).',
+      'Plex tells an address and token only what belongs to that account. For everyone in your Plex Home, switch to Read database file and point to com.plexapp.plugins.library.db (read-only).',
       'Smart playlists come over only by address, as regular playlists.',
       '10-point Plex ratings automatically convert to Octo 1-5 stars.',
     ],
     jellyfin: [
       'In Jellyfin Dashboard > API Keys, create a key for Octo and paste your server URL + key.',
       "Octo reads every person's playlists, favorites, ratings and plays, and changes nothing in Jellyfin.",
-      'Already shut down Jellyfin? Switch to Database file and point to jellyfin.db (10.11 or later) or library.db (earlier, with jellyfin.db next to it).',
+      'Already shut down Jellyfin? Switch to Read database file and point to jellyfin.db (10.11 or later) or library.db (earlier, with jellyfin.db next to it).',
     ],
     emby: [
       'In Emby Settings > API Keys, create a read key and enter your server URL on the left.',
       'Octo imports playlists, favorites, and play counts cleanly across all users.',
-      'Already shut down Emby? Switch to Database file and point to library.db, with users.db next to it.',
+      'Already shut down Emby? Switch to Read database file and point to library.db, with users.db next to it.',
     ],
     'open-subsonic': [
       'Works with Subsonic, Airsonic-Advanced, Gonic, Ampache, and LMS.',
@@ -2482,7 +2489,28 @@
         noteEl.textContent = note.text;
         noteEl.classList.toggle('is-warn', note.warn);
       }
+      const moreEl = doc.getElementById('umig-people-more');
+      if (moreEl) moreEl.hidden = !needsMoreAccounts(peopleToPlace(), hState.peopleChoices || {}, octoAccounts());
       return note;
+    }
+
+    function offerNewAccounts(before) {
+      const pickerEl = doc.getElementById('umig-people');
+      const added = hState.users.filter((name) => !before.includes(name));
+      if (!added.length || !pickerEl || hState.step !== 3) return;
+      const people = peopleToPlace();
+      const choices = { ...hState.peopleChoices };
+      for (const { name } of people) {
+        if (!choices[name]) choices[name] = added.find((account) => account.toLowerCase() === name.toLowerCase()) || '';
+      }
+      pickerEl.outerHTML = renderPeoplePickerMarkup({
+        people,
+        accounts: octoAccounts(),
+        choices,
+        sourceName: peopleSourceName(),
+        iconId: hState.selectedSource?.iconId,
+      });
+      for (const { name } of people) choosePerson(name, choices[name]);
     }
 
     function renderStep3() {
@@ -2908,6 +2936,7 @@
           const data = await srcRes.json();
           if (Array.isArray(data.sources) && data.sources.length) hState.sources = data.sources;
           hState.detectedPaths = data.detectedPaths || [];
+          const before = hState.users;
           hState.users = data.users || [];
           if (!hState.targetUser && hState.users.length) {
             hState.targetUser = hState.users[0];
@@ -2916,6 +2945,7 @@
           hState.librarySongCount = Number(data.librarySongCount || 0);
           hState.tricklePerHour = Number(data.tricklePerHour || 12);
           renderSourcePicker();
+          offerNewAccounts(before);
         }
         if (progRes?.ok) {
           const pdata = await progRes.json();
@@ -3433,6 +3463,7 @@
     renderPeoplePickerMarkup,
     defaultPeopleChoices,
     peopleChoiceNote,
+    needsMoreAccounts,
     alsoCameAcross,
     renderUnmatchedMarkup,
     reportFollowUps,

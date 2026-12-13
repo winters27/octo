@@ -1688,10 +1688,9 @@
     grid-column: 2;
     grid-row: 2;
     display: flex;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     align-items: center;
     gap: 0;
-    overflow: hidden;
   }
   .mig-source-pill {
     padding: 0;
@@ -1702,10 +1701,15 @@
     color: var(--ink-2);
     white-space: nowrap;
   }
-  .mig-source-pill + .mig-source-pill::before {
-    content: "\00b7";
-    margin: 0 6px;
-    opacity: 0.55;
+  .mig-source-pill:not(:last-child)::after {
+    content: ",";
+    margin-right: 4px;
+  }
+  .mig-warn-head-action {
+    order: 1;
+    flex-basis: 100%;
+    margin-left: 0;
+    min-height: 44px;
   }
 }
 

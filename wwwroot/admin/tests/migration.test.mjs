@@ -2695,6 +2695,47 @@ test('the person picker says when nobody is chosen and when two people share an 
   assert.equal(shared.text, 'All 3 people come over. Anna and Ben <b> both go to anna, so their music joins there.');
 });
 
+test('the person picker says where to add an account while more people stay than accounts are free', () => {
+  const M = loadMigration();
+  const hint = (accounts, choices) =>
+    M.renderPeoplePickerMarkup({ people: PEOPLE, accounts, choices, sourceName: 'Plex', iconId: 'i' }).match(/id="umig-people-more"( hidden)?/)[1] === undefined;
+  assert.equal(hint(['anna'], { Anna: 'anna' }), true);
+  assert.equal(hint(['anna', 'ben', 'cleo'], { Anna: 'anna' }), false);
+  assert.equal(hint(['anna'], { Anna: 'anna', 'Ben <b>': 'anna', Cleo: 'anna' }), false);
+});
+
+test('an account added on the Users page joins the person picker, and earlier choices stay', async () => {
+  const M = loadMigration();
+  const doc = makeFakeDoc();
+  for (const id of ['move-to-octo-hub', 'umig-step-1', 'umig-step-2', 'umig-step-3', 'umig-step-4', 'umig-source-groups', 'umig-people']) {
+    const el = makeFakeElement(id);
+    el.style = {};
+    doc.elements.set(id, el);
+  }
+  let users = ['anna', 'owner'];
+  const api = async (url) => {
+    if (url === '/api/admin/migration/sources') {
+      return { ok: true, json: async () => ({ sources: M.DEFAULT_SOURCES, detectedPaths: [], users }) };
+    }
+    if (url === '/api/admin/migration/universal/inspect') {
+      return { ok: true, json: async () => ({ sessionId: 's', sourceLabel: 'Plex', matchSummary: { total: 1, matchedTotal: 1 }, playlists: [], sourceUsers: [], warnings: [], people: PEOPLE }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  const ctrl = M.mount({ document: doc, api, toast: () => {} });
+  await new Promise((r) => setTimeout(r, 10));
+  ctrl.hub.openSourceStep2(M.DEFAULT_SOURCES.find((s) => s.kind === 'plex'));
+  await ctrl.hub.runUniversalInspect();
+  const before = { ...ctrl.hub.getHubState().peopleChoices };
+  assert.equal(before.Anna, 'anna');
+  assert.equal(before.Cleo, '');
+
+  users = ['anna', 'owner', 'cleo'];
+  await ctrl.hub.refresh();
+  assert.match(doc.elements.get('umig-people').outerHTML, /<option value="cleo" selected>/);
+  assert.deepEqual({ ...ctrl.hub.getHubState().peopleChoices }, { ...before, Cleo: 'cleo' });
+});
+
 test('the result says what else came across', () => {
   const M = loadMigration();
   assert.equal(M.alsoCameAcross({}), '');
