@@ -318,10 +318,46 @@ test('a link that never reached Octo says so, not what the browser calls it', as
   assert.equal(view.state().ui.lbError, api.WORDS.noAnswer);
 });
 
-test('once ListenBrainz is linked, replacing the token is the quiet button', () => {
-  const { api } = load();
-  const submit = html => /<button type="submit" class="([^"]+)"/.exec(html)[1];
-  assert.match(submit(api.contentHtml(links(), { state: 'ready' })), /btn-primary/);
-  assert.match(submit(api.contentHtml(links({ listenBrainz: { linked: true, valid: true } }), { state: 'ready' })), /btn-ghost/);
-  assert.match(submit(api.contentHtml(links({ listenBrainz: { linked: true, valid: false } }), { state: 'ready' })), /btn-primary/);
+test('a linked ListenBrainz shows its status, Unlink and a quiet Replace token; the form opens on request', async () => {
+  const { api, win } = load();
+  const linked = links({ listenBrainz: { linked: true, valid: true, account: 'lee' } });
+  const html = api.contentHtml(linked, { state: 'ready' });
+  assert.match(html, /btn-ghost btn-sm" data-sl-lb-replace/);
+  assert.ok(html.includes('data-sl-lb-unlink') && !html.includes('data-sl-lb-form') && !html.includes('Find your token'), html);
+  assert.match(api.contentHtml(links(), { state: 'ready' }), /btn-primary btn-sm" data-sl-lb-submit/);
+  assert.ok(api.contentHtml(links({ listenBrainz: { linked: true, valid: false } }), { state: 'ready' }).includes('data-sl-lb-form'), 'a refused token asks for a new one at once');
+
+  const host = liveHost();
+  const client = { call: async () => ({ scrobbleLinks: linked }), post: async () => ({ scrobbleLink: { account: 'lee' } }) };
+  const view = api.mount(fakePane(host), { client, window: win });
+  await view.ready;
+  assert.equal(host.querySelector('[data-sl-lb-token]'), null);
+  host.handlers.click(clickOn('[data-sl-lb-replace]'));
+  const field = host.querySelector('[data-sl-lb-token]');
+  assert.equal(host.ownerDocument.activeElement, field, 'ready to paste');
+  assert.ok(host.innerHTML.includes('Find your token'));
+  field.value = 'half';
+  await view.reload();
+  assert.equal(host.querySelector('[data-sl-lb-token]').value, 'half', 'a fresh answer leaves it open');
+  host.handlers.click(clickOn('[data-sl-lb-keep]'));
+  assert.equal(host.querySelector('[data-sl-lb-token]'), null);
+  host.handlers.click(clickOn('[data-sl-lb-replace]'));
+  const again = host.querySelector('[data-sl-lb-token]');
+  again.value = 'new-token';
+  host.handlers.submit({ preventDefault() {}, target: { closest: () => ({ querySelector: () => again }) } });
+  await settle();
+  await settle();
+  assert.equal(host.querySelector('[data-sl-lb-token]'), null, 'it closes once the new token is kept');
+});
+
+test('a token typed while the account gets linked elsewhere stays on screen', async () => {
+  const { api, win } = load();
+  const host = liveHost();
+  let answer = links();
+  const view = api.mount(fakePane(host), { client: { call: async () => ({ scrobbleLinks: answer }) }, window: win });
+  await view.ready;
+  host.querySelector('[data-sl-lb-token]').value = 'half';
+  answer = links({ listenBrainz: { linked: true, valid: true } });
+  await view.reload();
+  assert.equal(host.querySelector('[data-sl-lb-token]').value, 'half');
 });

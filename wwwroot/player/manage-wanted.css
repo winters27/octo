@@ -74,7 +74,14 @@
 .w-pick.is-on { background: var(--accent-wash); box-shadow: inset 0 0 0 1px var(--accent-rim); }
 .w-picker-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .w-give { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
-.w-give-to { flex: 0 1 220px; }
+.w-give-to {
+  flex: 0 1 220px;
+  padding-right: 32px;
+  background: var(--shade) var(--select-caret) calc(100% - 11px) 50% / 14px 14px no-repeat;
+  -webkit-appearance: none;
+  appearance: none;
+  cursor: pointer;
+}
 .w-grow { flex: 1 1 auto; }
 .w-error { margin: 0; color: var(--bad-ink); font-size: 13px; }
 .w-loading { padding: 24px 0; }

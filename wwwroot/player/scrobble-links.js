@@ -42,6 +42,7 @@
     tokenWhere: 'Find your token',
     linkToken: 'Link',
     replaceToken: 'Replace token',
+    keepToken: 'Cancel',
     checking: 'Checking…',
     lbDone: account => (account ? `Linked to ListenBrainz as ${account}.` : 'Linked to ListenBrainz.'),
     noAnswer: "Octo didn't answer. Check your connection and try again.",
@@ -164,10 +165,15 @@
     const where = /^https:\/\//i.test(String(tokenPage || ''))
       ? `<a class="sl-where" href="${esc(tokenPage)}" target="_blank" rel="noopener noreferrer">${esc(WORDS.tokenWhere)}</a>`
       : '';
-    const unlink = view.action === 'unlink'
-      ? `<button type="button" class="btn btn-ghost btn-sm" data-sl-lb-unlink${ui.busy ? ' disabled' : ''}>${esc(WORDS.unlink)}</button>`
+    const off = ui.busy ? ' disabled' : '';
+    const linked = view.state === 'linked';
+    const formOpen = !linked || ui.lbReplacing;
+    const replace = linked && !formOpen
+      ? `<button type="button" class="btn btn-ghost btn-sm" data-sl-lb-replace${off}>${esc(WORDS.replaceToken)}</button>`
       : '';
-    const error = ui.lbError ? `<div class="auth-error sl-error" role="alert">${esc(ui.lbError)}</div>` : '';
+    const unlink = view.action === 'unlink'
+      ? `<div class="sl-actions">${replace}<button type="button" class="btn btn-ghost btn-sm" data-sl-lb-unlink${off}>${esc(WORDS.unlink)}</button></div>`
+      : '';
     return `
       <div class="settings-row" data-sl-lb-state="${esc(view.state)}">
         <div class="settings-label-wrap">
@@ -175,14 +181,24 @@
           ${notesHtml(view.notes)}
         </div>
         ${unlink}
-      </div>
+      </div>${formOpen ? tokenFormHtml(view, ui, where, linked) : ''}`;
+  }
+
+  function tokenFormHtml(view, ui, where, linked) {
+    const off = ui.busy ? ' disabled' : '';
+    const error = ui.lbError ? `<div class="auth-error sl-error" role="alert">${esc(ui.lbError)}</div>` : '';
+    const keep = linked
+      ? `<button type="button" class="btn btn-ghost btn-sm" data-sl-lb-keep${off}>${esc(WORDS.keepToken)}</button>`
+      : '';
+    return `
       <div class="settings-row settings-row-stack">
         <form class="sl-token-form" data-sl-lb-form autocomplete="off">
           <label class="field sl-token-field">
             <span>${esc(WORDS.tokenLabel)}</span>
-            <input type="password" name="token" data-sl-lb-token autocomplete="off" spellcheck="false" placeholder="${esc(WORDS.tokenPlaceholder)}"${ui.busy ? ' disabled' : ''} />
+            <input type="password" name="token" data-sl-lb-token autocomplete="off" spellcheck="false" placeholder="${esc(WORDS.tokenPlaceholder)}"${off} />
           </label>
-          <button type="submit" class="btn ${view.state === 'linked' ? 'btn-ghost' : 'btn-primary'} btn-sm" data-sl-lb-submit${ui.busy ? ' disabled' : ''}>${esc(ui.lbChecking ? WORDS.checking : view.formLabel)}</button>
+          ${keep}
+          <button type="submit" class="btn btn-primary btn-sm" data-sl-lb-submit${off}>${esc(ui.lbChecking ? WORDS.checking : view.formLabel)}</button>
         </form>
         ${error}
         ${where}
@@ -226,7 +242,7 @@
     const win = deps.window || root;
     const toast = typeof deps.toast === 'function' ? deps.toast : () => {};
     const timers = deps.timers || { set: (fn, ms) => setTimeout(fn, ms), clear: id => clearTimeout(id) };
-    const ui = { state: 'loading', busy: false, waiting: false, blockedUrl: null, lbError: '', lbChecking: false, owner: deps.owner === true, adminHref: deps.adminHref };
+    const ui = { state: 'loading', busy: false, waiting: false, blockedUrl: null, lbError: '', lbChecking: false, lbReplacing: false, owner: deps.owner === true, adminHref: deps.adminHref };
     let links = null;
     let tab = null;
     let pollTimer = null;
@@ -258,6 +274,7 @@
         const env = await client.call('getScrobbleLinks', verify ? { verify: 'true' } : {});
         links = env.scrobbleLinks || null;
         ui.state = links ? 'ready' : 'error';
+        if (links?.listenBrainz?.linked && host.querySelector('[data-sl-lb-token]')?.value) ui.lbReplacing = true;
       } catch (err) {
         if (err && err.octoCode === CODES.notOcto) {
           ui.state = 'notOcto';
@@ -382,6 +399,7 @@
         const env = await client.post('linkListenBrainz', { token: value });
         ui.busy = false;
         ui.lbChecking = false;
+        ui.lbReplacing = false;
         toast(WORDS.lbDone(env.scrobbleLink?.account), 'info');
         paint({ keepToken: false });
         await load({ verify: true });
@@ -398,9 +416,17 @@
       }
     }
 
+    function showTokenForm(open) {
+      ui.lbReplacing = open;
+      ui.lbError = '';
+      paint();
+      host.querySelector(open ? '[data-sl-lb-token]' : '[data-sl-lb-replace]')?.focus?.();
+    }
+
     async function unlinkListenBrainz() {
       ui.busy = true;
       ui.lbError = '';
+      ui.lbReplacing = false;
       paint();
       try {
         const env = await client.post('unlinkListenBrainz', {});
@@ -426,6 +452,10 @@
         paint();
       } else if (target.closest('[data-sl-lb-unlink]')) {
         unlinkListenBrainz();
+      } else if (target.closest('[data-sl-lb-replace]')) {
+        showTokenForm(true);
+      } else if (target.closest('[data-sl-lb-keep]')) {
+        showTokenForm(false);
       } else if (target.closest('[data-sl-retry]')) {
         ui.state = 'loading';
         paint();

@@ -208,3 +208,15 @@ test('opening Add to playlist twice never adds the first song as well', () => {
   const app = read('../app.js');
   assert.doesNotMatch(app, /\$\('modal-body'\)\??\.addEventListener|(?<![\w.$])body\.addEventListener\('click'/);
 });
+
+test('the player bar fades a name only where it runs out of room, dropdowns draw the player\'s caret, and section headings start at the card edge', () => {
+  const css = read('../player.css');
+  const rule = name => css.slice(css.indexOf(`\n${name} {`), css.indexOf('}', css.indexOf(`\n${name} {`)));
+  assert.match(rule('.dock-meta'), /padding-right: 14px;[\s\S]*overflow: hidden;[\s\S]*#000 calc\(100% - 14px\)/);
+  assert.doesNotMatch(rule('.dock-title') + rule('.dock-sub'), /overflow/);
+  for (const name of ['.sort-select', '.settings-select']) assert.match(rule(name), /background-image: var\(--select-caret\)/);
+  assert.match(read('../manage-wanted.css'), /\.w-give-to \{[^}]*var\(--select-caret\)/);
+  const caret = /id="pi-chev-down"[^>]*><path d="([^"]+)"/.exec(read('../index.html'))[1];
+  assert.equal(css.split(caret).length - 1, 2, 'the same Phosphor path in the dark and the daylight color');
+  assert.doesNotMatch(rule('.settings-group-title'), /padding/);
+});

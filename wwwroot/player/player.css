@@ -94,6 +94,7 @@
   --ink: #ffffff;
   --ink-1: rgba(236, 241, 243, 0.86);
   --ink-2: #97b1b9;
+  --select-caret: url("data:image/svg+xml,%3Csvg xmlns='http:%2F%2Fwww.w3.org%2F2000%2Fsvg' viewBox='0 0 256 256'%3E%3Cpath fill='%2397b1b9' d='M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80A8,8,0,0,1,53.66,90.34L128,164.69l74.34-74.35a8,8,0,0,1,11.32,11.32Z'/%3E%3C/svg%3E");
   --ink-3: rgba(151, 177, 185, 0.82);
 
   /* Winters' Glass icy blue-grey accent */
@@ -237,6 +238,7 @@ html[data-theme="daylight"] {
   --ink: #12161a;
   --ink-1: rgba(18, 22, 26, 0.84);
   --ink-2: #3f5661;
+  --select-caret: url("data:image/svg+xml,%3Csvg xmlns='http:%2F%2Fwww.w3.org%2F2000%2Fsvg' viewBox='0 0 256 256'%3E%3Cpath fill='%233f5661' d='M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80A8,8,0,0,1,53.66,90.34L128,164.69l74.34-74.35a8,8,0,0,1,11.32,11.32Z'/%3E%3C/svg%3E");
   --ink-3: #4b5d66;
   --accent: #3b5866;
   --accent-bright: #2c4450;
@@ -2168,9 +2170,9 @@ html[data-theme="daylight"] .topbar-actions .btn-round.active {
   border: 0;
   border-radius: var(--r-pill);
   background-color: var(--shade-hover);
-  background-image: linear-gradient(45deg, transparent 50%, var(--ink-2) 50%), linear-gradient(135deg, var(--ink-2) 50%, transparent 50%);
-  background-position: calc(100% - 17px) 50%, calc(100% - 12px) 50%;
-  background-size: 5px 5px, 5px 5px;
+  background-image: var(--select-caret);
+  background-position: calc(100% - 11px) 50%;
+  background-size: 14px 14px;
   background-repeat: no-repeat;
   box-shadow: none;
   color: var(--ink-1);
@@ -3222,6 +3224,9 @@ body:not(.has-track) .bottom-scrim { background: linear-gradient(180deg, transpa
   display: flex;
   flex-direction: column;
   gap: 1px;
+  padding-right: 14px;
+  margin-right: -6px;
+  overflow: hidden;
   -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent 100%);
   mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent 100%);
 }
@@ -3232,14 +3237,12 @@ body:not(.has-track) .bottom-scrim { background: linear-gradient(180deg, transpa
   line-height: 1.25;
   color: var(--ink);
   white-space: nowrap;
-  overflow: hidden;
 }
 .dock-sub {
   font-size: 12px;
   line-height: 1.25;
   color: var(--ink-3);
   white-space: nowrap;
-  overflow: hidden;
 }
 .dock-heart { flex-shrink: 0; width: 32px; height: 32px; color: var(--ink-3); }
 .dock-heart .ic { width: 16px; height: 16px; }
@@ -4986,7 +4989,6 @@ html[data-theme="daylight"] .settings-tab.active .ic { color: var(--accent); }
 .settings-group { display: flex; flex-direction: column; gap: 8px; }
 .settings-group-title {
   margin: 0;
-  padding-left: 2px;
   font-size: 14px;
   font-weight: 650;
   letter-spacing: -0.01em;
@@ -5031,9 +5033,9 @@ html[data-theme="daylight"] .settings-group-title {
   border-radius: var(--r-sm);
   border: 0;
   background-color: var(--inset);
-  background-image: linear-gradient(45deg, transparent 50%, var(--ink-2) 50%), linear-gradient(135deg, var(--ink-2) 50%, transparent 50%);
-  background-position: calc(100% - 17px) 50%, calc(100% - 12px) 50%;
-  background-size: 5px 5px, 5px 5px;
+  background-image: var(--select-caret);
+  background-position: calc(100% - 11px) 50%;
+  background-size: 14px 14px;
   background-repeat: no-repeat;
   box-shadow: var(--field-depth);
   color: var(--ink);

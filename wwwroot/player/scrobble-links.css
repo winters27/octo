@@ -24,7 +24,9 @@ html[data-theme="daylight"] .sl-logo { --lb-purple: #353070; }
 }
 .sl-where:hover { color: var(--ink); }
 @media (max-width: 560px) {
-  .sl-token-form { flex-direction: column; align-items: stretch; }
+  .sl-token-form { flex-wrap: wrap; }
+  .sl-token-field { flex-basis: 100%; }
+  .sl-token-form .btn { flex: 1 1 0; }
 }
 @media (pointer: coarse) {
   .sl-token-form .btn,
