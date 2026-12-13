@@ -189,8 +189,8 @@ fn added_ms(bundle: &MigrationBundle, title: &str) -> Option<i64> {
     bundle.tracks.iter().find(|track| track.title == title)?.added_ms
 }
 
-/// Owner's and Anna's things on Jellyfin. `mix` is what the long "Mix" holds, since 10.10 can't
-/// keep a song twice in one playlist.
+/// Owner's and Anna's things on Jellyfin. `mix` is what the long "Mix" holds, since Jellyfin
+/// before 12 refuses to add a song a playlist already has.
 fn assert_jellyfin(bundle: &MigrationBundle, mix: &str, version: &str) {
     assert_eq!(
         held_by(bundle, "owner"),
@@ -202,8 +202,8 @@ fn assert_jellyfin(bundle: &MigrationBundle, mix: &str, version: &str) {
             "playlist Mix, shared: Solo",
             "song Lied Eins: starred, 0 stars, 0 plays, never",
             "song Middle Song: plain, 4 stars, 0 plays, never",
-            "song Opening: starred, 0 stars, 2 plays, 2025-02-03T04:05:06Z",
-            "song Windy: plain, 0 stars, 1 plays, 2023-01-01T00:00:00Z",
+            "song Opening: starred, 0 stars, 2 plays, 2025-02-03T04:05:06.000Z",
+            "song Windy: plain, 0 stars, 1 plays, 2023-01-01T00:00:00.000Z",
         ],
         "{version}"
     );
@@ -214,7 +214,7 @@ fn assert_jellyfin(bundle: &MigrationBundle, mix: &str, version: &str) {
             "playlist Anna list, shared: Calm, Lied Zwei",
             "playlist Anna private, private: Solo",
             "song Calm: starred, 0 stars, 0 plays, never",
-            "song Solo: plain, 0 stars, 1 plays, 2022-02-02T02:02:02Z",
+            "song Solo: plain, 0 stars, 1 plays, 2022-02-02T02:02:02.000Z",
         ],
         "{version}"
     );
@@ -283,7 +283,7 @@ async fn jellyfins_address_tells_the_same_as_its_database() {
     let early = read_server(SourceKind::Jellyfin, taken!("jellyfin-10.10.jsonl")).await;
     assert_jellyfin(&early, MIX_ONCE, "10.10");
     let later = read_server(SourceKind::Jellyfin, taken!("jellyfin-10.11.jsonl")).await;
-    assert_jellyfin(&later, MIX_WHOLE, "10.11");
+    assert_jellyfin(&later, MIX_ONCE, "10.11");
 }
 
 #[tokio::test]
@@ -300,6 +300,8 @@ async fn jellyfin_12_keeps_a_playlists_owner_to_itself_and_the_move_says_so() {
     };
     assert_eq!(owner_of("Anna private").as_deref(), Some("anna"));
     assert_eq!(owner_of("Anna list"), None);
+    let mix = format!("playlist Mix, private: {MIX_WHOLE}");
+    assert!(held_by(&bundle, "owner").contains(&mix));
     let words = bundle
         .warnings
         .iter()
@@ -321,8 +323,8 @@ fn assert_emby(bundle: &MigrationBundle, version: &str) {
             "playlist Mix, private: Closing, Opening, Windy, Closing",
             "playlist Mix, shared: Solo",
             "song Lied Eins: starred, 0 stars, 0 plays, never",
-            "song Opening: starred, 0 stars, 2 plays, 2025-02-03T04:05:06Z",
-            "song Windy: plain, 0 stars, 1 plays, 2023-01-01T00:00:00Z",
+            "song Opening: starred, 0 stars, 2 plays, 2025-02-03T04:05:06.000Z",
+            "song Windy: plain, 0 stars, 1 plays, 2023-01-01T00:00:00.000Z",
         ],
         "{version}"
     );
@@ -333,7 +335,7 @@ fn assert_emby(bundle: &MigrationBundle, version: &str) {
             "playlist Anna list, private: Calm, Lied Zwei",
             "playlist Anna private, private: Solo",
             "song Calm: starred, 0 stars, 0 plays, never",
-            "song Solo: plain, 0 stars, 1 plays, 2022-02-02T02:02:02Z",
+            "song Solo: plain, 0 stars, 1 plays, 2022-02-02T02:02:02.000Z",
         ],
         "{version}"
     );
@@ -383,7 +385,7 @@ const ON_PLEX: [&str; 5] = [
     "artist The Beta Band: starred, 5 stars, 0 plays, never",
     "song Lied Eins: plain, 2 stars, 0 plays, never",
     "song Middle Song: plain, 4 stars, 0 plays, never",
-    "song Opening: starred, 5 stars, 2 plays, 2026-12-13T11:07:05Z",
+    "song Opening: starred, 5 stars, 2 plays, 2026-12-13T11:07:05.000Z",
 ];
 
 #[tokio::test]
@@ -430,7 +432,7 @@ async fn two_people_in_plexs_database_keep_their_own_marks_and_playlists() {
         held_by(&bundle, "anna"),
         [
             "playlist Mix, private: Solo",
-            "song Solo: plain, 3 stars, 7 plays, 2026-12-13T11:07:05Z",
+            "song Solo: plain, 3 stars, 7 plays, 2026-12-13T11:07:05.000Z",
         ]
     );
     let owners = held_by(&bundle, "Administrator");
@@ -509,7 +511,7 @@ async fn every_subsonic_server_brings_marks_of_songs_that_are_no_favorites() {
             .any(|words| words.starts_with("This server doesn't say when songs were last played"));
         assert_eq!(shared_counts, !dated_plays, "{name}: {:?}", bundle.warnings);
 
-        // Airsonic takes a bookmark and then lists none.
+        // Airsonic drops a bookmark in the last minute of a song, and these songs are shorter.
         if name != "Airsonic" {
             assert_eq!(bundle.bookmarks.len(), 1, "{name}");
             assert_eq!(bundle.bookmarks[0].position_ms, 12_000, "{name}");
@@ -528,6 +530,176 @@ async fn every_subsonic_server_brings_marks_of_songs_that_are_no_favorites() {
             "{name}"
         );
     }
+}
+
+#[tokio::test]
+async fn airsonics_bookmark_in_a_long_song_comes_along() {
+    let bookmark = taken!("airsonic-11-bookmark.jsonl");
+    let others = taken!("airsonic-11.jsonl")
+        .lines()
+        .filter(|line| !line.contains("/rest/getBookmarks.view"));
+    let taken: Vec<&str> = others.chain(bookmark.lines()).collect();
+    let bundle = read_server(SourceKind::OpenSubsonic, &taken.join("\n")).await;
+    let marks: Vec<(&str, i64, &str)> = bundle
+        .bookmarks
+        .iter()
+        .map(|mark| {
+            let title = bundle.tracks[mark.track_idx].title.as_str();
+            (title, mark.position_ms, mark.comment.as_str())
+        })
+        .collect();
+    assert_eq!(marks, [("Chapter One", 90_000, "here")]);
+}
+
+/// When each playlist was made and last changed, as the source tells it.
+fn playlist_days(bundle: &MigrationBundle) -> Vec<String> {
+    let mut days: Vec<String> = bundle
+        .playlists
+        .iter()
+        .map(|list| {
+            let day = |day: &Option<String>| day.clone().unwrap_or_else(|| "unknown".to_string());
+            format!(
+                "{}: {}, {}",
+                list.name,
+                day(&list.created_utc),
+                day(&list.changed_utc)
+            )
+        })
+        .collect();
+    days.sort();
+    days
+}
+
+#[tokio::test]
+async fn every_database_tells_when_its_playlists_were_made_and_changed() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let read = async |kind, name: &str, sql| {
+        let path = database(dir.path(), &format!("{name}.db"), sql);
+        playlist_days(&read_database(kind, &path).await)
+    };
+    assert_eq!(
+        read(
+            SourceKind::Jellyfin,
+            "library",
+            taken!("jellyfin-10.10-library.sql")
+        )
+        .await,
+        [
+            "Anna list: 2026-12-13T11:03:20.279Z, unknown",
+            "Anna private: 2026-12-13T11:03:20.283Z, unknown",
+            "Empty one: 2026-12-13T11:03:20.285Z, unknown",
+            "Mix: 2026-12-13T11:03:20.244Z, unknown",
+            "Mix: 2026-12-13T11:03:20.276Z, unknown",
+        ]
+    );
+    assert_eq!(
+        read(SourceKind::Jellyfin, "jellyfin-12", taken!("jellyfin-12.4.sql")).await,
+        [
+            "Anna list: 2026-12-13T11:03:20.000Z, 2026-12-13T11:03:20.990Z",
+            "Anna private: 2026-12-13T11:03:20.000Z, 2026-12-13T11:03:21.005Z",
+            "Empty one: 2026-12-13T11:03:21.000Z, unknown",
+            "Mix: 2026-12-13T11:03:20.000Z, 2026-12-13T11:03:20.939Z",
+            "Mix: 2026-12-13T11:03:20.000Z, 2026-12-13T11:03:20.960Z",
+        ]
+    );
+    assert_eq!(
+        read(SourceKind::Emby, "emby", taken!("emby-4.10-library.sql")).await,
+        [
+            "Anna list: 2026-12-13T11:03:21.000Z, 2026-12-13T11:03:21.000Z",
+            "Anna private: 2026-12-13T11:03:21.000Z, 2026-12-13T11:03:21.000Z",
+            "Empty one: 2026-12-13T11:03:21.000Z, unknown",
+            "Mix: 2026-12-13T11:03:21.000Z, 2026-12-13T11:03:21.000Z",
+            "Mix: 2026-12-13T11:03:21.000Z, 2026-12-13T11:03:21.000Z",
+        ]
+    );
+    assert_eq!(
+        read(SourceKind::Plex, "plex", taken!("plex-1.43.sql")).await,
+        ["Mix: 2026-12-13T11:07:05.000Z, 2026-12-13T11:07:05.000Z"; 2]
+    );
+}
+
+#[tokio::test]
+async fn every_address_tells_when_its_playlists_were_made_and_changed() {
+    use SourceKind::{Emby, Jellyfin, OpenSubsonic, Plex};
+    for (kind, taken, days) in [
+        (
+            Jellyfin,
+            taken!("jellyfin-12.4.jsonl"),
+            [
+                "Anna list: 2026-12-13T14:12:13.000Z, 2026-12-13T14:12:13.845Z",
+                "Anna private: 2026-12-13T14:12:13.000Z, 2026-12-13T14:12:13.862Z",
+                "Empty one: 2026-12-13T14:12:13.000Z, unknown",
+                "Mix: 2026-12-13T14:12:05.000Z, 2026-12-13T14:12:13.807Z",
+                "Mix: 2026-12-13T14:12:13.000Z, 2026-12-13T14:12:13.824Z",
+            ]
+            .as_slice(),
+        ),
+        (
+            Emby,
+            taken!("emby-4.10.jsonl"),
+            [
+                "Anna list: 2026-12-13T14:12:22.000Z, 2026-12-13T14:12:22.000Z",
+                "Anna private: 2026-12-13T14:12:22.000Z, 2026-12-13T14:12:22.000Z",
+                "Empty one: 2026-12-13T14:12:22.000Z, 2026-12-13T14:12:22.000Z",
+                "Mix: 2026-12-13T14:12:14.000Z, 2026-12-13T14:12:22.000Z",
+                "Mix: 2026-12-13T14:12:22.000Z, 2026-12-13T14:12:22.000Z",
+            ]
+            .as_slice(),
+        ),
+        (
+            Plex,
+            taken!("plex-1.43.jsonl"),
+            [
+                "Mix: 2026-12-13T11:07:05.000Z, 2026-12-13T11:07:05.000Z",
+                "Mix: 2026-12-13T11:07:05.000Z, 2026-12-13T11:07:05.000Z",
+                "Rated high: 2026-12-13T11:07:05.000Z, 2026-12-13T11:07:05.000Z",
+            ]
+            .as_slice(),
+        ),
+        (
+            OpenSubsonic,
+            taken!("navidrome-0.65.jsonl"),
+            [
+                "Empty one: 2026-12-13T11:07:58.436Z, 2026-12-13T11:07:58.437Z",
+                "Mix: 2026-12-13T11:07:58.432Z, 2026-12-13T11:07:58.433Z",
+                "Mix: 2026-12-13T11:07:58.435Z, 2026-12-13T11:07:58.435Z",
+            ]
+            .as_slice(),
+        ),
+        (
+            OpenSubsonic,
+            taken!("airsonic-11.jsonl"),
+            [
+                "Empty one: 2026-12-13T11:07:55.859Z, 2026-12-13T11:07:55.860Z",
+                "Mix: 2026-12-13T11:07:55.836Z, 2026-12-13T11:07:55.848Z",
+                "Mix: 2026-12-13T11:07:55.854Z, 2026-12-13T11:07:55.855Z",
+            ]
+            .as_slice(),
+        ),
+    ] {
+        assert_eq!(playlist_days(&read_server(kind, taken).await), days, "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_jellyfin_that_forgot_when_a_playlist_was_made_says_so() {
+    let bundle = read_server(SourceKind::Jellyfin, taken!("jellyfin-10.10.jsonl")).await;
+    assert_eq!(
+        playlist_days(&bundle),
+        [
+            "Anna list: 2026-12-13T14:12:05.315Z, unknown",
+            "Anna private: 2026-12-13T14:12:05.317Z, unknown",
+            "Empty one: unknown, unknown",
+            "Mix: 2026-12-13T14:11:57.277Z, unknown",
+            "Mix: unknown, unknown",
+        ]
+    );
+    let words = "Jellyfin doesn't say when these playlists were made, so they show the day of this move: \"Empty one\", \"Mix\".";
+    assert!(
+        bundle.warnings.iter().any(|warning| warning == words),
+        "{:?}",
+        bundle.warnings
+    );
 }
 
 #[tokio::test]

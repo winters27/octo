@@ -197,6 +197,8 @@ struct PlaylistRow {
     public: bool,
     /// How many people besides the owner it is shared with.
     shared_with: usize,
+    created_utc: Option<String>,
+    changed_utc: Option<String>,
 }
 
 struct Library<'a> {
@@ -441,7 +443,12 @@ impl Library<'_> {
         failed
     }
 
+    /// Jellyfin before 10.11 forgets when a playlist was made once its sharing is edited, but keeps
+    /// the moment as `DateModified`. Its `DateLastSaved` is no change: every library scan moves it.
     fn read_jellyfin_playlists(&mut self, items: &str) {
+        let created = table::column_or_null(self.conn, items, "DateCreated");
+        let first_written = table::column_or_null(self.conn, items, "DateModified");
+        let changed = table::column_or_null(self.conn, items, "DateLastMediaAdded");
         let id = table::column_or_null(self.conn, items, if items == "BaseItems" { "Id" } else { "guid" });
         let data = table::column_or_null(self.conn, items, "Data");
         let overview = table::column_or_null(self.conn, items, "Overview");
@@ -449,7 +456,8 @@ impl Library<'_> {
         let failed = table::each_row(
             self.conn,
             &format!(
-                "SELECT {id}, Name, {overview}, {data} FROM {items} WHERE Type LIKE '%.Playlist' ORDER BY Name"
+                "SELECT {id}, Name, {overview}, {data}, {created}, {first_written}, {changed}
+                 FROM {items} WHERE Type LIKE '%.Playlist' ORDER BY Name"
             ),
             [],
             |row| {
@@ -463,6 +471,10 @@ impl Library<'_> {
                         comment: table::text(row, 2),
                         public: flag(&data, "OpenAccess"),
                         shared_with: data.get("Shares").and_then(Value::as_array).map_or(0, Vec::len),
+                        created_utc: table::when(row, 4)
+                            .or_else(|| table::when(row, 5))
+                            .map(format_utc),
+                        changed_utc: table::when(row, 6).map(format_utc),
                         data,
                     });
                 }
@@ -580,6 +592,8 @@ impl Library<'_> {
             comment: list
                 .comment
                 .unwrap_or_else(|| format!("Imported from {}", self.source)),
+            created_utc: list.created_utc,
+            changed_utc: list.changed_utc,
             track_indices,
             ..Default::default()
         });
@@ -689,11 +703,14 @@ impl Library<'_> {
         };
         let public = table::column_or_null(self.conn, "MediaItems", "IsPublic");
         let overview = table::column_or_null(self.conn, "MediaItems", "Overview");
+        let created = table::column_or_null(self.conn, "MediaItems", "DateCreated");
+        let changed = table::column_or_null(self.conn, "MediaItems", "DateModified");
         let mut lists: Vec<(PlaylistRow, Option<String>)> = Vec::new();
         let failed = table::each_row(
             self.conn,
             &format!(
-                "SELECT Id, Name, {overview}, {public}, {owner}, {others} FROM MediaItems WHERE type = {EMBY_PLAYLIST} ORDER BY Id"
+                "SELECT Id, Name, {overview}, {public}, {owner}, {others}, {created}, {changed}
+                 FROM MediaItems WHERE type = {EMBY_PLAYLIST} ORDER BY Id"
             ),
             [],
             |row| {
@@ -706,6 +723,8 @@ impl Library<'_> {
                         shared_with: table::int(row, 5)
                             .and_then(|n| usize::try_from(n).ok())
                             .unwrap_or(0),
+                        created_utc: table::when(row, 6).map(format_utc),
+                        changed_utc: table::when(row, 7).map(format_utc),
                         data: Value::Null,
                     };
                     lists.push((list, table::text(row, 4)));

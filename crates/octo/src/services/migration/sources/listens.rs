@@ -13,6 +13,7 @@ use crate::services::migration::model::{
 };
 use crate::services::migration::reader::MigrationError;
 use crate::services::user_data::format_utc;
+use crate::services::user_data::utc::later_utc;
 
 pub(super) const LISTENBRAINZ_API: &str = "https://api.listenbrainz.org";
 /// The most ListenBrainz sends in one answer.
@@ -318,7 +319,7 @@ impl Tally {
             (0, None)
         });
         entry.0 += 1;
-        entry.1 = entry.1.take().max(day);
+        entry.1 = later_utc(entry.1.take(), day);
     }
 
     fn finish(mut self, is_loved: bool, b: &mut BundleBuilder) {

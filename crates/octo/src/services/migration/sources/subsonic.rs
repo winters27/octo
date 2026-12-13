@@ -296,6 +296,8 @@ impl Reading {
                 name,
                 comment: text(list, "comment").unwrap_or_default(),
                 public: mine && flag(list, "public"),
+                created_utc: text(list, "created").and_then(|raw| dates::kept(&raw)),
+                changed_utc: text(list, "changed").and_then(|raw| dates::kept(&raw)),
                 track_indices,
                 ..Default::default()
             });

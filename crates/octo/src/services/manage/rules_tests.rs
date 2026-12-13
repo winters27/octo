@@ -746,7 +746,7 @@ async fn the_annotation_walk_reads_groups_and_ids_in_index_order() {
             .await
             .expect("reads"),
         vec![AnnGroup {
-            value: AnnValue::Text("2025-01-02T00:00:00Z".to_string()),
+            value: AnnValue::Text("2025-01-02T00:00:00.000Z".to_string()),
             count: 1,
         }]
     );

@@ -360,6 +360,8 @@ pub struct SourcePlaylist {
     pub track_indices: Vec<usize>,
     /// The people who see a playlist whose owner the source doesn't tell.
     pub visible_to: Vec<String>,
+    pub created_utc: Option<String>,
+    pub changed_utc: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
