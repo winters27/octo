@@ -502,6 +502,10 @@ async fn get_open_subsonic_extensions_adds_octo_acquisitions_to_navidromes_list(
     );
     assert!(extension(&extensions, "formPost").is_some());
     assert!(extension(&extensions, "songLyrics").is_some());
+    assert!(
+        extension(&extensions, "transcodeOffset").is_none(),
+        "whether a seek by time works in front of Navidrome is Navidrome's to say"
+    );
 }
 
 #[tokio::test]

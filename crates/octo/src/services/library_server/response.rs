@@ -272,6 +272,7 @@ pub fn open_subsonic_extensions(fmt: &WireFormat) -> RenderedReply {
         ("formPost", &[1]),
         ("indexBasedQueue", &[1]),
         ("songLyrics", &[1, 2]),
+        ("transcodeOffset", &[1]),
         ("transcoding", &[1]),
     ];
     match fmt {
