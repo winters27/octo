@@ -48,13 +48,14 @@
   };
 
   // Puts `words` in `error`. Given the `field` they are about, they sit in that row where what
-  // was typed was, until the next letter; words too long for the row go under the button.
+  // was typed was, until the next letter; words too long for the row go under the button. A
+  // hyphenated word never breaks across lines.
   S.say = function (error, words, field) {
     var form = error.closest('form');
     form.querySelectorAll('[aria-invalid="true"]').forEach(function (input) { input.removeAttribute('aria-invalid'); });
     error.classList.remove('in-row');
     error.hidden = !words;
-    error.textContent = words || '';
+    error.textContent = String(words || '').replace(/(\w)-(?=\w)/g, '$1‑');
     if (!words || !field) return;
     field.setAttribute('aria-invalid', 'true');
     field.addEventListener('input', function () { S.say(error, ''); }, { once: true });

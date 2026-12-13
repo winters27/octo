@@ -88,7 +88,7 @@
     button);
     show([
       progress(1),
-      heading('Welcome to Octo', 'Someone invited you to listen with them at ' + location.host + '. Choose your name and a password.'),
+      heading('Welcome to Octo', 'You’re invited to listen at ' + location.host + '. Choose your name and a password.'),
       form,
       el('p', { class: 'hz-help' }, 'Your username and this password are your login for Octo and any other music app.')
     ]);

@@ -479,6 +479,7 @@ body:has(.hz:not([hidden])) > .ambient { display: none; }
   pointer-events: none;
   z-index: 1;
 }
+@media (max-width: 360px) { .hz-error.in-row { margin-right: 10px; font-size: 14px; } }
 .hz-row:has(> input[aria-invalid='true']) { --hz-row-ring: color-mix(in srgb, var(--hz-bad) 45%, transparent); background: var(--hz-bad-fill); }
 .hz-row:has(> input[aria-invalid='true'])::after { background: var(--hz-bad); }
 .hz-form:has(.hz-error.in-row:not(:empty)) .hz-row > input[aria-invalid='true'] ~ .hz-eye { visibility: hidden; }
@@ -557,7 +558,7 @@ body:has(.hz:not([hidden])) > .ambient { display: none; }
   .hz-stack > * { animation-name: hz-fade; }
   .hz-go::after, .hz-row > label { transition: none; }
   .hz-go:hover::after { transform: none; }
-  .hz:has([aria-busy='true'].hz-form) :is(.hz-sweep, .hz-bloom)::before { animation: hz-breathe 1700ms ease-in-out infinite alternate; transform: none; }
+  .hz:has([aria-busy='true'].hz-form) :is(.hz-sweep, .hz-bloom)::before { animation: hz-breathe 1700ms ease-in-out infinite alternate !important; transform: none; }
   @keyframes hz-breathe { from { opacity: 0.25; } to { opacity: 1; } }
 }
 @media (prefers-reduced-transparency: reduce) {
