@@ -62,15 +62,20 @@ pub const FOLLOW_UP_MARGIN: Duration = Duration::from_secs(5);
 /// The two-part radios kept at once; past it the oldest is dropped and its work stopped.
 pub const FOLLOW_UPS_KEPT_AT_MOST: usize = 64;
 
-/// The memory the kept rests may hold together ([`rest_bytes`]); past it the oldest finished ones
-/// are dropped. Rests still being made never are, so the most there can be is
-/// [`FOLLOW_UPS_KEPT_AT_MOST`] of those at once, 128 MB counted, until their sources answer or
-/// run out of time.
-pub const FOLLOW_UP_BYTES_AT_MOST: usize = 32 * 1024 * 1024;
+/// The rests being made at once, for every listener together. While that many are, a radio comes
+/// whole, with no follow-up, as it does for an app that takes it in one part.
+pub const FOLLOW_UPS_MADE_AT_ONCE: usize = 16;
 
-/// A rest still being made counts as one part in this many of that memory: 2 MB, about what its
-/// answers, lookups and songs come to before it settles.
-const UNFINISHED_PARTS: usize = 16;
+/// The rests being made at once for one listener: a few devices on one account, and never every
+/// slot there is. Past it their oldest is dropped and its work stopped.
+pub const FOLLOW_UPS_MADE_PER_LISTENER: usize = 4;
+
+/// The memory the kept rests may hold together ([`rest_bytes`]); past it the oldest finished ones
+/// are dropped. A rest still being made is never dropped for it and counts as one part in
+/// [`FOLLOW_UPS_MADE_AT_ONCE`] of it: 2 MB, about what its answers, lookups and songs come to
+/// before it settles. So the worst case, all sixteen being made beside a full store of finished
+/// ones, is 64 MB, and the finished ones make room for them: 32 MB counted in all.
+pub const FOLLOW_UP_BYTES_AT_MOST: usize = 32 * 1024 * 1024;
 
 /// How often [`SongRadioService::run_sweeper`] lets go of what nobody came back for.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(60);
@@ -157,22 +162,32 @@ fn drop_expired(follow_ups: &mut HashMap<String, FollowUp>, kept_for: Duration) 
     follow_ups.retain(|_, kept| kept.made.elapsed() < kept_for);
 }
 
-fn drop_oldest(follow_ups: &mut HashMap<String, FollowUp>) {
+/// Drops the oldest of the rests `among` names; false when it names none.
+fn drop_oldest(follow_ups: &mut HashMap<String, FollowUp>, among: impl Fn(&FollowUp) -> bool) -> bool {
     let oldest = follow_ups
         .iter()
+        .filter(|(_, kept)| among(kept))
         .min_by_key(|(_, kept)| kept.made)
         .map(|(token, _)| token.clone());
-    if let Some(oldest) = oldest {
-        follow_ups.remove(&oldest);
+    oldest.is_some_and(|oldest| follow_ups.remove(&oldest).is_some())
+}
+
+/// Leaves room for one more of the listener's rests being made
+/// ([`FOLLOW_UPS_MADE_PER_LISTENER`]), their oldest dropped first.
+fn make_room_for(follow_ups: &mut HashMap<String, FollowUp>, listener: Option<&str>) {
+    let being_made =
+        |kept: &FollowUp| kept.finished_bytes().is_none() && kept.listener.as_deref() == listener;
+    while follow_ups.values().filter(|kept| being_made(kept)).count() >= FOLLOW_UPS_MADE_PER_LISTENER {
+        drop_oldest(follow_ups, being_made);
     }
 }
 
 /// The oldest finished rests out until all that are kept count for at most `bytes_at_most`, one
-/// still being made for a fixed part of it ([`UNFINISHED_PARTS`]). The newest always stays, and so
-/// does every rest still being made: dropping one frees nothing it has finished, and its listener
-/// is waiting for it.
+/// still being made for a fixed part of it ([`FOLLOW_UP_BYTES_AT_MOST`]). The newest always
+/// stays, and so does every rest still being made: dropping one frees nothing it has finished,
+/// and its listener is waiting for it.
 fn drop_past_bytes(follow_ups: &mut HashMap<String, FollowUp>, bytes_at_most: usize) {
-    let unfinished = bytes_at_most / UNFINISHED_PARTS;
+    let unfinished = bytes_at_most / FOLLOW_UPS_MADE_AT_ONCE;
     let Some(newest) = follow_ups.values().map(|kept| kept.made).max() else {
         return;
     };
@@ -184,15 +199,11 @@ fn drop_past_bytes(follow_ups: &mut HashMap<String, FollowUp>, bytes_at_most: us
         if held <= bytes_at_most {
             return;
         }
-        let oldest = follow_ups
-            .iter()
-            .filter(|(_, kept)| kept.finished_bytes().is_some() && kept.made < newest)
-            .min_by_key(|(_, kept)| kept.made)
-            .map(|(token, _)| token.clone());
-        let Some(oldest) = oldest else {
+        if !drop_oldest(follow_ups, |kept| {
+            kept.finished_bytes().is_some() && kept.made < newest
+        }) {
             return;
-        };
-        follow_ups.remove(&oldest);
+        }
     }
 }
 
@@ -348,6 +359,8 @@ pub struct SongRadioService {
     /// The rest of each two-part radio, by its follow-up token: at most
     /// [`FOLLOW_UPS_KEPT_AT_MOST`], none older than `follow_up_kept`.
     follow_ups: Mutex<HashMap<String, FollowUp>>,
+    /// A slot for each rest being made ([`FOLLOW_UPS_MADE_AT_ONCE`]); the rest itself holds it.
+    making: Arc<Semaphore>,
     follow_up_kept: Mutex<Duration>,
     /// Octo's own radio over each listener's library, for radio with outside music off.
     library: Option<Arc<LibraryRadio>>,
@@ -370,6 +383,7 @@ impl SongRadioService {
             follow_up_bytes_at_most: Mutex::new(FOLLOW_UP_BYTES_AT_MOST),
             family: None,
             follow_ups: Mutex::new(HashMap::new()),
+            making: Arc::new(Semaphore::new(FOLLOW_UPS_MADE_AT_ONCE)),
             follow_up_kept: Mutex::new(FOLLOW_UP_KEPT),
             library: None,
         }
@@ -503,7 +517,8 @@ impl SongRadioService {
     /// know the seed well, their first [`HEAD_SONGS`] songs come back at once with a follow-up
     /// token, while the sources over the network keep answering; [`Self::follow_up`] then hands
     /// over the rest of the radio as [`Self::build`] would have made it, the head left out. When
-    /// they do not, the whole radio comes back as [`Self::build`] makes it, with no token.
+    /// they do not, or [`FOLLOW_UPS_MADE_AT_ONCE`] rests are being made already, the whole radio
+    /// comes back as [`Self::build`] makes it, with no token.
     pub async fn start(self: &Arc<Self>, asked: SourceAsk) -> (Vec<Song>, Option<String>) {
         let asked = SourceAsk {
             resolver: asked.resolver.remembering(),
@@ -521,17 +536,20 @@ impl SongRadioService {
         let local = ask.answers();
         let knows_seed = asked.seed.is_artist() || !radio_blend::library_led(&local, asked.count);
         let leads = asked.count > HEAD_SONGS && knows_seed;
-        let head = if leads {
+        let slot = leads
+            .then(|| Arc::clone(&self.making).try_acquire_owned().ok())
+            .flatten();
+        let head = if slot.is_some() {
             self.finish(&asked, HEAD_SONGS.min(asked.count), false, local)
                 .await
         } else {
             Vec::new()
         };
-        if head.is_empty() {
+        let Some(slot) = slot.filter(|_| !head.is_empty()) else {
             let songs = self.whole(ask, &asked).await;
             self.served(asked.listener.as_deref(), &songs);
             return (songs, None);
-        }
+        };
         self.served(asked.listener.as_deref(), &head);
         info!(
             "Radio for '{} - {}': {} songs from this server's own sources first, the rest to follow",
@@ -546,6 +564,7 @@ impl SongRadioService {
         let bytes = Arc::new(AtomicUsize::new(UNFINISHED));
         let finished = Arc::clone(&bytes);
         let rest: BoxFuture<'static, Vec<Song>> = Box::pin(async move {
+            let _slot = slot;
             let full = service.whole(ask, &asked).await;
             let rest = after_head(&sent, full, asked.count);
             service.served(asked.listener.as_deref(), &rest);
@@ -560,8 +579,9 @@ impl SongRadioService {
         let bytes_at_most = *self.follow_up_bytes_at_most.lock();
         let mut follow_ups = self.follow_ups.lock();
         drop_expired(&mut follow_ups, kept_for);
+        make_room_for(&mut follow_ups, listener.as_deref());
         while follow_ups.len() >= FOLLOW_UPS_KEPT_AT_MOST {
-            drop_oldest(&mut follow_ups);
+            drop_oldest(&mut follow_ups, |_| true);
         }
         follow_ups.insert(
             token.clone(),
@@ -619,6 +639,12 @@ impl SongRadioService {
     /// How many two-part radios are kept for their follow-up now.
     pub fn follow_ups_kept(&self) -> usize {
         self.follow_ups.lock().len()
+    }
+
+    /// How many rests are being made now ([`FOLLOW_UPS_MADE_AT_ONCE`]).
+    #[cfg(test)]
+    pub(crate) fn follow_ups_being_made(&self) -> usize {
+        FOLLOW_UPS_MADE_AT_ONCE - self.making.available_permits()
     }
 
     /// How long the rest of a two-part radio is kept ([`FOLLOW_UP_KEPT`]), for tests.

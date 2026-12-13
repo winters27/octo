@@ -11,7 +11,7 @@ use http::{HeaderMap, Method};
 use indexmap::IndexMap;
 use octo_core::last_fm::SimilarTrack;
 use octo_core::last_fm::last_fm_radio_recommendation_service::IgnoreCaseKeys;
-use octo_core::last_fm::last_fm_radio_recommendation_service::seeded_randomizer;
+use octo_core::last_fm::last_fm_radio_recommendation_service::{RadioRandom, seeded_randomizer};
 use octo_core::models::domain::Song;
 use octo_core::radio::radio_provider::{
     self, LAST_FM, LISTEN_BRAINZ, OPEN_MUSIC_GRAPH, SOUNDS_ALIKE, YOU_TUBE_MUSIC,
@@ -27,8 +27,8 @@ use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::{
-    DISCOVERY_RESOLVE_BUDGET, FOLLOW_UPS_KEPT_AT_MOST, FollowUpAnswer, HEAD_SONGS, SongRadioService,
-    SourceAsk, UNFINISHED_PARTS, after_head, look_ahead_count,
+    DISCOVERY_RESOLVE_BUDGET, FOLLOW_UPS_KEPT_AT_MOST, FOLLOW_UPS_MADE_AT_ONCE, FOLLOW_UPS_MADE_PER_LISTENER,
+    FollowUpAnswer, HEAD_SONGS, SongRadioService, SourceAsk, after_head, look_ahead_count,
 };
 use crate::controllers::subsonic::route_tests::TestMetadata;
 use crate::services::i_download_service::DirectStreamInfo;
@@ -663,6 +663,14 @@ fn asked_for(seed: RadioSeed, resolver: &LastFmRadioTrackResolver, count: i32) -
     }
 }
 
+/// [`asked_for`] by `listener`.
+fn asked_by(listener: &str, seed: RadioSeed, resolver: &LastFmRadioTrackResolver) -> SourceAsk {
+    SourceAsk {
+        listener: Some(listener.into()),
+        ..asked_for(seed, resolver, 30)
+    }
+}
+
 fn plain_seed() -> RadioSeed {
     RadioSeed::new("Seed Artist", "Seed Song", Some(200), None)
 }
@@ -1163,37 +1171,27 @@ async fn settle(waiting: &AtomicUsize, expected: usize) {
 }
 
 #[tokio::test]
-async fn two_part_radios_kept_for_a_follow_up_are_capped_and_the_dropped_ones_stop() {
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    let waiting = Arc::new(AtomicUsize::new(0));
-    let sources: Vec<Arc<dyn IRadioSource>> = vec![
-        Arc::new(CountedGate {
-            gate: Arc::clone(&gate),
-            waiting: Arc::clone(&waiting),
-        }),
-        Arc::new(OwnDataSource {
-            tracks: make_tracks("Graph", 1..=40),
-        }),
-    ];
-    let (_server, service, resolver, _) = harness(NavidromeMode::Owned(HashSet::new()), sources).await;
+async fn two_part_radios_kept_for_a_follow_up_are_capped_oldest_first() {
+    let open = Arc::new(tokio::sync::Semaphore::new(1_000));
+    let (sources, _) = two_part_sources(1..=40, &open);
+    let (_server, service, resolver, _) =
+        harness(NavidromeMode::Owned(owned_keys("Graph", 1..=40)), sources).await;
     let service = Arc::new(service);
 
     let mut tokens = Vec::new();
-    for _ in 0..FOLLOW_UPS_KEPT_AT_MOST + 20 {
+    for _ in 0..FOLLOW_UPS_KEPT_AT_MOST + 2 {
         let (head, token) = service.start(asked_for(plain_seed(), &resolver, 30)).await;
         assert!(!head.is_empty());
-        tokens.push(token.expect("a follow-up token"));
+        let token = token.expect("a follow-up token");
+        assert!(rest_of(service.follow_up(&token, Some("alice")).await).is_some());
+        tokens.push(token);
     }
 
     assert_eq!(service.follow_ups_kept(), FOLLOW_UPS_KEPT_AT_MOST);
-    settle(&waiting, FOLLOW_UPS_KEPT_AT_MOST).await;
-    assert!(
-        matches!(
-            service.follow_up(&tokens[0], Some("alice")).await,
-            FollowUpAnswer::Gone
-        ),
-        "the oldest went first"
-    );
+    for (token, kept) in [(&tokens[1], false), (&tokens[2], true)] {
+        let rest = rest_of(service.follow_up(token, Some("alice")).await);
+        assert_eq!(rest.is_some(), kept, "the oldest went first");
+    }
 }
 
 #[tokio::test]
@@ -2335,9 +2333,10 @@ async fn rests_still_being_made_count_toward_the_memory_kept() {
     let one = service.follow_up_bytes();
     service.set_follow_up_bytes_at_most(one * 5 / 4);
 
-    let room = (one / 4) / (one * 5 / 4 / 16);
-    for _ in 0..room {
-        service.start(asked_for(plain_seed(), &resolver, 30)).await;
+    let room = (one / 4) / (one * 5 / 4 / FOLLOW_UPS_MADE_AT_ONCE);
+    for i in 0..room {
+        let ask = asked_by(&format!("listener{i}"), plain_seed(), &resolver);
+        service.start(ask).await;
     }
     assert_eq!(service.follow_ups_kept(), room + 1, "the finished one still fits");
     for _ in 0..2 {
@@ -2347,29 +2346,236 @@ async fn rests_still_being_made_count_toward_the_memory_kept() {
     assert_eq!(service.follow_up_bytes(), 0, "the finished one made room");
 }
 
-// Over the memory kept, a rest still being made stays: dropping it would free nothing it holds
-// and leave the listener waiting for it without the rest of their radio.
+/// Answers at once, but for the seed "Slow", which waits for the gate, and "Broken", which fails.
+struct SeedGate {
+    gate: Arc<tokio::sync::Semaphore>,
+}
+
+#[async_trait]
+impl IRadioSource for SeedGate {
+    fn provider(&self) -> &'static str {
+        LAST_FM
+    }
+
+    fn available(&self) -> bool {
+        true
+    }
+
+    async fn songs_like(
+        &self,
+        seed: &RadioSeed,
+        count: i32,
+        _auth: &IndexMap<String, String>,
+    ) -> anyhow::Result<RadioAnswer> {
+        if ["Slow", "Broken"].contains(&seed.title.as_str()) {
+            self.gate.acquire().await?.forget();
+        }
+        anyhow::ensure!(seed.title != "Broken", "the source is down");
+        Ok(RadioAnswer::new(
+            LAST_FM,
+            RadioMatch::Song,
+            make_tracks("Net", 1..=count.max(0) as usize),
+            Vec::new(),
+        ))
+    }
+}
+
+/// Radios over [`SeedGate`] and this server's own data, with the gate closed.
+async fn seed_gated_radios() -> (
+    MockServer,
+    Arc<SongRadioService>,
+    LastFmRadioTrackResolver,
+    Arc<tokio::sync::Semaphore>,
+) {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let sources: Vec<Arc<dyn IRadioSource>> = vec![
+        Arc::new(SeedGate {
+            gate: Arc::clone(&gate),
+        }),
+        Arc::new(OwnDataSource {
+            tracks: make_tracks("Graph", 1..=40),
+        }),
+    ];
+    let (server, service, resolver, _) = harness(NavidromeMode::Owned(HashSet::new()), sources).await;
+    (server, Arc::new(service), resolver, gate)
+}
+
+fn seed_named(title: &str) -> RadioSeed {
+    RadioSeed::new("Seed Artist", title, Some(200), None)
+}
+
+// Over the memory kept, a rest still being made stays, older than the finished ones or not:
+// dropping it would free nothing it holds and leave its listener without the rest of their radio.
 #[tokio::test]
 async fn a_rest_still_being_made_is_never_dropped_for_the_memory_kept() {
-    let (_server, service, resolver, gate) = gated_radios().await;
-    let started = UNFINISHED_PARTS + 4;
-    let mut tokens = Vec::new();
-    for _ in 0..started {
-        let (_, token) = service.start(asked_for(plain_seed(), &resolver, 30)).await;
-        tokens.push(token.expect("a follow-up token"));
+    let (_server, service, resolver, gate) = seed_gated_radios().await;
+    let (_, slow) = service
+        .start(asked_by("slow", seed_named("Slow"), &resolver))
+        .await;
+    let slow = slow.expect("a follow-up token");
+    let mut finished = Vec::new();
+    for _ in 0..2 {
+        let (_, token) = service.start(asked_for(seed_named("Quick"), &resolver, 30)).await;
+        let token = token.expect("a follow-up token");
+        assert!(rest_of(service.follow_up(&token, Some("alice")).await).is_some());
+        finished.push(token);
+        service.set_follow_up_bytes_at_most(service.follow_up_bytes() * 5 / 4);
     }
-    assert_eq!(service.follow_ups_kept(), started, "past the memory, all stay");
 
+    assert_eq!(service.follow_ups_kept(), 2, "the older finished one went");
+    assert!(rest_of(service.follow_up(&finished[0], Some("alice")).await).is_none());
     gate.add_permits(1);
+    assert!(rest_of(service.follow_up(&slow, Some("slow")).await).is_some());
+}
+
+/// Waits until `expected` rests are being made.
+async fn until_making(service: &SongRadioService, expected: usize) {
     tokio::time::timeout(Duration::from_secs(60), async {
-        while service.follow_ups_kept() == started {
+        while service.follow_ups_being_made() != expected {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
-    .expect("the finished rest is dropped");
-    assert_eq!(service.follow_ups_kept(), started - 1);
-    let waiting = service.follow_up(&tokens[1], Some("alice"));
-    gate.add_permits(started);
-    assert!(rest_of(waiting.await).is_some());
+    .unwrap_or_else(|_| panic!("{} being made, not {expected}", service.follow_ups_being_made()));
+}
+
+// With every slot taken, the next radio comes whole and with no token, the same one an app that
+// takes its radio in one part gets; once the rests are done, radios come in two parts again.
+#[tokio::test]
+async fn a_radio_past_the_ones_being_made_comes_whole_with_no_token() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (sources, asked) = two_part_sources(1..=40, &gate);
+    let (_server, service, resolver, _) =
+        harness(NavidromeMode::Owned(owned_keys("Graph", 1..=40)), sources).await;
+    let service = Arc::new(service);
+    for i in 0..FOLLOW_UPS_MADE_AT_ONCE {
+        let ask = asked_by(&format!("listener{i}"), plain_seed(), &resolver);
+        let (head, token) = service.start(ask).await;
+        assert_eq!(head.len(), HEAD_SONGS as usize);
+        assert!(token.is_some(), "slot {i}");
+    }
+    assert_eq!(service.follow_ups_being_made(), FOLLOW_UPS_MADE_AT_ONCE);
+
+    let one_more = service.start(asked_by("late", plain_seed(), &resolver));
+    tokio::pin!(one_more);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while asked.load(Ordering::SeqCst) <= FOLLOW_UPS_MADE_AT_ONCE {
+            assert!(futures::poll!(&mut one_more).is_pending());
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the last one asks its sources too");
+    assert_eq!(service.follow_ups_kept(), FOLLOW_UPS_MADE_AT_ONCE);
+    gate.add_permits(1_000);
+    let (songs, token) = one_more.await;
+
+    assert!(token.is_none());
+    let one_part = service
+        .build(
+            &plain_seed(),
+            30,
+            Some("late"),
+            &IndexMap::new(),
+            &IgnoreCaseKeys::default(),
+            &resolver,
+            true,
+            None,
+        )
+        .await;
+    assert_eq!(keys(&songs), keys(&one_part));
+    assert_eq!(songs.len(), 30);
+
+    until_making(&service, 0).await;
+    let (_, token) = service.start(asked_by("late", plain_seed(), &resolver)).await;
+    assert!(token.is_some(), "a slot is free again");
+}
+
+#[tokio::test]
+async fn a_finished_rest_gives_its_slot_back() {
+    let (_server, service, resolver, gate) = seed_gated_radios().await;
+    let (_, token) = service.start(asked_for(seed_named("Slow"), &resolver, 30)).await;
+    assert_eq!(service.follow_ups_being_made(), 1);
+    gate.add_permits(1);
+    assert!(rest_of(service.follow_up(&token.expect("a token"), Some("alice")).await).is_some());
+    assert_eq!(service.follow_ups_kept(), 1, "the rest itself stays");
+    until_making(&service, 0).await;
+}
+
+#[tokio::test]
+async fn a_rest_whose_source_failed_gives_its_slot_back() {
+    let (_server, service, resolver, gate) = seed_gated_radios().await;
+    let (_, token) = service
+        .start(asked_for(seed_named("Broken"), &resolver, 30))
+        .await;
+    assert!(token.is_some());
+    assert_eq!(service.follow_ups_being_made(), 1);
+    gate.add_permits(1);
+    until_making(&service, 0).await;
+}
+
+// The draw panics while the rest is made: its slot comes back though the broken rest is still kept.
+#[tokio::test]
+async fn a_rest_that_panicked_gives_its_slot_back() {
+    let (_server, service, resolver, gate) = seed_gated_radios().await;
+    let ask = SourceAsk {
+        client_order: false,
+        ..asked_for(seed_named("Slow"), &resolver, 30)
+    };
+    let (_, token) = service.start(ask).await;
+    assert!(token.is_some());
+    assert_eq!(service.follow_ups_being_made(), 1);
+    let panicked = Arc::new(AtomicUsize::new(0));
+    let panics = Arc::clone(&panicked);
+    service.set_randomizer(Arc::new(move || -> Box<dyn RadioRandom> {
+        panics.fetch_add(1, Ordering::SeqCst);
+        panic!("the draw broke")
+    }));
+    gate.add_permits(1);
+    until_making(&service, 0).await;
+    assert_eq!(panicked.load(Ordering::SeqCst), 1);
+    assert_eq!(service.follow_ups_kept(), 1);
+}
+
+// Dropped before its work began, or while it waits for a source.
+#[tokio::test]
+async fn a_dropped_rest_gives_its_slot_back() {
+    for turns in [0, 50] {
+        let (_server, service, resolver, _gate) = seed_gated_radios().await;
+        let (_, token) = service.start(asked_for(seed_named("Slow"), &resolver, 30)).await;
+        assert!(token.is_some());
+        for _ in 0..turns {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(service.follow_ups_being_made(), 1);
+        service.set_follow_up_kept(Duration::ZERO);
+        service.sweep(chrono::Utc::now());
+        assert_eq!(service.follow_ups_kept(), 0);
+        until_making(&service, 0).await;
+    }
+}
+
+// One listener starting radio after radio gives up their own older ones, never another's, so the
+// slots are never all theirs.
+#[tokio::test]
+async fn a_listener_starting_radio_after_radio_gives_up_their_oldest_being_made() {
+    let (_server, service, resolver, gate) = seed_gated_radios().await;
+    let (_, bobs) = service
+        .start(asked_by("bob", seed_named("Slow"), &resolver))
+        .await;
+    let mut alices = Vec::new();
+    for _ in 0..FOLLOW_UPS_MADE_AT_ONCE * 2 {
+        let (_, token) = service.start(asked_for(seed_named("Slow"), &resolver, 30)).await;
+        alices.push(token.expect("a follow-up token"));
+        until_making(&service, 1 + alices.len().min(FOLLOW_UPS_MADE_PER_LISTENER)).await;
+    }
+    assert_eq!(service.follow_ups_kept(), 1 + FOLLOW_UPS_MADE_PER_LISTENER);
+    gate.add_permits(1 + FOLLOW_UPS_MADE_PER_LISTENER);
+    let given_up = alices.len() - FOLLOW_UPS_MADE_PER_LISTENER;
+    for (i, token) in alices.iter().enumerate() {
+        let rest = rest_of(service.follow_up(token, Some("alice")).await);
+        assert_eq!(rest.is_some(), i >= given_up, "radio {i}");
+    }
+    let bobs = bobs.expect("a follow-up token");
+    assert!(rest_of(service.follow_up(&bobs, Some("bob")).await).is_some());
 }
