@@ -1,22 +1,21 @@
 # Octo Family
 
 Octo Family gives the people you share your music with accounts of their own. Each member
-gets a library of their own in Navidrome for the songs they ask for, beside the music you
-share with them.
+gets a library of their own for the songs they ask for, beside the music you share with them.
+It works with Octo's own music server and with Navidrome.
 
 ## Where members' music lives
 
 By default members' music is kept next to your library, in a folder named `.octo-family`
-inside your music folder (the one Octo downloads to and Navidrome scans). Octo and Navidrome
-already see that folder at the same path, so there is nothing to set up: no extra volume, no
-extra folder on the host.
+inside your music folder (the one Octo downloads to). There is nothing to set up: no extra
+volume, no extra folder on the host. With Navidrome, Octo and Navidrome already see that folder
+at the same path.
 
-- Each member's songs are in `.octo-family/<username>`, which is that member's own library in
-  Navidrome.
+- Each member's songs are in `.octo-family/<username>`, which is that member's own library.
 - A song two members want is kept once, in `.octo-family/.pool`, and linked into each
   member's folder.
-- Your own library leaves the folder out. Navidrome skips folders whose names start with a
-  dot, and when Family is turned on Octo also adds the line `.octo-family/` to the
+- Your own library leaves the folder out. Octo's own server never reads it as part of yours.
+  Navidrome skips folders whose names start with a dot, and when Family is turned on Octo also adds the line `.octo-family/` to the
   `.ndignore` file in your music folder, so the folder stays out even if Navidrome is set to
   scan such folders. Octo only adds that one line; anything else in the file stays as it was.
 - Octo's own work on your library (covers, lyrics, explicit marks) leaves the folder out too.
@@ -25,9 +24,10 @@ When you turn Family on, Octo saves the folder it uses as `Family:MembersPath` i
 settings. If Octo later finds your music somewhere else, members' music does not move.
 
 To keep members' music somewhere else, choose **Somewhere else** when you turn Family on and
-give a full folder path. Mount that folder at the same path in both the octo and navidrome
-containers (`docker-compose.yml` has a commented example). Octo checks that it can write
-there when you turn Family on, and that Navidrome can see it when you add the first member.
+give a full folder path. Mount that folder in the octo container, and with Navidrome at the same
+path in the navidrome container too (`docker-compose.yml` has a commented example). Octo checks
+that it can write there when you turn Family on, and that Navidrome, if you use it, can see it
+when you add the first member.
 Once members have music of their own, the folder stays where it is: Octo never moves
 members' files.
 
@@ -71,7 +71,7 @@ Removing a member takes away their own library and their sign-in on the Family p
 happens to their songs is your choice: kept aside, added to the shared library, or deleted.
 Shared music is never touched.
 
-Their Navidrome account goes too, unless you turn on **Keep their account and password**.
+Their account (in Octo, or in Navidrome) goes too, unless you turn on **Keep their account and password**.
 Then the account stays with the password they chose, so their apps keep signing in, and it
 keeps the shared libraries they saw. They lose their family settings and their open requests
 are closed; from then on what they add goes to the shared library, as for anyone outside the
