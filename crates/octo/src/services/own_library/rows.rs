@@ -26,6 +26,7 @@ use super::id_moves;
 use super::kinds::{CreatedSource, IdOrigin, MissingKind, ReadErrorKind, Taint};
 use super::meta::{self, LibraryRow};
 use super::scanner::{AlbumDates, ReadFile, ReaderSet};
+use super::schema;
 use super::seam_types::{FsStat, to_stored};
 use super::walk::{FolderSeen, SidecarSeen};
 
@@ -831,8 +832,19 @@ pub fn pair_missing(conn: &Connection, lib: i64, file: &ReadFile) -> Result<Opti
         }))
 }
 
-/// Rewrites a song's artist and genre links from its facts.
+/// The people a song is found under besides the names on it, from its artist links.
+fn searched_credits(conn: &Connection, sk: i64) -> rusqlite::Result<String> {
+    conn.prepare_cached(&format!(
+        "SELECT {} FROM song s WHERE s.sk = ?1",
+        schema::song_credits_sql("s")
+    ))?
+    .query_row([sk], |row| row.get(0))
+}
+
+/// Rewrites a song's artist and genre links from its facts, and what search finds it under when
+/// its other credits changed.
 pub fn write_links(conn: &Connection, sk: i64, facts: &SongFacts, now_ms: i64) -> Result<(), LibraryError> {
+    let before = searched_credits(conn, sk)?;
     conn.execute("DELETE FROM song_artist WHERE sk = ?1", [sk])?;
     for (position, credit) in facts.credits.iter().enumerate() {
         let rk = ensure_artist(conn, credit, now_ms)?;
@@ -841,6 +853,14 @@ pub fn write_links(conn: &Connection, sk: i64, facts: &SongFacts, now_ms: i64) -
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![sk, rk, credit.role, credit.sub_role, position as i64],
         )?;
+    }
+    if searched_credits(conn, sk)? != before {
+        for table in schema::SEARCH_TABLES
+            .iter()
+            .filter(|table| table.content == "song")
+        {
+            table.refill(conn, sk)?;
+        }
     }
     conn.execute("DELETE FROM song_genre WHERE sk = ?1", [sk])?;
     for (position, name) in facts.genres.iter().enumerate() {
@@ -858,17 +878,19 @@ struct Found {
     key: i64,
 }
 
-/// The artist row holding a credit's id as its live id, facts kept current; with none, a new row
+/// The artist row holding a credit's id as its live id, facts kept current (a song that does not
+/// name the artist's sort name or MusicBrainz id leaves the one another song gave); with none, a new row
 /// (whose insert drops an alias of the same id). An alias never names the row here: an artist
 /// merged away is filed under its own id again, never under the row it merged into.
 pub fn ensure_artist(conn: &Connection, credit: &ArtistCredit, now_ms: i64) -> Result<i64, LibraryError> {
     if let Some(key) = id_authority::live_key(conn, IdKind::Artist, &credit.artist_id)? {
         let found = Found { key };
         conn.execute(
-            "UPDATE artist SET name = ?1, name_key = ?2, sort_artist_name = ?3,
-                 order_artist_name = ?4, mbz_artist_id = ?5, updated_utc = ?6
-             WHERE rk = ?7 AND (name != ?1 OR sort_artist_name != ?3 OR order_artist_name != ?4
-                 OR mbz_artist_id != ?5)",
+            "UPDATE artist SET name = ?1, name_key = ?2, order_artist_name = ?4, updated_utc = ?6,
+                 sort_artist_name = CASE WHEN ?3 = '' THEN sort_artist_name ELSE ?3 END,
+                 mbz_artist_id = CASE WHEN ?5 = '' THEN mbz_artist_id ELSE ?5 END
+             WHERE rk = ?7 AND (name != ?1 OR order_artist_name != ?4
+                 OR (?3 != '' AND sort_artist_name != ?3) OR (?5 != '' AND mbz_artist_id != ?5))",
             params![
                 credit.name,
                 ids::go_lower(&credit.name),

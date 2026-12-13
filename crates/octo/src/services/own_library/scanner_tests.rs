@@ -797,6 +797,51 @@ async fn a_first_scan_that_was_stopped_goes_on_with_the_files_times() {
 }
 
 #[tokio::test]
+async fn songs_and_albums_are_found_by_everyone_credited_on_them() {
+    let kit = Kit::new().await;
+    let tagged = |composer: &str| format!("{};composer={composer}", song("Air", "Suites", "Orchestra", 1));
+    kit.fs.write("A/1.flac", &tagged("Johann Sebastian Bach"), ns(1));
+    kit.whole_pass().await;
+    let found = async |table: &str, name: &str| -> i64 {
+        kit.query_with(
+            &format!("SELECT COUNT(*) FROM {table}_fts WHERE {table}_fts MATCH ?1"),
+            name.to_string(),
+            |row| row.get(0),
+        )
+        .await
+    };
+    for table in ["song", "album"] {
+        assert_eq!(found(table, "bach").await, 1, "{table}");
+        assert_eq!(found(table, "orchestra").await, 1, "{table}");
+    }
+    kit.fs.write("A/1.flac", &tagged("Edvard Grieg"), ns(5_000));
+    kit.whole_pass().await;
+    for table in ["song", "album"] {
+        assert_eq!(found(table, "grieg").await, 1, "{table}");
+        assert_eq!(found(table, "bach").await, 0, "{table}");
+    }
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn an_artist_keeps_the_sort_name_one_of_their_songs_gives() {
+    let kit = Kit::new().await;
+    let plain = song("One", "Al", "Glenn Gould", 1);
+    let sorted = format!("{};artistsort=Gould, Glenn", song("Two", "Al", "Glenn Gould", 2));
+    kit.fs.write("A/1.flac", &sorted, ns(1));
+    kit.fs.write("A/2.flac", &plain, ns(1));
+    kit.whole_pass().await;
+    let sort_name: String = kit
+        .query(
+            "SELECT sort_artist_name FROM artist WHERE name = 'Glenn Gould'",
+            |row| row.get(0),
+        )
+        .await;
+    assert_eq!(sort_name, "Gould, Glenn");
+    kit.close().await;
+}
+
+#[tokio::test]
 async fn a_first_scan_keeps_a_date_from_navidrome_and_never_dates_a_file_ahead_of_now() {
     let kit = Kit::new().await;
     kit.fs.write(

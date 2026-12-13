@@ -651,6 +651,25 @@ fn first_tag_sql(row: &str, tag: &str) -> String {
     format!("coalesce(CASE WHEN json_valid({row}.tags) THEN json_extract({row}.tags, '$.{tag}[0]') END, '')")
 }
 
+/// The people credited on song `row` that its artist and album artist do not name: guests,
+/// composers, conductors.
+pub fn song_credits_sql(row: &str) -> String {
+    format!(
+        "coalesce((SELECT group_concat(n, ' ') FROM (SELECT DISTINCT ar.name AS n
+             FROM song_artist sa JOIN artist ar ON ar.rk = sa.rk
+             WHERE sa.sk = {row}.sk AND instr({row}.artist || ' ' || {row}.album_artist, ar.name) = 0)), '')"
+    )
+}
+
+/// The people credited on album `row` that its album artist does not name.
+fn album_credits_sql(row: &str) -> String {
+    format!(
+        "coalesce((SELECT group_concat(n, ' ') FROM (SELECT DISTINCT json_extract(c.value, '$.name') AS n
+             FROM json_each(CASE WHEN json_valid({row}.credits) THEN {row}.credits ELSE '[]' END) c
+             WHERE instr({row}.album_artist, json_extract(c.value, '$.name')) = 0)), '')"
+    )
+}
+
 /// One of the three search tables: where its rows come from and what they hold.
 pub struct SearchTable {
     /// The table searched for; its search table is `<content>_fts`.
@@ -660,7 +679,7 @@ pub struct SearchTable {
     names: &'static [&'static str],
     /// The other columns a row's search text and place are made from.
     others: &'static str,
-    /// The sort names, versions and subtitles of a row.
+    /// The sort names, versions, subtitles and other credited people of a row.
     extra: fn(&str) -> String,
     /// Whether a person can find the row.
     present: fn(&str) -> String,
@@ -682,11 +701,12 @@ pub const SEARCH_TABLES: &[SearchTable] = &[
         content: "album",
         key: "ak",
         names: &["name", "album_artist"],
-        others: "sort_album_name, sort_album_artist_name, tags, missing_since, lib",
+        others: "sort_album_name, sort_album_artist_name, tags, credits, missing_since, lib",
         extra: |row| {
             format!(
-                "trim({row}.sort_album_name || ' ' || {row}.sort_album_artist_name || ' ' || {})",
-                first_tag_sql(row, "albumversion")
+                "trim({row}.sort_album_name || ' ' || {row}.sort_album_artist_name || ' ' || {} || ' ' || {})",
+                first_tag_sql(row, "albumversion"),
+                album_credits_sql(row)
             )
         },
         present: |row| format!("{row}.missing_since IS NULL"),
@@ -701,9 +721,11 @@ pub const SEARCH_TABLES: &[SearchTable] = &[
         extra: |row| {
             format!(
                 "trim({row}.sort_title || ' ' || {row}.sort_album_name || ' ' || {row}.sort_artist_name \
-                 || ' ' || {row}.sort_album_artist_name || ' ' || {row}.disc_subtitle || ' ' || {} || ' ' || {})",
+                 || ' ' || {row}.sort_album_artist_name || ' ' || {row}.disc_subtitle || ' ' || {} || ' ' || {} \
+                 || ' ' || {})",
                 first_tag_sql(row, "subtitle"),
-                first_tag_sql(row, "albumversion")
+                first_tag_sql(row, "albumversion"),
+                song_credits_sql(row)
             )
         },
         present: |row| format!("{row}.rel_path IS NOT NULL AND {row}.outside_root = 0"),
@@ -712,6 +734,12 @@ pub const SEARCH_TABLES: &[SearchTable] = &[
 ];
 
 impl SearchTable {
+    /// Writes one row of `content` into its search table again.
+    pub fn refill(&self, conn: &rusqlite::Connection, key: i64) -> rusqlite::Result<()> {
+        conn.prepare_cached(&self.fill_sql())?.execute([key - 1, key])?;
+        Ok(())
+    }
+
     fn columns(&self) -> String {
         format!("{}, extra, joined, lib", self.names.join(", "))
     }
