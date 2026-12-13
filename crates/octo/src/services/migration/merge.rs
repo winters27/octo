@@ -123,7 +123,8 @@ pub(super) fn same_there(
     id: &str,
     theirs: &serde_json::Value,
 ) -> rusqlite::Result<bool> {
-    Ok(noted(conn, kind, owner, id)?.is_some_and(|last| last.theirs == theirs.to_string()))
+    let theirs = theirs.to_string();
+    Ok(noted(conn, kind, owner, id)?.is_some_and(|last| last.theirs == theirs))
 }
 
 /// What is noted of a secret: enough to tell whether it changed, never the secret.

@@ -39,10 +39,7 @@ pub async fn unmatched(user_data: &UserDataService) -> Result<Unmatched, Migrati
     let Some(store) = user_data.live_store() else {
         return Ok(Unmatched::default());
     };
-    store
-        .read(|conn| Ok(read(conn)?))
-        .await
-        .map_err(|error| failed(&error))
+    store.read(read).await.map_err(|error| failed(&error))
 }
 
 /// The `moved_state` kind that says, for each library, when Octo last looked for its music.
@@ -66,16 +63,15 @@ pub(super) async fn scanned_libraries(
     }
     let waiting: Vec<i64> = kept
         .read(|conn| {
-            Ok(conn
-                .prepare(
-                    "SELECT DISTINCT p.library_id FROM pending_source_alias p
+            conn.prepare(
+                "SELECT DISTINCT p.library_id FROM pending_source_alias p
                      LEFT JOIN moved_state t ON t.source_kind = p.source_kind AND t.kind = ?1
                          AND t.owner = '' AND t.source_id = CAST(p.library_id AS TEXT)
                      WHERE p.source_kind = 'navidrome' AND p.bound_id IS NULL
                        AND (t.ours IS NULL OR t.ours < p.created_utc)",
-                )?
-                .query_map([TRIED], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?)
+            )?
+            .query_map([TRIED], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()
         })
         .await
         .map_err(|error| failed(&error))?;

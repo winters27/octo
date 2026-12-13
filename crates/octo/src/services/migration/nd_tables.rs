@@ -147,9 +147,9 @@ fn no_date(cell: &Value) -> bool {
 /// before 1970 (Go's zero time is year 1), answer None.
 pub(super) fn navidrome_ms(value: ValueRef<'_>) -> Option<i64> {
     let number = |n: i64| match n.unsigned_abs() {
-        ..100_000_000_000 => n.saturating_mul(1_000),
-        ..100_000_000_000_000 => n,
-        ..100_000_000_000_000_000 => n / 1_000,
+        0..100_000_000_000 => n.saturating_mul(1_000),
+        100_000_000_000..100_000_000_000_000 => n,
+        100_000_000_000_000..100_000_000_000_000_000 => n / 1_000,
         _ => n / 1_000_000,
     };
     let ms = match value {

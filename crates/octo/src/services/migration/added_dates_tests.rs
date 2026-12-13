@@ -226,7 +226,7 @@ impl Move {
             .own_library
             .live_store()
             .expect("open library")
-            .read(move |conn| Ok(read(conn)?))
+            .read(read)
             .await
             .expect("read")
     }

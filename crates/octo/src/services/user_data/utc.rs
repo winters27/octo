@@ -95,7 +95,7 @@ pub const ONE_DATE_FORMAT_SQL: &str = concat!(
     one_date_format_sql!("play_queue", "changed_utc"),
     one_date_format_sql!("bookmark", "created_utc", "updated_utc"),
     one_date_format_sql!("share", "created_utc", "updated_utc", "expires_utc"),
-    one_date_format_sql!("pending_source_alias", "created_utc"),
+    one_date_format_sql!("pending_source_alias", "created_utc", "bound_utc"),
     one_date_format_in_json_sql!("carry_log", "old_row", "starred_utc", "last_played_utc"),
     one_date_format_in_json_sql!("carry_log", "new_row", "starred_utc", "last_played_utc"),
 );

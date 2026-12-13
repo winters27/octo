@@ -340,7 +340,7 @@ async fn bind_unbound_aliases(
         return Ok(SourceAliasReconcileOutcome::default());
     };
     let links = kept
-        .read(|conn| Ok(editions::read(conn)?))
+        .read(editions::read)
         .await
         .map_err(|e| MigrationError::Failed(format!("Could not read the albums moved songs were in: {e}")))?;
     if unbound.is_empty() && !links.look_again {

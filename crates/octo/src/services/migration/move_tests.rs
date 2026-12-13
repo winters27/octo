@@ -623,6 +623,16 @@ async fn a_second_library_moved_before_octos_library_runs_is_added_at_its_first_
             .all(|row| !old.contains(row[0].as_deref().unwrap_or_default())),
         "june's playlist names the songs of library 2 as Octo knows them"
     );
+    let shared = kit
+        .ask("SELECT entry_ids_json FROM share WHERE description = 'A playlist'")
+        .await;
+    let shared: Vec<String> = serde_json::from_str(shared[0][0].as_deref().expect("ids")).expect("ids");
+    let different: HashSet<&String> = shared.iter().collect();
+    assert_eq!(
+        (shared.len(), different.len()),
+        (7, 6),
+        "a shared playlist keeps the song it holds twice once Octo knows it"
+    );
     kit.end().await;
 }
 
@@ -992,9 +1002,24 @@ fn dates_an_older_octo_kept_are_rewritten_in_the_one_format() {
         )
         .expect("undo note");
     }
+    conn.execute_batch(
+        "INSERT INTO playlist (id, owner, name, created_utc, updated_utc)
+             VALUES ('p', 'a', 'Matched', '2026-12-11T15:55:48Z', '2026-12-11T15:57:47Z');
+         INSERT INTO pending_source_alias (source_kind, item_type, source_id, bound_id, bound_utc, created_utc)
+             VALUES ('navidrome', 'song', 's', 'o', '2026-12-11T15:57:47Z', '2026-12-11T15:55:48Z');",
+    )
+    .expect("an older move");
     for step in steps(true) {
         conn.execute_batch(step.sql).expect("rewrite");
     }
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT p.updated_utc FROM playlist p JOIN pending_source_alias a ON a.bound_utc = p.updated_utc"
+        ),
+        [[Some("2026-12-11T15:57:47.000Z".to_string())]],
+        "a playlist last written when its songs were matched still shows it"
+    );
     let found = rows_of(
         &conn,
         "SELECT a.starred_utc, a.last_played_utc, json_extract(c.old_row, '$.starred_utc'),
