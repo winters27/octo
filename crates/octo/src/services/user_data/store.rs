@@ -1733,10 +1733,13 @@ impl UserDataStore {
         Ok(found)
     }
 
-    /// Whether any ID in `candidate_ids` appears on at least one manual public playlist
-    /// (`public = 1 AND rules_json IS NULL`), either directly via `playlist_track.song_id` or
-    /// through an `external_track` whose `bound_song_id` matches.
-    pub async fn song_on_public_playlist(&self, candidate_ids: &[String]) -> Result<bool, UserDataError> {
+    /// Distinct owners of manual public playlists (`public = 1 AND rules_json IS NULL`) that
+    /// contain any ID in `candidate_ids`, either directly via `playlist_track.song_id` or through
+    /// an `external_track` whose `bound_song_id` matches.
+    pub async fn public_playlist_owners_for_songs(
+        &self,
+        candidate_ids: &[String],
+    ) -> Result<Vec<String>, UserDataError> {
         let ids: Vec<String> = candidate_ids
             .iter()
             .map(|id| id.trim())
@@ -1744,44 +1747,43 @@ impl UserDataStore {
             .map(str::to_string)
             .collect();
         if ids.is_empty() || !self.exists_or_open() {
-            return Ok(false);
+            return Ok(Vec::new());
         }
         let store = self.ensure_open().await?;
         let json_ids = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string());
-        let found = store
+        let owners = store
             .read(move |conn| {
-                let direct: Option<i64> = conn
-                    .query_row(
-                        "SELECT 1
-                         FROM playlist_track pt
-                         JOIN playlist p ON p.id = pt.playlist_id
-                         WHERE p.public = 1 AND p.rules_json IS NULL
-                           AND pt.song_id IN (SELECT value FROM json_each(?1))
-                         LIMIT 1",
-                        [&json_ids],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                if direct.is_some() {
-                    return Ok(true);
-                }
-                let bound: Option<i64> = conn
-                    .query_row(
-                        "SELECT 1
-                         FROM external_track et
-                         JOIN playlist_track pt ON pt.song_id = et.ext_id
-                         JOIN playlist p ON p.id = pt.playlist_id
-                         WHERE p.public = 1 AND p.rules_json IS NULL
-                           AND et.bound_song_id IN (SELECT value FROM json_each(?1))
-                         LIMIT 1",
-                        [&json_ids],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                Ok(bound.is_some())
+                let mut stmt = conn.prepare(
+                    "SELECT DISTINCT p.owner
+                     FROM playlist_track pt
+                     JOIN playlist p ON p.id = pt.playlist_id
+                     WHERE p.public = 1 AND p.rules_json IS NULL
+                       AND pt.song_id IN (SELECT value FROM json_each(?1))
+                     UNION
+                     SELECT DISTINCT p.owner
+                     FROM external_track et
+                     JOIN playlist_track pt ON pt.song_id = et.ext_id
+                     JOIN playlist p ON p.id = pt.playlist_id
+                     WHERE p.public = 1 AND p.rules_json IS NULL
+                       AND et.bound_song_id IN (SELECT value FROM json_each(?1))",
+                )?;
+                let rows = stmt
+                    .query_map([&json_ids], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
             })
             .await?;
-        Ok(found)
+        Ok(owners)
+    }
+
+    /// Whether any ID in `candidate_ids` appears on at least one manual public playlist
+    /// (`public = 1 AND rules_json IS NULL`), either directly via `playlist_track.song_id` or
+    /// through an `external_track` whose `bound_song_id` matches.
+    pub async fn song_on_public_playlist(&self, candidate_ids: &[String]) -> Result<bool, UserDataError> {
+        Ok(!self
+            .public_playlist_owners_for_songs(candidate_ids)
+            .await?
+            .is_empty())
     }
 
     /// Creates a new manual playlist with optional initial `song_ids`.

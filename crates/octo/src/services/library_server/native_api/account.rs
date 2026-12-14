@@ -76,25 +76,38 @@ impl LibraryServer {
             }));
         };
         let scope = call.scope();
-        let (songs, items) = match self.native_library() {
+        let library = self.native_library();
+        let (songs, items) = match &library {
             Some(library) => {
-                let songs = library
-                    .query
-                    .get_songs_by_ids(record.song_ids.clone(), scope.clone())
+                let songs = self
+                    .get_songs_by_ids_for_play_queue(&library.query, &record.song_ids, &scope)
                     .await
                     .unwrap_or_default();
                 let ids: Vec<String> = songs.iter().map(|song| song.id.clone()).collect();
                 (
                     ids,
-                    self.native_song_values(&call.principal, &library, songs).await,
+                    self.native_song_values(&call.principal, library, songs).await,
                 )
             }
             None => (Vec::new(), Vec::new()),
         };
-        let current = record
-            .current_id
-            .as_ref()
-            .and_then(|id| songs.iter().position(|song| song == id))
+        let current_pos = match record.current_id.as_deref() {
+            Some(id) => {
+                if let Some(pos) = songs.iter().position(|song| song == id) {
+                    Some(pos)
+                } else if let Some(library) = &library {
+                    self.get_song_for(&library.query, id, &scope)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|song| songs.iter().position(|s| *s == song.id))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let current = current_pos
             .or_else(|| {
                 record
                     .current_index

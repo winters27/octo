@@ -252,7 +252,9 @@ impl Walk<'_, '_> {
                     }
                     if kind != NodeKind::Song {
                         let child_is_playlist = kind == NodeKind::Playlist;
+                        let is_manual = matches!(node.get("octoRules"), None | Some(Value::Null));
                         let child_public = child_is_playlist
+                            && is_manual
                             && owner_privacy::bypasses_playlist_song_privacy(
                                 node.get("public").and_then(Value::as_bool),
                             );
@@ -342,7 +344,9 @@ impl Walk<'_, '_> {
                     }
                     if kind != NodeKind::Song {
                         let child_is_playlist = kind == NodeKind::Playlist;
+                        let is_manual = child.attribute("octoRules").is_none();
                         let child_public = child_is_playlist
+                            && is_manual
                             && owner_privacy::bypasses_playlist_song_privacy(
                                 child
                                     .attribute("public")

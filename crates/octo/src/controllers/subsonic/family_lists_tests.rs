@@ -203,6 +203,22 @@ impl FakeNavidrome {
                     "entry": songs(&["s-clean", "s-alex", "s-alex-only"]),
                 }}))
             }
+            "getPlaylist" if query_value(request, "id").as_deref() == Some("p-alex-smart-public") => {
+                ok(json!({"playlist": {
+                    "id": "p-alex-smart-public", "name": "Alex's smart public", "owner": "alex",
+                    "public": true, "octoRules": "{\"all\":[]}",
+                    "songCount": 3, "duration": 420,
+                    "entry": songs(&["s-clean", "s-alex", "s-alex-only"]),
+                }}))
+            }
+            "getPlaylist" if query_value(request, "id").as_deref() == Some("p-alex-smart-public-obj") => {
+                ok(json!({"playlist": {
+                    "id": "p-alex-smart-public-obj", "name": "Alex's smart public", "owner": "alex",
+                    "public": true, "octoRules": {"all": []},
+                    "songCount": 3, "duration": 420,
+                    "entry": songs(&["s-clean", "s-alex", "s-alex-only"]),
+                }}))
+            }
             "getPlaylist" if query_value(request, "id").as_deref() == Some("p-own") => {
                 ok(json!({"playlist": {
                     "id": "p-own", "name": "Mine", "owner": "winters", "public": false,
@@ -1687,7 +1703,33 @@ async fn owner_privacy_marks_hidden_personal_tracks_honestly_on_playlists() {
     assert_eq!(own["playlist"]["songCount"], 1, "{own}");
     assert!(own["playlist"].get("octoHiddenPersonalCount").is_none(), "{own}");
 
-    // 5. With OwnerSeesMemberLibraries enabled, even private member playlists keep all tracks.
+    // 5. Public smart playlist (public: true + octoRules): never bypasses owner library privacy;
+    //    member personal tracks are still stripped and octoHiddenPersonalCount is reported in JSON and XML.
+    let smart_pub_json = f.json("winters", "getPlaylist?id=p-alex-smart-public-obj").await;
+    assert_eq!(
+        ids(&smart_pub_json["playlist"]["entry"]),
+        ["s-clean"],
+        "{smart_pub_json}"
+    );
+    assert_eq!(smart_pub_json["playlist"]["songCount"], 1, "{smart_pub_json}");
+    assert_eq!(smart_pub_json["playlist"]["duration"], 200, "{smart_pub_json}");
+    assert_eq!(
+        smart_pub_json["playlist"]["octoHiddenPersonalCount"], 2,
+        "{smart_pub_json}"
+    );
+
+    let smart_pub_xml = f
+        .get("winters", "getPlaylist?id=p-alex-smart-public")
+        .await
+        .text();
+    assert!(smart_pub_xml.contains("songCount=\"1\""), "{smart_pub_xml}");
+    assert!(smart_pub_xml.contains("duration=\"200\""), "{smart_pub_xml}");
+    assert!(
+        smart_pub_xml.contains("octoHiddenPersonalCount=\"2\""),
+        "{smart_pub_xml}"
+    );
+
+    // 6. With OwnerSeesMemberLibraries enabled, even private member playlists keep all tracks.
     let sees_libs = fixture_with(true, |family| {
         family.owner_sees_member_playlists = true;
         family.owner_sees_member_libraries = true;

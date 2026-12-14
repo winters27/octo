@@ -1225,7 +1225,7 @@ impl LibraryServer {
                 "User is not authorized for the given operation",
             ));
         }
-        let read_scope = super::manual_public_scope(&playlist, scope);
+        let read_scope = self.manual_public_scope(&playlist, scope).await;
         let (_, listed) = self
             .hydrate_playlist(&playlist, principal, scope)
             .await

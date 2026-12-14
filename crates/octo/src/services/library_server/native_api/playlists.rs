@@ -15,7 +15,7 @@ use super::super::query::{LibraryScope, SongItem};
 use super::catalog::{PRESENT_SONG, scope_sql, song_value, unique};
 use super::{CHUNK, Call, Page, Reply, RowPlan, Viewer, flag, sort_of, user_data_reply, value, values};
 use crate::services::accounts::Principal;
-use crate::services::user_data::{ItemType, PlaylistRecord, UpdatePlaylistPatch};
+use crate::services::user_data::{PlaylistRecord, UpdatePlaylistPatch};
 
 /// Most albums, artists and discs one add names, Navidrome's `maxContainerIDs`.
 const MAX_CONTAINERS: usize = 500;
@@ -309,11 +309,7 @@ impl LibraryServer {
                 None => Some(id.clone()),
             })
             .collect();
-        let read_scope = if record.public {
-            LibraryScope::All
-        } else {
-            viewer.scope.clone()
-        };
+        let read_scope = self.manual_public_scope(record, &viewer.scope).await;
         let live = self.live_song_ids(unique(lookups), &read_scope).await;
         let shows_outside = self.shows_outside();
         let mut out = Vec::with_capacity(record.song_ids.len());
@@ -482,7 +478,7 @@ impl LibraryServer {
         };
         let mut viewer = call.viewer();
         if !record.is_smart() && record.public {
-            viewer.scope = LibraryScope::All;
+            viewer.scope = self.manual_public_scope(&record, &viewer.scope).await;
         }
         let mut entries = self.track_refs(&viewer, &record).await;
         if let Some(place) = place {
@@ -557,20 +553,8 @@ impl LibraryServer {
             return Reply::bad_request("Too many albums, artists and discs in one add.");
         }
         let scope = call.scope();
-        let mut add = Vec::new();
+        let mut add = self.resolve_writable_playlist_song_ids(songs, &scope).await;
         let query = self.query_engine();
-        for song in songs {
-            let resolved = match &query {
-                Some(q) => q
-                    .resolve_entity_id(song.clone(), Some(ItemType::Song))
-                    .await
-                    .ok()
-                    .flatten()
-                    .map_or(song, |(_, live)| live),
-                None => song,
-            };
-            add.push(resolved);
-        }
         if let Some(q) = &query {
             for album in albums {
                 add.extend(

@@ -2636,5 +2636,349 @@ async fn public_playlist_cross_library_access_and_security_invariants() {
         .collect();
     assert_eq!(native_ids, vec!["song-alice-pub", shared_song_id.as_str()]);
 
+    // 8. Paired read endpoints: GET /api/queue, GET /api/song/{id}, getNowPlaying, getBookmarks.
+    let save_q_with_priv = get(
+        app,
+        &format!(
+            "/rest/savePlayQueue?{bob_auth}&f=json&id={shared_song_id}&id=song-alice-pub&id=song-alice-priv&current=song-alice-pub"
+        ),
+    )
+    .await;
+    assert_eq!(save_q_with_priv.envelope()["status"], "ok");
+
+    let native_q = send(
+        app,
+        Method::GET,
+        "/api/queue",
+        &[("X-ND-Authorization", &format!("Bearer {token}"))],
+    )
+    .await;
+    assert_eq!(native_q.status, StatusCode::OK, "{}", native_q.text());
+    let native_q_ids: Vec<&str> = native_q.json()["items"]
+        .as_array()
+        .expect("queue items")
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert_eq!(native_q_ids, vec![shared_song_id.as_str(), "song-alice-pub"]);
+    assert_eq!(native_q.json()["current"], 1);
+
+    let native_song_ok = send(
+        app,
+        Method::GET,
+        "/api/song/song-alice-pub",
+        &[("X-ND-Authorization", &format!("Bearer {token}"))],
+    )
+    .await;
+    assert_eq!(native_song_ok.status, StatusCode::OK, "{}", native_song_ok.text());
+    assert_eq!(native_song_ok.json()["id"], "song-alice-pub");
+
+    let native_song_denied = send(
+        app,
+        Method::GET,
+        "/api/song/song-alice-priv",
+        &[("X-ND-Authorization", &format!("Bearer {token}"))],
+    )
+    .await;
+    assert_eq!(native_song_denied.status, StatusCode::NOT_FOUND);
+
+    let np_set = get(
+        app,
+        &format!("/rest/scrobble?{bob_auth}&f=json&id=song-alice-pub&submission=false"),
+    )
+    .await;
+    assert_eq!(np_set.envelope()["status"], "ok");
+    let np_resp = get(app, &format!("/rest/getNowPlaying?{bob_auth}&f=json")).await;
+    let np_ids: Vec<&str> = np_resp.envelope()["nowPlaying"]["entry"]
+        .as_array()
+        .expect("nowPlaying entries")
+        .iter()
+        .filter_map(|e| e["id"].as_str())
+        .collect();
+    assert!(
+        np_ids.contains(&"song-alice-pub"),
+        "getNowPlaying must include public-playlist track: {np_ids:?}"
+    );
+
+    let bm_set = get(
+        app,
+        &format!("/rest/createBookmark?{bob_auth}&f=json&id=song-alice-pub&position=5000"),
+    )
+    .await;
+    assert_eq!(bm_set.envelope()["status"], "ok");
+    let bm_resp = get(app, &format!("/rest/getBookmarks?{bob_auth}&f=json")).await;
+    let bm_ids: Vec<&str> = bm_resp.envelope()["bookmarks"]["bookmark"]
+        .as_array()
+        .expect("bookmarks")
+        .iter()
+        .filter_map(|b| b["entry"]["id"].as_str())
+        .collect();
+    assert!(
+        bm_ids.contains(&"song-alice-pub"),
+        "getBookmarks must include public-playlist track: {bm_ids:?}"
+    );
+
+    // 9. Anti-laundering privilege escalation: Bob creating a public playlist with Alice's
+    //    private or public song IDs (via HTTP create/update/native add, OR even raw DB rows)
+    //    grants ZERO access to Alice's personal library via getPlaylist, stream, getSong,
+    //    getCoverArt, or createShare.
+    let bob_launder = get(
+        app,
+        &format!(
+            "/rest/createPlaylist?{bob_auth}&f=json&name=BobLaunder&public=true&songId=song-alice-priv&songId=song-alice-pub&songId={shared_song_id}"
+        ),
+    )
+    .await;
+    assert_eq!(bob_launder.envelope()["status"], "ok", "{}", bob_launder.text());
+    let bob_pl_id = bob_launder.envelope()["playlist"]["id"]
+        .as_str()
+        .expect("bob playlist id")
+        .to_string();
+    let bob_pl_entries: Vec<&str> = bob_launder.envelope()["playlist"]["entry"]
+        .as_array()
+        .expect("bob entries")
+        .iter()
+        .filter_map(|e| e["id"].as_str())
+        .collect();
+    assert_eq!(
+        bob_pl_entries,
+        vec![shared_song_id.as_str()],
+        "out-of-scope local song IDs must be rejected on createPlaylist"
+    );
+
+    let bob_upd = get(
+        app,
+        &format!("/rest/updatePlaylist?{bob_auth}&f=json&playlistId={bob_pl_id}&songIdToAdd=song-alice-priv"),
+    )
+    .await;
+    assert_eq!(bob_upd.envelope()["status"], "ok");
+    let bob_native_add = send_json(
+        app,
+        Method::POST,
+        &format!("/api/playlist/{bob_pl_id}/tracks"),
+        &[("X-ND-Authorization", &format!("Bearer {token}"))],
+        &json!({"ids": ["song-alice-priv", "song-alice-pub"]}),
+    )
+    .await;
+    assert_eq!(bob_native_add.status, StatusCode::OK);
+    assert_eq!(bob_native_add.json()["added"], 0);
+
+    // Even if raw rows were somehow present in playlist_track under Bob's public playlist,
+    // owner_library_scope("bob") = Only([1]) never grants access to Alice's library 2.
+    harness
+        .state
+        .user_data
+        .store()
+        .append_playlist_tracks(
+            &bob_pl_id,
+            vec!["song-alice-priv".to_string(), "song-alice-pub".to_string()],
+            &harness.state.user_data.now_utc_str(),
+        )
+        .await
+        .expect("seed raw launder rows");
+
+    let bob_pl_read = get(
+        app,
+        &format!("/rest/getPlaylist?{bob_auth}&f=json&id={bob_pl_id}"),
+    )
+    .await;
+    let bob_pl_read_ids: Vec<&str> = bob_pl_read.envelope()["playlist"]["entry"]
+        .as_array()
+        .expect("bob playlist read")
+        .iter()
+        .filter_map(|e| e["id"].as_str())
+        .collect();
+    assert_eq!(bob_pl_read_ids, vec![shared_song_id.as_str()]);
+
+    assert_eq!(
+        get(app, &format!("/rest/stream?{bob_auth}&f=json&id=song-alice-priv"))
+            .await
+            .envelope()["error"]["code"],
+        70
+    );
+    assert_eq!(
+        get(
+            app,
+            &format!("/rest/getSong?{bob_auth}&f=json&id=song-alice-priv")
+        )
+        .await
+        .envelope()["error"]["code"],
+        70
+    );
+    let priv_art_after_launder = get(
+        app,
+        &format!("/rest/getCoverArt?{bob_auth}&id=mf-song-alice-priv"),
+    )
+    .await;
+    assert!(priv_art_after_launder.header("etag").is_none());
+    let bob_own_share = get(
+        app,
+        &format!("/rest/createShare?{bob_auth}&f=json&id={bob_pl_id}"),
+    )
+    .await;
+    let bob_own_share_ids: Vec<&str> = bob_own_share.envelope()["shares"]["share"][0]["entry"]
+        .as_array()
+        .expect("bob share entries")
+        .iter()
+        .filter_map(|e| e["id"].as_str())
+        .collect();
+    assert_eq!(
+        bob_own_share_ids,
+        vec![shared_song_id.as_str()],
+        "createShare on Bob's own playlist must never leak Alice's tracks"
+    );
+
+    // 10. Immediate revocation: flipping public = false, removing the track, or deleting Alice's
+    //     public playlist immediately revokes Bob's access everywhere (even while Bob's raw row
+    //     still exists in Bob's own public playlist!).
+    let alice_auth = "u=alice&p=alice-password&v=1.16.1&c=octo-test";
+    let assert_bob_revoked = |label: &'static str| async move {
+        assert_eq!(
+            get(app, &format!("/rest/stream?{bob_auth}&f=json&id=song-alice-pub"))
+                .await
+                .envelope()["error"]["code"],
+            70,
+            "{label}: stream must be revoked"
+        );
+        assert_eq!(
+            get(
+                app,
+                &format!("/rest/getTranscodeDecision?{bob_auth}&f=json&mediaId=song-alice-pub")
+            )
+            .await
+            .envelope()["error"]["code"],
+            70,
+            "{label}: getTranscodeDecision must be revoked"
+        );
+        assert_eq!(
+            get(app, &format!("/rest/getSong?{bob_auth}&f=json&id=song-alice-pub"))
+                .await
+                .envelope()["error"]["code"],
+            70,
+            "{label}: getSong must be revoked"
+        );
+        let lyr = get(
+            app,
+            &format!("/rest/getLyricsBySongId?{bob_auth}&f=json&id=song-alice-pub"),
+        )
+        .await;
+        assert!(
+            !lyr.text().contains("Public playlist lyrics line"),
+            "{label}: getLyricsBySongId must be revoked"
+        );
+        let art = get(
+            app,
+            &format!("/rest/getCoverArt?{bob_auth}&id=mf-song-alice-pub_v1"),
+        )
+        .await;
+        assert!(
+            art.header("etag").is_none(),
+            "{label}: getCoverArt must be revoked"
+        );
+        let pq = get(app, &format!("/rest/getPlayQueue?{bob_auth}&f=json")).await;
+        let pq_ids: Vec<&str> = pq.envelope()["playQueue"]["entry"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e["id"].as_str())
+            .collect();
+        assert!(
+            !pq_ids.contains(&"song-alice-pub"),
+            "{label}: getPlayQueue must drop revoked track: {pq_ids:?}"
+        );
+        let nq = send(
+            app,
+            Method::GET,
+            "/api/queue",
+            &[("X-ND-Authorization", &format!("Bearer {token}"))],
+        )
+        .await;
+        let nq_ids: Vec<&str> = nq.json()["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert!(
+            !nq_ids.contains(&"song-alice-pub"),
+            "{label}: GET /api/queue must drop revoked track: {nq_ids:?}"
+        );
+        let ns = send(
+            app,
+            Method::GET,
+            "/api/song/song-alice-pub",
+            &[("X-ND-Authorization", &format!("Bearer {token}"))],
+        )
+        .await;
+        assert_eq!(
+            ns.status,
+            StatusCode::NOT_FOUND,
+            "{label}: GET /api/song/{{id}} must be revoked"
+        );
+    };
+
+    // 10a. Alice makes playlist private.
+    let make_priv = get(
+        app,
+        &format!(
+            "/rest/updatePlaylist?{alice_auth}&f=json&playlistId={}&public=false",
+            pub_pl.id
+        ),
+    )
+    .await;
+    assert_eq!(make_priv.envelope()["status"], "ok");
+    assert_bob_revoked("public=false").await;
+
+    // Restore public=true, then 10b: Alice removes song-alice-pub (index 0).
+    let make_pub = get(
+        app,
+        &format!(
+            "/rest/updatePlaylist?{alice_auth}&f=json&playlistId={}&public=true",
+            pub_pl.id
+        ),
+    )
+    .await;
+    assert_eq!(make_pub.envelope()["status"], "ok");
+    assert_eq!(
+        get(app, &format!("/rest/getSong?{bob_auth}&f=json&id=song-alice-pub"))
+            .await
+            .envelope()["status"],
+        "ok"
+    );
+    let remove_track = get(
+        app,
+        &format!(
+            "/rest/updatePlaylist?{alice_auth}&f=json&playlistId={}&songIndexToRemove=0",
+            pub_pl.id
+        ),
+    )
+    .await;
+    assert_eq!(remove_track.envelope()["status"], "ok");
+    assert_bob_revoked("track removed").await;
+
+    // Re-add song-alice-pub, then 10c: Alice deletes the playlist.
+    let re_add = get(
+        app,
+        &format!(
+            "/rest/updatePlaylist?{alice_auth}&f=json&playlistId={}&songIdToAdd=song-alice-pub",
+            pub_pl.id
+        ),
+    )
+    .await;
+    assert_eq!(re_add.envelope()["status"], "ok");
+    assert_eq!(
+        get(app, &format!("/rest/getSong?{bob_auth}&f=json&id=song-alice-pub"))
+            .await
+            .envelope()["status"],
+        "ok"
+    );
+    let del_pl = get(
+        app,
+        &format!("/rest/deletePlaylist?{alice_auth}&f=json&id={}", pub_pl.id),
+    )
+    .await;
+    assert_eq!(del_pl.envelope()["status"], "ok");
+    assert_bob_revoked("playlist deleted").await;
+
     harness.shutdown().await;
 }

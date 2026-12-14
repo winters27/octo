@@ -93,13 +93,25 @@ const SHARE_LASTS: chrono::Duration = chrono::Duration::days(365);
 /// The deepest `songOffset` a search reads, so a walk of a whole library reaches its last page.
 pub const MAX_SONG_OFFSET: usize = 1_000_000;
 
-/// A smart playlist's rules for `octoRules`: the stored rules in the widened form, or the stored
-/// JSON as it is when it can't be read as rules. None for a manual playlist.
-fn manual_public_scope(pl: &PlaylistRecord, scope: &LibraryScope) -> LibraryScope {
-    if !pl.is_smart() && pl.public {
-        LibraryScope::All
-    } else {
-        scope.clone()
+fn scope_union(a: &LibraryScope, b: &LibraryScope) -> LibraryScope {
+    match (a, b) {
+        (LibraryScope::All, _) | (_, LibraryScope::All) => LibraryScope::All,
+        (LibraryScope::Only(left), LibraryScope::Only(right)) => {
+            let mut combined = left.clone();
+            for id in right {
+                if !combined.contains(id) {
+                    combined.push(*id);
+                }
+            }
+            LibraryScope::Only(combined)
+        }
+    }
+}
+
+fn scope_contains(scope: &LibraryScope, lib: i64) -> bool {
+    match scope {
+        LibraryScope::All => true,
+        LibraryScope::Only(ids) => ids.contains(&lib),
     }
 }
 
@@ -118,6 +130,8 @@ fn is_readonly(pl: &PlaylistRecord, from_file: bool, principal: &Principal) -> b
             .is_some_and(|name| name.eq_ignore_ascii_case(&pl.owner))
 }
 
+/// A smart playlist's rules for `octoRules`: the stored rules in the widened form, or the stored
+/// JSON as it is when it can't be read as rules. None for a manual playlist.
 fn smart_rules_of(pl: &PlaylistRecord) -> Option<serde_json::Value> {
     match pl.rules()? {
         Ok(rules) => Some(rules.to_value()),
@@ -1419,7 +1433,7 @@ impl LibraryServer {
             return response::now_playing(fmt, &[]);
         };
         let ids: Vec<String> = active.iter().map(|s| s.song_id.clone()).collect();
-        let mut songs = match query.get_songs_by_ids(ids, scope.clone()).await {
+        let mut songs = match self.get_songs_by_ids_for_play_queue(&query, &ids, scope).await {
             Ok(s) => s,
             Err(e) => return map_query_error(fmt, e),
         };
@@ -1440,8 +1454,81 @@ impl LibraryServer {
     // Public-playlist cross-library authorization
     // -------------------------------------------------------------------------
 
+    /// Effective library scope of a playlist's owner: active admins see all libraries, active
+    /// non-admins see their assigned `library_ids`, and missing or disabled accounts see none.
+    async fn owner_library_scope(&self, owner: &str) -> LibraryScope {
+        match self.accounts.get_user_by_username(owner).await {
+            Ok(Some(user)) if !user.disabled => {
+                if user.is_admin {
+                    LibraryScope::All
+                } else {
+                    LibraryScope::Only(user.library_ids)
+                }
+            }
+            _ => LibraryScope::Only(Vec::new()),
+        }
+    }
+
+    /// Read scope for a playlist: manual public playlists union the caller's scope with the
+    /// playlist owner's actual library scope; private and smart playlists stay caller-scoped.
+    async fn manual_public_scope(&self, pl: &PlaylistRecord, scope: &LibraryScope) -> LibraryScope {
+        if !pl.is_smart() && pl.public {
+            if matches!(scope, LibraryScope::All) {
+                return LibraryScope::All;
+            }
+            let owner_scope = self.owner_library_scope(&pl.owner).await;
+            scope_union(scope, &owner_scope)
+        } else {
+            scope.clone()
+        }
+    }
+
+    /// Resolves raw song IDs submitted to playlist creation/update/add endpoints. Local library
+    /// IDs (and bound external tracks) are accepted only if `scope` can read them; unbound
+    /// external track IDs pass through unchanged.
+    async fn resolve_writable_playlist_song_ids(
+        &self,
+        raw_ids: Vec<String>,
+        scope: &LibraryScope,
+    ) -> Vec<String> {
+        let query = self.query_engine();
+        let mut out = Vec::with_capacity(raw_ids.len());
+        for sid in raw_ids {
+            let Some(q) = &query else {
+                out.push(sid);
+                continue;
+            };
+            if let Ok(Some((_, live))) = q.resolve_entity_id(sid.clone(), Some(ItemType::Song)).await {
+                if matches!(scope, LibraryScope::All)
+                    || q.get_song(live.clone(), scope.clone())
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    out.push(live);
+                }
+                continue;
+            }
+            if !matches!(scope, LibraryScope::All)
+                && let Ok(Some(ext)) = self.user_data.get_external_track(&sid).await
+                && let Some(bound_id) = ext.bound_song_id.as_deref()
+                && q.get_song(bound_id.to_string(), scope.clone())
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none()
+            {
+                continue;
+            }
+            out.push(sid);
+        }
+        out
+    }
+
     /// Whether `raw_id` (optionally carrying `mf-` and/or a `_<tag>` cache suffix) names a song
-    /// present on at least one manual public playlist (`public = 1 AND rules_json IS NULL`).
+    /// present on at least one manual public playlist (`public = 1 AND rules_json IS NULL`) whose
+    /// active owner's library scope actually includes the song's library.
     async fn song_readable_via_public_playlist(&self, raw_id: &str) -> bool {
         let trimmed = raw_id.trim();
         if trimmed.is_empty() {
@@ -1454,6 +1541,39 @@ impl LibraryServer {
         {
             initial.push(base.to_string());
         }
+        let Some(store) = self.own_library.live_store() else {
+            return false;
+        };
+        let lookup = initial.clone();
+        let resolved = store
+            .read(move |conn| {
+                for cand in &lookup {
+                    if let Some(resolved) = id_authority::resolve(conn, IdKind::Song, cand)? {
+                        let Ok(lib) = conn.query_row(
+                            "SELECT lib FROM song
+                             WHERE sk = ?1 AND missing_since IS NULL AND outside_root = 0",
+                            [resolved.key],
+                            |row| row.get::<_, i64>(0),
+                        ) else {
+                            return Ok(None);
+                        };
+                        let mut out = vec![resolved.live_id];
+                        let mut stmt = conn.prepare_cached("SELECT id FROM song_alias WHERE sk = ?1")?;
+                        let aliases = stmt
+                            .query_map([resolved.key], |row| row.get::<_, String>(0))?
+                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                        out.extend(aliases);
+                        return Ok(Some((lib, out)));
+                    }
+                }
+                Ok(None)
+            })
+            .await
+            .ok()
+            .flatten();
+        let Some((song_lib, resolved_ids)) = resolved else {
+            return false;
+        };
         let mut candidates = Vec::new();
         let mut seen = HashSet::new();
         let mut push_unique = |id: String| {
@@ -1465,40 +1585,26 @@ impl LibraryServer {
         for cand in &initial {
             push_unique(cand.clone());
         }
-        if let Some(store) = self.own_library.live_store() {
-            let lookup = initial.clone();
-            if let Ok(resolved_ids) = store
-                .read(move |conn| {
-                    let mut out = Vec::new();
-                    for cand in &lookup {
-                        if let Some(resolved) = id_authority::resolve(conn, IdKind::Song, cand)? {
-                            out.push(resolved.live_id);
-                            let mut stmt = conn.prepare_cached("SELECT id FROM song_alias WHERE sk = ?1")?;
-                            let aliases = stmt
-                                .query_map([resolved.key], |row| row.get::<_, String>(0))?
-                                .collect::<rusqlite::Result<Vec<_>>>()?;
-                            out.extend(aliases);
-                            break;
-                        }
-                    }
-                    Ok(out)
-                })
-                .await
-            {
-                for id in resolved_ids {
-                    push_unique(id);
-                }
+        for id in resolved_ids {
+            push_unique(id);
+        }
+        let owners = self
+            .user_data
+            .store()
+            .public_playlist_owners_for_songs(&candidates)
+            .await
+            .unwrap_or_default();
+        for owner in owners {
+            if scope_contains(&self.owner_library_scope(&owner).await, song_lib) {
+                return true;
             }
         }
-        self.user_data
-            .store()
-            .song_on_public_playlist(&candidates)
-            .await
-            .unwrap_or(false)
+        false
     }
 
     /// Whether any present song in the album named by `raw_album_id` (optionally carrying `al-` or
-    /// `dc-` and/or `_<tag>` / `:<disc>`) appears on a manual public playlist.
+    /// `dc-` and/or `_<tag>` / `:<disc>`) appears on a manual public playlist whose active owner's
+    /// library scope includes the album's library.
     async fn album_readable_via_public_playlist(&self, raw_album_id: &str) -> bool {
         let trimmed = raw_album_id.trim();
         if trimmed.is_empty() {
@@ -1531,10 +1637,17 @@ impl LibraryServer {
         let Some(store) = self.own_library.live_store() else {
             return false;
         };
-        let song_ids = store
+        let resolved = store
             .read(move |conn| {
                 for cand in &album_candidates {
                     if let Some(resolved) = id_authority::resolve(conn, IdKind::Album, cand)? {
+                        let Ok(album_lib) = conn.query_row(
+                            "SELECT lib FROM album WHERE ak = ?1 AND missing_since IS NULL",
+                            [resolved.key],
+                            |row| row.get::<_, i64>(0),
+                        ) else {
+                            return Ok(None);
+                        };
                         let mut stmt = conn.prepare_cached(
                             "SELECT s.id FROM song s
                              WHERE s.album_fk = ?1 AND s.missing_since IS NULL AND s.outside_root = 0
@@ -1546,21 +1659,32 @@ impl LibraryServer {
                         let ids = stmt
                             .query_map([resolved.key], |row| row.get::<_, String>(0))?
                             .collect::<rusqlite::Result<Vec<_>>>()?;
-                        return Ok(ids);
+                        return Ok(Some((album_lib, ids)));
                     }
                 }
-                Ok(Vec::new())
+                Ok(None)
             })
             .await
-            .unwrap_or_default();
+            .ok()
+            .flatten();
+        let Some((album_lib, song_ids)) = resolved else {
+            return false;
+        };
         if song_ids.is_empty() {
             return false;
         }
-        self.user_data
+        let owners = self
+            .user_data
             .store()
-            .song_on_public_playlist(&song_ids)
+            .public_playlist_owners_for_songs(&song_ids)
             .await
-            .unwrap_or(false)
+            .unwrap_or_default();
+        for owner in owners {
+            if scope_contains(&self.owner_library_scope(&owner).await, album_lib) {
+                return true;
+            }
+        }
+        false
     }
 
     async fn cover_readable_via_public_playlist(&self, raw_id: &str) -> bool {
@@ -1607,7 +1731,7 @@ impl LibraryServer {
         if first_cover.starts_with("pl-") {
             return None;
         }
-        let read_scope = manual_public_scope(&pl, scope);
+        let read_scope = self.manual_public_scope(&pl, scope).await;
         query
             .resolve_cover_target(first_cover, read_scope)
             .await
@@ -1719,7 +1843,7 @@ impl LibraryServer {
                     songs
                 } else {
                     let read_scope = if allow_public_cross_library {
-                        manual_public_scope(pl, scope)
+                        self.manual_public_scope(pl, scope).await
                     } else {
                         scope.clone()
                     };
@@ -1995,7 +2119,7 @@ impl LibraryServer {
     ) -> Result<PlaylistView, QueryError> {
         let fallback_cover = || format!("pl-{}", pl.id);
         let shows_outside = self.shows_outside();
-        let read_scope = manual_public_scope(pl, scope);
+        let read_scope = self.manual_public_scope(pl, scope).await;
         let (song_count, duration, cover_art) = if pl.song_ids.is_empty() {
             (0, 0, fallback_cover())
         } else {
@@ -2160,21 +2284,7 @@ impl LibraryServer {
             return response::error(fmt, 50, "User is not authorized to manage playlists");
         }
         let raw_song_ids = param_values(params, "songId");
-        let mut song_ids = Vec::with_capacity(raw_song_ids.len());
-        let query = self.query_engine();
-        for sid in raw_song_ids {
-            let resolved = match &query {
-                Some(q) => q
-                    .resolve_entity_id(sid.clone(), Some(ItemType::Song))
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|(_, live)| live)
-                    .unwrap_or(sid),
-                None => sid,
-            };
-            song_ids.push(resolved);
-        }
+        let song_ids = self.resolve_writable_playlist_song_ids(raw_song_ids, scope).await;
 
         let record = if let Some(playlist_id) = param_non_empty(params, "playlistId") {
             let new_name = param_non_empty(params, "name").map(str::to_string);
@@ -2240,7 +2350,7 @@ impl LibraryServer {
                 None => Some(id.clone()),
             })
             .collect();
-        let read_scope = manual_public_scope(&pl, scope);
+        let read_scope = self.manual_public_scope(&pl, scope).await;
         let local = match self.query_engine() {
             Some(query) => query
                 .summarize_songs_by_ids(wanted, read_scope)
@@ -2284,22 +2394,8 @@ impl LibraryServer {
         let Some(playlist_id) = param_non_empty(params, "playlistId") else {
             return response::error(fmt, 10, "Required parameter 'playlistId' is missing");
         };
-        let query = self.query_engine();
         let raw_adds = param_values(params, "songIdToAdd");
-        let mut add_song_ids = Vec::with_capacity(raw_adds.len());
-        for sid in raw_adds {
-            let resolved = match &query {
-                Some(q) => q
-                    .resolve_entity_id(sid.clone(), Some(ItemType::Song))
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|(_, live)| live)
-                    .unwrap_or(sid),
-                None => sid,
-            };
-            add_song_ids.push(resolved);
-        }
+        let add_song_ids = self.resolve_writable_playlist_song_ids(raw_adds, scope).await;
         let places: Vec<usize> = param_values(params, "songIndexToRemove")
             .into_iter()
             .filter_map(|v| v.parse::<usize>().ok())
@@ -2514,7 +2610,7 @@ impl LibraryServer {
             return response::bookmarks(fmt, &[]);
         };
         let ids: Vec<String> = list.iter().map(|b| b.song_id.clone()).collect();
-        let mut songs = match query.get_songs_by_ids(ids, scope.clone()).await {
+        let mut songs = match self.get_songs_by_ids_for_play_queue(&query, &ids, scope).await {
             Ok(s) => s,
             Err(e) => return map_query_error(fmt, e),
         };
@@ -2676,19 +2772,13 @@ impl LibraryServer {
         let mut song_ids: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         for raw_id in raw_ids {
-            // Check playlist ID first (manual or smart). Non-owners sharing someone else's public
-            // playlist stay strictly within their own scope so private-library tracks cannot be
-            // snapshotted into an unauthenticated `/share/` link.
+            // Check playlist ID first (manual or smart). Shares stay strictly within the caller's
+            // own library scope so another member's private-library tracks can never be snapshotted
+            // into an unauthenticated `/share/` link.
             if let Ok(Some(pl)) = self.user_data.get_playlist(&raw_id).await {
                 let allowed = sees_playlist(principal, &pl.owner, pl.public);
-                let is_owner_or_admin = principal.is_admin()
-                    || principal
-                        .username()
-                        .is_some_and(|u| u.eq_ignore_ascii_case(&pl.owner));
                 if allowed
-                    && let Ok((_, songs)) = self
-                        .hydrate_playlist_inner(&pl, principal, scope, is_owner_or_admin)
-                        .await
+                    && let Ok((_, songs)) = self.hydrate_playlist_inner(&pl, principal, scope, false).await
                 {
                     for s in songs {
                         if seen.insert(s.id.clone()) {

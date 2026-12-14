@@ -867,6 +867,7 @@ impl ICoverArtSource for ITunesCoverArtLookup {
                 let album = routing
                     .album
                     .as_deref()
+                    .filter(|s| !s.trim().is_empty())
                     .or(routing.title.as_deref())
                     .unwrap_or("")
                     .trim();

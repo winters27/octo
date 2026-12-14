@@ -837,6 +837,34 @@ async fn song_on_public_playlist_matches_manual_direct_and_bound_only() {
         .expect("seed rows");
 
     let store = svc.store();
+    assert_eq!(
+        store
+            .public_playlist_owners_for_songs(&["song-pub".to_string()])
+            .await
+            .expect("direct owners"),
+        vec!["alice".to_string()]
+    );
+    assert_eq!(
+        store
+            .public_playlist_owners_for_songs(&["song-bound".to_string()])
+            .await
+            .expect("bound owners"),
+        vec!["alice".to_string()]
+    );
+    assert!(
+        store
+            .public_playlist_owners_for_songs(&["song-priv".to_string()])
+            .await
+            .expect("private owners")
+            .is_empty()
+    );
+    assert!(
+        store
+            .public_playlist_owners_for_songs(&["song-smart".to_string()])
+            .await
+            .expect("smart owners")
+            .is_empty()
+    );
     assert!(
         store
             .song_on_public_playlist(&["song-pub".to_string()])

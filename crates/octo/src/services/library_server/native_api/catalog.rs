@@ -544,7 +544,7 @@ impl LibraryServer {
         let scope = call.scope();
         match call.path {
             [_] => self.native_song_list(call, &library, &scope).await,
-            [_, id] => match library.query.get_song(id.clone(), scope).await {
+            [_, id] => match self.get_song_for(&library.query, id, &scope).await {
                 Ok(Some(song)) => {
                     let mut values = self
                         .native_song_values(&call.principal, &library, vec![song])
