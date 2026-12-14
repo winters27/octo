@@ -106,6 +106,7 @@ pub const ENTRIES: &[Entry] = &[
     file("upgrades.json", Kept),
     file("quality-upgrade.json", Kept),
     file("lidarr-pending.json", Kept),
+    file("lidarr-albums.json", Kept),
     file("soulseek-holds.json", Kept),
     file("gate-parked.json", Kept),
     file("recent-placements.json", Kept),

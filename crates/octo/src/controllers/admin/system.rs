@@ -666,10 +666,33 @@ async fn probe_lidarr_service(state: &AppState) -> ServiceProbe {
     if !state.lidarr_client.is_reachable().await {
         return lidarr_row(LidarrFinding::NoAnswer);
     }
-    lidarr_row(match lidarr_indexer_lines(state).await {
-        Some(lines) => LidarrFinding::Indexers(lines),
-        None => LidarrFinding::Answers,
+    let stuck = lidarr
+        .keeps_hearted_albums()
+        .then(|| state.lidarr_hearts.stuck_favorites())
+        .filter(|items| !items.is_empty())
+        .map(|items| stuck_favorites_line(&items));
+    lidarr_row(match (lidarr_indexer_lines(state).await, stuck) {
+        (Some(lines), Some(stuck)) => LidarrFinding::Indexers(format!("{lines}. {stuck}")),
+        (Some(lines), None) => LidarrFinding::Indexers(lines),
+        (None, Some(stuck)) => LidarrFinding::StuckFavorites(stuck),
+        (None, None) => LidarrFinding::Answers,
     })
+}
+
+fn stuck_favorites_line(stuck: &[crate::services::lidarr::StuckKeptFavorite]) -> String {
+    let first = &stuck[0];
+    if stuck.len() == 1 {
+        format!(
+            "'{} - {}' landed in Lidarr, but Octo hasn't starred it yet: {}",
+            first.artist, first.title, first.reason
+        )
+    } else {
+        format!(
+            "{} albums landed in Lidarr, but Octo hasn't starred them yet: {}",
+            stuck.len(),
+            first.reason
+        )
+    }
 }
 
 /// Lidarr is set up: it has an address and an API key.
@@ -690,6 +713,8 @@ pub(super) enum LidarrFinding {
     NoAnswer,
     /// It answers, and these are its indexers' lines.
     Indexers(String),
+    /// A landed Lidarr album could not be matched in the library yet to star it.
+    StuckFavorites(String),
     /// It answers, with nothing to say.
     Answers,
 }
@@ -713,6 +738,7 @@ pub(super) fn lidarr_row(finding: LidarrFinding) -> ServiceProbe {
             indexers: true,
             ..ServiceProbe::new(true, lines).warning(true)
         },
+        LidarrFinding::StuckFavorites(line) => ServiceProbe::new(true, line).warning(true),
         LidarrFinding::Answers => ServiceProbe::new(true, "Connected."),
     };
     probe.fix(LIDARR_TAB)

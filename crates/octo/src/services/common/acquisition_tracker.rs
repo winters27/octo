@@ -1095,6 +1095,11 @@ impl AcquisitionTracker {
         if still_held {
             return;
         }
+        self.let_row_go(provider, external_id);
+    }
+
+    /// Lets a held row go back to the usual rules: what kept it has ended.
+    pub fn let_row_go(&self, provider: &str, external_id: &str) {
         let mut state = self.state.lock();
         if let Some(entry) = state.entries.get_mut(&key_of(provider, external_id)) {
             entry.held = false;

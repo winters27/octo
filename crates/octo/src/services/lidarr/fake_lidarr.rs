@@ -1656,8 +1656,12 @@ impl State {
             "RefreshArtist" => {
                 let new_artist = body.get("isNewArtist").and_then(Value::as_bool) == Some(true);
                 for artist_id in self.refreshed_artists(&body) {
-                    self.apply_first_refresh(artist_id);
                     self.queue_artist_rescan(artist_id, new_artist);
+                }
+            }
+            "RescanFolders" => {
+                for artist_id in ids(&body, "artistId", "artistIds") {
+                    self.apply_first_refresh(artist_id);
                 }
             }
             "RefreshMonitoredDownloads" => {
@@ -1704,8 +1708,8 @@ impl State {
         }
     }
 
-    /// After a new artist's first refresh, its add's `monitor` choice decides which albums are
-    /// monitored.
+    /// After the rescan that ends a new artist's first refresh, its add's `monitor` choice decides
+    /// which albums are monitored, and the artist's add options are gone.
     fn apply_first_refresh(&mut self, artist_id: i32) {
         let Some((monitor, named)) = self
             .artists
@@ -2176,6 +2180,9 @@ impl State {
             "path": artist.path, "rootFolderPath": root, "monitored": artist.monitored,
             "monitorNewItems": artist.monitor_new_items, "qualityProfileId": artist.quality_profile_id,
             "metadataProfileId": artist.metadata_profile_id, "added": at(artist.added), "tags": [],
+            "addOptions": artist.first_refresh.as_ref().map(|(monitor, named)| json!({
+                "monitor": monitor, "albumsToMonitor": named, "searchForMissingAlbums": false,
+            })),
             "statistics": {
                 "albumCount": albums.len(),
                 "trackFileCount": self.stale_statistics.get(&artist.id).copied().unwrap_or(files),

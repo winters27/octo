@@ -1022,6 +1022,10 @@ fn commit_outcome(path: &str, failure: CommitError) -> FileOutcome {
             debug!("Genre backfill skipped {path}: {}", words::UNSUPPORTED);
             FileOutcome::Skipped
         }
+        CommitError::Kept(why) => {
+            debug!("Genre backfill skipped {path}: {why}");
+            FileOutcome::Skipped
+        }
         CommitError::Gate(GatedFsError::Stale(_) | GatedFsError::NeedsGate(_)) => {
             FileOutcome::GateLost(failure.to_string())
         }

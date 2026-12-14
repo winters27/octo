@@ -189,6 +189,8 @@ services:
       Lidarr__MetadataProfileId: ${LIDARR_METADATA_PROFILE_ID:-0}
       Lidarr__CompletionMode: ${LIDARR_COMPLETION_MODE:-Accepted}
       Lidarr__ImportTimeoutSeconds: ${LIDARR_IMPORT_TIMEOUT_SECONDS:-1800}
+      # Hand hearted albums to Lidarr and leave them there: Lidarr names, judges and tracks them.
+      Lidarr__KeepsAlbums: ${LIDARR_KEEPS_ALBUMS:-false}
 
       # ----- your own Mornye, formerly SpotiFLAC (optional download source, off by default) -----
       # Octo includes no Mornye and no extensions: see the spotiflac service below and

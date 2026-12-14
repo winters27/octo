@@ -82,6 +82,12 @@ impl LidarrArtistMusic {
         self
     }
 
+    /// Drops the placement gate parts so a gate-owned reader never keeps the gate alive in a cycle.
+    pub fn without_gate_parts(mut self) -> Self {
+        self.gate_parts = None;
+        self
+    }
+
     /// Returns the attached placement gate parts, if wired.
     pub fn gate_parts(&self) -> Option<&GateParts> {
         self.gate_parts.as_ref()

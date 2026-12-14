@@ -84,6 +84,7 @@ use crate::services::fingerprint::{
     AcoustIdClient, AcoustIdRateLimitHandler, AcoustIdRateLimiter, DownloadVerificationService,
     MusicBrainzClient,
 };
+use crate::services::gate::KeeperSlot;
 use crate::services::gate::file_lock::{file_locks, streams};
 use crate::services::gate::library_read::LockedFacts;
 use crate::services::gate::tag_journal::FileTagJournal;
@@ -158,9 +159,9 @@ use crate::services::library::{
     UpgradeWorker, UpgradeWorkerParts,
 };
 use crate::services::lidarr::{
-    ILidarrHeartAcquisitionService, ILidarrTrackFetcher, LidarrAlbumClaims, LidarrClient,
-    LidarrHeartAcquisitionService, LidarrHeartExtras, LidarrImportHandoff, LidarrPendingAlbums,
-    LidarrTrackFetcher,
+    ILidarrHeartAcquisitionService, ILidarrTrackFetcher, KeptAlbum, KeptKind, LidarrAlbumClaims,
+    LidarrClient, LidarrFiles, LidarrHeartAcquisitionService, LidarrHeartExtras, LidarrImportHandoff,
+    LidarrKeptAlbums, LidarrPendingAlbums, LidarrTrackFetcher,
 };
 use crate::services::listen_brainz::{ListenBrainzRadioClient, ListenBrainzService};
 use crate::services::local::DownloadHistoryService;
@@ -1218,6 +1219,8 @@ struct Acquisition {
     lidarr_import_handoff: Arc<LidarrImportHandoff>,
     lidarr_track_fetcher: Arc<dyn ILidarrTrackFetcher>,
     lidarr_hearts: Arc<dyn ILidarrHeartAcquisitionService>,
+    lidarr_files: Arc<LidarrFiles>,
+    lidarr_keeper: KeeperSlot,
     track_acquisition_queue: Arc<TrackAcquisitionQueue>,
     acquisition_activity: Arc<AcquisitionActivity>,
     acquisition_tracker: Arc<AcquisitionTracker>,
@@ -1453,6 +1456,9 @@ impl Acquisition {
                     .heart_gate
                     .then(|| downloads.tagging.download_verification.clone() as Arc<dyn HeartGates>),
                 gate_parts: Some(downloads.gate_parts.clone()),
+                kept: Some(stores.lidarr_kept.clone()),
+                favorites: Some(star_on_arrival.clone()),
+                library: Some(navidrome.local_library.clone()),
             },
         );
         // A replacement's fetch is picked and followed as a heart's search is.
@@ -1461,6 +1467,20 @@ impl Acquisition {
         // cut short is followed on.
         lidarr_heart_service.resume_after_restart();
         let lidarr_music = lidarr_heart_service.artist_music();
+        // While hearted albums are left to Lidarr, the gate asks here which songs are Lidarr's
+        // before any worker changes one.
+        let lidarr_files = LidarrFiles::new(
+            lidarr_client.clone(),
+            settings.clone(),
+            lidarr_music.clone(),
+            Arc::downgrade(&navidrome.local_library),
+            stores.lidarr_pending.clone(),
+            stores.lidarr_kept.clone(),
+        );
+        lidarr_heart_service.use_files(lidarr_files.clone());
+        downloads.gate_parts.gate.set_file_keeper(lidarr_files.clone());
+        let lidarr_keeper = downloads.gate_parts.gate.keeper();
+        library_ownership.use_keeper(lidarr_keeper.clone());
         let lidarr_indexers = lidarr_heart_service.clone();
         let lidarr_hearts: Arc<dyn ILidarrHeartAcquisitionService> = Arc::new(lidarr_heart_service);
         let heart_ownership = Arc::new(HeartOwnership::new(
@@ -1716,6 +1736,27 @@ impl Acquisition {
                     coordinator.lidarr_follow_ended(provider, album);
                 }
             }));
+            // A heart handed to Lidarr for good before Lidarr could say it does not know the album
+            // runs again, so the sources after Lidarr get their turn.
+            let coordinator = Arc::downgrade(&heart_acquisition_coordinator);
+            lidarr_indexers.on_kept_back(Arc::new(move |heart: &KeptAlbum| {
+                if heart.quiet {
+                    return;
+                }
+                let Some(coordinator) = coordinator.upgrade() else {
+                    return;
+                };
+                let (provider, id) = (heart.provider.as_str(), heart.external_id.as_str());
+                for user in heart.users() {
+                    match heart.kind {
+                        KeptKind::Album => {
+                            coordinator.begin_album(provider, id, Some(&user));
+                            coordinator.queue_album_after_lidarr(provider, id, Some(&user));
+                        }
+                        KeptKind::Song => coordinator.queue_track_after_lidarr(provider, id, Some(&user)),
+                    }
+                }
+            }));
             // A want a source after Lidarr still fetches is left to that source when the follow ends.
             lidarr_indexers.on_still_fetched(heart_acquisition_coordinator.still_fetched_hook());
             // A turn withdrawn after the chain that failed has gone asks the same of the tracker.
@@ -1868,6 +1909,8 @@ impl Acquisition {
             lidarr_import_handoff,
             lidarr_track_fetcher,
             lidarr_hearts,
+            lidarr_files,
+            lidarr_keeper,
             track_acquisition_queue,
             acquisition_activity,
             acquisition_tracker,
@@ -1883,6 +1926,11 @@ impl Acquisition {
             kept_rechecks,
             catalog_clip,
         }
+    }
+
+    /// Says which songs Lidarr keeps.
+    fn library_ownership_keeper(&self) -> KeeperSlot {
+        self.lidarr_keeper.clone()
     }
 
     /// `AcquisitionWorker`, `SoulseekHoldResumer`, `ShimRechecks`, `CacheCleanupService` and
@@ -1912,6 +1960,8 @@ impl Acquisition {
         }
         let worker = Arc::new(worker);
         workers.register("AcquisitionWorker", move |stopping| worker.clone().run(stopping));
+        let lidarr_files = self.lidarr_files.clone();
+        workers.register("LidarrFiles", move |stopping| lidarr_files.clone().run(stopping));
         let resumer = Arc::new(
             SoulseekHoldResumer::new(
                 stores.soulseek_holds.clone(),
@@ -2441,6 +2491,7 @@ struct Stores {
     youtube_check_store: Arc<YoutubeCheckStore>,
     identity_sweep_store: Arc<IdentitySweepStore>,
     lidarr_pending: Arc<LidarrPendingAlbums>,
+    lidarr_kept: Arc<LidarrKeptAlbums>,
     family_vault: Arc<FamilyVault>,
     family_store: Arc<FamilyStore>,
     family_requests: Arc<RequestStore>,
@@ -2626,6 +2677,7 @@ impl Stores {
             lidarr_pending: Arc::new(LidarrPendingAlbums::new(Some(
                 config_dir.join("lidarr-pending.json"),
             ))),
+            lidarr_kept: Arc::new(LidarrKeptAlbums::new(Some(config_dir.join("lidarr-albums.json")))),
             family_vault: Arc::new(FamilyVault::open(config_dir)),
             family_store: Arc::new(FamilyStore::new(Some(config_dir.join("family.json")))),
             family_requests: Arc::new(RequestStore::new(Some(config_dir.join("family-requests.json")))),
@@ -4111,6 +4163,7 @@ impl LibraryJobs {
                 Box::new(move || resolver.music_root()),
                 Clock::system(),
             )
+            .with_keeper(acquisition.library_ownership_keeper())
             .with_library_scope(navidrome.library_scope.clone())
             .with_acoustid(
                 stores.identity_sweep_store.clone(),
@@ -5214,6 +5267,7 @@ impl AppState {
             lyrics_service: Arc::clone(&lyrics.service),
             lyrics_choices: Arc::clone(&lyrics.choice_store),
             candidate_deps: Arc::clone(&tagging.candidate_deps),
+            keeper: acquisition.library_ownership_keeper(),
         }));
         library_jobs
             .upgrade_worker
@@ -6202,6 +6256,7 @@ impl AppState {
             lyrics_service: Arc::clone(&lyrics.service),
             lyrics_choices: Arc::clone(&lyrics.choice_store),
             candidate_deps: Arc::clone(&tagging.candidate_deps),
+            keeper: acquisition.library_ownership_keeper(),
         }));
         library_jobs
             .upgrade_worker
@@ -6881,6 +6936,7 @@ mod tests {
             "CacheCleanupService",
             "PrefetchService",
             "MornyeLeftPassJobs",
+            "LidarrFiles",
         ] {
             assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
         }

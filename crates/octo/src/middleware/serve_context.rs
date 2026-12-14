@@ -18,6 +18,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 use octo_core::family::endpoints::rest_endpoint_name;
 use octo_core::soulseek::row_facts::ServeShape;
+use octo_subsonic::SubsonicCredential;
 use octo_subsonic::subsonic_request_parser::{Parameters, RequestParts, read_request};
 
 use super::client_address::ClientAddress;
@@ -246,8 +247,22 @@ pub async fn serve_context(State(state): State<AppState>, request: Request, next
         && let Some(caller) = caller
     {
         crate::services::manage::wanted_live::settle_after_call(&state, &caller, &parameters, client);
+        favorite_what_lidarr_brought(&state, &caller, &parameters);
     }
     response
+}
+
+/// Music Lidarr brought for a heart of the caller's becomes their favorite in the background, with
+/// this call's sign-in (one list lookup when nothing is owed).
+fn favorite_what_lidarr_brought(state: &AppState, caller: &str, parameters: &Parameters) {
+    if !state.lidarr_hearts.owes_favorite(caller) {
+        return;
+    }
+    let Some(sign_in) = SubsonicCredential::from(parameters) else {
+        return;
+    };
+    let (hearts, caller) = (state.lidarr_hearts.clone(), caller.to_string());
+    tokio::spawn(async move { hearts.give_favorites(&caller, &sign_in).await });
 }
 
 /// The query, and a url-encoded form body when its whole length is stated and within the gate's

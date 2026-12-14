@@ -2418,6 +2418,44 @@ async fn driver_anomalies_log_on_main_runtime_never_on_drivers_thread() {
     fx.shutdown().await;
 }
 
+/// A song Lidarr keeps is never deleted or replaced by an action, and the answer says why.
+#[tokio::test]
+async fn an_action_on_a_song_lidarr_keeps_leaves_it_and_says_so() {
+    struct KeepsAll;
+    impl crate::services::gate::FileKeeper for KeepsAll {
+        fn watches(&self) -> bool {
+            true
+        }
+        fn keeps(&self, _: &Path) -> Option<&'static str> {
+            Some(crate::services::lidarr::LIDARR_KEEPS)
+        }
+        fn made(&self, _: &Path) {}
+        fn gone(&self, _: &Path) {}
+    }
+
+    let fx = PressFixture::new(PressFixture::fast_gate_settings()).await;
+    fx.gate.gate.set_file_keeper(Arc::new(KeepsAll));
+    for action in [
+        LibraryAction::Delete,
+        LibraryAction::WrongSong,
+        LibraryAction::BetterQuality,
+    ] {
+        let outcome = fx
+            .executor
+            .apply(LibraryActionRequest::app(action, "nd-1", "alice"))
+            .await
+            .expect("answered");
+        assert_eq!(outcome.state, LibraryActionState::Skipped, "{action:?}");
+        assert_eq!(outcome.code.as_deref(), Some(LibraryActionCodes::KEPT_ELSEWHERE));
+        assert_eq!(
+            outcome.detail.as_deref(),
+            Some(crate::services::lidarr::LIDARR_KEEPS)
+        );
+    }
+    assert!(fx.song_path.exists());
+    fx.shutdown().await;
+}
+
 #[tokio::test]
 async fn delete_stamps_action_id_and_replacement_stamps_revealing_to_through_passes() {
     use crate::services::gate::{GateCancel, PointOneOutcome, Target, TargetSet};

@@ -749,6 +749,7 @@ async fn single_flight_manual_pick_get_and_post_fix_song() {
         lyrics_service: Arc::clone(&rig.state.lyrics_service),
         lyrics_choices: Arc::clone(&rig.state.lyrics_choice_store),
         candidate_deps: Arc::new(CandidateCheckDeps::new()),
+        keeper: rig.state.placement_gate.keeper(),
     });
     let hydrated_snap = hydrated
         .status(Some(&fix_id), None)
@@ -798,6 +799,81 @@ async fn single_flight_manual_pick_get_and_post_fix_song() {
         .expect("songFixOptions xml element");
     assert_eq!(xml_el.attribute("id"), Some(SHARED_ID));
     assert_eq!(xml_el.attribute("origin"), Some("library"));
+}
+
+/// With hearted albums left to Lidarr, a fix of a song that is or may be Lidarr's is turned down
+/// with the reason before anything is searched for, and the page offers none.
+#[tokio::test]
+async fn a_song_lidarr_keeps_is_not_octos_to_fix() {
+    let rig = SongFixRig::new(true, TestServices::default()).await;
+    let mut settings = (*rig.state.settings.current()).clone();
+    settings.lidarr.base_url = Some("http://127.0.0.1:1".into());
+    settings.lidarr.api_key = Some("k".into());
+    settings.lidarr.keeps_albums = true;
+    rig.state.settings.set(settings);
+
+    let options = rig.call_options(SHARED_ID, "winters", None).await;
+    let options = &options["songFixOptions"];
+    let why = crate::services::lidarr::lidarr_files::LIDARR_SILENT;
+    assert_eq!(options["roleReason"], why, "{options}");
+    for offer in [
+        "canReplace",
+        "canPickManually",
+        "canEditMetadata",
+        "canOpenManage",
+    ] {
+        assert_eq!(options[offer], false, "{offer}");
+    }
+    assert_eq!(options["metadataPaths"]["canOpenManage"], false);
+    assert!(
+        options["putBack"].is_null(),
+        "putBack hidden for kept song: {options}"
+    );
+
+    let reply = rig
+        .call_fix_post(
+            "winters",
+            &format!("id={SHARED_ID}&action=replace&issue=wrongVersion&mismatch=liveOrAcoustic"),
+            None,
+        )
+        .await;
+    assert_eq!(reply["status"], "failed", "{reply}");
+    assert_eq!(reply["error"]["message"], why);
+
+    let put_back = rig
+        .call_fix_post("winters", &format!("id={SHARED_ID}&action=putBack"), None)
+        .await;
+    assert_eq!(put_back["status"], "failed", "{put_back}");
+    assert_eq!(put_back["error"]["message"], why);
+    assert!(rig.music_dir.join(SHARED_REL).exists());
+}
+
+#[tokio::test]
+async fn a_song_lidarr_keeps_still_refuses_when_library_actions_is_off() {
+    let rig = SongFixRig::new(false, TestServices::default()).await;
+    let mut settings = (*rig.state.settings.current()).clone();
+    settings.lidarr.base_url = Some("http://127.0.0.1:1".into());
+    settings.lidarr.api_key = Some("k".into());
+    settings.lidarr.keeps_albums = true;
+    rig.state.settings.set(settings);
+
+    let options = rig.call_options(SHARED_ID, "winters", None).await;
+    let options = &options["songFixOptions"];
+    let why = crate::services::lidarr::lidarr_files::LIDARR_SILENT;
+    assert_eq!(options["roleReason"], why, "{options}");
+    assert_eq!(options["canOpenManage"], false);
+    assert_eq!(options["metadataPaths"]["canOpenManage"], false);
+    assert!(options["putBack"].is_null());
+
+    let reply = rig
+        .call_fix_post(
+            "winters",
+            &format!("id={SHARED_ID}&action=replace&issue=wrongVersion&mismatch=liveOrAcoustic"),
+            None,
+        )
+        .await;
+    assert_eq!(reply["status"], "failed", "{reply}");
+    assert_eq!(reply["error"]["message"], why);
 }
 
 #[tokio::test]

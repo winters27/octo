@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::future::BoxFuture;
@@ -17,6 +17,7 @@ use super::duplicate_scan_worker::is_lossless_file;
 use super::library_api::LibraryApi;
 use super::navidrome_song_path_resolver::get_full_path;
 use crate::services::family::{LibraryScope, ScopeResolver, ScopeView};
+use crate::services::gate::KeeperSlot;
 use crate::services::library_server::in_process::InProcessLibrary;
 use crate::services::library_server::query::SongItem;
 use crate::services::local::ILocalLibraryService;
@@ -29,6 +30,7 @@ pub struct OwnedCopy {
     pub absolute_path: String,
     pub suffix: String,
     pub bit_rate: i32,
+    /// No better copy is fetched for it: it is lossless, or Lidarr keeps it and judges its quality.
     pub lossless: bool,
 }
 
@@ -95,6 +97,7 @@ pub struct LibraryOwnership {
     library: Arc<dyn ILocalLibraryService>,
     cache: Mutex<HashMap<String, (DateTime<Utc>, Option<OwnedCopy>)>>,
     seams: Mutex<Seams>,
+    keeper: OnceLock<KeeperSlot>,
 }
 
 // Seams: tests answer from a list instead of a Navidrome.
@@ -134,7 +137,19 @@ impl LibraryOwnership {
                 clock: Clock::system(),
                 scope: None,
             }),
+            keeper: OnceLock::new(),
         }
+    }
+
+    /// Who says which songs something else keeps, so no better copy of one is fetched. Once only.
+    pub fn use_keeper(&self, keeper: KeeperSlot) {
+        let _ = self.keeper.set(keeper);
+    }
+
+    fn kept(&self, path: &str) -> bool {
+        self.keeper
+            .get()
+            .is_some_and(|keeper| keeper.keeps(std::path::Path::new(path)).is_some())
     }
 
     /// Tells songs apart by library while Family is on (see [`Self::find_in`]).
@@ -578,10 +593,10 @@ impl LibraryOwnership {
             }
             return Ok(Some(OwnedCopy {
                 navidrome_id: Some(candidate.id.clone()),
+                lossless: is_lossless_file(&candidate.suffix, candidate.bit_rate) || self.kept(&path),
                 absolute_path: path,
                 suffix: candidate.suffix.clone(),
                 bit_rate: candidate.bit_rate,
-                lossless: is_lossless_file(&candidate.suffix, candidate.bit_rate),
             }));
         }
         Ok(None)

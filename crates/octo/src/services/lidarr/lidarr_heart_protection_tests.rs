@@ -642,6 +642,7 @@ impl Fixture {
                 album_gates: options.album_gates,
                 gates: options.gates,
                 gate_parts: options.gate_parts,
+                ..Default::default()
             },
         );
         service.set_poll_override(Some(Duration::from_millis(20)));

@@ -27,6 +27,7 @@ use octo_core::settings::{
     DownloadSource, LibraryAction, LidarrCompletionMode, LidarrSettings, SettingsStore,
 };
 use octo_core::soulseek::{RoutingKind, SoulseekRouting};
+use octo_subsonic::SubsonicCredential;
 use parking_lot::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -38,8 +39,8 @@ use super::lidarr_pick::{
     put_back_unsearched_after_restart, users_queue_item, wait_for_rescans,
 };
 use super::{
-    LidarrAlbumClaims, LidarrClient, LidarrImport, LidarrImportHandoff, LidarrPendingAlbums, PendingAdd,
-    PendingAlbum,
+    KeptKind, LidarrAlbumClaims, LidarrClient, LidarrFiles, LidarrImport, LidarrImportHandoff,
+    LidarrKeptAlbums, LidarrPendingAlbums, PendingAdd, PendingAlbum,
 };
 use crate::services::common::acquisition_tracker::Attempt;
 use crate::services::common::album_gates::{AlbumGateHold, AlbumGates};
@@ -67,6 +68,7 @@ use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::library::navidrome_song_path_resolver::get_full_path;
 use crate::services::library::{LibraryActionJournal, LibraryOwnership, OwnedCopy, UpgradeAsk, UpgradeQueue};
+use crate::services::local::ILocalLibraryService;
 use crate::services::metadata::DeezerMetadataService;
 use crate::services::notifications::NotificationService;
 use crate::services::outside_music::until_saves;
@@ -121,6 +123,65 @@ pub trait ILidarrHeartAcquisitionService: Send + Sync {
         false
     }
 
+    /// Whether hearted albums are left to Lidarr for good (`Lidarr:KeepsAlbums`): a heart is then
+    /// handed over ([`Self::hand_over_album`], [`Self::hand_over_song`]) instead of fetched through
+    /// Lidarr.
+    fn keeps_albums(&self) -> bool {
+        false
+    }
+
+    /// Hands a hearted album to Lidarr, which gets it and keeps it. True once it is Lidarr's to
+    /// bring, whenever that is. False when Lidarr does not know the album; with `last` its row
+    /// says so.
+    async fn hand_over_album(
+        &self,
+        _provider: &str,
+        _external_id: &str,
+        _requested_by: Option<&str>,
+        _origin: AcquisitionOrigin,
+        _last: bool,
+    ) -> bool {
+        false
+    }
+
+    /// [`Self::hand_over_album`] for the album a song is on.
+    async fn hand_over_song(
+        &self,
+        _provider: &str,
+        _external_id: &str,
+        _requested_by: Option<&str>,
+        _origin: AcquisitionOrigin,
+        _last: bool,
+    ) -> bool {
+        false
+    }
+
+    /// The song joins the hearted album Lidarr already gets and keeps, so nothing else fetches it.
+    /// False when no such album is under way.
+    fn joins_kept_album(
+        &self,
+        _provider: &str,
+        _external_id: &str,
+        _requested_by: Option<&str>,
+        _origin: AcquisitionOrigin,
+    ) -> bool {
+        false
+    }
+
+    /// Whether `user`'s heart of the song or album was handed to Lidarr for good.
+    fn keeps_heart_of(&self, _provider: &str, _external_id: &str, _user: &str) -> bool {
+        false
+    }
+
+    /// Whether music Lidarr brought and keeps waits for a sign-in of `user`'s to become their
+    /// favorite.
+    fn owes_favorite(&self, _user: &str) -> bool {
+        false
+    }
+
+    /// Makes what `user` is owed a favorite, with the sign-in of a call of theirs.
+    async fn give_favorites(&self, _user: &str, _sign_in: &SubsonicCredential) {}
+
     /// What the song's or the hearted album's last Lidarr step, run last in the chain, waits on:
     /// MusicBrainz's question or Deezer for its walk or its album's barcode lookup, or Lidarr's
     /// failing indexers, so the heart holds for it. Taken: a second read answers None.
@@ -166,6 +227,11 @@ pub trait ILidarrHeartAcquisitionService: Send + Sync {
     /// The follows Octo cannot settle: a download of Octo's left Lidarr's queue while its client
     /// lists nothing else, so Octo cannot prove it gone, and the follow keeps reading Lidarr.
     fn unsettled_follows(&self) -> Vec<UnsettledFollow> {
+        Vec::new()
+    }
+
+    /// Landed Lidarr hearts whose songs Octo could not resolve in the library yet to star them.
+    fn stuck_favorites(&self) -> Vec<StuckKeptFavorite> {
         Vec::new()
     }
 
@@ -277,6 +343,12 @@ pub struct LidarrHeartExtras {
     pub gates: Option<Arc<dyn HeartGates>>,
     /// The server's placement gate bundle; a standalone gate is built when `None`.
     pub gate_parts: Option<GateParts>,
+    /// The hearts handed to Lidarr for good; a list in memory when None.
+    pub kept: Option<Arc<LidarrKeptAlbums>>,
+    /// Makes the music Lidarr brought for good a favorite of who hearted it.
+    pub favorites: Option<Arc<dyn KeptFavorites>>,
+    /// The library that is scanned once Lidarr brought music for good.
+    pub library: Option<Arc<dyn ILocalLibraryService>>,
 }
 
 /// Files the tracks of a hearted album an import held (the album's provider and id, the person,
@@ -342,6 +414,8 @@ struct Inner {
     stopping: CancellationToken,
     /// Put backs Lidarr failed, tried again when it next answers and at the poll pace.
     put_backs: PutBacks,
+    /// The hearts handed to Lidarr for good, and the worker that watches them.
+    keeping: keeping::Keeping,
     /// Held while a restart puts back the picks it cut short before their search: a fresh pick
     /// waits until that is done, so it never merges into an entry being put back.
     restart: Arc<tokio::sync::RwLock<()>>,
@@ -1254,6 +1328,13 @@ impl LidarrHeartAcquisitionService {
             held_files: Mutex::new(HashMap::new()),
             indexers: health::IndexerWatch::default(),
             put_backs: PutBacks::default(),
+            keeping: keeping::Keeping::new(
+                extras
+                    .kept
+                    .unwrap_or_else(|| Arc::new(LidarrKeptAlbums::new(None))),
+                extras.favorites,
+                extras.library,
+            ),
             restart: Arc::new(tokio::sync::RwLock::new(())),
             gate_parts,
             me: OnceLock::new(),
@@ -1310,6 +1391,17 @@ impl LidarrHeartAcquisitionService {
         *self.inner.still_fetched.lock() = Some(fetched);
     }
 
+    /// Who runs a heart again that was handed to Lidarr for good, once Lidarr turned out not to
+    /// know its album.
+    pub fn on_kept_back(&self, back: KeptBack) {
+        *self.inner.keeping.back.lock() = Some(back);
+    }
+
+    /// What knows which files are Lidarr's, told when Lidarr gains an artist.
+    pub fn use_files(&self, files: Arc<LidarrFiles>) {
+        *self.inner.keeping.files.lock() = Some(files);
+    }
+
     /// How often Lidarr is asked what it imported, instead of the timeout's thirtieth.
     pub fn set_poll_override(&self, poll: Option<Duration>) {
         self.inner.timing.lock().poll_override = poll;
@@ -1336,6 +1428,9 @@ impl LidarrHeartAcquisitionService {
         let barrier = self.inner.restart.clone().try_write_owned().ok();
         let inner = self.inner.clone();
         runtime.spawn(async move { inner.resume_all(barrier).await });
+        if self.inner.keeping.albums.any(|_| true) {
+            self.inner.watch_kept();
+        }
         runtime.spawn(self.inner.clone().place_held_when_saves_return());
     }
 
@@ -1388,6 +1483,58 @@ impl ILidarrHeartAcquisitionService for LidarrHeartAcquisitionService {
             .await)
     }
 
+    fn keeps_albums(&self) -> bool {
+        self.inner.keeps_albums()
+    }
+
+    async fn hand_over_album(
+        &self,
+        provider: &str,
+        external_id: &str,
+        requested_by: Option<&str>,
+        origin: AcquisitionOrigin,
+        last: bool,
+    ) -> bool {
+        self.inner
+            .hand_over(KeptKind::Album, provider, external_id, requested_by, origin, last)
+            .await
+    }
+
+    async fn hand_over_song(
+        &self,
+        provider: &str,
+        external_id: &str,
+        requested_by: Option<&str>,
+        origin: AcquisitionOrigin,
+        last: bool,
+    ) -> bool {
+        self.inner
+            .hand_over(KeptKind::Song, provider, external_id, requested_by, origin, last)
+            .await
+    }
+
+    fn joins_kept_album(
+        &self,
+        provider: &str,
+        external_id: &str,
+        requested_by: Option<&str>,
+        origin: AcquisitionOrigin,
+    ) -> bool {
+        self.inner.joins_kept(provider, external_id, requested_by, origin)
+    }
+
+    fn keeps_heart_of(&self, provider: &str, external_id: &str, user: &str) -> bool {
+        self.inner.keeps_heart(provider, external_id, Some(user))
+    }
+
+    fn owes_favorite(&self, user: &str) -> bool {
+        self.inner.owes_favorite(user)
+    }
+
+    async fn give_favorites(&self, user: &str, sign_in: &SubsonicCredential) {
+        self.inner.give_owed(user, sign_in).await;
+    }
+
     fn left_alone(&self, provider: &str, external_id: &str) -> bool {
         self.inner
             .left_alone
@@ -1411,6 +1558,7 @@ impl ILidarrHeartAcquisitionService for LidarrHeartAcquisitionService {
 
     fn lidarr_health_event(&self) {
         self.inner.indexers.nudge();
+        self.inner.keeping.wake();
     }
 
     fn song_event(&self, provider: &str, external_id: &str) {
@@ -1418,6 +1566,7 @@ impl ILidarrHeartAcquisitionService for LidarrHeartAcquisitionService {
     }
 
     fn unhearted(&self, provider: &str, external_id: &str, user: &str) {
+        self.inner.leave_kept(provider, external_id, user);
         let heart = format!("{provider}:{external_id}");
         let ending = self.inner.pending.unhearted(&heart, user);
         // Their turns at the song's wants end as left; whoever else's stay held.
@@ -1430,7 +1579,8 @@ impl ILidarrHeartAcquisitionService for LidarrHeartAcquisitionService {
 
     fn follows_heart(&self, provider: &str, external_id: &str) -> bool {
         let heart = format!("{provider}:{external_id}");
-        self.inner.pending.follows_heart(&heart)
+        self.inner.keeps_heart(provider, external_id, None)
+            || self.inner.pending.follows_heart(&heart)
             || self
                 .inner
                 .jobs
@@ -1441,7 +1591,8 @@ impl ILidarrHeartAcquisitionService for LidarrHeartAcquisitionService {
 
     fn follows_for(&self, provider: &str, external_id: &str, user: &str) -> bool {
         let heart = format!("{provider}:{external_id}");
-        self.inner.pending.follows_for(&heart, user)
+        self.inner.keeps_heart(provider, external_id, Some(user))
+            || self.inner.pending.follows_for(&heart, user)
             || self
                 .inner
                 .jobs
@@ -1452,15 +1603,21 @@ impl ILidarrHeartAcquisitionService for LidarrHeartAcquisitionService {
 
     fn holds_want(&self, provider: &str, external_id: &str, person: &str) -> bool {
         let song = row_key(provider, external_id);
-        self.inner
-            .jobs
-            .lock()
-            .values()
-            .any(|job| job.holds_want(&song, person))
+        self.inner.keeps_want(provider, external_id, person)
+            || self
+                .inner
+                .jobs
+                .lock()
+                .values()
+                .any(|job| job.holds_want(&song, person))
     }
 
     fn unsettled_follows(&self) -> Vec<UnsettledFollow> {
         self.inner.pending.unsettled()
+    }
+
+    fn stuck_favorites(&self) -> Vec<StuckKeptFavorite> {
+        self.inner.stuck_favorites()
     }
 
     fn put_lidarr_back(&self, follow: &str) -> bool {
@@ -3277,6 +3434,7 @@ impl Inner {
     /// Lidarr guessed, has no client) is not Octo's: a running follow on its album or artist only
     /// reads Lidarr at once, so a file of the user's is seen before Octo's own import.
     fn lidarr_imported(self: Arc<Self>, event: LidarrImportEvent) -> LidarrImportOutcome {
+        self.keeping.wake();
         let key = event.foreign_album_id.trim().to_string();
         let artist = event.artist.as_deref().map(str::trim).unwrap_or("");
         let download = event
@@ -3308,6 +3466,7 @@ impl Inner {
                     self.pending.wake(&entry.foreign_album_id);
                 }
             }
+            self.lidarrs_own_import(event.paths);
             return LidarrImportOutcome::NotOurs;
         }
         let mut late = false;
@@ -3956,11 +4115,15 @@ mod health;
 #[path = "lidarr_album_filing.rs"]
 mod album;
 
+#[path = "lidarr_keeping.rs"]
+mod keeping;
+
 #[path = "lidarr_replacement.rs"]
 mod replacement;
 
 use album::{AlbumFind, album_song_gates};
 pub use health::IndexersAwaited;
+pub use keeping::{KeptBack, KeptFavorites, StuckKeptFavorite};
 
 #[cfg(test)]
 #[path = "lidarr_heart_protection_tests.rs"]

@@ -3,8 +3,10 @@
 
 pub mod lidarr_album_claims;
 pub mod lidarr_client;
+pub mod lidarr_files;
 pub mod lidarr_heart_acquisition_service;
 pub mod lidarr_import_handoff;
+pub mod lidarr_kept_albums;
 pub mod lidarr_pending_albums;
 pub mod lidarr_pick;
 pub mod lidarr_track_fetcher;
@@ -17,12 +19,14 @@ mod lidarr_last_hold_tests;
 
 pub use lidarr_album_claims::LidarrAlbumClaims;
 pub use lidarr_client::LidarrClient;
+pub use lidarr_files::{LIDARR_KEEPS, LidarrFiles};
 pub use lidarr_heart_acquisition_service::{
-    ILidarrHeartAcquisitionService, IndexersAwaited, IndexersBack, LidarrHeartAcquisitionService,
-    LidarrHeartExtras, LidarrImportEvent, LidarrImportOutcome, LidarrWaits, NO_INDEXER_SEARCHES,
-    NOT_BROUGHT_YET, PauseRounds, StillFetched,
+    ILidarrHeartAcquisitionService, IndexersAwaited, IndexersBack, KeptBack, KeptFavorites,
+    LidarrHeartAcquisitionService, LidarrHeartExtras, LidarrImportEvent, LidarrImportOutcome, LidarrWaits,
+    NO_INDEXER_SEARCHES, NOT_BROUGHT_YET, PauseRounds, StillFetched, StuckKeptFavorite,
 };
 pub use lidarr_import_handoff::{LidarrImport, LidarrImportHandoff};
+pub use lidarr_kept_albums::{KeptAlbum, KeptFile, KeptKind, KeptPerson, KeptStep, LidarrKeptAlbums};
 pub use lidarr_pending_albums::{
     CANNOT_SEE, FinishedGrab, FollowEnd, FollowedGrab, FollowedItem, HELD_FOR_LIDARR, HeldPlacement,
     HeldTrack, LidarrPendingAlbums, MovedRecord, PROVEN_ELSEWHERE, PendingAdd, PendingAlbum, ProvenSong,

@@ -4,6 +4,7 @@
 pub mod check;
 pub mod file_lock;
 pub mod gated_fs;
+pub mod kept_files;
 pub mod library_read;
 pub mod locks;
 pub mod outer_loop;
@@ -59,6 +60,7 @@ pub use gated_fs::{
 };
 #[cfg(test)]
 pub use gated_fs::{LiveRootsGuard, set_live_roots_guard};
+pub use kept_files::{FileKeeper, KeeperSlot, KeptOps, kept_words};
 pub use locks::{GateKey, GateParts, LockOnly, Locks, LocksRef, Park, Unlocked, WakeTicket};
 pub use octo_gate_ticket::{
     Guarded, MailboxSend, Once, OnceSend, RootEnded, RootHandle, RootMailbox, RootRef, RootSend, RootSignal,

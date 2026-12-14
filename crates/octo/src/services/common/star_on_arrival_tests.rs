@@ -859,3 +859,52 @@ async fn a_slow_favorite_never_stars_a_copy_in_a_library_its_person_cannot_see()
     }
     assert_eq!(f.star_count(), 0, "never starred on a copy they cannot see");
 }
+
+/// A kept favorite whose first Navidrome star call fails keeps its held sign-in and song id for
+/// the next retry.
+#[tokio::test]
+async fn a_failed_kept_favorite_retains_the_held_sign_in_and_song_id_for_retry() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::services::lidarr::{KeptAlbum, KeptKind};
+
+    let f = Fixture::new();
+    let tracker = f.tracker(true);
+    let stars = f.stars(&tracker, Clock::system());
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_call = attempts.clone();
+    stars.configure(|seams| {
+        seams.call = Some(Arc::new(move |endpoint, params| {
+            let attempts = attempts_call.clone();
+            async move {
+                if endpoint == "rest/getSong" {
+                    return Ok(
+                        br#"{"subsonic-response":{"status":"ok","song":{"id":"nd-1","albumId":"al-1"}}}"#
+                            .to_vec(),
+                    );
+                }
+                if endpoint == "rest/star" && params.get("id").map(String::as_str) == Some("nd-1") {
+                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Ok(br#"{"subsonic-response":{"status":"failed"}}"#.to_vec());
+                    }
+                    return Ok(br#"{"subsonic-response":{"status":"ok"}}"#.to_vec());
+                }
+                Ok(br#"{"subsonic-response":{"status":"ok"}}"#.to_vec())
+            }
+            .boxed()
+        }));
+    });
+
+    stars.hold_song("soulseek", "song-ext", &credential("alice"), Some("alice"));
+    stars.keep(KeptKind::Song, "soulseek", "song-ext", "alice");
+    let heart = KeptAlbum {
+        provider: "soulseek".into(),
+        external_id: "song-ext".into(),
+        kind: KeptKind::Song,
+        ..Default::default()
+    };
+
+    assert_eq!(stars.give(&heart, "alice", "nd-1", None).await, Some(false));
+    assert_eq!(stars.give(&heart, "alice", "nd-1", None).await, Some(true));
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}

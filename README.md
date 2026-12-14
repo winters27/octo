@@ -1294,6 +1294,19 @@ A heart through Lidarr keeps the same promises as one through Soulseek. Lidarr b
 
 A heart waits for Lidarr's import, up to `LIDARR_IMPORT_TIMEOUT_SECONDS` (default 1800), and any song that did not land (Lidarr found nothing in time, or the file failed a check) goes to the next source in **Heart download priority**, which skips the songs that did. The wait never blocks playback or later hearts. `LIDARR_COMPLETION_MODE=Accepted` (default) sends a notice when Lidarr accepts the search and one for the album when an album heart lands; `Imported` also sends one when a track heart's album lands, and one when an import fails or times out.
 
+#### Leave hearted albums to Lidarr
+
+Turn on **Leave hearted albums to Lidarr** on the Lidarr page (`LIDARR_KEEPS_ALBUMS=true`, off by default) when Lidarr should own the albums you heart: find them, name them, judge their quality and keep track of them. What the rest of this section says about Octo checking, moving and taking out what Lidarr brings is for the setting off.
+
+- A hearted album goes to Lidarr first, whatever your order of sources. Octo adds the album when Lidarr lacks it (and its artist, with none of their other albums monitored), monitors that album, and has Lidarr search. It works the same for an artist you already have in Lidarr: an unmonitored album is turned on, and a partly there one is completed.
+- The other sources only get albums Lidarr doesn't know. While Lidarr looks, nothing else fetches the album or a song on it, so no second copy turns up.
+- The album's row says where Lidarr is: searching, downloading, waiting for you in Lidarr's Activity page, or nothing found yet. When nothing is found Octo has Lidarr look again each day for a week, then once a week. Restarts and missed webhooks don't matter.
+- Once the files are in, the row is done and the album becomes a favorite for everyone who hearted it in an app whose heart means favorite. If Octo no longer has that person's sign-in, it happens the next time their app talks to Octo, within 30 days.
+- A hearted song still follows your order of sources. When it is Lidarr's turn, Lidarr gets the song's whole album and keeps it.
+- Taking a heart back leaves the album in Lidarr. If nothing was found or downloading yet, Octo turns off the monitoring it turned on. It never deletes anything from Lidarr.
+- Octo never moves, renames, retags, replaces or deletes a song in one of Lidarr's artist folders, except songs Octo put there itself. Tag edits, better-quality replacements, the file layout, covers, explicit marks and the library checks all leave those songs alone and say so.
+- Turning the setting on or off counts for new hearts. Hearts already on their way finish the way they started.
+
 ### Your own Mornye (SpotiFLAC)
 
 For songs Soulseek does not have, Octo can ask a Mornye server you run yourself. Mornye is the SpotiFLAC Python module under its new name (since October 2026), and an older SpotiFLAC (5.x) still works the same way. It is off by default. Octo includes no Mornye, no extensions and no places to download from: Mornye (its Python module, `pip install mornye`, or its Docker image) loads the extension registry you choose, it installs every extension your registry lists by itself, and what it can find depends on them. Octo finds the song in Mornye's catalog (by ISRC first, then by artist, title, version and length), asks Mornye to save it into a hidden folder of the music folder, and checks the file like a Soulseek download: its length, the version its own title names, AcoustID and the spectrum. A file that fails is thrown away and the next source is asked. A file that passes is tagged by Octo, never by Mornye's tags alone.

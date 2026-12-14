@@ -738,6 +738,9 @@ impl LibraryActionCodes {
     /// The family pool folder could not be reached when the action checked it.
     pub const POOL_FOLDER_UNAVAILABLE: &'static str = "poolFolderUnavailable";
 
+    /// Something else keeps the song (Lidarr), so Octo leaves it as it is.
+    pub const KEPT_ELSEWHERE: &'static str = "keptElsewhere";
+
     /// The request waits on Mornye's check, either way.
     pub fn waits_on_mornye(code: Option<&str>) -> bool {
         matches!(code, Some(Self::MORNYE_CHECK | Self::MORNYE_KEPT))
@@ -3094,6 +3097,28 @@ impl LibraryActionExecutor {
         };
         if let Err(reason) = self.check_scope(&request.scope, &resolved).await {
             let outcome = LibraryActionOutcome::said(LibraryActionState::Skipped, reason);
+            self.send_driver_event(
+                &inbox,
+                worker_id,
+                ActionEvent::Done {
+                    outcome: outcome_to_driver(&outcome),
+                    finish: Finish::Forget,
+                    at_ms: Some(utc_to_ledger_time(Utc::now())),
+                },
+            );
+            return;
+        }
+
+        if let Some(why) = self
+            .gate_parts()
+            .gate
+            .keeps_file(Path::new(&resolved.absolute_path))
+        {
+            let outcome = LibraryActionOutcome::coded(
+                LibraryActionState::Skipped,
+                why,
+                Some(LibraryActionCodes::KEPT_ELSEWHERE),
+            );
             self.send_driver_event(
                 &inbox,
                 worker_id,

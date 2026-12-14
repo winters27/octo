@@ -141,6 +141,7 @@ const CONFIG_SOURCE_KEYS: &[&str] = &[
     "Lidarr:MetadataProfileId",
     "Lidarr:CompletionMode",
     "Lidarr:ImportTimeoutSeconds",
+    "Lidarr:KeepsAlbums",
     "Lidarr:WebhookSecret",
     "YouTube:ShimUrl",
     "LastFm:ApiKey",

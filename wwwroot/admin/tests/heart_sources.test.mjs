@@ -259,3 +259,45 @@ test('the paused look dims the title and detail only and never reaches a switch'
   const held = css.split('}').map(chunk => chunk.slice(0, chunk.lastIndexOf('{'))).filter(text => text.includes('is-held') && text.includes('source-priority-row'));
   assert.deepEqual(held, [], 'no hold rule matches a source row');
 });
+
+test('with Leave hearted albums to Lidarr on, Lidarr album switch is held with explanation', () => {
+  const lidarrDetail = { textContent: '' };
+  const lidarrAlbum = { id: 'lidarr-album-switch' };
+  const byId = {
+    'heart-source-order-help': { hidden: true, textContent: '' },
+  };
+  const holds = [];
+  const document = {
+    getElementById: id => byId[id] ?? null,
+    querySelector: selector => {
+      if (selector === '.source-priority-row[data-source="Lidarr"] .source-detail') return lidarrDetail;
+      if (selector === '.source-priority-row[data-source="Lidarr"] [data-heart-kind="AlbumEnabled"]') return lidarrAlbum;
+      return null;
+    },
+  };
+  const api = new Function('document', 'esc', 'icon', 'Event', 'youTubeSourceDetail', 'holdControl', 'syncDependents', `
+    let currentSettings = { Lidarr: { KeepsAlbums: true, BaseUrl: 'http://lidarr:8686', ApiKey: 'k' } };
+    let lastStatus = null;
+    ${metaText}
+    ${renderText}
+    ${inputText}
+    ${useBlock}
+    return { syncHeartSourcePaused, setSettings(v) { currentSettings = v; } };
+  `)(document, esc, icon, FakeEvent, () => '', (el, held, note) => holds.push([el.id, held, note]), () => {});
+
+  api.syncHeartSourcePaused();
+  assert.match(lidarrDetail.textContent, /Gets every hearted album first and keeps it/);
+  assert.deepEqual(holds, [[
+    'lidarr-album-switch',
+    true,
+    'Controlled by Leave hearted albums to Lidarr on the Lidarr page.',
+  ]]);
+
+  api.setSettings({ Lidarr: { KeepsAlbums: false, BaseUrl: 'http://lidarr:8686', ApiKey: 'k' } });
+  api.syncHeartSourcePaused();
+  assert.deepEqual(holds.at(-1), [
+    'lidarr-album-switch',
+    false,
+    'Controlled by Leave hearted albums to Lidarr on the Lidarr page.',
+  ]);
+});

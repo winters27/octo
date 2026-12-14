@@ -23,7 +23,7 @@ use super::library_action_journal::{LibraryActionJournal, action_name};
 use super::navidrome_song_path_resolver::{get_full_path, is_inside};
 use crate::services::gate::library_read::with_file_lock;
 use crate::services::gate::{
-    GatedFsError, OsErrno, PassSet, RootFileError, UNROOTED, UnrootedGuard, gated_fs,
+    GatedFsError, OsErrno, PassSet, RootFileError, UNROOTED, UnrootedGuard, gated_fs, kept_words,
 };
 use crate::services::local::LocalSongMapping;
 use crate::services::state_file;
@@ -1135,6 +1135,13 @@ impl LibraryActionQuarantine {
             Ok(Some(short)) => return Ok(QuarantineResult::refused(short)),
             Err(err) if is_gate_or_lost_disk(&err) => return Err(err),
             Err(err) => {
+                if let Some(why) = match &err {
+                    GatedFsError::RootFile(root) => kept_words(&root.source),
+                    GatedFsError::UnrootedIo { source, .. } => kept_words(source),
+                    _ => None,
+                } {
+                    return Ok(QuarantineResult::refused(why));
+                }
                 warn!("Library action could not restore {quarantine_path}: {err}");
                 return Ok(QuarantineResult::refused(err.to_string()));
             }

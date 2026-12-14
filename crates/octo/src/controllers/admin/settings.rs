@@ -351,6 +351,7 @@ pub fn render(
             ("MetadataProfileId", n_num(lidarr.metadata_profile_id)),
             ("CompletionMode", name(lidarr.completion_mode)),
             ("ImportTimeoutSeconds", n_num(lidarr.import_timeout_seconds)),
+            ("KeepsAlbums", Node::Bool(lidarr.keeps_albums)),
             (
                 "WebhookSecret",
                 n_str(&mask_secret(lidarr.webhook_secret.as_deref())),

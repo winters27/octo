@@ -679,7 +679,8 @@ impl HeartAcquisitionCoordinator {
     /// - a waiting favorite (a star of another app) on the song, or on an album whose row is held or
     ///   that lists them in a hold (one that downloads with nothing held is not taken back), or
     /// - for a song, a live run listing them that the take-back would mark (`plain_take_back`), or
-    /// - for a song, an open Lidarr follow with their heart on it, on a row they own.
+    /// - for a song, an open Lidarr follow with their heart on it, on a row they own, or
+    /// - for an album, a heart Lidarr was handed for good, on a row they own.
     ///
     /// A replacement, a copy picked in Find songs, a play, a request and an import are never
     /// removable.
@@ -756,7 +757,10 @@ impl HeartAcquisitionCoordinator {
         let followed = !album
             && open.owners.iter().any(|owner| me(owner))
             && self.lidarr.follows_for(&provider, &id, user);
-        (held || starred || running || followed).then_some(if album {
+        let kept = album
+            && open.owners.iter().any(|owner| me(owner))
+            && self.lidarr.keeps_heart_of(&provider, &id, user);
+        (held || starred || running || followed || kept).then_some(if album {
             RemoveKind::Album
         } else {
             RemoveKind::Song

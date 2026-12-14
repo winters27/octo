@@ -147,6 +147,9 @@ pub enum CommitError {
     /// The file refuses Octo's writes, in a tier that keeps the file.
     #[error("{}", words::NOT_WRITABLE)]
     NotWritable,
+    /// Something else keeps the song, with the words that say who.
+    #[error("{0}")]
+    Kept(&'static str),
     #[error("{0}")]
     Tags(#[from] TagError),
     #[error("{0}")]
@@ -161,6 +164,7 @@ impl CommitError {
         match self {
             CommitError::Tags(e) => e,
             CommitError::Io(e) => TagError::Io(e),
+            CommitError::Kept(why) => TagError::Refused(why),
             other => TagError::Unsupported(other.to_string()),
         }
     }
@@ -454,6 +458,9 @@ pub fn commit_tags(
     } else {
         path.to_path_buf()
     };
+    if let Some(why) = passes.file_ops().kept(&path) {
+        return Err(CommitError::Kept(why));
+    }
     // One commit of a file at a time; an intent a crash left on it is settled before the new
     // write reads the file.
     let _working = Working::hold(&path);
@@ -474,6 +481,9 @@ pub fn commit_tags(
         .as_ref()
         .map(|door| door.links_of(&path, id.dev, id.ino))
         .unwrap_or_default();
+    if let Some(why) = listed.iter().find_map(|link| passes.file_ops().kept(link)) {
+        return Err(CommitError::Kept(why));
+    }
 
     if matches!(format, Format::Flac | Format::Mpeg) {
         drop(probe);

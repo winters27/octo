@@ -223,7 +223,7 @@ run
   && pass "a first install starts no Navidrome" || fail "a first install turned on the navidrome profile"
 for want in SERVER_MODE=Octo SUBSONIC_URL= SUBSONIC_ADMIN_USERNAME= "DOWNLOAD_PATH=$work/octo/downloads" \
     DOWNLOAD_SOURCE=YouTube SLSKD_ENABLED=false STORAGE_MODE=Stream FOLDER_STRUCTURE=Flat SLSKD_USERNAME=admin \
-    LIDARR_QUALITY_PROFILE_ID=0 LIDARR_COMPLETION_MODE=Accepted EXPLICIT_FILTER=All LYRICS_BESIDE_DOWNLOADS=true; do
+    LIDARR_QUALITY_PROFILE_ID=0 LIDARR_COMPLETION_MODE=Accepted LIDARR_KEEPS_ALBUMS=false EXPLICIT_FILTER=All LYRICS_BESIDE_DOWNLOADS=true; do
   grep -qx "$want" "$work/octo/.env" && pass "a first install writes $want" || fail "a first install did not write $want"
 done
 [ -n "$(value_of "$work/octo/.env" SLSKD_PASSWORD)" ] \

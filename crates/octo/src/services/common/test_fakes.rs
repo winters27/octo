@@ -230,6 +230,14 @@ pub(crate) struct FakeLidarr {
     pub panic_next_track: AtomicBool,
     /// How many track calls panicked.
     pub panics: AtomicUsize,
+    /// Hearted albums are left to Lidarr for good.
+    pub keeps: AtomicBool,
+    /// Lidarr does not know what it is handed.
+    pub keeps_unknown: AtomicBool,
+    /// Each hand-over: album or song, id, why, and whether no other source follows.
+    pub hand_overs: Mutex<Vec<(&'static str, String, AcquisitionOrigin, bool)>>,
+    /// The ids of songs on an album Lidarr already gets and keeps.
+    pub on_kept_album: Mutex<HashSet<String>>,
 }
 
 impl Default for FakeLidarr {
@@ -249,11 +257,27 @@ impl Default for FakeLidarr {
             track_gate: Mutex::new(None),
             panic_next_track: AtomicBool::new(false),
             panics: AtomicUsize::new(0),
+            keeps: AtomicBool::new(false),
+            keeps_unknown: AtomicBool::new(false),
+            hand_overs: Mutex::new(Vec::new()),
+            on_kept_album: Mutex::new(HashSet::new()),
         }
     }
 }
 
 impl FakeLidarr {
+    /// A Lidarr hearted albums are left to.
+    pub fn keeping() -> Self {
+        let fake = FakeLidarr::default();
+        fake.keeps.store(true, Ordering::SeqCst);
+        fake
+    }
+
+    fn handed(&self, what: &'static str, id: &str, origin: AcquisitionOrigin, last: bool) -> bool {
+        self.hand_overs.lock().push((what, id.to_string(), origin, last));
+        !self.keeps_unknown.load(Ordering::SeqCst)
+    }
+
     pub fn tracks(
         self,
         answer: impl FnMut(&str, &str, bool) -> anyhow::Result<bool> + Send + 'static,
@@ -346,6 +370,42 @@ impl ILidarrHeartAcquisitionService for FakeLidarr {
             requested_by.map(str::to_string),
         ));
         (self.album.lock())(provider, external_id, notify_failure)
+    }
+
+    fn keeps_albums(&self) -> bool {
+        self.keeps.load(Ordering::SeqCst)
+    }
+
+    async fn hand_over_album(
+        &self,
+        _: &str,
+        external_id: &str,
+        _: Option<&str>,
+        origin: AcquisitionOrigin,
+        last: bool,
+    ) -> bool {
+        self.handed("album", external_id, origin, last)
+    }
+
+    async fn hand_over_song(
+        &self,
+        _: &str,
+        external_id: &str,
+        _: Option<&str>,
+        origin: AcquisitionOrigin,
+        last: bool,
+    ) -> bool {
+        self.handed("song", external_id, origin, last)
+    }
+
+    fn joins_kept_album(
+        &self,
+        _: &str,
+        external_id: &str,
+        _: Option<&str>,
+        origin: AcquisitionOrigin,
+    ) -> bool {
+        origin != AcquisitionOrigin::Replacement && self.on_kept_album.lock().contains(external_id)
     }
 
     fn left_alone(&self, _: &str, _: &str) -> bool {

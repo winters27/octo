@@ -765,7 +765,11 @@ impl QualityUpgradeWorker {
 
         let key = Self::key_of(&pick);
         let at = seams.clock.now();
+        let kept_elsewhere = outcome.code.as_deref() == Some(LibraryActionCodes::KEPT_ELSEWHERE);
         self.store.update(|s| {
+            if kept_elsewhere {
+                s.last_run_utc = state.last_run_utc;
+            }
             s.attempts.set(
                 key,
                 QualityUpgradeAttempt {

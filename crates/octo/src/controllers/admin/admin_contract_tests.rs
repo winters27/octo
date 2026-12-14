@@ -1431,8 +1431,9 @@ async fn config_sources_masks_secrets_and_shows_lists() {
     // ListenBrainz:SubmitLibraryPlays beside ListenBrainz:SubmitExternalPlays, and
     // Subsonic:OutsideMusic beside Subsonic:ExplicitFilter, and the own server's keys
     // (Server:Mode, OwnLibrary, Gate, Backup and the Open Music Graph's RadioSources keys),
-    // ListenBrainz:Url beside ListenBrainz:Token, then Soulseek:PreferHigherResolution, listed last.
-    assert_eq!(rows.len(), 242);
+    // ListenBrainz:Url beside ListenBrainz:Token, then Soulseek:PreferHigherResolution, listed last,
+    // and Lidarr:KeepsAlbums in its section.
+    assert_eq!(rows.len(), 243);
     assert!(!rows.iter().any(|r| {
         r["Key"]
             .as_str()
@@ -1489,24 +1490,29 @@ async fn config_sources_masks_secrets_and_shows_lists() {
     assert_eq!(row("Metadata:LyricsBesideDownloads")["IsSecret"], false);
     assert_eq!(at("ListenBrainz:Url"), at("ListenBrainz:Token").map(|i| i + 1));
     assert_eq!(row("ListenBrainz:Url")["IsSecret"], false);
-    assert_eq!(rows[205]["Key"], "GeneratedPlaylists:Years");
-    assert_eq!(rows[208]["Key"], "GeneratedPlaylists:ArtistCount");
-    assert_eq!(rows[209]["Key"], "LibraryActions:ReviewSweepAutoReplace");
-    assert_eq!(rows[210]["Key"], "LibraryActions:ReviewSweepAutoReplacePerDay");
-    assert_eq!(rows[211]["Key"], "LibraryActions:KeepRatedCopies");
-    assert_eq!(rows[212]["Key"], "Subsonic:DownloadAlbumOnSongStar");
-    assert_eq!(rows[213]["Key"], "Metadata:AnimatedArt");
-    assert_eq!(rows[214]["Key"], "Subsonic:CoverBadge");
-    assert_eq!(rows[215]["Key"], "LibraryActions:YoutubeCheckPerHour");
+    assert_eq!(
+        at("Lidarr:KeepsAlbums"),
+        at("Lidarr:ImportTimeoutSeconds").map(|i| i + 1)
+    );
+    assert_eq!(row("Lidarr:KeepsAlbums")["IsSecret"], false);
+    assert_eq!(rows[206]["Key"], "GeneratedPlaylists:Years");
+    assert_eq!(rows[209]["Key"], "GeneratedPlaylists:ArtistCount");
+    assert_eq!(rows[210]["Key"], "LibraryActions:ReviewSweepAutoReplace");
+    assert_eq!(rows[211]["Key"], "LibraryActions:ReviewSweepAutoReplacePerDay");
+    assert_eq!(rows[212]["Key"], "LibraryActions:KeepRatedCopies");
+    assert_eq!(rows[213]["Key"], "Subsonic:DownloadAlbumOnSongStar");
+    assert_eq!(rows[214]["Key"], "Metadata:AnimatedArt");
+    assert_eq!(rows[215]["Key"], "Subsonic:CoverBadge");
+    assert_eq!(rows[216]["Key"], "LibraryActions:YoutubeCheckPerHour");
     assert_eq!(row("LibraryActions:YoutubeCheckPerHour")["IsSecret"], false);
-    assert_eq!(rows[216]["Key"], "LibraryActions:ReviewSweepAutoReplacePreview");
-    assert_eq!(rows[217]["Key"], "Notifications:NotifyMornyeCheck");
+    assert_eq!(rows[217]["Key"], "LibraryActions:ReviewSweepAutoReplacePreview");
+    assert_eq!(rows[218]["Key"], "Notifications:NotifyMornyeCheck");
     assert_eq!(
         at("Subsonic:OutsideMusic"),
         at("Subsonic:ExplicitFilter").map(|i| i + 1)
     );
     assert_eq!(row("Notifications:NotifyMornyeCheck")["IsSecret"], false);
-    assert_eq!(rows[241]["Key"], "Soulseek:PreferHigherResolution");
+    assert_eq!(rows[242]["Key"], "Soulseek:PreferHigherResolution");
     assert_eq!(row("Soulseek:PreferHigherResolution")["IsSecret"], false);
     assert_eq!(row("Subsonic:FolderTemplate")["IsSecret"], false);
     assert_eq!(row("Subsonic:FolderTemplateSingles")["IsSecret"], false);

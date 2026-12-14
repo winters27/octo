@@ -1619,6 +1619,7 @@ impl LibraryReviewSweepWorker {
     ) -> Pick {
         let scope_view = self.shared_view();
         let reviewed = self.notices.reviewed_paths();
+        let gate = self.gate_parts().gate;
         let mut pick = Pick {
             target: None,
             stamp: None,
@@ -1641,6 +1642,7 @@ impl LibraryReviewSweepWorker {
                     !Self::in_shared(scope_view.as_ref(), &full)
                         || skip.contains(&full)
                         || reviewed.contains(&full)
+                        || gate.keeps_file(Path::new(&full)).is_some()
                         || self.store.read(|s| {
                             s.checked
                                 .get(relative)

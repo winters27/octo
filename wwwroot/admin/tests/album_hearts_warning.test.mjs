@@ -22,22 +22,24 @@ class FakeEvent {
   constructor(type) { this.type = type; }
 }
 
-function world({ steps, on }) {
+function world({ steps, on, lidarr = {} }) {
   const warning = { hidden: true };
   const toggle = { checked: on };
+  const help = { hidden: true, textContent: '' };
   const byId = {
     'album-on-song-warning': warning,
     'f-download-album-on-song-star': toggle,
     'f-heart-download-sources': { value: '', dispatchEvent() { return true; } },
-    'heart-source-order-help': { hidden: true, textContent: '' },
+    'heart-source-order-help': help,
   };
-  const api = new Function('document', 'steps', 'Event', `
+  const api = new Function('document', 'steps', 'Event', 'currentSettings', `
     let heartSourceSteps = steps;
+    ${fn('lidarrKeepsAlbums')}
     ${fn('syncAlbumHeartsWarning')}
     ${fn('syncHeartSourceInput')}
     return { syncAlbumHeartsWarning, syncHeartSourceInput };
-  `)({ getElementById: id => byId[id] ?? null }, steps, FakeEvent);
-  return { ...api, warning, toggle, steps };
+  `)({ getElementById: id => byId[id] ?? null }, steps, FakeEvent, { Lidarr: lidarr });
+  return { ...api, warning, toggle, steps, help };
 }
 
 const step = (Source, AlbumEnabled, SongEnabled = true) => ({ Source, SongEnabled, AlbumEnabled });
@@ -100,4 +102,23 @@ test('the warning is a status line under the switch, hidden at first, and the pa
   assert.ok(fn('revertForm').includes('syncAlbumHeartsWarning();'));
   assert.ok(fn('syncHeartSourceInput').includes('syncAlbumHeartsWarning();'));
   assert.ok(source.includes("document.getElementById('f-download-album-on-song-star')?.addEventListener('change', syncAlbumHeartsWarning);"));
+});
+
+test('with hearted albums left to Lidarr, Lidarr gets the album and nothing is warned about', () => {
+  const lidarr = { KeepsAlbums: true, BaseUrl: 'http://lidarr:8686', ApiKey: 'k' };
+  const shown = world({ steps: [step('YouTube', false)], on: true, lidarr });
+  shown.syncAlbumHeartsWarning();
+  assert.equal(shown.warning.hidden, true);
+  const unset = world({ steps: [step('YouTube', false)], on: true, lidarr: { KeepsAlbums: true } });
+  unset.syncAlbumHeartsWarning();
+  assert.equal(unset.warning.hidden, false);
+
+  const allOff = world({
+    steps: [step('Soulseek', false, false), step('YouTube', false, false)],
+    on: true,
+    lidarr,
+  });
+  allOff.syncHeartSourceInput();
+  assert.equal(allOff.warning.hidden, true);
+  assert.equal(allOff.help.hidden, true);
 });

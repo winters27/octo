@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,7 +40,7 @@ use crate::services::common::song_finder::SongFinder;
 use crate::services::family::FamilyCaller;
 use crate::services::family::personal_library::PersonalLibrary;
 use crate::services::family::request_service::{RequestFacts, RequestService};
-use crate::services::gate::Unlocked;
+use crate::services::gate::{KeeperSlot, Unlocked};
 use crate::services::local::ILocalLibraryService;
 use crate::services::lyrics::{LyricsChoiceStore, LyricsService, song_lyrics};
 use crate::services::soulseek::rejected_peer_registry::SongScope;
@@ -134,6 +134,8 @@ pub struct SongFixParts {
     pub lyrics_service: Arc<LyricsService>,
     pub lyrics_choices: Arc<LyricsChoiceStore>,
     pub candidate_deps: Arc<CandidateCheckDeps>,
+    /// Says which songs something else keeps, which are not Octo's to fix.
+    pub keeper: KeeperSlot,
 }
 
 #[derive(Debug, Clone)]
@@ -434,6 +436,7 @@ pub struct SongFixService {
     lyrics_service: Arc<LyricsService>,
     lyrics_choices: Arc<LyricsChoiceStore>,
     candidate_deps: Arc<CandidateCheckDeps>,
+    keeper: KeeperSlot,
     state: Arc<SongFixState>,
 }
 
@@ -456,10 +459,20 @@ impl SongFixService {
             lyrics_service: parts.lyrics_service,
             lyrics_choices: parts.lyrics_choices,
             candidate_deps: parts.candidate_deps,
+            keeper: parts.keeper,
             state: Arc::new(SongFixState::default()),
         };
         service.hydrate_from_queue();
         service
+    }
+
+    /// Why the song is not Octo's to fix, when something else keeps its file.
+    async fn kept_elsewhere(&self, song_id: &str) -> Option<&'static str> {
+        if !self.keeper.watches() {
+            return None;
+        }
+        let resolved = self.resolver.resolve(song_id).await?;
+        self.keeper.keeps(Path::new(&resolved.absolute_path))
     }
 
     pub fn hydrate_from_queue(&self) {
@@ -546,7 +559,23 @@ impl SongFixService {
                 library_actions_enabled,
                 allowed,
             } => {
-                if !library_actions_enabled {
+                if let Some(why) = self.kept_elsewhere(song_id).await {
+                    (
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        Some(why.to_string()),
+                        MetadataPathsWire {
+                            can_lookup_tags: false,
+                            can_swap_cover: false,
+                            can_choose_lyrics: lyrics_on,
+                            can_open_manage: false,
+                        },
+                        None,
+                    )
+                } else if !library_actions_enabled {
                     (
                         false,
                         false,
@@ -585,7 +614,9 @@ impl SongFixService {
                         .await;
                     let put_back = restorable.map(build_put_back_info);
                     let is_shared_admin = matches!(scope, EditScope::Any);
-                    let reason = (!upgrade_ready).then(|| ROLE_REASON_NO_SOURCES.to_string());
+                    let reason = (!upgrade_ready)
+                        .then_some(ROLE_REASON_NO_SOURCES)
+                        .map(str::to_string);
                     (
                         upgrade_ready,
                         false,
@@ -606,21 +637,24 @@ impl SongFixService {
             ResolvedAccess::RequestOnly {
                 role_reason,
                 can_choose_lyrics,
-            } => (
-                false,
-                true,
-                false,
-                false,
-                false,
-                Some(role_reason),
-                MetadataPathsWire {
-                    can_lookup_tags: false,
-                    can_swap_cover: false,
-                    can_choose_lyrics: can_choose_lyrics && lyrics_on,
-                    can_open_manage: false,
-                },
-                None,
-            ),
+            } => {
+                let kept = self.kept_elsewhere(song_id).await;
+                (
+                    false,
+                    kept.is_none(),
+                    false,
+                    false,
+                    false,
+                    Some(kept.map(str::to_string).unwrap_or(role_reason)),
+                    MetadataPathsWire {
+                        can_lookup_tags: false,
+                        can_swap_cover: false,
+                        can_choose_lyrics: can_choose_lyrics && lyrics_on,
+                        can_open_manage: false,
+                    },
+                    None,
+                )
+            }
             ResolvedAccess::Denied {
                 role_reason,
                 can_choose_lyrics,
@@ -853,7 +887,11 @@ impl SongFixService {
         })
     }
 
-    fn require_direct_scope(&self, song_id: &str, caller: &SongFixCaller) -> Result<EditScope, SongFixError> {
+    async fn require_direct_scope(
+        &self,
+        song_id: &str,
+        caller: &SongFixCaller,
+    ) -> Result<EditScope, SongFixError> {
         if dotnet::is_blank(&caller.username) {
             return Err(SongFixError::new(
                 50,
@@ -868,6 +906,9 @@ impl SongFixService {
                 allowed,
                 ..
             } => {
+                if let Some(why) = self.kept_elsewhere(song_id).await {
+                    return Err(SongFixError::new(50, why));
+                }
                 if !library_actions_enabled {
                     return Err(SongFixError::new(50, ROLE_REASON_LIBRARY_ACTIONS_OFF));
                 }
@@ -888,7 +929,7 @@ impl SongFixService {
         song_id: &str,
         caller: &SongFixCaller,
     ) -> Result<SongFixSnapshotWire, SongFixError> {
-        let scope = self.require_direct_scope(song_id, caller)?;
+        let scope = self.require_direct_scope(song_id, caller).await?;
         let busy_put_back = || SongFixSnapshotWire {
             fix_id: mint_fix_id(),
             id: song_id.to_string(),
@@ -981,6 +1022,11 @@ impl SongFixService {
                 "Your music folder is not available right now. Try again in a moment.".to_string()
             } else if outcome.detail.as_deref() == Some(OWNER_ONLY_SHARED) {
                 OWNER_ONLY_SHARED.to_string()
+            } else if outcome.detail.as_deref().is_some_and(|detail| {
+                detail == crate::services::lidarr::lidarr_files::LIDARR_KEEPS
+                    || detail == crate::services::lidarr::lidarr_files::LIDARR_SILENT
+            }) {
+                outcome.detail.unwrap_or_default()
             } else {
                 "Could not put back the previous copy. Your current file was left untouched.".to_string()
             };
@@ -1023,6 +1069,9 @@ impl SongFixService {
         };
         if member.role == Role::Kid || member.abilities.add_to_library == AddToLibrary::SaveOnly {
             return Err(SongFixError::new(50, ROLE_REASON_NO_FIXES));
+        }
+        if let Some(why) = self.kept_elsewhere(song_id).await {
+            return Err(SongFixError::new(50, why));
         }
         let Some(issue) = issue else {
             return Err(SongFixError::new(10, "Required parameter is missing: issue"));
@@ -1149,7 +1198,7 @@ impl SongFixService {
         manual_pick: bool,
         caller: &SongFixCaller,
     ) -> Result<SongFixSnapshotWire, SongFixError> {
-        let scope = self.require_direct_scope(song_id, caller)?;
+        let scope = self.require_direct_scope(song_id, caller).await?;
         if manual_pick {
             if !matches!(scope, EditScope::Any) {
                 return Err(SongFixError::new(

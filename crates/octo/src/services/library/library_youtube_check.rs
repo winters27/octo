@@ -51,6 +51,7 @@ use crate::services::family::{LibraryScope, ScopeResolver, ScopeView};
 use crate::services::fingerprint::preview_check::{
     self, FILE_SECONDS, Heard, PreviewFacts, PreviewFailure, PreviewRequest, PreviewSource,
 };
+use crate::services::gate::KeeperSlot;
 use crate::services::gate::library_read::{open_tags, while_child_reads};
 use crate::services::library::library_walk;
 use crate::services::soulseek::ExternalIdRegistry;
@@ -407,6 +408,7 @@ pub struct LibraryYoutubeCheck {
     /// With Family on, the check keeps to the shared library: a member's own songs are never
     /// asked about.
     scope: Option<ScopeResolver>,
+    kept: KeeperSlot,
     /// The library tag check's answers, read first: a song it heard AcoustID confirm, unchanged
     /// since, needs no lookup of its own.
     identities: Option<Arc<IdentitySweepStore>>,
@@ -475,6 +477,7 @@ impl LibraryYoutubeCheck {
             music_root,
             clock,
             scope: None,
+            kept: KeeperSlot::default(),
             identities: None,
             acoustid: None,
             files: Mutex::new(None),
@@ -491,6 +494,12 @@ impl LibraryYoutubeCheck {
             stuck: Mutex::new((String::new(), 0)),
             hold: Mutex::new(("Idle".to_string(), None)),
         }
+    }
+
+    /// Songs something else keeps are passed over: Octo has no say in them.
+    pub fn with_keeper(mut self, kept: KeeperSlot) -> Self {
+        self.kept = kept;
+        self
     }
 
     pub fn with_library_scope(mut self, scope: ScopeResolver) -> Self {
@@ -700,7 +709,9 @@ impl LibraryYoutubeCheck {
         let view = self.shared_view();
         let settled = self.notices.settled_paths();
         let looked = root.clone();
-        let next = tokio::task::spawn_blocking(move || next_target(&files, &looked, &cursor, view, &settled));
+        let kept = self.kept.clone();
+        let next =
+            tokio::task::spawn_blocking(move || next_target(&files, &looked, &cursor, view, &settled, &kept));
         let Ok(next) = next.await else {
             return Self::IDLE_CHECK;
         };
@@ -986,19 +997,23 @@ impl LibraryYoutubeCheck {
 }
 
 /// The next file after `cursor` to check. A file that is gone, outside the shared library or
-/// already settled in Review is passed over. Reads the disk, so it runs off the runtime's threads.
+/// already settled in Review is passed over, and so is one something else keeps. Reads the disk, so it runs off the runtime's threads.
 fn next_target(
     files: &[String],
     root: &str,
     cursor: &str,
     view: Option<ScopeView>,
     settled: &HashSet<String>,
+    kept: &KeeperSlot,
 ) -> Option<String> {
     files[first_after(files, cursor)..].iter().find_map(|relative| {
         let full = full_path(root, relative);
         let there = std::fs::metadata(&full).is_ok_and(|m| m.is_file());
-        (there && LibraryYoutubeCheck::in_shared(view.as_ref(), &full) && !settled.contains(&full))
-            .then(|| relative.clone())
+        (there
+            && LibraryYoutubeCheck::in_shared(view.as_ref(), &full)
+            && !settled.contains(&full)
+            && kept.keeps(Path::new(&full)).is_none())
+        .then(|| relative.clone())
     })
 }
 

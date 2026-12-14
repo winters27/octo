@@ -1556,6 +1556,7 @@ impl TidyWorker {
             }
         };
         let mut files = Vec::with_capacity(paths.len());
+        let gate = self.write_gate.gate_parts().map(|parts| parts.gate);
         for chunk in paths.chunks(50) {
             if let Some(stop) = self.should_stop(stopping) {
                 self.stopped(Some(stop));
@@ -1566,7 +1567,10 @@ impl TidyWorker {
                 .map(|path| {
                     (
                         path.clone(),
-                        owned.as_ref().is_none_or(|owned| owned.contains(path)),
+                        owned.as_ref().is_none_or(|owned| owned.contains(path))
+                            && gate
+                                .as_ref()
+                                .is_none_or(|gate| gate.keeps_file(Path::new(path)).is_none()),
                     )
                 })
                 .collect();

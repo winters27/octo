@@ -858,3 +858,53 @@ async fn write_with_pass_edits_in_place_and_propagates_stale_pass() {
         .expect_err("stale pass refused");
     assert!(err.is_stale(), "{err:?}");
 }
+
+#[tokio::test]
+async fn set_advisory_on_kept_file_preserves_keeper_reason() {
+    use crate::services::gate::kept_files::FileKeeper;
+    use crate::services::gate::tag_commit::GatedTagCommitter;
+    use crate::services::gate::{TargetSet, TestGate};
+    use std::sync::Arc;
+
+    struct KeepAll;
+    impl FileKeeper for KeepAll {
+        fn watches(&self) -> bool {
+            true
+        }
+        fn keeps(&self, _path: &Path) -> Option<&'static str> {
+            Some(crate::services::lidarr::lidarr_files::LIDARR_KEEPS)
+        }
+        fn made(&self, _path: &Path) {}
+        fn gone(&self, _path: &Path) {}
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let music = dir.path().join("music");
+    let pool = dir.path().join("pool");
+    std::fs::create_dir_all(&music).expect("music");
+    std::fs::create_dir_all(&pool).expect("pool");
+    let file = numbered(&music, 1, &[]);
+
+    let gate = TestGate::new(&music, &pool);
+    gate.gate.set_file_keeper(Arc::new(KeepAll));
+    let mut unlocked = gate.mint_unlocked();
+    let pass = match gate
+        .gate
+        .point_one(
+            &mut unlocked,
+            TargetSet::music_root(),
+            &crate::services::gate::GateCancel::none(),
+        )
+        .await
+    {
+        crate::services::gate::PointOneOutcome::Pass(p) => p.into_passes(),
+        other => panic!("expected fresh pass, got {other:?}"),
+    };
+    let committer = GatedTagCommitter::new(&pass);
+    let outcome = set_advisory(&committer, &file, Some(1));
+    assert!(!outcome.changed);
+    assert_eq!(
+        outcome.error.as_deref(),
+        Some(crate::services::lidarr::lidarr_files::LIDARR_KEEPS)
+    );
+}

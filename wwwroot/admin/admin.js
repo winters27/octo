@@ -2384,6 +2384,7 @@ function revertForm(form) {
   if (typeof syncMusicGraphQuietHours === 'function') syncMusicGraphQuietHours();
   syncMinSizeMb();
   syncAlbumHeartsWarning();
+  if (typeof syncLidarrKeeps === 'function') syncLidarrKeeps();
   if (typeof syncOutsideMusicLine === 'function') syncOutsideMusicLine();
   syncGenreUnknownRow();
   syncLibraryActionsNotice();
@@ -2642,6 +2643,9 @@ async function saveFormRun(form) {
     if (form.dataset.section === 'lastfm-radio' || form.dataset.section === 'lastfm-personalized') loadRadioStatus();
     if (form.dataset.section === 'downloads') syncAsianScriptsHold();
     if (form.dataset.section === 'lidarr-connection') syncLidarrGets();
+    if (form.dataset.section === 'lidarr-gets' || form.dataset.section === 'lidarr-connection') {
+      syncHeartSourcePaused();
+    }
     if (form.dataset.section === 'generated-playlists-draw') renderNewShareMirror();
     if (form.dataset.section === 'listenbrainz') syncLbReach();
     if (form.dataset.section === 'lastfm') loadRadioKeyState();
@@ -3063,7 +3067,8 @@ function syncHeartSourceInput() {
     input.dispatchEvent(new Event('input', { bubbles: true }));
   }
   if (help) {
-    const noneEnabled = !heartSourceSteps.some(step => step.SongEnabled || step.AlbumEnabled);
+    const noneEnabled = !lidarrKeepsAlbums()
+      && !heartSourceSteps.some(step => step.SongEnabled || step.AlbumEnabled);
     help.hidden = !noneEnabled;
     help.textContent = noneEnabled
       ? 'Every source is off, so a heart downloads nothing.'
@@ -3274,8 +3279,41 @@ function mornyeRowLook(status) {
   return 'ready';
 }
 
+// Whether hearted albums go to Lidarr first and stay there, as saved.
+function lidarrKeepsAlbums() {
+  const lidarr = currentSettings?.Lidarr;
+  return Boolean(lidarr?.KeepsAlbums && lidarr?.BaseUrl && lidarr?.ApiKey);
+}
+
 // Changes a class and a text, never an input, so it never marks the card unsaved.
 function syncHeartSourcePaused(status = lastStatus) {
+  const keeps = lidarrKeepsAlbums();
+  const lidarr = document.querySelector('.source-priority-row[data-source="Lidarr"] .source-detail');
+  if (lidarr) {
+    lidarr.textContent = keeps
+      ? 'Gets every hearted album first and keeps it, whatever the order here. Set on the Lidarr page.'
+      : heartSourceMeta.Lidarr.detail;
+  }
+  const lidarrAlbum = document.querySelector(
+    '.source-priority-row[data-source="Lidarr"] [data-heart-kind="AlbumEnabled"]',
+  );
+  if (lidarrAlbum) {
+    holdControl(
+      lidarrAlbum,
+      keeps,
+      'Controlled by Leave hearted albums to Lidarr on the Lidarr page.',
+    );
+  }
+  const help = document.getElementById('heart-source-order-help');
+  if (help && typeof heartSourceSteps !== 'undefined' && Array.isArray(heartSourceSteps)) {
+    const noneEnabled = !keeps
+      && !heartSourceSteps.some(step => step.SongEnabled || step.AlbumEnabled);
+    help.hidden = !noneEnabled;
+    help.textContent = noneEnabled
+      ? 'Every source is off, so a heart downloads nothing.'
+      : '';
+  }
+  if (typeof syncAlbumHeartsWarning === 'function') syncAlbumHeartsWarning();
   const row = document.querySelector('.source-priority-row[data-source="Mornye"]');
   if (!row) return;
   const look = mornyeRowLook(status);
@@ -3293,7 +3331,7 @@ function syncAlbumHeartsWarning() {
   const warning = document.getElementById('album-on-song-warning');
   if (!warning) return;
   const on = Boolean(document.getElementById('f-download-album-on-song-star')?.checked);
-  warning.hidden = !on || heartSourceSteps.some(step => step.AlbumEnabled);
+  warning.hidden = !on || lidarrKeepsAlbums() || heartSourceSteps.some(step => step.AlbumEnabled);
 }
 document.getElementById('f-download-album-on-song-star')?.addEventListener('change', syncAlbumHeartsWarning);
 // ── end Source use
@@ -7073,11 +7111,54 @@ const LIDARR_CHOICES_FAILED = "Couldn't load the choices from Lidarr. Test the c
 // "Send played albums to Lidarr" has nowhere to send to until Lidarr is connected: it is held
 // with a note while the saved address or key is empty.
 function syncLidarrGets() {
-  const box = document.getElementById('f-lidarr-album-on-play');
-  if (!box) return;
   const connected = !!(currentSettings?.Lidarr?.BaseUrl && currentSettings?.Lidarr?.ApiKey);
-  holdControl(box, !connected, 'Connect Lidarr first.');
+  holdControl(document.getElementById('f-lidarr-album-on-play'), !connected, 'Connect Lidarr first.');
+  holdControl(document.getElementById('f-lidarr-keeps-albums'), !connected, 'Connect Lidarr first.');
+  syncLidarrKeeps(connected);
 }
+
+// What the page says and offers follows "Leave hearted albums to Lidarr" as it is set on the page.
+function syncLidarrKeeps(connected) {
+  const hasConnection = typeof connected === 'boolean'
+    ? connected
+    : Boolean(currentSettings?.Lidarr?.BaseUrl && currentSettings?.Lidarr?.ApiKey);
+  const keeps = hasConnection && Boolean(document.getElementById('f-lidarr-keeps-albums')?.checked);
+  const show = (id, on) => {
+    const notice = document.getElementById(id);
+    if (notice) notice.hidden = !on;
+  };
+  show('lidarr-octo-files', !keeps);
+  show('lidarr-keeps-files', keeps);
+  holdControl(
+    document.getElementById('f-lidarr-completion'),
+    keeps,
+    'Octo tells you when a hearted album has arrived.',
+  );
+  const rootEl = document.getElementById('f-lidarr-root');
+  const qualityEl = document.getElementById('f-lidarr-quality');
+  const metadataEl = document.getElementById('f-lidarr-metadata');
+  const root = rootEl && !rootEl.disabled
+    ? rootEl.value.trim()
+    : (rootEl?.value?.trim() || currentSettings?.Lidarr?.RootFolderPath?.trim() || '');
+  const quality = Number(qualityEl && !qualityEl.disabled
+    ? qualityEl.value
+    : (qualityEl?.value && qualityEl.value !== '0'
+      ? qualityEl.value
+      : currentSettings?.Lidarr?.QualityProfileId ?? 0));
+  const metadata = Number(metadataEl && !metadataEl.disabled
+    ? metadataEl.value
+    : (metadataEl?.value && metadataEl.value !== '0'
+      ? metadataEl.value
+      : currentSettings?.Lidarr?.MetadataProfileId ?? 0));
+  show('lidarr-keeps-choices-warn', keeps && (!root || quality <= 0 || metadata <= 0));
+  const words = document.getElementById('lidarr-timeout-words');
+  if (words) {
+    words.textContent = keeps
+      ? "How long replacing a song waits for Lidarr's import. Hearted albums take the time they need."
+      : 'How long a heart waits for the import before the next source is tried.';
+  }
+}
+document.getElementById('f-lidarr-keeps-albums')?.addEventListener('change', () => syncLidarrKeeps());
 
 // Lidarr owns these choices. Keep them disabled until a saved connection can
 // supply real values; this avoids persisting a made-up profile id.
@@ -7135,7 +7216,12 @@ function fillLidarrOptions(data) {
   if (status) status.textContent = empty.length
     ? `Connected, but Lidarr returned no ${empty.join(', ')}.`
     : 'Connected. Choices loaded from Lidarr.';
+  if (typeof syncLidarrKeeps === 'function') syncLidarrKeeps();
 }
+
+['f-lidarr-root', 'f-lidarr-quality', 'f-lidarr-metadata'].forEach(id => {
+  document.getElementById(id)?.addEventListener('change', () => syncLidarrKeeps());
+});
 
 // ────────────────────────────────────────────────────────────────
 // Settings file: where it lives, and the editor

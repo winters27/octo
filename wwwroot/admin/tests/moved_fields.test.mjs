@@ -30,7 +30,7 @@ const MOVES = [
   ['radio', 'lastfm-discovery', ['LastFm.EnableDiscoveryStations', 'LastFm.DiscoveryStations']],
   ['search', 'subsonic-behavior', ['Subsonic.ExplicitFilter', 'Subsonic.EnableExternalPlaylists', 'Subsonic.WaitForSearchDurations', 'Subsonic.SearchLibraryOnlyUpTo', 'Subsonic.EnableSyncCatalog', 'Subsonic.CoverBadge', 'Subsonic.SyncCatalogClients', 'Subsonic.SyncCatalogMaxSongs', 'Subsonic.SizeFlagClients']],
   ['downloads', 'downloads', ['Subsonic.HeartDownloadSources', 'YouTube.ShimUrl', 'Subsonic.DownloadAlbumOnSongStar', 'Subsonic.SkipOwnedSongs', 'Subsonic.StarDownloadsForRequester', 'Subsonic.RecordRequestedBy']],
-  ['lidarr', 'lidarr-gets', ['Subsonic.LidarrAlbumOnPlay', 'Lidarr.CompletionMode', 'Lidarr.ImportTimeoutSeconds', 'Lidarr.WebhookSecret']],
+  ['lidarr', 'lidarr-gets', ['Lidarr.KeepsAlbums', 'Subsonic.LidarrAlbumOnPlay', 'Lidarr.CompletionMode', 'Lidarr.ImportTimeoutSeconds', 'Lidarr.WebhookSecret']],
   ['checks', 'checks-account', ['Soulseek.AcoustIdUserApiKey', 'Soulseek.AcoustIdApiKey']],
   ['checks', 'soulseek-verify', ['Soulseek.VerifyDownloads', 'Soulseek.SkipCoversAndInstrumentals', 'Soulseek.MinMatchScore', 'Soulseek.TagFromMusicBrainz', 'Soulseek.NameFromMatch', 'Soulseek.DetectTranscodes', 'Soulseek.SubmitConfirmedFingerprints']],
 ];

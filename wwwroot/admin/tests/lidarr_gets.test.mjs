@@ -89,3 +89,77 @@ test('the switch has the id the hold looks for, in the What Lidarr gets card', (
   const card = html.indexOf('data-section="lidarr-gets"');
   assert.ok(card > 0 && html.indexOf(tag) > card, 'the switch sits in the lidarr-gets form');
 });
+
+// The Lidarr page with "Leave hearted albums to Lidarr" on or off: which words show and which
+// controls are held.
+function keepsPage(checked, lidarr = { BaseUrl: 'http://lidarr:8686', ApiKey: 'k', RootFolderPath: '/music', QualityProfileId: 1, MetadataProfileId: 1 }) {
+  const attributes = new Map();
+  const notes = [];
+  const info = {
+    querySelectorAll: () => notes.map(line => ({ remove: () => notes.splice(notes.indexOf(line), 1) })),
+    appendChild: line => notes.push(line),
+  };
+  const byId = {
+    'f-lidarr-keeps-albums': { checked, addEventListener() {} },
+    'lidarr-octo-files': { hidden: false },
+    'lidarr-keeps-files': { hidden: true },
+    'lidarr-keeps-choices-warn': { hidden: true },
+    'lidarr-timeout-words': { textContent: '' },
+    'f-lidarr-completion': {
+      disabled: false,
+      closest: () => ({ querySelector: () => info }),
+      setAttribute: (name, value) => attributes.set(name, value),
+      removeAttribute: name => attributes.delete(name),
+    },
+  };
+  const context = {
+    document: {
+      getElementById: id => byId[id] ?? null,
+      createElement: () => ({ className: '', textContent: '' }),
+    },
+    syncDependents() {},
+    currentSettings: { Lidarr: lidarr },
+  };
+  vm.createContext(context);
+  vm.runInContext(`${holdBlock}\n${getsBlock}`, context);
+  context.syncLidarrKeeps();
+  return { byId, notes };
+}
+
+test('left to Lidarr, the page says whose files they are and holds what no longer applies', () => {
+  const { byId, notes } = keepsPage(true);
+  assert.equal(byId['lidarr-octo-files'].hidden, true);
+  assert.equal(byId['lidarr-keeps-files'].hidden, false);
+  assert.equal(byId['lidarr-keeps-choices-warn'].hidden, true);
+  assert.equal(byId['f-lidarr-completion'].disabled, true);
+  assert.deepEqual(notes.map(line => line.textContent), ['Octo tells you when a hearted album has arrived.']);
+  assert.match(byId['lidarr-timeout-words'].textContent, /Hearted albums take the time they need/);
+});
+
+test('keeps checked without a saved Lidarr connection does not show active keeps copy or lock completion', () => {
+  const { byId, notes } = keepsPage(true, {});
+  assert.equal(byId['lidarr-octo-files'].hidden, false);
+  assert.equal(byId['lidarr-keeps-files'].hidden, true);
+  assert.equal(byId['lidarr-keeps-choices-warn'].hidden, true);
+  assert.equal(byId['f-lidarr-completion'].disabled, false);
+  assert.deepEqual(notes, []);
+});
+
+test('keeps checked with missing root folder or profiles shows choices warning', () => {
+  const { byId } = keepsPage(true, { BaseUrl: 'http://lidarr:8686', ApiKey: 'k' });
+  assert.equal(byId['lidarr-keeps-files'].hidden, false);
+  assert.equal(byId['lidarr-keeps-choices-warn'].hidden, false);
+});
+
+test('switched off, the page reads as it always did', () => {
+  const { byId, notes } = keepsPage(false);
+  assert.equal(byId['lidarr-octo-files'].hidden, false);
+  assert.equal(byId['lidarr-keeps-files'].hidden, true);
+  assert.equal(byId['f-lidarr-completion'].disabled, false);
+  assert.deepEqual(notes, []);
+  assert.equal(
+    byId['lidarr-timeout-words'].textContent,
+    'How long a heart waits for the import before the next source is tried.',
+  );
+  assert.ok(html.includes(byId['lidarr-timeout-words'].textContent), 'the same words the page is served with');
+});

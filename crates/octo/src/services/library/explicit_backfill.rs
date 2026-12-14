@@ -308,12 +308,20 @@ impl ExplicitBackfill {
         self
     }
 
-    /// The songs the marking may touch: all of them, or the shared library's while members
+    /// The songs the marking may touch, none of Lidarr's among them: all of them, or the shared library's while members
     /// have libraries of their own (Family on, or turned off with their libraries still there).
     fn shared_only(
         &self,
         listed: Vec<(ExplicitBackfillSong, Option<String>)>,
     ) -> Vec<(ExplicitBackfillSong, Option<String>)> {
+        let gate = self.write_gate.gate_parts().map(|parts| parts.gate);
+        let listed: Vec<_> = listed
+            .into_iter()
+            .filter(|(song, _)| {
+                gate.as_ref()
+                    .is_none_or(|gate| gate.keeps_file(Path::new(&song.path)).is_none())
+            })
+            .collect();
         match self.scope.as_ref().filter(|scope| scope.keeps_shared()) {
             Some(scope) => {
                 let view = scope.shared_view();

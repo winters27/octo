@@ -311,6 +311,10 @@ fn every_card() -> Vec<ServiceProbe> {
         lidarr_row(LidarrFinding::NoChoices),
         lidarr_row(LidarrFinding::NoAnswer),
         lidarr_row(LidarrFinding::Indexers("Waiting for Lidarr's indexers".into())),
+        lidarr_row(LidarrFinding::StuckFavorites(
+            "'Artist - Album' landed in Lidarr, but Octo hasn't starred it yet: Octo can't see Lidarr's imported files in its music folder; check that both mount the same folder"
+                .into(),
+        )),
         lidarr_row(LidarrFinding::Answers),
         shim_row(SHIM, Ok(reqwest::StatusCode::OK), true),
         shim_row(SHIM, Ok(reqwest::StatusCode::OK), false),
@@ -408,6 +412,11 @@ fn every_card_reads_as_its_cause() {
             fix("lidarr"),
         ),
         ("warn", "Waiting for Lidarr's indexers", fix("lidarr")),
+        (
+            "warn",
+            "'Artist - Album' landed in Lidarr, but Octo hasn't starred it yet: Octo can't see Lidarr's imported files in its music folder; check that both mount the same folder",
+            fix("lidarr"),
+        ),
         ("ok", "Connected.", None),
         ("warn", OLD_SHIM, fix("downloads/download-sources")),
         ("ok", "Connected.", None),
@@ -474,10 +483,11 @@ fn every_card_reads_as_its_cause() {
     assert_eq!(json!(cards[12])["pendingRestart"], true);
     assert!(json!(cards[0]).get("pendingRestart").is_none());
     // A refused Last.fm key keeps `ok`: radio and search go on without it.
-    assert_eq!(json!(cards[35])["ok"], true);
-    assert_eq!(json!(cards[35])["warning"], true);
+    assert_eq!(json!(cards[36])["ok"], true);
+    assert_eq!(json!(cards[36])["warning"], true);
     // The indexers card still marks its warning as one about the indexers.
     assert_eq!(json!(cards[18])["indexers"], true);
+    assert_eq!(json!(cards[19])["warning"], true);
     // Lidarr is set up only with both an address and a key, neither blank.
     let lidarr = |base_url: Option<&str>, api_key: Option<&str>| LidarrSettings {
         base_url: base_url.map(str::to_string),

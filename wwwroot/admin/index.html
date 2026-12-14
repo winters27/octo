@@ -1172,7 +1172,7 @@
               <div class="set-info">
                 <div class="set-info-t">Skip songs you already have</div>
                 <div class="set-info-d">A heart, an album or a play never downloads a second copy of a song in your library. On by default.</div>
-                <div class="set-info-more">An MP3 or other lossy copy is kept and queued for a higher quality one, when Soulseek or Lidarr can look for it and Better quality is on for you. This holds for hearts through Lidarr too: the album's songs you already have are taken back out of what Lidarr brought. The same song means the same artist and title in the same version, and a length within 8 seconds or the same album.</div>
+                <div class="set-info-more">An MP3 or other lossy copy is kept and queued for a higher quality one, when Soulseek or Lidarr can look for it and Better quality is on for you. With Leave hearted albums to Lidarr off, the album's songs you already have are taken back out of what Lidarr brought; while on, Lidarr keeps the albums it fetches. The same song means the same artist and title in the same version, and a length within 8 seconds or the same album.</div>
               </div>
               <label class="switch"><input type="checkbox" id="f-skip-owned-songs" name="Subsonic.SkipOwnedSongs" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
@@ -4301,8 +4301,11 @@
         </header>
         <div class="source-use" id="source-use-lidarr" hidden></div>
 
-        <div class="notice">
+        <div class="notice" id="lidarr-octo-files">
           Lidarr only gets whole albums, so a song heart brings its album. Octo moves each song into your Library folder layout and never deletes or retags Lidarr's files, so Lidarr may later list them as missing.
+        </div>
+        <div class="notice" id="lidarr-keeps-files" hidden>
+          Lidarr only gets whole albums, so a song heart brings its album. Every album stays in Lidarr, which names it and judges its quality. Octo changes none of the songs in Lidarr's artist folders, except songs Octo put there itself.
         </div>
 
         <div class="set-section">
@@ -4367,6 +4370,15 @@
           <form data-section="lidarr-gets" class="set-card" id="lidarr-gets-form">
             <div class="set-row">
               <div class="set-info">
+                <div class="set-info-t">Leave hearted albums to Lidarr</div>
+                <div class="set-info-d">Heart an album and Lidarr gets it, names it and keeps it, even for an artist you already have in Lidarr. Octo shows how far it is and makes it a favorite when it arrives.</div>
+                <div class="set-info-d field-warn" id="lidarr-keeps-choices-warn" role="status" hidden>Pick a root folder, quality profile, and metadata profile above before saving so Octo can add artists to Lidarr.</div>
+                <div class="set-info-more">Lidarr comes first for every hearted album, whatever your order of sources. The other sources only get albums Lidarr doesn't know. An artist new to Lidarr is added too, but only the album you hearted is fetched. When Lidarr finds nothing, Octo has it look again each day for a week, then once a week. Octo doesn't check, upgrade or retag these songs. A change here only counts for new hearts.</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="f-lidarr-keeps-albums" name="Lidarr.KeepsAlbums" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+            </div>
+            <div class="set-row">
+              <div class="set-info">
                 <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-lidarr"/></svg>Send played albums to Lidarr</div>
                 <div class="set-info-d">Hands the album of each song played from outside your library to Lidarr, once per song.</div>
                 <div class="set-info-more">Every hand-off makes Lidarr search all its indexers, so radio pulls in an album per song.</div>
@@ -4376,7 +4388,7 @@
             <div class="set-row stack">
               <div class="set-info">
                 <label class="set-info-t" for="f-lidarr-completion">Tell me when</label>
-                <div class="set-info-d">Either way, a heart waits for the import, and a song that does not land goes to the next source.</div>
+                <div class="set-info-d">Used when Octo imports Lidarr's songs itself; with Leave hearted albums to Lidarr on, Octo always waits for Lidarr's import.</div>
                 <div class="set-info-more">When Lidarr accepts it: a notice when the search starts, and one for the album when an album heart lands. When the files are imported: also one when a song heart's album lands, and one when an import fails or runs out of time. Neither holds up playback or later hearts.</div>
               </div>
               <select class="set-input" id="f-lidarr-completion" name="Lidarr.CompletionMode">
@@ -4387,7 +4399,7 @@
             <div class="set-row stack">
               <div class="set-info">
                 <label class="set-info-t" for="f-lidarr-timeout">Wait for Lidarr's files <span class="set-opt">seconds</span></label>
-                <div class="set-info-d">How long a heart waits for the import before the next source is tried.</div>
+                <div class="set-info-d" id="lidarr-timeout-words">How long a heart waits for the import before the next source is tried.</div>
               </div>
               <input class="set-input" id="f-lidarr-timeout" name="Lidarr.ImportTimeoutSeconds" type="number" min="60" step="60" />
             </div>

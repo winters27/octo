@@ -240,6 +240,41 @@ fn mornye_off_leaves_its_row_out_of_the_steps_in_use() {
     );
 }
 
+/// Hearted albums left to Lidarr ask Lidarr first whatever the order, and songs keep the order. A
+/// Lidarr that is not connected changes nothing.
+#[test]
+fn albums_left_to_lidarr_ask_it_first_and_songs_keep_their_order() {
+    let rows = vec![
+        row(Soulseek, true, true),
+        row(Lidarr, true, false),
+        row(YouTube, true, true),
+    ];
+    let mut settings = settings(rows, AfterSoulseek);
+    let before = settings.heart_steps_in_use();
+    settings.lidarr.keeps_albums = true;
+    assert_eq!(settings.heart_steps_in_use(), before, "no Lidarr is connected");
+
+    settings.lidarr.base_url = Some("http://lidarr".into());
+    settings.lidarr.api_key = Some("k".into());
+    let steps = settings.heart_steps_in_use();
+    let asked = |album: bool| -> Vec<_> {
+        steps
+            .iter()
+            .filter(|step| {
+                let on = if album {
+                    step.album_enabled
+                } else {
+                    step.song_enabled
+                };
+                on == Some(true)
+            })
+            .map(|step| step.source)
+            .collect()
+    };
+    assert_eq!(asked(true), [Lidarr, Soulseek, YouTube]);
+    assert_eq!(asked(false), [Soulseek, Lidarr, YouTube]);
+}
+
 // T-R4k. Fails without the change because there is no `heart_steps_in_use`; with a reader that
 // counted the order instead, the stored row's switches would make the song heart a download.
 #[test]

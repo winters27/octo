@@ -651,6 +651,12 @@ pub trait FileOps: Send + Sync {
     fn sync_dir_at(&self, path: OpPath<'_>) -> Result<(), OpError> {
         RealFileOps.sync_dir_at(path)
     }
+
+    /// Why Octo leaves the song at `path` as it is, or None when it may change it.
+    fn kept(&self, path: &Path) -> Option<&'static str> {
+        let _ = path;
+        None
+    }
 }
 
 /// Production `FileOps` delegating to the Unix `rustix` `*at` backend or the portable backend.

@@ -121,10 +121,29 @@ impl AppSettings {
     }
 
     /// The heart download rows a heart walks: all four, without Mornye's while Mornye is not on.
+    /// While hearted albums are left to Lidarr, Lidarr is every album's first source.
     pub fn heart_steps_in_use(&self) -> Vec<HeartDownloadStep> {
         let mut order = self.heart_download_order();
         if !self.spotiflac.is_on() {
             order.retain(|step| step.source != HeartDownloadSource::Mornye);
+        }
+        if self.lidarr.keeps_hearted_albums() {
+            for step in &mut order {
+                if step.source == HeartDownloadSource::Lidarr {
+                    step.song_enabled = Some(step.song_enabled == Some(true));
+                    step.album_enabled = Some(false);
+                    step.enabled = None;
+                }
+            }
+            order.insert(
+                0,
+                HeartDownloadStep {
+                    source: HeartDownloadSource::Lidarr,
+                    enabled: None,
+                    song_enabled: Some(false),
+                    album_enabled: Some(true),
+                },
+            );
         }
         order
     }

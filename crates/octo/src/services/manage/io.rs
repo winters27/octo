@@ -31,7 +31,9 @@ use super::tag_write::{self, SetField, TagValues};
 use crate::services::family::pool::FamilyPool;
 use crate::services::gate::gated_fs::{self, FileStat, GatedFsError, PassSet, Target};
 use crate::services::gate::tag_commit::{self, CommitError, Committed, RunScope, SaveGuard, TagCommitEnv};
-use crate::services::gate::{Exit, GateCancel, GateParts, LoopOutcome, Park, TargetSet, WakeTicket};
+use crate::services::gate::{
+    Exit, GateCancel, GateParts, LoopOutcome, Park, TargetSet, WakeTicket, kept_words,
+};
 use crate::services::library::own_library_api::LibraryStore;
 use crate::services::own_library::id_moves::Origin;
 use crate::services::own_library::ingest::{Ingest, IngestError};
@@ -395,11 +397,11 @@ pub fn is_read_only(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::ReadOnlyFilesystem || error.raw_os_error() == Some(EROFS)
 }
 
-fn gate_read_only(error: &GatedFsError) -> bool {
+fn system_error(error: &GatedFsError) -> Option<&io::Error> {
     match error {
-        GatedFsError::RootFile(root) => is_read_only(&root.source),
-        GatedFsError::UnrootedIo { source, .. } => is_read_only(source),
-        _ => false,
+        GatedFsError::RootFile(root) => Some(&root.source),
+        GatedFsError::UnrootedIo { source, .. } => Some(source),
+        _ => None,
     }
 }
 
@@ -614,8 +616,11 @@ pub fn gate_failure(error: GatedFsError) -> Result<FileOutcome, GatedFsError> {
     if retry(&error) {
         return Err(error);
     }
-    if gate_read_only(&error) {
+    if system_error(&error).is_some_and(is_read_only) {
         return Ok(FileOutcome::ReadOnly);
+    }
+    if let Some(why) = system_error(&error).and_then(kept_words) {
+        return Ok(FileOutcome::failed(why, error_kind::NOT_SUPPORTED));
     }
     if error.is_not_found() {
         return Ok(FileOutcome::failed(words::MISSING, error_kind::MISSING));
@@ -671,6 +676,7 @@ pub fn commit_end(
     let kind = match error {
         CommitError::OutsideLink => error_kind::OUTSIDE_LINK,
         CommitError::Playing => error_kind::PLAYING,
+        CommitError::Kept(_) => error_kind::NOT_SUPPORTED,
         _ => error_kind::WRITE,
     };
     Ok(FileOutcome::Failed {

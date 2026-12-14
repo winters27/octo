@@ -61,7 +61,7 @@ use crate::services::gate::library_read::{open_tags, read_kept_identity, read_ke
 use crate::services::gate::tag_commit::GatedTagCommitter;
 use crate::services::gate::{
     DeadlineEnd, Exit, GateCancel, GateParts, GatedFsError, LastAnswer, Locks, LoopOutcome, PassSet,
-    PlacementGate, RootFileError, Target, TargetSet, Unlocked, gated_fs,
+    PlacementGate, RootFileError, Target, TargetSet, Unlocked, gated_fs, kept_words,
 };
 use crate::services::health::health_words::{CROSS_LIBRARY_LINE, OLD_APP_LINE, join_detail};
 use crate::services::library::library_api::LibraryApi;
@@ -1938,7 +1938,10 @@ impl LibraryEditService {
             LoopOutcome::Done(result) => result,
             LoopOutcome::GateClosed(wait) => LibraryEditOutcome::new("folderunavailable", wait.line),
             LoopOutcome::JudgedError(err) => {
-                LibraryEditOutcome::new("failed", format!("Could not put it back: {err}."))
+                let detail = kept_error_words(&err)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Could not put it back: {err}."));
+                LibraryEditOutcome::new("failed", detail)
             }
             LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
                 LibraryEditOutcome::new("failed", "Octo is stopping.")
@@ -2309,18 +2312,20 @@ impl LibraryEditService {
                                 })
                                 .await;
                             }
-                            return Ok(LibraryEditOutcome::new(
-                                "failed",
+                            let error_text = back.error.as_deref().unwrap_or("");
+                            let detail = if is_kept_text(error_text) {
+                                error_text.to_string()
+                            } else {
                                 format!(
-                                    "Could not put the old file back: {}.{}",
-                                    back.error.as_deref().unwrap_or(""),
+                                    "Could not put the old file back: {error_text}.{}",
                                     if undone.moved {
                                         " The song is as it was."
                                     } else {
                                         ""
                                     }
-                                ),
-                            ));
+                                )
+                            };
+                            return Ok(LibraryEditOutcome::new("failed", detail));
                         }
                         let restored = back.quarantine_path.clone().unwrap_or_default();
                         this.note_restored(entry, &restored);
@@ -2558,7 +2563,10 @@ impl LibraryEditService {
             LoopOutcome::Done(result) => result,
             LoopOutcome::GateClosed(wait) => LibraryEditOutcome::new("folderunavailable", wait.line),
             LoopOutcome::JudgedError(err) => {
-                LibraryEditOutcome::new("failed", format!("Could not put the old file back: {err}."))
+                let detail = kept_error_words(&err)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Could not put the old file back: {err}."));
+                LibraryEditOutcome::new("failed", detail)
             }
             LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
                 LibraryEditOutcome::new("failed", "Octo is stopping.")
@@ -3075,7 +3083,10 @@ impl LibraryEditService {
             LoopOutcome::Done(result) => result,
             LoopOutcome::GateClosed(wait) => LibraryEditOutcome::new("folderunavailable", wait.line),
             LoopOutcome::JudgedError(err) => {
-                LibraryEditOutcome::new("failed", format!("Could not change the song: {err}."))
+                let detail = kept_error_words(&err)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Could not change the song: {err}."));
+                LibraryEditOutcome::new("failed", detail)
             }
             LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
                 LibraryEditOutcome::new("failed", "Octo is stopping.")
@@ -3098,7 +3109,12 @@ impl LibraryEditService {
         run_id: Option<String>,
     ) -> LibraryEditOutcome {
         if let Some(error) = &result.error {
-            return LibraryEditOutcome::new("failed", format!("Could not change the song: {error}."));
+            let detail = if is_kept_text(error) {
+                error.clone()
+            } else {
+                format!("Could not change the song: {error}.")
+            };
+            return LibraryEditOutcome::new("failed", detail);
         }
         if !result.changed {
             return LibraryEditOutcome::new("skipped", same_text).with(&result);
@@ -3238,6 +3254,29 @@ impl StaleMarks {
             snapshot.mark_stale();
         });
     }
+}
+
+fn kept_error_words(err: &anyhow::Error) -> Option<&'static str> {
+    err.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .and_then(kept_words)
+            .or_else(|| {
+                cause
+                    .downcast_ref::<RootFileError>()
+                    .and_then(|root| kept_words(&root.source))
+            })
+            .or_else(|| match cause.downcast_ref::<GatedFsError>() {
+                Some(GatedFsError::RootFile(root)) => kept_words(&root.source),
+                Some(GatedFsError::UnrootedIo { source, .. }) => kept_words(source),
+                _ => None,
+            })
+    })
+}
+
+fn is_kept_text(text: &str) -> bool {
+    text == crate::services::lidarr::lidarr_files::LIDARR_KEEPS
+        || text == crate::services::lidarr::lidarr_files::LIDARR_SILENT
 }
 
 /// The lookup's suggestion in the apps' names, keeping only what it found.

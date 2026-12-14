@@ -30,6 +30,7 @@ use super::gated_fs::{
     FileOps, GatePass, HandleTracker, PassSet, RealFileOps, RootDir, Roots, Target, ViolationSink,
     WriteHooks, normalize_lexical, set_live_roots,
 };
+use super::kept_files::{FileKeeper, KeeperSlot, KeptOps};
 use super::locks::{GateKey, Locks, Park, Unlocked, WakeTicket};
 #[cfg(test)]
 use super::probe::{AsyncHook, EdgeHook};
@@ -1046,6 +1047,7 @@ pub struct PlacementGate {
     checker: RwLock<Arc<dyn TargetChecker>>,
     sleeper: Arc<dyn ProbeSleeper>,
     file_ops: Arc<dyn FileOps>,
+    keeper: KeeperSlot,
     handle_tracker: Option<Arc<HandleTracker>>,
     violations: Option<ViolationLog>,
     write_hooks: RwLock<Option<Arc<WriteHooks>>>,
@@ -1113,7 +1115,11 @@ impl PlacementGate {
             .checker
             .unwrap_or_else(|| Arc::clone(&default_checker) as Arc<dyn TargetChecker>);
         let sleeper: Arc<dyn ProbeSleeper> = options.sleeper.unwrap_or_else(|| Arc::new(RealProbeSleeper));
-        let file_ops: Arc<dyn FileOps> = options.file_ops.unwrap_or_else(|| Arc::new(RealFileOps));
+        let keeper = KeeperSlot::default();
+        let file_ops: Arc<dyn FileOps> = Arc::new(KeptOps::new(
+            options.file_ops.unwrap_or_else(|| Arc::new(RealFileOps)),
+            keeper.clone(),
+        ));
         let held_tasks = HeldTasks::new(spawner.clone());
 
         let music = checker.root_path(Target::MusicRoot);
@@ -1133,6 +1139,7 @@ impl PlacementGate {
             checker: RwLock::new(checker),
             sleeper,
             file_ops,
+            keeper,
             handle_tracker: options.handle_tracker,
             violations: options.violations,
             write_hooks: RwLock::new(None),
@@ -1141,6 +1148,21 @@ impl PlacementGate {
             #[cfg(test)]
             before_release_hook: Mutex::new(None),
         })
+    }
+
+    /// Who says which songs Octo leaves alone, whichever worker asks. Once only.
+    pub fn set_file_keeper(&self, keeper: Arc<dyn FileKeeper>) {
+        self.keeper.set(keeper);
+    }
+
+    /// What answers [`Self::keeps_file`], for a service that holds no gate.
+    pub fn keeper(&self) -> KeeperSlot {
+        self.keeper.clone()
+    }
+
+    /// Why Octo leaves the song at `path` as it is, or None when it may change it.
+    pub fn keeps_file(&self, path: &std::path::Path) -> Option<&'static str> {
+        self.keeper.keeps(path)
     }
 
     /// Sets where music writes through this gate's passes report, and the tag funnel's setup.

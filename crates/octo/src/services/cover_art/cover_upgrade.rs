@@ -2709,6 +2709,11 @@ impl CoverUpgradeWorker {
                 .filter(|path| is_audio(path))
                 .collect()
         };
+        let gate = self.gate_parts().0.gate;
+        let files: Vec<String> = files
+            .into_iter()
+            .filter(|path| gate.keeps_file(Path::new(path)).is_none())
+            .collect();
         let albums = self.navidrome_albums(&root).await;
         info!(
             "Cover upgrade: Navidrome named the album of {} of {} song(s)",

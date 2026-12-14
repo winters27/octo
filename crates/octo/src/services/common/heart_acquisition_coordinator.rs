@@ -1556,6 +1556,23 @@ impl HeartAcquisitionCoordinator {
         self.queue_track_for(provider, external_id, requested_by, AcquisitionTarget::Shared);
     }
 
+    /// [`Self::queue_track`] for a heart Lidarr already said it does not know, so Lidarr is skipped.
+    pub fn queue_track_after_lidarr(
+        self: &Arc<Self>,
+        provider: &str,
+        external_id: &str,
+        requested_by: Option<&str>,
+    ) {
+        self.queue_heart_with(
+            provider,
+            external_id,
+            requested_by,
+            AcquisitionTarget::Shared,
+            None,
+            false,
+        );
+    }
+
     /// [`Self::queue_track`] into one library: the shared one, or a family member's own.
     pub fn queue_track_for(
         self: &Arc<Self>,
@@ -1577,6 +1594,18 @@ impl HeartAcquisitionCoordinator {
         target: AcquisitionTarget,
         run: Option<HeartRun>,
     ) {
+        self.queue_heart_with(provider, external_id, requested_by, target, run, true);
+    }
+
+    fn queue_heart_with(
+        self: &Arc<Self>,
+        provider: &str,
+        external_id: &str,
+        requested_by: Option<&str>,
+        target: AcquisitionTarget,
+        run: Option<HeartRun>,
+        lidarr: bool,
+    ) {
         let coordinator = Arc::clone(self);
         let (provider, external_id, requested_by) = owned3(provider, external_id, requested_by);
         let rows = vec![ChainRow::Song(provider.clone(), external_id.clone())];
@@ -1594,7 +1623,7 @@ impl HeartAcquisitionCoordinator {
                     AcquisitionOrigin::Heart,
                     ChainRestart::GateList,
                     None,
-                    true,
+                    lidarr,
                     run,
                 )
                 .await;
@@ -2336,6 +2365,22 @@ impl HeartAcquisitionCoordinator {
         requested_by: Option<&str>,
         gates: &[HeartGate],
     ) {
+        if self.lidarr.keeps_albums() {
+            if !self
+                .lidarr
+                .hand_over_song(
+                    provider,
+                    external_id,
+                    requested_by,
+                    AcquisitionOrigin::Play,
+                    false,
+                )
+                .await
+            {
+                self.lidarr_plays.lock().remove(key);
+            }
+            return;
+        }
         match self
             .lidarr
             .try_acquire_track(
@@ -2352,7 +2397,6 @@ impl HeartAcquisitionCoordinator {
             Ok(false) => debug!("Lidarr took no album for played track {provider}:{external_id}"),
             Err(e) => debug!("Lidarr hand-off failed for played track {provider}:{external_id}: {e}"),
         }
-        // Not handed off, so the next play of this track tries again.
         self.lidarr_plays.lock().remove(key);
     }
 
@@ -2361,6 +2405,26 @@ impl HeartAcquisitionCoordinator {
         provider: &str,
         album_external_id: &str,
         requested_by: Option<&str>,
+    ) {
+        self.queue_album_with(provider, album_external_id, requested_by, true);
+    }
+
+    /// [`Self::queue_album`] for a heart Lidarr already said it does not know, so Lidarr is skipped.
+    pub fn queue_album_after_lidarr(
+        self: &Arc<Self>,
+        provider: &str,
+        album_external_id: &str,
+        requested_by: Option<&str>,
+    ) {
+        self.queue_album_with(provider, album_external_id, requested_by, false);
+    }
+
+    fn queue_album_with(
+        self: &Arc<Self>,
+        provider: &str,
+        album_external_id: &str,
+        requested_by: Option<&str>,
+        lidarr: bool,
     ) {
         let coordinator = Arc::clone(self);
         // Saved first, and listed before the chain is queued, so a take-back that comes next
@@ -2374,13 +2438,14 @@ impl HeartAcquisitionCoordinator {
             Vec::new(),
             in_heart(heart, async move {
                 let _ = coordinator
-                    .album_chain(
+                    .album_chain_with(
                         &provider,
                         &album_id,
                         requested_by.as_deref(),
                         None,
                         AcquisitionOrigin::AlbumHeart,
                         run,
+                        lidarr,
                     )
                     .await;
             }),
@@ -7608,6 +7673,16 @@ impl HeartAcquisitionCoordinator {
             picked_copy: None,
             gates: Vec::new(),
         };
+        if *target == AcquisitionTarget::Shared
+            && held.files.is_empty()
+            && held.lidarr.is_empty()
+            && self
+                .lidarr
+                .joins_kept_album(provider, external_id, requested_by, origin)
+        {
+            info!("{provider}:{external_id} is on an album Lidarr already gets and keeps; it comes with it");
+            return Ok(TrackOutcome::HandedToLidarr);
+        }
         // A heart's owned copy counts only when its own gate proves it is the version heard, so
         // its gate is built first; every other acquisition counts it as before.
         let judged = self.extras.gates.is_some()
@@ -7912,6 +7987,22 @@ impl HeartAcquisitionCoordinator {
                 }
                 if stops && self.taken_back(provider, external_id, requested_by) {
                     return Ok(TrackOutcome::TakenBack);
+                }
+                if self.lidarr.keeps_albums() && origin != AcquisitionOrigin::Replacement {
+                    if self
+                        .lidarr
+                        .hand_over_song(provider, external_id, requested_by, origin, is_last)
+                        .await
+                    {
+                        if stops && self.taken_back(provider, external_id, requested_by) {
+                            self.lidarr
+                                .unhearted(provider, external_id, requested_by.unwrap_or_default());
+                            return Ok(TrackOutcome::TakenBack);
+                        }
+                        return Ok(TrackOutcome::HandedToLidarr);
+                    }
+                    lidarr_checked = true;
+                    continue;
                 }
                 // A Lidarr that fails ends the chain with its error, as its exception did.
                 if self
@@ -8648,6 +8739,7 @@ impl HeartAcquisitionCoordinator {
             held_since_utc,
             origin,
             run,
+            true,
         )
         .await
     }
@@ -8662,6 +8754,29 @@ impl HeartAcquisitionCoordinator {
         origin: AcquisitionOrigin,
         run: AlbumRun,
     ) -> anyhow::Result<()> {
+        self.album_chain_with(
+            provider,
+            album_external_id,
+            requested_by,
+            held_since_utc,
+            origin,
+            run,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn album_chain_with(
+        &self,
+        provider: &str,
+        album_external_id: &str,
+        requested_by: Option<&str>,
+        held_since_utc: Option<DateTime<Utc>>,
+        origin: AcquisitionOrigin,
+        run: AlbumRun,
+        lidarr: bool,
+    ) -> anyhow::Result<()> {
         let (provider, album_external_id) = (provider.to_string(), album_external_id.to_string());
         let requested_by = requested_by.map(str::to_string);
         self.run_in_root(move |me, mut unlocked| async move {
@@ -8673,6 +8788,7 @@ impl HeartAcquisitionCoordinator {
                 held_since_utc,
                 origin,
                 run,
+                lidarr,
             )
             .await
         })
@@ -8689,6 +8805,7 @@ impl HeartAcquisitionCoordinator {
         held_since_utc: Option<DateTime<Utc>>,
         origin: AcquisitionOrigin,
         run: AlbumRun,
+        lidarr: bool,
     ) -> anyhow::Result<()> {
         let steps = self.album_chain_steps_unlocked(
             unlocked,
@@ -8698,6 +8815,7 @@ impl HeartAcquisitionCoordinator {
             held_since_utc,
             origin,
             &run,
+            lidarr,
         );
         let ended = AssertUnwindSafe(steps).catch_unwind().await;
         self.album_run_over(provider, album_external_id, run, ended)
@@ -8714,6 +8832,7 @@ impl HeartAcquisitionCoordinator {
         held_since_utc: Option<DateTime<Utc>>,
         origin: AcquisitionOrigin,
         run: &AlbumRun,
+        lidarr: bool,
     ) -> anyhow::Result<()> {
         // A saved heart that waited out an outage before a restart keeps its first deadline.
         let held_since_utc = held_since_utc.or_else(|| run.outage_since());
@@ -8736,6 +8855,24 @@ impl HeartAcquisitionCoordinator {
             }
             AlbumKept::Fetch(person_owned) => person_owned,
         };
+        let steps = self.enabled_steps(true);
+        let kept_by_lidarr = lidarr && self.lidarr.keeps_albums();
+        if kept_by_lidarr && steps.first() == Some(&HeartDownloadSource::Lidarr) {
+            let last = steps.len() == 1;
+            let handed = self
+                .lidarr
+                .hand_over_album(provider, album_external_id, requested_by, origin, last)
+                .await;
+            if handed && run.stopped() {
+                self.lidarr
+                    .unhearted(provider, album_external_id, requested_by.unwrap_or_default());
+            }
+            self.album_run_left(provider, album_external_id, run, false);
+            if handed || last || run.stopped() {
+                self.album_whole(run);
+                return Ok(());
+            }
+        }
         // The album's gate is built before any source runs and held for the whole chain, so every
         // source's check point files each track by its own sound.
         let user = requested_by.map(str::trim).filter(|user| !user.is_empty());
@@ -8757,7 +8894,16 @@ impl HeartAcquisitionCoordinator {
         };
         // Every wait before the album's sources is over: the turns this run held hand on now.
         self.gates_up(&album_base_key(provider, album_external_id), true);
-        let steps = self.enabled_steps(true);
+        let steps: Vec<HeartDownloadSource> = steps
+            .into_iter()
+            .filter(|step| {
+                if !lidarr || kept_by_lidarr {
+                    *step != HeartDownloadSource::Lidarr
+                } else {
+                    true
+                }
+            })
+            .collect();
         let members = self.lossless_members(&steps);
         for (index, &step) in steps.iter().enumerate() {
             if run.stopped() {
@@ -8884,6 +9030,15 @@ impl HeartAcquisitionCoordinator {
                 }
             }
             // Continue down the configured priority list.
+        }
+        if !lidarr && steps.is_empty() {
+            let line = "Lidarr doesn't know this album.";
+            if let Some(tracker) = self.tracker() {
+                tracker.album_failed(provider, album_external_id, Some(line));
+            }
+            self.end_album_songs(provider, album_external_id, run, line);
+            self.album_whole(run);
+            return Ok(());
         }
         // Every source has had its go. Tracks the last walk already settled keep what it said;
         // this only closes the wants nothing finished and nothing else fetches for.
