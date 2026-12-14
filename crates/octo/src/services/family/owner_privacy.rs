@@ -78,6 +78,12 @@ pub fn hides_playlist(members: &HashSet<String>, owner: Option<&str>, public: Op
     owner.is_some_and(|owner| members.contains(&owner.to_lowercase()))
 }
 
+/// Whether a playlist's songs are exempt from owner library privacy: playlists marked public
+/// (including shared Family playlists) intentionally share their tracks with every member.
+pub fn bypasses_playlist_song_privacy(public: Option<bool>) -> bool {
+    public == Some(true)
+}
+
 /// What is a member's own, worked out once per read of the index.
 #[derive(Debug, Default)]
 pub struct PrivateView {
@@ -359,6 +365,9 @@ mod tests {
         assert!(!hides_playlist(&members, Some("winters"), Some(false)));
         assert!(!hides_playlist(&members, Some("Family"), Some(true)));
         assert!(!hides_playlist(&members, None, None));
+        assert!(bypasses_playlist_song_privacy(Some(true)));
+        assert!(!bypasses_playlist_song_privacy(Some(false)));
+        assert!(!bypasses_playlist_song_privacy(None));
     }
 
     #[test]

@@ -54,6 +54,41 @@ fn a_song_and_an_album_are_found_by_artist_and_name() {
 }
 
 #[test]
+fn album_routing_without_album_name_falls_back_to_title() {
+    let hints = ArtworkHints::new();
+    hints.remember(
+        RoutingKind::Album,
+        "Arijit Singh",
+        "Tum Hi Ho",
+        "https://cdn/single.jpg",
+    );
+
+    let single_none = SoulseekRouting {
+        kind: RoutingKind::Album,
+        artist: Some("Arijit Singh".into()),
+        title: Some("Tum Hi Ho".into()),
+        album: None,
+        ..Default::default()
+    };
+    assert_eq!(
+        hints.for_routing(&single_none).as_deref(),
+        Some("https://cdn/single.jpg")
+    );
+
+    let single_blank = SoulseekRouting {
+        kind: RoutingKind::Album,
+        artist: Some("Arijit Singh".into()),
+        title: Some("Tum Hi Ho".into()),
+        album: Some("   ".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        hints.for_routing(&single_blank).as_deref(),
+        Some("https://cdn/single.jpg")
+    );
+}
+
+#[test]
 fn hints_forget_the_oldest_past_five_thousand() {
     let hints = ArtworkHints::new();
     for i in 0..=MAX_HINTS {

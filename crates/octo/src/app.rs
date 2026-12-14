@@ -2874,6 +2874,7 @@ impl CatalogStandIn {
         let stand_in = Arc::new(DeezerStandIn::new(Arc::clone(&reach), Arc::clone(&apple)));
         stand_in.set_door(Arc::downgrade(&clients.deezer_client));
         stand_in.set_hints(Arc::clone(&clients.artwork_hints));
+        clients.itunes_cover_art.set_apple_catalog(Arc::clone(&apple));
         clients.deezer_client.set_stand_in(Arc::clone(&stand_in));
         reach.set_reader(Arc::new(DoorInfos::new(
             Arc::downgrade(&clients.deezer_client),

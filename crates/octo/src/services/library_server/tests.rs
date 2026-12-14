@@ -2249,3 +2249,392 @@ fn a_search_reads_songs_past_the_first_hundred_thousand() {
     let past = super::search_query(&ask(&[("songOffset", "5000000")]), 3);
     assert_eq!(past.song_offset, super::MAX_SONG_OFFSET);
 }
+
+#[tokio::test]
+async fn public_playlist_cross_library_access_and_security_invariants() {
+    let harness = OctoHarness::start().await;
+    let app = &harness.app;
+
+    // Create two non-admin family users: Alice sees libraries [1, 2]; Bob sees only library [1].
+    let member_roles = UserRoles {
+        share_role: true,
+        download_role: true,
+        stream_role: true,
+        cover_art_role: true,
+        playlist_role: true,
+        scrobbling_enabled: true,
+        ..UserRoles::default()
+    };
+
+    harness
+        .state
+        .accounts
+        .create_user(CreateUserInput {
+            username: "alice".to_string(),
+            password: "alice-password".to_string(),
+            display_name: "Alice".to_string(),
+            email: String::new(),
+            is_admin: false,
+            roles: member_roles.clone(),
+            library_ids: vec![1, 2],
+        })
+        .await
+        .expect("create alice");
+    harness
+        .state
+        .accounts
+        .create_user(CreateUserInput {
+            username: "bob".to_string(),
+            password: "bob-password".to_string(),
+            display_name: "Bob".to_string(),
+            email: String::new(),
+            is_admin: false,
+            roles: member_roles,
+            library_ids: vec![1],
+        })
+        .await
+        .expect("create bob");
+
+    // Seed library 2 (Alice's personal library) with real MP3 files + embedded art + .lrc lyrics.
+    let alice_root = harness._temp.path().join("alice-music");
+    let pub_dir = alice_root.join("Alice Public Artist").join("Public Album");
+    let priv_dir = alice_root.join("Alice Private Artist").join("Private Album");
+    let pub_mp3 = pub_dir.join("01 - Shared Gem.mp3");
+    let priv_mp3 = priv_dir.join("01 - Secret Diary.mp3");
+    write_tagged_mp3(
+        &pub_mp3,
+        "Shared Gem",
+        "Alice Public Artist",
+        "Public Album",
+        1,
+        1,
+        2024,
+        "Indie",
+        Some(make_jpeg(200, 200, [90, 200, 140])),
+    );
+    std::fs::write(
+        pub_dir.join("01 - Shared Gem.lrc"),
+        "[00:01.00]Public playlist lyrics line\n",
+    )
+    .expect("write alice public lrc");
+    write_tagged_mp3(
+        &priv_mp3,
+        "Secret Diary",
+        "Alice Private Artist",
+        "Private Album",
+        1,
+        1,
+        2024,
+        "Indie",
+        Some(make_jpeg(200, 200, [200, 40, 40])),
+    );
+
+    let root_bytes = octo_library::LibPath::from_os(alice_root.as_os_str()).into_bytes();
+    let store = harness.state.own_library.live_store().expect("live library.db");
+    store
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO library (lib, name, root, created_utc) VALUES (2, 'Alice Personal', ?1, 0)",
+                [&root_bytes],
+            )?;
+            tx.execute(
+                "INSERT INTO album (ak, lib, id, name, album_artist, rule, created_utc, updated_utc, discs)
+                 VALUES (201, 2, 'alb-alice-pub', 'Public Album', 'Alice Public Artist', 'musicbrainz_albumid|albumartistid,album,albumversion', 1700000000000, 1700000000000, '{}'),
+                        (202, 2, 'alb-alice-priv', 'Private Album', 'Alice Private Artist', 'musicbrainz_albumid|albumartistid,album,albumversion', 1700000000000, 1700000000000, '{}')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO song (
+                    sk, id, id_source, lib, rel_path, last_rel_path, album_fk,
+                    birth_utc, created_utc, created_source, updated_utc,
+                    title, album, artist, album_artist, year, duration, genre, order_title,
+                    suffix, has_cover_art
+                 ) VALUES (
+                    2001, 'song-alice-pub', 'minted', 2, ?1, ?1, 201,
+                    1700000000000, 1700000000000, 'first-sight', 1700000000000,
+                    'Shared Gem', 'Public Album', 'Alice Public Artist', 'Alice Public Artist',
+                    2024, 180.0, 'Indie', 'shared gem', 'mp3', 1
+                 ), (
+                    2002, 'song-alice-priv', 'minted', 2, ?2, ?2, 202,
+                    1700000000000, 1700000000000, 'first-sight', 1700000000000,
+                    'Secret Diary', 'Private Album', 'Alice Private Artist', 'Alice Private Artist',
+                    2024, 210.0, 'Indie', 'secret diary', 'mp3', 1
+                 )",
+                rusqlite::params![
+                    b"Alice Public Artist/Public Album/01 - Shared Gem.mp3".as_slice(),
+                    b"Alice Private Artist/Private Album/01 - Secret Diary.mp3".as_slice()
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed alice personal library");
+
+    // Pick one song from the shared library (lib 1).
+    let bob_auth = "u=bob&p=bob-password&v=1.16.1&c=octo-test";
+    let search = get(app, &format!("/rest/search3?{bob_auth}&f=json&query=Sunset")).await;
+    let shared_song_id = search.envelope()["searchResult3"]["song"][0]["id"]
+        .as_str()
+        .expect("shared song id")
+        .to_string();
+
+    // Create Alice's manual public playlist, private playlist, and public smart playlist.
+    let pub_pl = harness
+        .state
+        .user_data
+        .create_manual_playlist(
+            "alice",
+            "Alice Public Mix",
+            "",
+            true,
+            vec!["song-alice-pub".to_string(), shared_song_id.clone()],
+        )
+        .await
+        .expect("create public playlist");
+    let _priv_pl = harness
+        .state
+        .user_data
+        .create_manual_playlist(
+            "alice",
+            "Alice Private Mix",
+            "",
+            false,
+            vec!["song-alice-priv".to_string()],
+        )
+        .await
+        .expect("create private playlist");
+    let smart_rules = crate::services::user_data::SmartPlaylistRules::default();
+    let smart_pl = harness
+        .state
+        .user_data
+        .store()
+        .create_smart_playlist(
+            "alice",
+            "Alice Smart Public",
+            "",
+            true,
+            &smart_rules,
+            &harness.state.user_data.now_utc_str(),
+        )
+        .await
+        .expect("create smart public playlist");
+
+    // 1. getPlaylists + getPlaylist: Bob sees BOTH tracks on manual public playlist, and ONLY
+    //    his own scoped tracks on the smart public playlist (never Alice's library 2 tracks).
+    let list_resp = get(app, &format!("/rest/getPlaylists?{bob_auth}&f=json")).await;
+    let rows = list_resp.envelope()["playlists"]["playlist"]
+        .as_array()
+        .expect("playlists");
+    let pub_row = rows
+        .iter()
+        .find(|r| r["id"] == pub_pl.id.as_str())
+        .expect("pub row");
+    assert_eq!(pub_row["songCount"], 2, "{pub_row}");
+
+    let detail = get(
+        app,
+        &format!("/rest/getPlaylist?{bob_auth}&f=json&id={}", pub_pl.id),
+    )
+    .await;
+    let entry_ids: Vec<&str> = detail.envelope()["playlist"]["entry"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter_map(|e| e["id"].as_str())
+        .collect();
+    assert_eq!(entry_ids, vec!["song-alice-pub", shared_song_id.as_str()]);
+
+    let smart_detail = get(
+        app,
+        &format!("/rest/getPlaylist?{bob_auth}&f=json&id={}", smart_pl.id),
+    )
+    .await;
+    let smart_ids: Vec<&str> = smart_detail.envelope()["playlist"]["entry"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["id"].as_str())
+        .collect();
+    assert!(
+        !smart_ids.contains(&"song-alice-pub") && !smart_ids.contains(&"song-alice-priv"),
+        "smart public playlist must stay caller-scoped: {smart_ids:?}"
+    );
+
+    // 2. stream / getSong / getTranscodeDecision / getLyricsBySongId / scrobble:
+    //    allowed for song-alice-pub, denied for song-alice-priv.
+    let stream_ok = get(app, &format!("/rest/stream?{bob_auth}&id=song-alice-pub")).await;
+    assert_eq!(stream_ok.status, StatusCode::OK);
+    assert!(!stream_ok.body.is_empty());
+
+    let stream_denied = get(app, &format!("/rest/stream?{bob_auth}&f=json&id=song-alice-priv")).await;
+    assert_eq!(stream_denied.envelope()["error"]["code"], 70);
+
+    let song_ok = get(app, &format!("/rest/getSong?{bob_auth}&f=json&id=song-alice-pub")).await;
+    assert_eq!(song_ok.envelope()["status"], "ok");
+    assert_eq!(song_ok.envelope()["song"]["id"], "song-alice-pub");
+
+    let song_denied = get(
+        app,
+        &format!("/rest/getSong?{bob_auth}&f=json&id=song-alice-priv"),
+    )
+    .await;
+    assert_eq!(song_denied.envelope()["error"]["code"], 70);
+
+    let td_ok = get(
+        app,
+        &format!("/rest/getTranscodeDecision?{bob_auth}&f=json&mediaId=song-alice-pub"),
+    )
+    .await;
+    assert_eq!(td_ok.envelope()["status"], "ok");
+
+    let td_denied = get(
+        app,
+        &format!("/rest/getTranscodeDecision?{bob_auth}&f=json&mediaId=song-alice-priv"),
+    )
+    .await;
+    assert_eq!(td_denied.envelope()["error"]["code"], 70);
+
+    let lyrics_ok = get(
+        app,
+        &format!("/rest/getLyricsBySongId?{bob_auth}&f=json&id=song-alice-pub"),
+    )
+    .await;
+    assert!(
+        lyrics_ok.text().contains("Public playlist lyrics line"),
+        "{}",
+        lyrics_ok.text()
+    );
+
+    let scrobble_ok = get(
+        app,
+        &format!("/rest/scrobble?{bob_auth}&f=json&id=song-alice-pub&submission=true"),
+    )
+    .await;
+    assert_eq!(scrobble_ok.envelope()["status"], "ok");
+
+    // 3. getCoverArt for mf-, al-, and pl- serves real cover art (with ETag) for public playlist
+    //    tracks, and denies private tracks (returning only the undated placeholder without ETag).
+    let placeholder = get(app, &format!("/rest/getCoverArt?{bob_auth}&id=mf-no-such-song")).await;
+    assert!(placeholder.header("etag").is_none());
+    for cover_id in [
+        "mf-song-alice-pub_v1".to_string(),
+        "al-alb-alice-pub_v1".to_string(),
+        format!("pl-{}", pub_pl.id),
+    ] {
+        let art = get(app, &format!("/rest/getCoverArt?{bob_auth}&id={cover_id}")).await;
+        assert_eq!(art.status, StatusCode::OK, "cover {cover_id} should resolve");
+        assert!(
+            art.header("etag").is_some(),
+            "cover {cover_id} should serve real library art with ETag"
+        );
+        assert_ne!(
+            art.body, placeholder.body,
+            "cover {cover_id} must not fall back to placeholder"
+        );
+    }
+    let priv_art = get(
+        app,
+        &format!("/rest/getCoverArt?{bob_auth}&id=mf-song-alice-priv"),
+    )
+    .await;
+    assert!(
+        priv_art.header("etag").is_none(),
+        "private song art must be denied"
+    );
+    assert_eq!(priv_art.body, placeholder.body);
+    let priv_alb_art = get(app, &format!("/rest/getCoverArt?{bob_auth}&id=al-alb-alice-priv")).await;
+    assert!(
+        priv_alb_art.header("etag").is_none(),
+        "private album art must be denied"
+    );
+    assert_eq!(priv_alb_art.body, placeholder.body);
+
+    // 4. PlayQueue preserves public playlist cross-library track for Bob.
+    let save_q = get(
+        app,
+        &format!(
+            "/rest/savePlayQueue?{bob_auth}&f=json&id={shared_song_id}&id=song-alice-pub&current=song-alice-pub"
+        ),
+    )
+    .await;
+    assert_eq!(save_q.envelope()["status"], "ok");
+    let get_q = get(app, &format!("/rest/getPlayQueue?{bob_auth}&f=json")).await;
+    let q_ids: Vec<&str> = get_q.envelope()["playQueue"]["entry"]
+        .as_array()
+        .expect("queue entries")
+        .iter()
+        .filter_map(|e| e["id"].as_str())
+        .collect();
+    assert_eq!(q_ids, vec![shared_song_id.as_str(), "song-alice-pub"]);
+    assert_eq!(get_q.envelope()["playQueue"]["current"], "song-alice-pub");
+
+    // 5. Zip download of Alice's public playlist succeeds for Bob and includes Alice's track.
+    let zip_resp = get(app, &format!("/rest/download?{bob_auth}&id={}", pub_pl.id)).await;
+    assert_eq!(zip_resp.status, StatusCode::OK);
+    assert_eq!(zip_resp.header("content-type"), Some("application/zip"));
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&zip_resp.body)).expect("valid zip");
+    let zip_names: Vec<String> = (0..archive.len())
+        .map(|i| {
+            archive
+                .by_index(i)
+                .expect("entry")
+                .name()
+                .expect("utf8 name")
+                .into_owned()
+        })
+        .collect();
+    assert!(
+        zip_names.iter().any(|n| n.contains("Shared Gem")),
+        "zip must include Alice's public playlist track: {zip_names:?}"
+    );
+
+    // 6. Security invariant on createShare: Bob (non-owner) MUST NOT snapshot Alice's personal
+    //    track into an unauthenticated /share/ link!
+    let share_resp = get(
+        app,
+        &format!("/rest/createShare?{bob_auth}&f=json&id={}", pub_pl.id),
+    )
+    .await;
+    assert_eq!(share_resp.envelope()["status"], "ok", "{}", share_resp.text());
+    let share_entries: Vec<&str> = share_resp.envelope()["shares"]["share"][0]["entry"]
+        .as_array()
+        .expect("share entries")
+        .iter()
+        .filter_map(|e| e["id"].as_str())
+        .collect();
+    assert_eq!(
+        share_entries,
+        vec![shared_song_id.as_str()],
+        "non-owner createShare must filter by caller.scope and never leak Alice's personal track"
+    );
+
+    // 7. Native API `/api/playlist/{id}/tracks` returns BOTH tracks for Bob.
+    let login = send_json(
+        app,
+        Method::POST,
+        "/auth/login",
+        &[],
+        &json!({"username": "bob", "password": "bob-password"}),
+    )
+    .await;
+    assert_eq!(login.status, StatusCode::OK, "{}", login.text());
+    let token = login.json()["token"].as_str().expect("jwt token");
+    let native_tracks = send(
+        app,
+        Method::GET,
+        &format!("/api/playlist/{}/tracks", pub_pl.id),
+        &[("X-ND-Authorization", &format!("Bearer {token}"))],
+    )
+    .await;
+    assert_eq!(native_tracks.status, StatusCode::OK, "{}", native_tracks.text());
+    let native_ids: Vec<&str> = native_tracks
+        .json()
+        .as_array()
+        .expect("native tracks array")
+        .iter()
+        .filter_map(|t| t["mediaFileId"].as_str())
+        .collect();
+    assert_eq!(native_ids, vec!["song-alice-pub", shared_song_id.as_str()]);
+
+    harness.shutdown().await;
+}

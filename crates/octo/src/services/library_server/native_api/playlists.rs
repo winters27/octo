@@ -309,7 +309,12 @@ impl LibraryServer {
                 None => Some(id.clone()),
             })
             .collect();
-        let live = self.live_song_ids(unique(lookups), &viewer.scope).await;
+        let read_scope = if record.public {
+            LibraryScope::All
+        } else {
+            viewer.scope.clone()
+        };
+        let live = self.live_song_ids(unique(lookups), &read_scope).await;
         let shows_outside = self.shows_outside();
         let mut out = Vec::with_capacity(record.song_ids.len());
         for (index, raw) in record.song_ids.iter().enumerate() {
@@ -475,7 +480,10 @@ impl LibraryServer {
             Ok(record) => record,
             Err(reply) => return reply,
         };
-        let viewer = call.viewer();
+        let mut viewer = call.viewer();
+        if !record.is_smart() && record.public {
+            viewer.scope = LibraryScope::All;
+        }
         let mut entries = self.track_refs(&viewer, &record).await;
         if let Some(place) = place {
             let Ok(place) = place.parse::<usize>() else {

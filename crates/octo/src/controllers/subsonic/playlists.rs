@@ -5,7 +5,7 @@
 //! served per viewer, and changed through `updatePlaylist` and `deletePlaylist` by whoever
 //! may (see [`crate::services::family::family_playlists`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
@@ -44,9 +44,7 @@ use crate::services::family::family_playlists::{
     self, FAMILY_OWNER, NewEntry, PlaylistError, SHARED_SCOPE, Serve, ShownEntry, personal_scope,
 };
 use crate::services::family::rules::AnswerContext;
-use crate::services::family::{
-    FamilyCaller, FamilyPlaylist, FamilyPlaylistEntry, family_caller, kid_filter, owner_privacy,
-};
+use crate::services::family::{FamilyCaller, FamilyPlaylist, FamilyPlaylistEntry, family_caller, kid_filter};
 use crate::services::library::library_action_playlist_provisioner::{
     REMOVE_PLAYLIST, REQUEST_FLAC_PLAYLIST, REQUEST_PLAYLIST,
 };
@@ -875,27 +873,12 @@ async fn family_rows(
     };
     let kid = kid_filter::is_kid(caller);
     let unrated = family_settings.kid_unrated_is_explicit;
-    let hidden_libraries: Option<HashSet<i64>> =
-        owner_privacy::applies(caller, "getPlaylist", &family_settings)
-            .is_some_and(|o| o.libraries)
-            .then(|| state.library_scope.personal_library_ids().into_iter().collect());
     let snapshot = state.library_index.snapshot();
     let mut rows = Vec::new();
     for playlist in family_playlists::visible_playlists(&state.family_playlists, caller) {
-        let (count, seconds, hidden_personal) = family_playlist_totals(
-            state,
-            &playlist,
-            caller,
-            &snapshot,
-            kid,
-            unrated,
-            hidden_libraries.as_ref(),
-        )
-        .await;
+        let (count, seconds) =
+            family_playlist_totals(state, &playlist, caller, &snapshot, kid, unrated).await;
         let mut fields = family_playlist_fields(&playlist, caller, count, seconds);
-        if hidden_personal > 0 {
-            fields.insert("octoHiddenPersonalCount".into(), hidden_personal.into());
-        }
         served_changed(
             state,
             username,
@@ -918,11 +901,10 @@ fn family_outside_ids(playlist: &FamilyPlaylist, viewer: &FamilyCaller) -> Vec<S
         .collect()
 }
 
-/// What a family playlist's row counts for `viewer`: the songs they are shown, how many
-/// seconds those last, and how many personal-library songs are hidden from the owner when
-/// `OwnerSeesMemberLibraries` is off. A kid profile's count and length leave out explicit songs,
-/// library and outside alike, and the owner's count and length leave out hidden personal-library
-/// songs, matching their `getPlaylist` answer.
+/// What a family playlist's row counts for `viewer`: the songs they are shown and how many
+/// seconds those last. A kid profile's count and length leave out explicit songs, library and
+/// outside alike, matching their `getPlaylist` answer. Family playlists are public, so owner
+/// library privacy never strips tracks from them.
 async fn family_playlist_totals(
     state: &AppState,
     playlist: &FamilyPlaylist,
@@ -930,25 +912,21 @@ async fn family_playlist_totals(
     snapshot: &crate::services::family::library_index::Songs,
     kid: bool,
     unrated: bool,
-    hidden_libraries: Option<&HashSet<i64>>,
-) -> (usize, i64, usize) {
+) -> (usize, i64) {
     let shows_outside = state.settings.current().subsonic.outside_music.shows_outside();
     let shown: Vec<ShownEntry> = family_playlists::shown_entries(playlist, viewer)
         .into_iter()
         .filter(|shown| shows_outside || !matches!(shown.serve, Serve::Outside(_)))
         .collect();
-    let songs: Vec<(i64, bool, bool)> = futures::stream::iter(shown)
+    let songs: Vec<(i64, bool)> = futures::stream::iter(shown)
         .map(|shown| async move {
             match shown.serve {
                 Serve::Library { id, .. } => {
                     let song = snapshot.song(&id);
                     let seconds = song.map_or(0, |s| i64::from(s.duration));
-                    let hidden_personal = hidden_libraries.is_some_and(|libs| {
-                        song.and_then(|s| s.library_id).is_some_and(|l| libs.contains(&l))
-                    });
                     let explicit = kid
                         && kid_filter::is_explicit(song.map(|s| s.explicit_status.as_str()), None, unrated);
-                    (seconds, explicit, hidden_personal)
+                    (seconds, explicit)
                 }
                 Serve::Outside(id) => {
                     let stored = playlist.entries.get(shown.stored);
@@ -957,7 +935,6 @@ async fn family_playlist_totals(
                     (
                         served.or(seconds).unwrap_or(0),
                         kid && mark.blocks_clean_only(unrated),
-                        false,
                     )
                 }
             }
@@ -967,19 +944,14 @@ async fn family_playlist_totals(
         .await;
     let mut count = 0usize;
     let mut total = 0i64;
-    let mut hidden_personal = 0usize;
-    for (seconds, explicit, personal) in songs {
+    for (seconds, explicit) in songs {
         if explicit {
-            continue;
-        }
-        if personal {
-            hidden_personal += 1;
             continue;
         }
         count += 1;
         total += seconds;
     }
-    (count, total, hidden_personal)
+    (count, total)
 }
 
 /// An outside song's length and explicit mark: as the entry kept them when it was added, else
@@ -1844,9 +1816,11 @@ async fn served_places(
     )
     .await?;
     // The songs getPlaylist's answer lists are the ones left once the answer rules that answer goes
-    // through for this caller have run (a kid profile's explicit songs, the owner's privacy).
+    // through for this caller have run (a kid profile's explicit songs; family playlists are public
+    // so owner library privacy does not hide their tracks).
     let body = json!({"subsonic-response": {"status": "ok", "version": "1.16.1", "playlist": {
         "id": playlist.id,
+        "public": true,
         "entry": served.iter().map(|(_, song)| song.clone()).collect::<Vec<Value>>(),
     }}});
     let mut parameters = Parameters::new();

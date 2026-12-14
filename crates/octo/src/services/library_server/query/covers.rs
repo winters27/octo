@@ -140,6 +140,7 @@ pub(super) fn of_disc(conn: &Connection, id: &str, a_lib: &str) -> rusqlite::Res
         .prepare_cached(
             "SELECT folder_fk, rel_path, has_cover_art FROM song
              WHERE album_fk = ?1 AND disc_number = ?2 AND missing_since IS NULL AND outside_root = 0
+               AND rel_path IS NOT NULL
              ORDER BY track_number, sk",
         )?
         .query_map([resolved.key, disc], |row| {
@@ -175,12 +176,19 @@ pub(super) fn of_disc(conn: &Connection, id: &str, a_lib: &str) -> rusqlite::Res
         };
         target.add_images(&root, &named(&is_subtitle));
     }
-    if let Some((_, rel, _)) = songs.iter().find(|(.., has_picture)| *has_picture) {
+    let flagged = songs.iter().find(|(.., has_picture)| *has_picture);
+    if let Some((_, rel, _)) = flagged {
         let path = join_lib_path(&root, &LibPath::from_bytes(rel.clone()));
         target.add(CoverSource::Embedded(path));
     }
     for source in whole.sources {
         target.add(source);
+    }
+    if flagged.is_none()
+        && let Some((_, rel, _)) = songs.first()
+    {
+        let path = join_lib_path(&root, &LibPath::from_bytes(rel.clone()));
+        target.add(CoverSource::Embedded(path));
     }
     Ok(Some(target))
 }
@@ -205,7 +213,7 @@ fn of_album_key(conn: &Connection, ak: i64, a_lib: &str) -> rusqlite::Result<Opt
 }
 
 /// The album's front images, the picture inside its first song that has one, then its other
-/// images.
+/// images (falling back to the first song's embedded art when no row carries `has_cover_art = 1`).
 fn add_album(conn: &Connection, ak: i64, root: &Path, target: &mut CoverTarget) -> rusqlite::Result<()> {
     let images = cover::images_of(&cover::album_folders(conn, ak)?);
     target.add_images(root, &images.before);
@@ -221,8 +229,23 @@ fn add_album(conn: &Connection, ak: i64, root: &Path, target: &mut CoverTarget) 
     if let Some(rel) = picture {
         let path = join_lib_path(root, &LibPath::from_bytes(rel));
         target.add(CoverSource::Embedded(path));
+        target.add_images(root, &images.after);
+    } else {
+        target.add_images(root, &images.after);
+        let fallback: Option<Vec<u8>> = conn
+            .prepare_cached(
+                "SELECT rel_path FROM song
+                 WHERE album_fk = ?1 AND missing_since IS NULL AND outside_root = 0
+                   AND rel_path IS NOT NULL
+                 ORDER BY disc_number, track_number, sk LIMIT 1",
+            )?
+            .query_row([ak], |row| row.get(0))
+            .optional()?;
+        if let Some(rel) = fallback {
+            let path = join_lib_path(root, &LibPath::from_bytes(rel));
+            target.add(CoverSource::Embedded(path));
+        }
     }
-    target.add_images(root, &images.after);
     Ok(())
 }
 
@@ -301,4 +324,104 @@ pub(super) fn of_folder(conn: &Connection, id: &str, f_lib: &str) -> rusqlite::R
         add_album(conn, ak, &root, &mut target)?;
     }
     Ok(Some(target))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use octo_library::LibPath;
+    use octo_library::extract::RustExtractor;
+    use octo_library::read::{Extractor, ParseBudget};
+    use octo_media::tags::{TagFile, embed_cover};
+
+    use super::*;
+    use crate::services::own_library::schema::test_db;
+
+    fn tiny_jpeg() -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(4, 4, image::Rgb([180, 40, 90]));
+        let mut out = Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Jpeg)
+            .expect("encode jpeg");
+        out.into_inner()
+    }
+
+    #[test]
+    fn opus_embed_cover_round_trips_through_rust_extractor_with_has_cover_art() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/rust-migration/fixtures/tags/input/input.opus");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let opus_path = dir.path().join("track.opus");
+        std::fs::copy(&fixture, &opus_path).expect("copy opus fixture");
+
+        let mut tags = TagFile::open(&opus_path).expect("open opus");
+        embed_cover(&mut tags, tiny_jpeg(), "image/jpeg");
+        tags.save_fixture().expect("save opus with cover");
+
+        let extractor = RustExtractor::new(None);
+        let mut file = std::fs::File::open(&opus_path).expect("reopen opus");
+        let size = file.metadata().expect("metadata").len();
+        let raw = extractor
+            .extract(
+                &mut file,
+                &LibPath::from_text("track.opus"),
+                size,
+                &ParseBudget::new(),
+            )
+            .expect("extract opus");
+        assert!(
+            raw.has_picture,
+            "RustExtractor must report has_picture == true (has_cover_art == 1) after embed_cover on .opus"
+        );
+    }
+
+    #[test]
+    fn album_and_disc_covers_fall_back_to_first_song_when_unflagged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("music");
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        test_db::apply(&conn);
+        let root_bytes = LibPath::from_os(root.as_os_str()).into_bytes();
+
+        conn.execute(
+            "INSERT INTO library (lib, name, root, created_utc) VALUES (1, 'Music', ?1, 0)",
+            [&root_bytes],
+        )
+        .expect("insert library");
+        conn.execute(
+            "INSERT INTO album (ak, lib, id, name, rule, created_utc, updated_utc, discs)
+             VALUES (10, 1, 'alb-1', 'Album', 'musicbrainz_albumid|albumartistid,album,albumversion', 1000, 1000, '{}')",
+            [],
+        )
+        .expect("insert album");
+        conn.execute(
+            "INSERT INTO song (
+                sk, lib, id, id_source, rel_path, last_rel_path, album_fk, disc_number, track_number,
+                has_cover_art, birth_utc, created_utc, created_source, updated_utc
+             ) VALUES
+                (100, 1, 'song-1', 'minted', ?1, ?1, 10, 1, 1, 0, 1000, 1000, 'first-sight', 1000),
+                (101, 1, 'song-2', 'minted', ?2, ?2, 10, 2, 1, 0, 1000, 1000, 'first-sight', 1000)",
+            params![b"a/d1-t1.opus".as_slice(), b"a/d2-t1.opus".as_slice()],
+        )
+        .expect("insert songs");
+
+        let album_target = of_album(&conn, "alb-1", "a.lib = 1")
+            .expect("query album")
+            .expect("album target");
+        assert_eq!(
+            album_target.sources,
+            vec![CoverSource::Embedded(root.join("a/d1-t1.opus"))]
+        );
+
+        let disc2_target = of_disc(&conn, "alb-1:2", "a.lib = 1")
+            .expect("query disc 2")
+            .expect("disc 2 target");
+        assert!(
+            disc2_target
+                .sources
+                .contains(&CoverSource::Embedded(root.join("a/d2-t1.opus"))),
+            "disc 2 target should include its first song as embedded fallback: {:?}",
+            disc2_target.sources
+        );
+    }
 }

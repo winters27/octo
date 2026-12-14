@@ -59,7 +59,11 @@ impl ArtworkHints {
     pub fn for_routing(&self, routing: &SoulseekRouting) -> Option<String> {
         let name = match routing.kind {
             RoutingKind::Song => routing.title.as_deref()?,
-            RoutingKind::Album => routing.album.as_deref()?,
+            RoutingKind::Album => routing
+                .album
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or(routing.title.as_deref())?,
             RoutingKind::Artist => return None,
         };
         let key = key(routing.kind, routing.artist.as_deref()?, name);

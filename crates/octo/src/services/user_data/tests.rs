@@ -778,3 +778,94 @@ async fn opening_a_share_link_counts_the_visit_and_its_time() {
     assert_eq!(share.visit_count, 1);
     assert!(share.last_visited_utc.is_some_and(|at| at >= share.created_utc));
 }
+
+#[tokio::test]
+async fn song_on_public_playlist_matches_manual_direct_and_bound_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let svc = UserDataService::new(dir.path(), Clock::system());
+
+    // Direct manual public playlist.
+    svc.create_manual_playlist(
+        "alice",
+        "Alice Public",
+        "",
+        true,
+        vec!["song-pub".to_string(), "ext-bound".to_string()],
+    )
+    .await
+    .expect("public playlist");
+
+    // Manual private playlist.
+    svc.create_manual_playlist("alice", "Alice Private", "", false, vec!["song-priv".to_string()])
+        .await
+        .expect("private playlist");
+
+    // Smart public playlist (never grants cross-member song access).
+    let smart_rules = SmartPlaylistRules::default();
+    let smart = svc
+        .store()
+        .create_smart_playlist(
+            "alice",
+            "Smart Public",
+            "",
+            true,
+            &smart_rules,
+            &svc.now_utc_str(),
+        )
+        .await
+        .expect("smart playlist");
+    // Even if a stray row existed in playlist_track for a smart playlist, rules_json IS NULL excludes it.
+    svc.live_store()
+        .expect("open")
+        .write({
+            let smart_id = smart.id.clone();
+            move |conn| {
+                conn.execute(
+                    "INSERT INTO playlist_track (playlist_id, position, song_id, added_utc)
+                     VALUES (?1, 0, 'song-smart', '2026-12-14T00:00:00Z')",
+                    [smart_id],
+                )?;
+                conn.execute(
+                    "INSERT INTO external_track (ext_id, track_key, title, artist, album, source_kind, bound_song_id, created_utc)
+                     VALUES ('ext-bound', 'k', 'T', 'A', 'Al', 'spotify', 'song-bound', '2026-12-14T00:00:00Z')",
+                    [],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .expect("seed rows");
+
+    let store = svc.store();
+    assert!(
+        store
+            .song_on_public_playlist(&["song-pub".to_string()])
+            .await
+            .expect("direct")
+    );
+    assert!(
+        store
+            .song_on_public_playlist(&["song-bound".to_string()])
+            .await
+            .expect("bound")
+    );
+    assert!(
+        !store
+            .song_on_public_playlist(&["song-priv".to_string()])
+            .await
+            .expect("private denied")
+    );
+    assert!(
+        !store
+            .song_on_public_playlist(&["song-smart".to_string()])
+            .await
+            .expect("smart denied")
+    );
+    assert!(
+        !store
+            .song_on_public_playlist(&["song-none".to_string()])
+            .await
+            .expect("missing denied")
+    );
+    assert!(!store.song_on_public_playlist(&[]).await.expect("empty"));
+}

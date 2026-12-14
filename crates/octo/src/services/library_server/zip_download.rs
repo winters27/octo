@@ -1137,16 +1137,16 @@ impl LibraryServer {
             return nothing_found(fmt);
         };
         let ask = ask_of(params);
-        let plan = match find_in_library(&store, id.to_string(), scope, MAX_ZIP_SONGS).await {
+        let (plan, cover_scope) = match find_in_library(&store, id.to_string(), scope, MAX_ZIP_SONGS).await {
             Ok(Some(found)) if found.song_count() > MAX_ZIP_SONGS => {
                 return too_many_songs(fmt, MAX_ZIP_SONGS).into_response();
             }
-            Ok(Some(found)) => self.library_plan(found, ask, scope).await,
+            Ok(Some(found)) => (self.library_plan(found, ask, scope).await, scope.clone()),
             Ok(None) => match self
                 .playlist_zip_plan(principal, scope, &store, id, ask, fmt)
                 .await
             {
-                Ok(Some(plan)) => plan,
+                Ok(Some(found)) => found,
                 Ok(None) => return nothing_found(fmt),
                 Err(reply) => return reply.into_response(),
             },
@@ -1161,7 +1161,7 @@ impl LibraryServer {
             Ok(slot) => slot,
             Err(busy) => return zips_busy(fmt, busy),
         };
-        let body = zip_body(plan, LibraryQuery::new(store), scope.clone(), slot, DOWNLOAD_IDLE);
+        let body = zip_body(plan, LibraryQuery::new(store), cover_scope, slot, DOWNLOAD_IDLE);
         zip_response(&title, body)
     }
 
@@ -1207,7 +1207,7 @@ impl LibraryServer {
         id: &str,
         ask: Ask,
         fmt: &WireFormat,
-    ) -> Result<Option<Plan>, RenderedReply> {
+    ) -> Result<Option<(Plan, LibraryScope)>, RenderedReply> {
         let playlist = match self.user_data.get_playlist(id).await {
             Ok(Some(p)) => p,
             Ok(None) => return Ok(None),
@@ -1225,12 +1225,13 @@ impl LibraryServer {
                 "User is not authorized for the given operation",
             ));
         }
+        let read_scope = super::manual_public_scope(&playlist, scope);
         let (_, listed) = self
             .hydrate_playlist(&playlist, principal, scope)
             .await
             .map_err(|e| map_query_error(fmt, e))?;
         let ids = listed.into_iter().map(|song| song.id).collect();
-        let songs = songs_by_ids(store, ids, scope, MAX_ZIP_SONGS)
+        let songs = songs_by_ids(store, ids, &read_scope, MAX_ZIP_SONGS)
             .await
             .map_err(|e| map_query_error(fmt, e))?;
         if songs.len() > MAX_ZIP_SONGS {
@@ -1243,6 +1244,6 @@ impl LibraryServer {
                 "This playlist has no songs from the library to download",
             ));
         }
-        Ok(Some(playlist_plan(&playlist.name, &songs, ask)))
+        Ok(Some((playlist_plan(&playlist.name, &songs, ask), read_scope)))
     }
 }

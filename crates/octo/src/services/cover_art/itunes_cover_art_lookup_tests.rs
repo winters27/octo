@@ -328,3 +328,158 @@ async fn a_search_takes_the_hit_that_names_the_artist() {
 
     assert_eq!(cover.as_deref(), Some(&b"kino"[..]));
 }
+
+#[tokio::test]
+async fn storefront_country_is_queried_first_across_all_three_search_endpoints_with_us_fallback() {
+    let server = MockServer::start().await;
+    let in_collection = format!(
+        r#"{{"results":[{{"wrapperType":"collection","collectionId":9001,"artistName":"Arijit Singh","collectionName":"Aashiqui 2","artworkUrl100":"{0}/image/in/100x100bb.jpg"}}]}}"#,
+        server.uri()
+    );
+    let us_collection = format!(
+        r#"{{"results":[{{"wrapperType":"collection","collectionId":9002,"artistName":"Radiohead","collectionName":"In Rainbows","artworkUrl100":"{0}/image/us/100x100bb.jpg"}}]}}"#,
+        server.uri()
+    );
+    Mock::given(path("/search"))
+        .and(query_param("term", "Arijit Singh Aashiqui 2"))
+        .and(query_param("country", "in"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(&in_collection))
+        .mount(&server)
+        .await;
+    Mock::given(path("/search"))
+        .and(query_param("term", "Radiohead In Rainbows"))
+        .and(query_param("country", "in"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"results":[]}"#))
+        .mount(&server)
+        .await;
+    Mock::given(path("/search"))
+        .and(query_param("term", "Radiohead In Rainbows"))
+        .and(wiremock::matchers::query_param_is_missing("country"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(&us_collection))
+        .mount(&server)
+        .await;
+    Mock::given(path("/image/in/1200x1200bb.jpg"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"in-cover".to_vec()))
+        .mount(&server)
+        .await;
+    Mock::given(path("/image/in/5000x5000bb.jpg"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"in-master".to_vec()))
+        .mount(&server)
+        .await;
+    Mock::given(path("/image/us/1200x1200bb.jpg"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"us-cover".to_vec()))
+        .mount(&server)
+        .await;
+
+    let lookup =
+        ITunesCoverArtLookup::with_base_url(None, &server.uri(), Clock::fixed(at(10, 0, 0))).with_store("IN");
+
+    // 1. album_collection_id hits &country=in directly.
+    let in_id = lookup
+        .album_collection_id("Arijit Singh", "Aashiqui 2", None)
+        .await
+        .expect("id lookup succeeds");
+    assert_eq!(in_id, Some(9001));
+
+    // 2. find_master_url hits &country=in directly.
+    let master = lookup
+        .try_fetch_album_master(Some("Arijit Singh"), Some("Aashiqui 2"), Some("Tum Hi Ho"))
+        .await;
+    assert_eq!(master.as_deref(), Some(&b"in-master"[..]));
+
+    // 3. search_and_score hits &country=in directly and falls back to unscoped US on miss.
+    let in_cover = lookup
+        .try_fetch(
+            &SoulseekRouting {
+                kind: RoutingKind::Album,
+                artist: Some("Arijit Singh".into()),
+                album: Some("Aashiqui 2".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .await;
+    assert_eq!(in_cover.as_deref(), Some(&b"in-cover"[..]));
+
+    let fallback_cover = lookup
+        .try_fetch(
+            &SoulseekRouting {
+                kind: RoutingKind::Album,
+                artist: Some("Radiohead".into()),
+                album: Some("In Rainbows".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .await;
+    assert_eq!(fallback_cover.as_deref(), Some(&b"us-cover"[..]));
+}
+
+#[tokio::test]
+async fn us_storefront_skips_unscoped_fallback_on_miss() {
+    let server = MockServer::start().await;
+    Mock::given(path("/search"))
+        .and(query_param("country", "us"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"results":[]}"#))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/search"))
+        .and(wiremock::matchers::query_param_is_missing("country"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"results":[]}"#))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let lookup =
+        ITunesCoverArtLookup::with_base_url(None, &server.uri(), Clock::fixed(at(10, 0, 0))).with_store("US");
+    let cover = lookup
+        .try_fetch(
+            &SoulseekRouting {
+                kind: RoutingKind::Song,
+                artist: Some("Unknown Artist".into()),
+                title: Some("Missing Track".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .await;
+    assert!(cover.is_none());
+}
+
+#[tokio::test]
+async fn single_and_ep_suffixes_fall_back_to_stripped_album_query() {
+    let server = MockServer::start().await;
+    Mock::given(path("/search"))
+        .and(query_param("term", "Pritam Kesariya - Single"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"results":[]}"#))
+        .mount(&server)
+        .await;
+    Mock::given(path("/search"))
+        .and(query_param("term", "Pritam Kesariya"))
+        .and(query_param("entity", "album"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            r#"{{"results":[{{"artistName":"Pritam","collectionName":"Kesariya","artworkUrl100":"{0}/image/kesariya/100x100bb.jpg"}}]}}"#,
+            server.uri()
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(path("/image/kesariya/1200x1200bb.jpg"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"kesariya".to_vec()))
+        .mount(&server)
+        .await;
+
+    let lookup = ITunesCoverArtLookup::with_base_url(None, &server.uri(), Clock::fixed(at(10, 0, 0)));
+    let cover = lookup
+        .try_fetch(
+            &SoulseekRouting {
+                kind: RoutingKind::Album,
+                artist: Some("Pritam".into()),
+                album: Some("Kesariya - Single".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .await;
+    assert_eq!(cover.as_deref(), Some(&b"kesariya"[..]));
+}

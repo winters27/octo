@@ -65,6 +65,7 @@ use crate::services::manage::item_pictures::{self, PictureOf, Shown};
 use crate::services::manage::service::{ManageClock, SystemClock};
 use crate::services::manage::smart::{SmartRead, duration_of, matching};
 use crate::services::outside_music::OUTSIDE_OFF;
+use crate::services::own_library::id_authority::{self, IdKind};
 use crate::services::own_library::service::OwnLibraryService;
 use crate::services::playlist_files;
 use crate::services::prefetch::converted_copies::ConvertedCopies;
@@ -80,7 +81,7 @@ use crate::services::user_data::{
 use self::conversions::{ConversionAsk, Conversions};
 use self::query::{
     AlbumItem, AlbumListQuery, AlbumListSort, ArtistItem, LibraryQuery, LibraryScope, QueryError,
-    RandomSongsQuery, ReplayGainItem, SearchQuery, SongItem, format_ms_utc,
+    RandomSongsQuery, ReplayGainItem, ResolvedSongFile, SearchQuery, SongItem, format_ms_utc,
 };
 use self::response::{PlayQueueView, PlaylistView, RenderedReply, ShareView, WireFormat};
 use self::transcode::{StreamPlan, TranscodeClientInfo};
@@ -94,6 +95,14 @@ pub const MAX_SONG_OFFSET: usize = 1_000_000;
 
 /// A smart playlist's rules for `octoRules`: the stored rules in the widened form, or the stored
 /// JSON as it is when it can't be read as rules. None for a manual playlist.
+fn manual_public_scope(pl: &PlaylistRecord, scope: &LibraryScope) -> LibraryScope {
+    if !pl.is_smart() && pl.public {
+        LibraryScope::All
+    } else {
+        scope.clone()
+    }
+}
+
 /// Whether a song someone started has played to its end, with Navidrome's five seconds to spare.
 fn has_ended(seconds: i64, playing: &NowPlayingSnapshot) -> bool {
     seconds > 0 && playing.minutes_ago.saturating_mul(60) > seconds + 5
@@ -882,7 +891,7 @@ impl LibraryServer {
             return response::error(fmt, 10, "Required parameter 'id' is missing");
         };
         if let Some(query) = self.query_engine() {
-            match query.get_song(id.to_string(), scope.clone()).await {
+            match self.get_song_for(&query, id, scope).await {
                 Ok(Some(mut song)) => {
                     self.enrich_song(principal, &mut song).await;
                     return response::song_detail(fmt, &song);
@@ -896,7 +905,7 @@ impl LibraryServer {
         if let Ok(Some(ext)) = self.user_data.get_external_track(id).await {
             if let Some(bound_id) = ext.bound_song_id.as_deref()
                 && let Some(query) = self.query_engine()
-                && let Ok(Some(mut song)) = query.get_song(bound_id.to_string(), scope.clone()).await
+                && let Ok(Some(mut song)) = self.get_song_for(&query, bound_id, scope).await
             {
                 self.enrich_song(principal, &mut song).await;
                 return response::song_detail(fmt, &song);
@@ -1325,7 +1334,7 @@ impl LibraryServer {
             };
 
             let song = match &query {
-                Some(q) => q.get_song(raw_id.clone(), scope.clone()).await.ok().flatten(),
+                Some(q) => self.get_song_for(q, raw_id, scope).await.ok().flatten(),
                 None => None,
             };
             let canonical_id = song.as_ref().map(|s| s.id.as_str()).unwrap_or(raw_id.as_str());
@@ -1380,8 +1389,8 @@ impl LibraryServer {
 
         if let Some(id) = raw_id {
             let canonical = match self.query_engine() {
-                Some(q) => q
-                    .get_song(id.to_string(), scope.clone())
+                Some(q) => self
+                    .get_song_for(&q, id, scope)
                     .await
                     .ok()
                     .flatten()
@@ -1428,6 +1437,249 @@ impl LibraryServer {
     }
 
     // -------------------------------------------------------------------------
+    // Public-playlist cross-library authorization
+    // -------------------------------------------------------------------------
+
+    /// Whether `raw_id` (optionally carrying `mf-` and/or a `_<tag>` cache suffix) names a song
+    /// present on at least one manual public playlist (`public = 1 AND rules_json IS NULL`).
+    async fn song_readable_via_public_playlist(&self, raw_id: &str) -> bool {
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let body = trimmed.strip_prefix("mf-").unwrap_or(trimmed);
+        let mut initial = vec![body.to_string()];
+        if let Some((base, _)) = body.rsplit_once('_')
+            && !base.is_empty()
+        {
+            initial.push(base.to_string());
+        }
+        let mut candidates = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_unique = |id: String| {
+            if !id.is_empty() && seen.insert(id.clone()) {
+                candidates.push(id);
+            }
+        };
+        push_unique(trimmed.to_string());
+        for cand in &initial {
+            push_unique(cand.clone());
+        }
+        if let Some(store) = self.own_library.live_store() {
+            let lookup = initial.clone();
+            if let Ok(resolved_ids) = store
+                .read(move |conn| {
+                    let mut out = Vec::new();
+                    for cand in &lookup {
+                        if let Some(resolved) = id_authority::resolve(conn, IdKind::Song, cand)? {
+                            out.push(resolved.live_id);
+                            let mut stmt = conn.prepare_cached("SELECT id FROM song_alias WHERE sk = ?1")?;
+                            let aliases = stmt
+                                .query_map([resolved.key], |row| row.get::<_, String>(0))?
+                                .collect::<rusqlite::Result<Vec<_>>>()?;
+                            out.extend(aliases);
+                            break;
+                        }
+                    }
+                    Ok(out)
+                })
+                .await
+            {
+                for id in resolved_ids {
+                    push_unique(id);
+                }
+            }
+        }
+        self.user_data
+            .store()
+            .song_on_public_playlist(&candidates)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Whether any present song in the album named by `raw_album_id` (optionally carrying `al-` or
+    /// `dc-` and/or `_<tag>` / `:<disc>`) appears on a manual public playlist.
+    async fn album_readable_via_public_playlist(&self, raw_album_id: &str) -> bool {
+        let trimmed = raw_album_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let (is_disc, body) = if let Some(rest) = trimmed.strip_prefix("al-") {
+            (false, rest)
+        } else if let Some(rest) = trimmed.strip_prefix("dc-") {
+            (true, rest)
+        } else {
+            (false, trimmed)
+        };
+        let mut raw_candidates = vec![body.to_string()];
+        if let Some((base, _)) = body.rsplit_once('_')
+            && !base.is_empty()
+        {
+            raw_candidates.push(base.to_string());
+        }
+        let mut album_candidates = Vec::new();
+        for cand in raw_candidates {
+            if is_disc
+                && let Some((alb, _)) = cand.split_once(':')
+                && !alb.is_empty()
+            {
+                album_candidates.push(alb.to_string());
+            } else {
+                album_candidates.push(cand);
+            }
+        }
+        let Some(store) = self.own_library.live_store() else {
+            return false;
+        };
+        let song_ids = store
+            .read(move |conn| {
+                for cand in &album_candidates {
+                    if let Some(resolved) = id_authority::resolve(conn, IdKind::Album, cand)? {
+                        let mut stmt = conn.prepare_cached(
+                            "SELECT s.id FROM song s
+                             WHERE s.album_fk = ?1 AND s.missing_since IS NULL AND s.outside_root = 0
+                             UNION
+                             SELECT sa.id FROM song_alias sa
+                             JOIN song s ON s.sk = sa.sk
+                             WHERE s.album_fk = ?1 AND s.missing_since IS NULL AND s.outside_root = 0",
+                        )?;
+                        let ids = stmt
+                            .query_map([resolved.key], |row| row.get::<_, String>(0))?
+                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                        return Ok(ids);
+                    }
+                }
+                Ok(Vec::new())
+            })
+            .await
+            .unwrap_or_default();
+        if song_ids.is_empty() {
+            return false;
+        }
+        self.user_data
+            .store()
+            .song_on_public_playlist(&song_ids)
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn cover_readable_via_public_playlist(&self, raw_id: &str) -> bool {
+        let trimmed = raw_id.trim();
+        if trimmed.starts_with("mf-") {
+            self.song_readable_via_public_playlist(trimmed).await
+        } else if trimmed.starts_with("al-") || trimmed.starts_with("dc-") {
+            self.album_readable_via_public_playlist(trimmed).await
+        } else if trimmed.starts_with("ar-") || trimmed.starts_with("pl-") {
+            false
+        } else {
+            self.song_readable_via_public_playlist(trimmed).await
+                || self.album_readable_via_public_playlist(trimmed).await
+        }
+    }
+
+    async fn playlist_cover_target(
+        &self,
+        query: &LibraryQuery,
+        raw_id: &str,
+        principal: &Principal,
+        scope: &LibraryScope,
+    ) -> Option<query::CoverTarget> {
+        let rest = raw_id.trim().strip_prefix("pl-")?;
+        let mut candidates = vec![rest.to_string()];
+        if let Some((base, _)) = rest.rsplit_once('_')
+            && !base.is_empty()
+        {
+            candidates.push(base.to_string());
+        }
+        let mut found = None;
+        for cand in candidates {
+            if let Ok(Some(pl)) = self.user_data.get_playlist(&cand).await {
+                found = Some(pl);
+                break;
+            }
+        }
+        let pl = found?;
+        if !sees_playlist(principal, &pl.owner, pl.public) {
+            return None;
+        }
+        let (_, songs) = self.hydrate_playlist(&pl, principal, scope).await.ok()?;
+        let first_cover = songs.first()?.cover_art.clone();
+        if first_cover.starts_with("pl-") {
+            return None;
+        }
+        let read_scope = manual_public_scope(&pl, scope);
+        query
+            .resolve_cover_target(first_cover, read_scope)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn resolve_song_file_for(
+        &self,
+        query: &LibraryQuery,
+        raw_id: &str,
+        scope: &LibraryScope,
+    ) -> Result<Option<ResolvedSongFile>, QueryError> {
+        if let Some(found) = query.resolve_song_file(raw_id.to_string(), scope.clone()).await? {
+            return Ok(Some(found));
+        }
+        if !matches!(scope, LibraryScope::All) && self.song_readable_via_public_playlist(raw_id).await {
+            return query
+                .resolve_song_file(raw_id.to_string(), LibraryScope::All)
+                .await;
+        }
+        Ok(None)
+    }
+
+    async fn get_song_for(
+        &self,
+        query: &LibraryQuery,
+        raw_id: &str,
+        scope: &LibraryScope,
+    ) -> Result<Option<SongItem>, QueryError> {
+        if let Some(found) = query.get_song(raw_id.to_string(), scope.clone()).await? {
+            return Ok(Some(found));
+        }
+        if !matches!(scope, LibraryScope::All) && self.song_readable_via_public_playlist(raw_id).await {
+            return query.get_song(raw_id.to_string(), LibraryScope::All).await;
+        }
+        Ok(None)
+    }
+
+    async fn get_songs_by_ids_for_play_queue(
+        &self,
+        query: &LibraryQuery,
+        ids: &[String],
+        scope: &LibraryScope,
+    ) -> Result<Vec<SongItem>, QueryError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if matches!(scope, LibraryScope::All) {
+            return query.get_songs_by_ids(ids.to_vec(), LibraryScope::All).await;
+        }
+        let mut by_asked = query.songs_by_asked_id(ids.to_vec(), scope.clone()).await?;
+        let mut missing_seen = HashSet::new();
+        let mut allowed_missing = Vec::new();
+        for id in ids {
+            if !by_asked.contains_key(id)
+                && missing_seen.insert(id.clone())
+                && self.song_readable_via_public_playlist(id).await
+            {
+                allowed_missing.push(id.clone());
+            }
+        }
+        if !allowed_missing.is_empty() {
+            let extra = query
+                .songs_by_asked_id(allowed_missing, LibraryScope::All)
+                .await?;
+            by_asked.extend(extra);
+        }
+        Ok(ids.iter().filter_map(|id| by_asked.get(id).cloned()).collect())
+    }
+
+    // -------------------------------------------------------------------------
     // Playlists (manual & smart)
     // -------------------------------------------------------------------------
 
@@ -1445,6 +1697,16 @@ impl LibraryServer {
         principal: &Principal,
         scope: &LibraryScope,
     ) -> Result<(PlaylistView, Vec<SongItem>), QueryError> {
+        self.hydrate_playlist_inner(pl, principal, scope, true).await
+    }
+
+    async fn hydrate_playlist_inner(
+        &self,
+        pl: &PlaylistRecord,
+        principal: &Principal,
+        scope: &LibraryScope,
+        allow_public_cross_library: bool,
+    ) -> Result<(PlaylistView, Vec<SongItem>), QueryError> {
         let shows_outside = self.shows_outside();
         let mut changed = pl.updated_utc.clone();
         let songs = match self.query_engine() {
@@ -1456,6 +1718,11 @@ impl LibraryServer {
                     self.enrich_songs(principal, &mut songs).await;
                     songs
                 } else {
+                    let read_scope = if allow_public_cross_library {
+                        manual_public_scope(pl, scope)
+                    } else {
+                        scope.clone()
+                    };
                     let ext_map = self
                         .user_data
                         .get_external_tracks_by_ids(&pl.song_ids)
@@ -1470,7 +1737,7 @@ impl LibraryServer {
                         })
                         .collect();
                     let (asked, mut local_songs): (Vec<String>, Vec<SongItem>) = query
-                        .songs_by_asked_id(local_lookup_ids, scope.clone())
+                        .songs_by_asked_id(local_lookup_ids, read_scope)
                         .await?
                         .into_iter()
                         .unzip();
@@ -1728,6 +1995,7 @@ impl LibraryServer {
     ) -> Result<PlaylistView, QueryError> {
         let fallback_cover = || format!("pl-{}", pl.id);
         let shows_outside = self.shows_outside();
+        let read_scope = manual_public_scope(pl, scope);
         let (song_count, duration, cover_art) = if pl.song_ids.is_empty() {
             (0, 0, fallback_cover())
         } else {
@@ -1739,7 +2007,7 @@ impl LibraryServer {
             if ext_map.is_empty() {
                 if let Some(query) = self.query_engine() {
                     let summary = query
-                        .summarize_local_playlist_tracks(&pl.song_ids, scope.clone())
+                        .summarize_local_playlist_tracks(&pl.song_ids, read_scope)
                         .await?;
                     (
                         summary.song_count,
@@ -1759,9 +2027,7 @@ impl LibraryServer {
                             None => Some(id.clone()),
                         })
                         .collect();
-                    query
-                        .summarize_songs_by_ids(local_lookup_ids, scope.clone())
-                        .await?
+                    query.summarize_songs_by_ids(local_lookup_ids, read_scope).await?
                 } else {
                     HashMap::new()
                 };
@@ -1974,9 +2240,10 @@ impl LibraryServer {
                 None => Some(id.clone()),
             })
             .collect();
+        let read_scope = manual_public_scope(&pl, scope);
         let local = match self.query_engine() {
             Some(query) => query
-                .summarize_songs_by_ids(wanted, scope.clone())
+                .summarize_songs_by_ids(wanted, read_scope)
                 .await
                 .map_err(|error| Box::new(map_query_error(fmt, error)))?,
             None => HashMap::new(),
@@ -2117,7 +2384,10 @@ impl LibraryServer {
         let Some(query) = self.query_engine() else {
             return response::play_queue(fmt, by_index, None);
         };
-        let mut entries = match query.get_songs_by_ids(rec.song_ids.clone(), scope.clone()).await {
+        let mut entries = match self
+            .get_songs_by_ids_for_play_queue(&query, &rec.song_ids, scope)
+            .await
+        {
             Ok(s) => s,
             Err(e) => return map_query_error(fmt, e),
         };
@@ -2128,8 +2398,7 @@ impl LibraryServer {
             if entries.iter().any(|s| s.id == *cid) {
                 Some(cid.clone())
             } else {
-                query
-                    .get_song(cid.clone(), scope.clone())
+                self.get_song_for(&query, cid, scope)
                     .await
                     .ok()
                     .flatten()
@@ -2144,8 +2413,8 @@ impl LibraryServer {
         } else if let Some(ref live_cid) = resolved_current_id {
             entries.iter().position(|s| s.id == *live_cid).map(|i| i as i64)
         } else if let Some(index) = rec.current_index.and_then(|index| usize::try_from(index).ok()) {
-            let before = rec.song_ids[..index.min(rec.song_ids.len())].to_vec();
-            match query.get_songs_by_ids(before, scope.clone()).await {
+            let before = &rec.song_ids[..index.min(rec.song_ids.len())];
+            match self.get_songs_by_ids_for_play_queue(&query, before, scope).await {
                 Ok(kept) => Some(kept.len().min(entries.len() - 1) as i64),
                 Err(e) => return map_query_error(fmt, e),
             }
@@ -2407,10 +2676,20 @@ impl LibraryServer {
         let mut song_ids: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         for raw_id in raw_ids {
-            // Check playlist ID first (manual or smart).
+            // Check playlist ID first (manual or smart). Non-owners sharing someone else's public
+            // playlist stay strictly within their own scope so private-library tracks cannot be
+            // snapshotted into an unauthenticated `/share/` link.
             if let Ok(Some(pl)) = self.user_data.get_playlist(&raw_id).await {
                 let allowed = sees_playlist(principal, &pl.owner, pl.public);
-                if allowed && let Ok((_, songs)) = self.hydrate_playlist(&pl, principal, scope).await {
+                let is_owner_or_admin = principal.is_admin()
+                    || principal
+                        .username()
+                        .is_some_and(|u| u.eq_ignore_ascii_case(&pl.owner));
+                if allowed
+                    && let Ok((_, songs)) = self
+                        .hydrate_playlist_inner(&pl, principal, scope, is_owner_or_admin)
+                        .await
+                {
                     for s in songs {
                         if seen.insert(s.id.clone()) {
                             song_ids.push(s.id);
@@ -2640,7 +2919,7 @@ impl LibraryServer {
         let Some(query) = self.query_engine() else {
             return response::error(fmt, 70, "Song not found");
         };
-        let song = match query.get_song(media_id.to_string(), scope.clone()).await {
+        let song = match self.get_song_for(&query, media_id, scope).await {
             Ok(Some(s)) => s,
             Ok(None) => return response::error(fmt, 70, "Song not found"),
             Err(e) => return map_query_error(fmt, e),
@@ -2734,7 +3013,7 @@ impl LibraryServer {
         let Some(query) = self.query_engine() else {
             return response::lyrics_list(fmt, None, "", "", enhanced);
         };
-        let resolved = match query.resolve_song_file(id.to_string(), scope.clone()).await {
+        let resolved = match self.resolve_song_file_for(&query, id, scope).await {
             Ok(Some(r)) => r,
             Ok(None) => return response::lyrics_list(fmt, None, "", "", enhanced),
             Err(e) => return map_query_error(fmt, e),
@@ -3007,7 +3286,25 @@ impl LibraryServer {
         };
         let target = match query.resolve_cover_target(id.to_string(), scope.clone()).await {
             Ok(Some(t)) => t,
-            Ok(None) => return Ok(None),
+            Ok(None) => {
+                let fallback = if id.trim().starts_with("pl-") {
+                    self.playlist_cover_target(&query, id, &principal, &scope).await
+                } else if !matches!(scope, LibraryScope::All)
+                    && self.cover_readable_via_public_playlist(id).await
+                {
+                    query
+                        .resolve_cover_target(id.to_string(), LibraryScope::All)
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                match fallback {
+                    Some(t) => t,
+                    None => return Ok(None),
+                }
+            }
             Err(e) => {
                 warn!("library_server cover target lookup failed for {id}: {e}");
                 return Ok(None);
@@ -3048,7 +3345,7 @@ impl LibraryServer {
         let Some(query) = self.query_engine() else {
             return response::error(&fmt, 70, "Song not found").into_response();
         };
-        let resolved = match query.resolve_song_file(id.to_string(), scope.clone()).await {
+        let resolved = match self.resolve_song_file_for(&query, id, &scope).await {
             Ok(Some(r)) => r,
             Ok(None) if is_download => {
                 return self
@@ -3171,7 +3468,7 @@ impl LibraryServer {
         let Some(query) = self.query_engine() else {
             return response::error(&fmt, 70, "Song not found").into_response();
         };
-        let resolved = match query.resolve_song_file(media_id.to_string(), scope.clone()).await {
+        let resolved = match self.resolve_song_file_for(&query, media_id, &scope).await {
             Ok(Some(r)) => r,
             Ok(None) => return response::error(&fmt, 70, "Song not found").into_response(),
             Err(e) => return map_query_error(&fmt, e).into_response(),
@@ -3411,7 +3708,7 @@ impl LocalUpstream for LibraryServer {
         let Some(query) = self.query_engine() else {
             return Ok(None);
         };
-        let resolved = match query.resolve_song_file(id.to_string(), scope.clone()).await {
+        let resolved = match self.resolve_song_file_for(&query, id, &scope).await {
             Ok(Some(r)) => r,
             Ok(None) => return Ok(None),
             Err(e) => {
