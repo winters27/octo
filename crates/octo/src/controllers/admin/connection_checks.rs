@@ -228,6 +228,7 @@ pub async fn test_navidrome(State(state): State<AppState>, headers: HeaderMap, b
         .timeout(TEST_TIMEOUT)
         .send()
         .await;
+    let ping_answered = ping.is_ok();
     let version = match ping {
         Err(e) => {
             warn!("The Navidrome test reached nothing at {url}: {e}");
@@ -248,6 +249,10 @@ pub async fn test_navidrome(State(state): State<AppState>, headers: HeaderMap, b
             }
         },
     };
+    let saved_url = saved.url.as_deref().unwrap_or("").trim().trim_end_matches('/');
+    if ping_answered && !url.is_empty() && url == saved_url {
+        state.subsonic_proxy.navidrome_proof().forget();
+    }
     if !failed(&checks) && !username.is_empty() {
         checks.push(navidrome_sign_in(&state, &url, &username, &password).await);
     }

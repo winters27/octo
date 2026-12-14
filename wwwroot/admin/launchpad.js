@@ -159,6 +159,7 @@
     const connected = mb && typeof mb.connected === 'boolean'
       ? mb.connected
       : (isOcto ? true : Boolean(configured && navProbe?.ok));
+    const warning = Boolean(!isOcto && (navProbe?.warning === true || navProbe?.state === 'warn' || mb?.warning === true));
 
     const scanning = Boolean(mb && 'scanning' in mb ? mb.scanning : (isOcto && statusData?.library?.scanning));
 
@@ -195,6 +196,9 @@
     } else if (!connected) {
       statusKind = 'bad';
       statusLabel = 'Offline';
+    } else if (warning) {
+      statusKind = 'warn';
+      statusLabel = 'Action needed';
     } else if (scanning) {
       statusKind = 'scanning';
       statusLabel = 'Scanning';
@@ -207,7 +211,9 @@
         ? 'Connect your external Navidrome or OpenSubsonic server to browse and listen.'
         : !connected
           ? (mb?.detail || navProbe?.detail || (host ? `Cannot reach ${host} right now.` : 'Server did not answer the connection check.'))
-          : (host || 'External music server');
+          : warning
+            ? (navProbe?.detail || mb?.detail || host || 'External music server')
+            : (host || 'External music server');
 
     const canLaunch = Boolean(webUrl) && (isOcto || connected);
     const ctaLabel = !configured
@@ -266,6 +272,7 @@
       isOcto,
       configured,
       connected,
+      warning,
       scanning,
       scanPhase,
       scanListed,
@@ -465,6 +472,14 @@
     } else if (!model.connected) {
       primaryCta = `<button type="button" class="btn btn-primary lp-hero-cta" id="status-player-launch-btn" data-lp-open-tab="subsonic">
           <span>Check server</span>
+        </button>`;
+      secondaryCta = `<a class="btn lp-hero-secondary" href="${esc(model.playerUrl)}">
+          ${renderArrowIcon(false)}
+          <span>Open Web Player</span>
+        </a>`;
+    } else if (model.warning) {
+      primaryCta = `<button type="button" class="btn btn-primary lp-hero-cta" id="status-player-launch-btn" data-lp-open-tab="subsonic">
+          <span>Fix server</span>
         </button>`;
       secondaryCta = `<a class="btn lp-hero-secondary" href="${esc(model.playerUrl)}">
           ${renderArrowIcon(false)}

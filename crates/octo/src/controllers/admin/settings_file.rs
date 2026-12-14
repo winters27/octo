@@ -166,6 +166,7 @@ pub async fn put_settings_file(
 
     let writer = std::sync::Arc::clone(&state.settings_writer);
     let settings_store = std::sync::Arc::clone(&state.settings);
+    let proof = std::sync::Arc::clone(state.subsonic_proxy.navidrome_proof());
     let state_for_fallback = state.clone();
     let written = tokio::task::spawn_blocking(move || {
         let written = writer.replace_if_with(expected.as_deref(), |file| {
@@ -208,6 +209,7 @@ pub async fn put_settings_file(
         if written.is_ok() {
             // As a settings save does: the next request sees the new file, not the one before it.
             let _ = settings_store.reload_now();
+            proof.forget();
         }
         written
     })
@@ -285,6 +287,7 @@ pub async fn unpin_settings_file(
 
     let writer = std::sync::Arc::clone(&state.settings_writer);
     let settings_store = std::sync::Arc::clone(&state.settings);
+    let proof = std::sync::Arc::clone(state.subsonic_proxy.navidrome_proof());
     let unpin_result = tokio::task::spawn_blocking(move || {
         let mut kept: Vec<serde_json::Value> = Vec::new();
         let result = writer.remove_if(expected.as_deref(), |file| {
@@ -307,6 +310,7 @@ pub async fn unpin_settings_file(
             && !removed.is_empty()
         {
             let _ = settings_store.reload_now();
+            proof.forget();
         }
         (result, kept)
     })

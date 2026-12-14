@@ -32,6 +32,7 @@ enum Being {
 
 struct MusicServer {
     being: Mutex<Being>,
+    login_status: Mutex<Option<StatusCode>>,
     proof_pings: AtomicUsize,
     logins: AtomicUsize,
 }
@@ -40,6 +41,7 @@ impl MusicServer {
     async fn serve(being: Being) -> (Arc<MusicServer>, String) {
         let server = Arc::new(MusicServer {
             being: Mutex::new(being),
+            login_status: Mutex::new(None),
             proof_pings: AtomicUsize::new(0),
             logins: AtomicUsize::new(0),
         });
@@ -95,6 +97,9 @@ async fn answer(State(server): State<Arc<MusicServer>>, uri: Uri, body: Bytes) -
     match uri.path() {
         "/auth/login" => {
             server.logins.fetch_add(1, Ordering::SeqCst);
+            if let Some(status) = *server.login_status.lock() {
+                return status.into_response();
+            }
             let sent: Value = serde_json::from_slice(&body).unwrap_or_default();
             if sent["password"] != "pw" {
                 return StatusCode::UNAUTHORIZED.into_response();
@@ -290,6 +295,21 @@ async fn an_account_of_another_server_is_no_admin_in_the_apps_and_music_still_pl
         family.json()["error"],
         crate::controllers::family::account::NOT_NAVIDROME
     );
+    assert_eq!(
+        octo.server.logins.load(Ordering::SeqCst),
+        0,
+        "the family sign-in password never goes to a non-Navidrome server"
+    );
+
+    *octo.server.login_status.lock() = Some(StatusCode::NOT_FOUND);
+    let family_404 = octo.family_sign_in("stranger").await;
+    assert_eq!(family_404.status, StatusCode::FORBIDDEN, "{}", family_404.text());
+    assert_eq!(
+        family_404.json()["error"],
+        crate::controllers::family::account::NOT_NAVIDROME
+    );
+    assert_eq!(octo.server.logins.load(Ordering::SeqCst), 0);
+    *octo.server.login_status.lock() = None;
 
     octo.state.family_store.set_owner("owner");
     let as_owner = send(
@@ -387,4 +407,115 @@ fn older_sign_in(config: &Path) -> String {
     assert_eq!(vouched, Some(json!(true)));
     std::fs::write(&file, saved.to_string()).expect("writes");
     token
+}
+
+#[tokio::test]
+async fn family_sign_in_with_blank_url_returns_503_before_any_login() {
+    let octo = Octo::before(Being::Plexsonic).await;
+    let mut cleared = (*octo.state.settings.current()).clone();
+    cleared.subsonic.url = None;
+    octo.state.settings.set(cleared);
+    let reply = octo.family_sign_in("owner").await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{}", reply.text());
+    assert!(
+        reply.json()["error"]
+            .as_str()
+            .is_some_and(|words| words.contains("address")),
+        "{}",
+        reply.text()
+    );
+}
+
+#[tokio::test]
+async fn test_connection_and_settings_file_save_clear_the_kept_proof_at_once() {
+    let octo = Octo::before(Being::Plexsonic).await;
+    assert_eq!(octo.sign_in("owner", "pw").await.status, StatusCode::FORBIDDEN);
+
+    let code = octo.state.admin_recovery_code.current().expect("a recovery code");
+    let recovery = admin_write(
+        &octo.app,
+        Method::POST,
+        "/api/admin/auth/recovery",
+        Some(&json!({ "code": code }).to_string()),
+    )
+    .await;
+    let cookie = recovery
+        .header("set-cookie")
+        .and_then(|cookie| cookie.split(';').next())
+        .expect("a session cookie")
+        .to_string();
+
+    octo.server.becomes(Being::Navidrome);
+    let url = octo
+        .state
+        .settings
+        .current()
+        .subsonic
+        .url
+        .clone()
+        .expect("saved url");
+    let tested = send(
+        &octo.app,
+        Method::POST,
+        "/api/admin/navidrome/test",
+        &[
+            ("Cookie", &cookie),
+            ("X-Octo-Admin", "1"),
+            ("Content-Type", "application/json"),
+        ],
+        Some(&json!({ "url": url }).to_string()),
+    )
+    .await;
+    assert_eq!(tested.status, StatusCode::OK, "{}", tested.text());
+    assert_eq!(tested.json()["ok"], true);
+    assert_eq!(
+        octo.sign_in("owner", "pw").await.status,
+        StatusCode::OK,
+        "testing the saved address clears KEEP_NO right away"
+    );
+
+    octo.server.becomes(Being::Plexsonic);
+    let saved_file = send(
+        &octo.app,
+        Method::PUT,
+        "/api/admin/settings-file",
+        &[
+            ("Cookie", &cookie),
+            ("X-Octo-Admin", "1"),
+            ("If-Match", "*"),
+            ("Content-Type", "application/json"),
+        ],
+        Some(&json!({ "Subsonic": { "Url": url } }).to_string()),
+    )
+    .await;
+    assert_eq!(saved_file.status, StatusCode::OK, "{}", saved_file.text());
+    assert_eq!(
+        octo.sign_in("owner", "pw").await.status,
+        StatusCode::FORBIDDEN,
+        "saving settings.json clears KEEP right away"
+    );
+}
+
+#[tokio::test]
+async fn an_older_unvouched_sign_in_ends_during_the_unknown_retry_window_when_the_server_is_not_navidrome() {
+    let token = Arc::new(Mutex::new(String::new()));
+    let minted = Arc::clone(&token);
+    let octo = Octo::with_sessions(Being::Restarting, move |config| {
+        *minted.lock() = older_sign_in(config);
+    })
+    .await;
+    let token = token.lock().clone();
+
+    assert_eq!(
+        octo.settings_with(&token).await,
+        StatusCode::OK,
+        "unreachable sets the 5-minute RETRY_UNKNOWN window without revoking"
+    );
+    octo.server.becomes(Being::Plexsonic);
+    assert_eq!(
+        octo.settings_with(&token).await,
+        StatusCode::UNAUTHORIZED,
+        "legacy unvouched session is revoked right away once OtherMusicServer answers"
+    );
+    assert!(octo.state.browse_sessions.kind_of(Some(&token)).is_none());
 }

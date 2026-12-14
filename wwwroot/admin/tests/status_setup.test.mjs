@@ -131,6 +131,12 @@ test('the fold opens while a required step is missing and is closed, once, when 
   assert.deepEqual(missing.calls.open.map(([, should]) => should), [true]);
   assert.equal(missing.calls.close.length, 0);
   assert.ok(missing.wrap.classes.has('needs-attention'));
+  const warned = page(status([row({ id: 'musicServer', required: true, state: 'warn', fix: { tab: 'subsonic', label: 'Fix' } })], { missing: 0, text: '1 step needs attention.' }));
+  warned.context.renderSetupChecklist();
+  assert.deepEqual(warned.calls.open.map(([, should]) => should), [true]);
+  assert.equal(warned.calls.close.length, 0);
+  assert.ok(warned.wrap.classes.has('needs-attention'));
+  assert.match(warned.holder.innerHTML, /<span class="visually-hidden">: Needs attention<\/span>/);
   const fine = page(status([row()], { missing: 0, text: 'Setup complete. Point your music apps at the address below.' }));
   fine.context.renderSetupChecklist();
   assert.equal(fine.calls.close.length, 1);

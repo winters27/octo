@@ -1798,6 +1798,7 @@ pub async fn save_settings(
             // here means whatever comes after the answer sees the save. A file that does not read
             // back keeps the last good settings, and the reader logs why.
             let _ = state.settings.reload_now();
+            state.subsonic_proxy.navidrome_proof().forget();
             if saving_lb_token || state.settings.current().listen_brainz != current.listen_brainz {
                 state.listen_brainz.clear_all_troubles();
             }

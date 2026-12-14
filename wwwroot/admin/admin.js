@@ -1264,7 +1264,14 @@ function updateStatusBadge(data, ownStatus) {
   if (!data) return;
   const all = [data.octo, ...Object.values(data.services || {})];
   const ownBad = globalThis.OctoOwnLibrary?.needsAttention?.(ownStatus) ? 1 : 0;
-  const badCount = Math.max(all.filter(s => !s?.ok).length + ownBad, Number(data.setup?.summary?.missing) || 0);
+  const navWarn = data.services?.navidrome?.warning === true ? 1 : 0;
+  const requiredWarn = Array.isArray(data.setup?.rows)
+    ? data.setup.rows.filter(r => r.required && r.state === 'warn').length
+    : navWarn;
+  const badCount = Math.max(
+    all.filter(s => !s?.ok).length + ownBad + navWarn,
+    (Number(data.setup?.summary?.missing) || 0) + requiredWarn,
+  );
   setStatusBadge(badCount > 0 ? String(badCount) : '',
     `${badCount} service${badCount === 1 ? '' : 's'} need${badCount === 1 ? 's' : ''} attention`);
 }
@@ -1333,9 +1340,9 @@ function setStatusBadge(text, label) {
 }
 
 // The words hidden beside a state's mark, so the state is not told by color alone.
-function stateWord(state, fix, pendingRestart = false) {
+function stateWord(state, fix, pendingRestart = false, required = false) {
   if (state === 'ok') return 'Done';
-  if (state === 'warn') return pendingRestart ? 'Restart needed' : 'Recommended';
+  if (state === 'warn') return pendingRestart ? 'Restart needed' : required ? 'Needs attention' : 'Recommended';
   if (state === 'bad') return 'Needs attention';
   if (state === 'off') return fix?.label === 'Set up' ? 'Not set up' : 'Off';
   return 'Checking';
@@ -1364,7 +1371,7 @@ function setStatusCard(svc, probe) {
   const label = card.querySelector('.status-card-state');
   if (dot)  dot.className  = `status-dot ${state}`;
   if (body) body.textContent = probe.detail || (probe.ok ? 'online' : 'unreachable');
-  if (label) label.textContent = stateWord(state, probe.fix, probe.pendingRestart === true);
+  if (label) label.textContent = stateWord(state, probe.fix, probe.pendingRestart === true, svc === 'navidrome' || svc === 'octo');
   const button = card.querySelector('.status-card-action');
   if (!button) return;
   const title = card.querySelector('.status-card-title')?.textContent || '';
@@ -7323,7 +7330,8 @@ async function saveRawFile(text, match) {
     setRawDirty(false);
     // Every card reloads, so each shows what the file now says.
     await loadSettings();
-    refreshLibraryStatus();
+    if (typeof refreshStatus === 'function') refreshStatus();
+    if (typeof refreshLibraryStatus === 'function') refreshLibraryStatus();
     return true;
   } catch (error) {
     if (rawSavedStatus) rawSavedStatus.textContent = '';
@@ -7532,6 +7540,9 @@ async function unpinConfig() {
     await loadConfigSources();
     // A clean editor follows the file, so its next save carries the new version.
     if (!rawDirty) await loadRawConfig();
+    if (typeof loadSettings === 'function') await loadSettings();
+    if (typeof refreshStatus === 'function') refreshStatus();
+    if (typeof refreshLibraryStatus === 'function') refreshLibraryStatus();
     noteOrToast(button, kept.length ? kept.join(' ') : 'Removed from settings.json. Your environment decides these now.', kept.length ? 'info' : 'ok');
   } catch (error) {
     const words = failureWords(error, 'Octo could not change settings.json. Try again.');
@@ -11410,7 +11421,7 @@ function setupRowMarkup(row) {
   return `<li class="setup-row">
       <span class="setup-state ${escapeHtml(row.state)}" aria-hidden="true"></span>
       <span class="setup-copy">
-        <span class="setup-title">${escapeHtml(row.title)}<span class="visually-hidden">: ${stateWord(row.state, row.fix, false)}</span></span>
+        <span class="setup-title">${escapeHtml(row.title)}<span class="visually-hidden">: ${stateWord(row.state, row.fix, false, row.required === true)}</span></span>
         <span class="setup-detail">${escapeHtml(row.text)}</span>
       </span>
       ${button}
@@ -11438,7 +11449,7 @@ function setupSummaryMarkup(summary) {
 // resolve is skipped.
 function syncSetupFlags(rows) {
   const paneOf = row => (row.fix?.tab ? resolveTab(row.fix.tab)?.pane : null);
-  const flagged = new Set(rows.filter(row => row.required && row.state === 'bad').map(paneOf).filter(Boolean));
+  const flagged = new Set(rows.filter(row => row.required && (row.state === 'bad' || row.state === 'warn')).map(paneOf).filter(Boolean));
   document.querySelectorAll('.sidebar-nav-item[data-tab]').forEach(item => {
     const flag = item.querySelector('.nav-flag[data-setup]');
     const wanted = flagged.has(item.dataset.tab);
@@ -11479,10 +11490,10 @@ function renderSetupChecklist() {
   if (summary.innerHTML !== summaryMarkup) summary.innerHTML = summaryMarkup;
   syncSetupFlags(rows);
   if (!setup?.summary) return;
-  const missing = setup.summary.missing > 0;
+  const missing = setup.summary.missing > 0 || rows.some(row => row.required && row.state === 'warn');
   wrap.classList.toggle('needs-attention', missing);
-  // Open while something required is missing, closed once nothing is, unless the person opened
-  // or closed it themselves.
+  // Open while something required is missing or warns, closed once nothing is, unless the person
+  // opened or closed it themselves.
   if (missing) openFoldOnce(wrap, true);
   else closeFoldOnce(wrap);
   const guideVisible = typeof window === 'undefined' ? undefined
@@ -16566,10 +16577,11 @@ document.getElementById('art-wall')?.addEventListener('click', async event => {
     const lib = statusData?.library || {};
     const dismissed = Boolean(opts?.dismissed);
 
+    const navWarning = !isOcto && Boolean(navProbe?.warning === true || navProbe?.state === 'warn' || mb?.warning === true);
     const serverDone = Boolean(statusData) && (
       isOcto
         ? (navProbe ? navProbe.ok !== false : statusData?.octo?.ok !== false) && (mb.connected !== false)
-        : Boolean(navProbe?.ok === true || mb.connected === true)
+        : !navWarning && (navProbe?.ok === true || (mb.connected === true && mb.warning !== true))
     );
 
     const tracksKnown = numOrNull(lib.tracks ?? lib.songs ?? mb.tracks);
@@ -16597,7 +16609,7 @@ document.getElementById('art-wall')?.addEventListener('click', async event => {
     } else if (hasSongs) {
       libraryDetail = isOcto
         ? `${fmtNum(tracksKnown)} ${tracksKnown === 1 ? 'song' : 'songs'} indexed and ready.`
-        : `${fmtNum(tracksKnown)} ${tracksKnown === 1 ? 'song' : 'songs'} ready in Navidrome.`;
+        : `${fmtNum(tracksKnown)} ${tracksKnown === 1 ? 'song' : 'songs'} ready${navWarning ? '' : ' in Navidrome'}.`;
     } else if (navLibraryReady) {
       libraryDetail = 'Navidrome is serving your music library. Set your download folder if you fetch new songs.';
     }
@@ -16614,15 +16626,15 @@ document.getElementById('art-wall')?.addEventListener('click', async event => {
     const steps = [
       {
         id: 'server',
-        title: 'Music server ready',
+        title: navWarning ? 'Music server needs attention' : 'Music server ready',
         detail: isOcto
           ? (serverDone ? 'Octo is serving your library directly over OpenSubsonic.' : (navProbe?.detail || 'Review Music server settings to finish setup.'))
-          : (serverDone ? 'Navidrome is connected. Move to Octo mode anytime.' : (navProbe?.detail || 'Connect Navidrome or switch to built-in Octo mode.')),
+          : (serverDone ? 'Navidrome is connected. Move to Octo mode anytime.' : (navProbe?.detail || mb?.detail || 'Connect Navidrome or switch to built-in Octo mode.')),
         state: serverDone ? 'done' : 'todo',
         optional: false,
         tab: !isOcto && serverDone ? 'migration' : 'subsonic',
         href: null,
-        actionLabel: !isOcto && serverDone ? 'Move to Octo' : (serverDone ? 'Music server' : 'Set up server'),
+        actionLabel: !isOcto && serverDone ? 'Move to Octo' : (serverDone ? 'Music server' : (navWarning ? 'Fix' : 'Set up server')),
       },
       {
         id: 'library',

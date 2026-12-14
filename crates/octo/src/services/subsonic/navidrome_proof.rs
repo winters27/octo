@@ -7,6 +7,7 @@
 //! any server either way.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -84,8 +85,9 @@ pub struct NavidromeProof {
     settings: Arc<SettingsStore>,
     http: reqwest::Client,
     kept: Mutex<Option<Kept>>,
-    /// One question at a time, holding when the last one went unanswered.
-    asking: tokio::sync::Mutex<Option<Instant>>,
+    /// One question at a time, holding when the last one went unanswered for that address.
+    asking: tokio::sync::Mutex<Option<(String, Instant)>>,
+    generation: AtomicU64,
     clock: Mutex<Clock>,
 }
 
@@ -106,6 +108,7 @@ impl NavidromeProof {
             http,
             kept: Mutex::new(None),
             asking: tokio::sync::Mutex::new(None),
+            generation: AtomicU64::new(0),
             clock: Mutex::new(Clock::system()),
         }
     }
@@ -113,6 +116,15 @@ impl NavidromeProof {
     /// Reads the time from `clock` from now on.
     pub fn set_clock(&self, clock: Clock) {
         *self.clock.lock() = clock;
+    }
+
+    /// Clears any kept proof so the next check asks the server again right away.
+    pub fn forget(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        *self.kept.lock() = None;
+        if let Ok(mut asking) = self.asking.try_lock() {
+            *asking = None;
+        }
     }
 
     /// What the server is, for the person signing in with `credential`. A sign-in gateway may
@@ -124,9 +136,13 @@ impl NavidromeProof {
             return proof;
         };
         let address = self.address();
+        let generation = self.generation.load(Ordering::SeqCst);
         let signed = self
             .ping(&address, &credential.without_password().parameters(&[]))
             .await;
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return self.ask().await;
+        }
         match signed {
             ServerProof::Navidrome | ServerProof::OtherMusicServer => self.settle(address, signed),
             ServerProof::NotAMusicServer | ServerProof::NoAnswer => proof,
@@ -156,18 +172,42 @@ impl NavidromeProof {
         }
         let came = Instant::now();
         let mut unanswered = self.asking.lock().await;
-        if let Some(proof) = self.recent(&address) {
-            return proof;
-        }
-        if unanswered.is_some_and(|at| at >= came) {
+        let current_address = self.address();
+        if current_address.is_empty() {
             return ServerProof::NoAnswer;
         }
-        let question = [("f", "json"), ("v", "1.16.1"), ("c", "octo")]
-            .map(|(name, value)| (name.to_string(), value.to_string()));
-        let answer = self.ping(&address, &question.into_iter().collect()).await;
-        let proof = self.settle(address, answer);
-        *unanswered = (proof == ServerProof::NoAnswer).then(Instant::now);
-        proof
+        if let Some(proof) = self.recent(&current_address) {
+            return proof;
+        }
+        if unanswered
+            .as_ref()
+            .is_some_and(|(for_address, at)| for_address == &current_address && *at >= came)
+        {
+            return ServerProof::NoAnswer;
+        }
+        for _ in 0..2 {
+            if self.settings.startup_mode().is_octo() {
+                return ServerProof::Navidrome;
+            }
+            let address = self.address();
+            if address.is_empty() {
+                return ServerProof::NoAnswer;
+            }
+            if let Some(proof) = self.recent(&address) {
+                return proof;
+            }
+            let generation = self.generation.load(Ordering::SeqCst);
+            let question = [("f", "json"), ("v", "1.16.1"), ("c", "octo")]
+                .map(|(name, value)| (name.to_string(), value.to_string()));
+            let answer = self.ping(&address, &question.into_iter().collect()).await;
+            if self.generation.load(Ordering::SeqCst) != generation {
+                continue;
+            }
+            let proof = self.settle(address.clone(), answer);
+            *unanswered = (proof == ServerProof::NoAnswer).then(|| (address, Instant::now()));
+            return proof;
+        }
+        ServerProof::NoAnswer
     }
 
     fn address(&self) -> String {

@@ -548,6 +548,43 @@ test('buildSetupGuideSteps handles fresh Navidrome, active Octo scanning, fully 
   );
   assert.equal(dismissedScanning.visible, false);
   assert.equal(dismissedScanning.steps[2].state, 'done');
+
+  const warnedGuide = QJ.buildSetupGuideSteps(
+    {
+      services: {
+        navidrome: {
+          ok: true,
+          warning: true,
+          state: 'warn',
+          detail: 'Connected to the music server. Music can still play, but it does not say it is Navidrome.',
+        },
+        slskd: { ok: true },
+      },
+      musicBackend: {
+        kind: 'subsonic',
+        name: 'Music Server',
+        warning: true,
+        connected: true,
+        configured: true,
+      },
+      library: { folderReady: true },
+      setup: {
+        rows: [
+          { id: 'musicServer', required: true, state: 'warn', detail: 'Not Navidrome.' },
+          { id: 'libraryFolder', required: true, state: 'ok', detail: 'Ready.' },
+          { id: 'downloadSource', required: true, state: 'ok', detail: 'Ready.' },
+        ],
+      },
+    },
+    { Server: { Mode: 'ExternalSubsonic' } },
+    { dismissed: false }
+  );
+  assert.equal(warnedGuide.visible, true);
+  assert.equal(warnedGuide.steps[0].state, 'todo');
+  assert.equal(warnedGuide.steps[0].title, 'Music server needs attention');
+  assert.equal(warnedGuide.steps[0].tab, 'subsonic');
+  assert.equal(warnedGuide.steps[0].actionLabel, 'Fix');
+  assert.doesNotMatch(warnedGuide.steps[1].detail || '', /in Navidrome/);
 });
 
 test('mounted controller wires Ctrl+K palette, hit pulse, work pill popover, sign-in gate guard, and dismiss persistence', () => {
@@ -873,7 +910,7 @@ test('mobile drawer Escape, Ctrl+S palette guard, and Setup Checklist required-e
     adminJs.slice(adminJs.indexOf('function syncSetupFlags('), adminJs.indexOf('\n}\n', adminJs.indexOf('function syncSetupFlags(')) + 3),
   ].join('\n');
 
-  function runChecklistCase({ writable, guideVisible }) {
+  function runChecklistCase({ writable, guideVisible, rows = null, summaryData = null }) {
     const wrap = {
       hidden: false,
       open: false,
@@ -883,21 +920,23 @@ test('mobile drawer Escape, Ctrl+S palette guard, and Setup Checklist required-e
     const holder = { dataset: {}, innerHTML: '' };
     const summary = { innerHTML: '' };
     const flaggedTabs = [];
+    const effectiveRows = rows || [
+      { title: 'Library folder', text: writable ? 'Octo can write here.' : 'Octo cannot write here.', state: writable ? 'ok' : 'bad', required: true, fix: { tab: 'library' } },
+      { title: 'Last.fm', text: 'Not set up.', state: 'off', required: false, fix: { tab: 'lastfm' } },
+    ];
+    const effectiveSummary = summaryData || { text: writable ? 'Ready.' : '1 step left.', required: 1, done: writable ? 1 : 0, missing: writable ? 0 : 1, checking: 0 };
     const sandbox = {
       lastStatus: {
-        serverMode: 'octo',
+        serverMode: rows ? 'navidrome' : 'octo',
         setup: {
-          rows: [
-            { title: 'Library folder', text: writable ? 'Octo can write here.' : 'Octo cannot write here.', state: writable ? 'ok' : 'bad', required: true, fix: { tab: 'library' } },
-            { title: 'Last.fm', text: 'Not set up.', state: 'off', required: false, fix: { tab: 'lastfm' } },
-          ],
-          summary: { text: writable ? 'Ready.' : '1 step left.', required: 1, done: writable ? 1 : 0, missing: writable ? 0 : 1, checking: 0 },
+          rows: effectiveRows,
+          summary: effectiveSummary,
         },
       },
-      currentServerMode: 'octo',
+      currentServerMode: rows ? 'navidrome' : 'octo',
       currentSettings: { Notifications: {} },
       managePlayerUrl: '/player/',
-      setupRowMarkup: row => `<li>${row.title}</li>`,
+      setupRowMarkup: row => `<li>${row.title || row.label}</li>`,
       setupSummaryMarkup: s => `<span>${s.text}</span>`,
       pressGuard: () => true,
       resolveTab: tab => { flaggedTabs.push(tab); return { pane: tab, spot: null }; },
@@ -915,14 +954,27 @@ test('mobile drawer Escape, Ctrl+S palette guard, and Setup Checklist required-e
       },
     };
     vm.runInNewContext(`${foldsSnippet}\n${checklistSnippet}\nrenderSetupChecklist();`, sandbox);
-    assert.deepEqual(flaggedTabs, writable ? [] : ['library'], 'only the missing required row flags its page');
-    assert.match(holder.innerHTML, /Library folder/);
+    assert.deepEqual(flaggedTabs, rows ? ['subsonic'] : (writable ? [] : ['library']), 'only the missing required row flags its page');
+    assert.match(holder.innerHTML, rows ? /Music server/ : /Library folder/);
     return wrap;
   }
 
   const missingWrap = runChecklistCase({ writable: false, guideVisible: true });
   assert.equal(missingWrap.hidden, false, 'setup checklist stays visible when required items need attention');
   assert.equal(missingWrap.open, true, 'setup checklist opens when required items need attention');
+
+  const warnWrap = runChecklistCase({
+    writable: true,
+    guideVisible: true,
+    rows: [
+      { id: 'musicServer', label: 'Music server', required: true, state: 'warn', detail: 'Other server.', fix: { tab: 'subsonic', label: 'Fix' } },
+      { id: 'libraryFolder', label: 'Library folder', required: true, state: 'ok', detail: 'Ready.' },
+      { id: 'downloadSource', label: 'Download source', required: true, state: 'ok', detail: 'Ready.' },
+    ],
+    summaryData: { required: 3, done: 3, missing: 0, checking: 0, text: '1 step needs attention.' },
+  });
+  assert.equal(warnWrap.hidden, false, 'setup checklist stays visible when a required item warns even if missing is 0');
+  assert.equal(warnWrap.open, true, 'setup checklist opens when a required item warns');
 
   const cleanWrap = runChecklistCase({ writable: true, guideVisible: true });
   assert.equal(cleanWrap.hidden, true, 'setup checklist hides when guide is visible and no required items are missing');

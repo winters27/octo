@@ -91,7 +91,7 @@ function table() {
 // The blocks run against a fake page. `answers` go out in order, one per api call (an Error is
 // thrown instead); `confirms` are the confirm dialog's answers.
 function world({ answers = [], confirms = [], install = 'docker' } = {}) {
-  const calls = { api: [], confirm: [], notes: [], rawLoads: 0 };
+  const calls = { api: [], confirm: [], notes: [], rawLoads: 0, loadSettings: 0, refreshStatus: 0, refreshLibraryStatus: 0 };
   const hooks = {};
   const ids = {
     'config-table': table(),
@@ -127,6 +127,9 @@ function world({ answers = [], confirms = [], install = 'docker' } = {}) {
     },
     noteOrToast: (anchor, text, tone) => calls.notes.push({ text, tone, afterCalls: calls.api.length }),
     loadRawConfig: async () => { calls.rawLoads += 1; return true; },
+    loadSettings: async () => { calls.loadSettings += 1; },
+    refreshStatus: () => { calls.refreshStatus += 1; },
+    refreshLibraryStatus: () => { calls.refreshLibraryStatus += 1; },
     stateBlock: (tone, text) => `[${tone}] ${text}`,
     pageViews: { onShow: (pane, view, fn) => { hooks[`${pane}/${view}`] = fn; } },
   });
@@ -268,6 +271,9 @@ test('Let .env decide sends the pinned keys with the list version, lists what wa
   assert.equal(w.calls.api[2].url, '/api/admin/config-sources');
   assert.deepEqual(w.calls.notes, [{ text: 'Lidarr:ApiKey: Its value no longer matches the environment.', tone: 'info', afterCalls: 3 }]);
   assert.equal(w.calls.rawLoads, 1, 'a clean editor reads the file again');
+  assert.equal(w.calls.loadSettings, 1, 'unpinning reloads settings');
+  assert.equal(w.calls.refreshStatus, 1, 'unpinning refreshes status');
+  assert.equal(w.calls.refreshLibraryStatus, 1, 'unpinning refreshes library status');
   assert.equal(w.ids['config-unpin'].disabled, false);
 });
 

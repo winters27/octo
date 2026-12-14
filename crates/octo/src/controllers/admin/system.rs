@@ -513,7 +513,7 @@ pub(super) fn other_server_row(url: &str) -> ServiceProbe {
     ServiceProbe::new(
         true,
         format!(
-            "Connected to {url}, but it doesn't say it's Navidrome, so its accounts can't open this dashboard."
+            "Connected to {url}. Music can still play, but it doesn't say it's Navidrome, so its accounts can't open this dashboard."
         ),
     )
     .warning(true)
@@ -1349,6 +1349,10 @@ async fn external_music_backend_json(
             .and_then(|v| v.get("ok"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+    let warning = nav_probe
+        .and_then(|v| v.get("warning"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let detail = nav_probe
         .and_then(|v| v.get("detail"))
         .and_then(|v| v.as_str())
@@ -1358,8 +1362,12 @@ async fn external_music_backend_json(
             "Not set up yet. Enter your server under Music server."
         });
 
-    let mut kind = "navidrome";
-    let mut name = "Navidrome".to_string();
+    let mut kind = if warning { "subsonic" } else { "navidrome" };
+    let mut name = if warning {
+        "Music Server".to_string()
+    } else {
+        "Navidrome".to_string()
+    };
     let mut tracks: Option<u64> = None;
     let mut scanning = false;
 
@@ -1420,6 +1428,7 @@ async fn external_music_backend_json(
         "name": name,
         "connected": connected,
         "configured": configured,
+        "warning": warning,
         "scanning": scanning,
         "webUrl": safe_web_url,
         "tracks": tracks,
@@ -2216,7 +2225,8 @@ fn setup_json(
 }
 
 /// The checklist's answer: the rows, and the summary of the required ones, where `missing`
-/// counts those that are bad and `checking` those still pending.
+/// counts those that are bad, `checking` those still pending, and any required warnings hold back
+/// the "Setup complete" wording.
 pub(super) fn setup_answer(rows: Vec<SetupRow>) -> serde_json::Value {
     let required = rows.iter().filter(|row| row.required).count();
     let count = |state| {
@@ -2226,11 +2236,14 @@ pub(super) fn setup_answer(rows: Vec<SetupRow>) -> serde_json::Value {
     };
     let missing = count(SetupState::Bad);
     let checking = count(SetupState::Pending);
-    let text = match (missing, checking) {
-        (0, 0) => "Setup complete. Point your music apps at the address below.".to_string(),
-        (0, _) => "Checking setup…".to_string(),
-        (1, _) => "1 step left before hearts work.".to_string(),
-        (n, _) => format!("{n} steps left before hearts work."),
+    let warned = count(SetupState::Warn);
+    let text = match (missing, checking, warned) {
+        (0, 0, 0) => "Setup complete. Point your music apps at the address below.".to_string(),
+        (0, 0, 1) => "1 step needs attention.".to_string(),
+        (0, 0, n) => format!("{n} steps need attention."),
+        (0, _, _) => "Checking setup…".to_string(),
+        (1, _, _) => "1 step left before hearts work.".to_string(),
+        (n, _, _) => format!("{n} steps left before hearts work."),
     };
     json!({
         "rows": rows,

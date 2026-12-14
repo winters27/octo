@@ -267,3 +267,84 @@ async fn octos_own_library_asks_nobody() {
     let proof = NavidromeProof::new(Arc::new(SettingsStore::for_tests(settings)), default_client());
     assert_eq!(proof.ask().await, ServerProof::Navidrome);
 }
+
+#[tokio::test]
+async fn forget_clears_kept_answer_for_the_same_address() {
+    let server = MockServer::start().await;
+    says(&server, body(PLEXSONIC)).await;
+    let asker = Asker::new(&server.uri());
+    assert_eq!(asker.proof.ask().await, ServerProof::OtherMusicServer);
+
+    says(&server, body(NAVIDROME)).await;
+    assert_eq!(
+        asker.proof.ask().await,
+        ServerProof::OtherMusicServer,
+        "kept before forget"
+    );
+    asker.proof.forget();
+    assert_eq!(
+        asker.proof.ask().await,
+        ServerProof::Navidrome,
+        "asked immediately after forget"
+    );
+
+    says(&server, body(PLEXSONIC)).await;
+    assert_eq!(asker.proof.ask().await, ServerProof::Navidrome);
+    asker.proof.forget();
+    assert_eq!(asker.proof.ask().await, ServerProof::OtherMusicServer);
+}
+
+#[tokio::test]
+async fn changing_address_during_a_timed_out_ask_does_not_fail_the_new_address() {
+    let slow_old = MockServer::start().await;
+    says(
+        &slow_old,
+        ResponseTemplate::new(503).set_delay(Duration::from_millis(120)),
+    )
+    .await;
+    let fresh_new = MockServer::start().await;
+    says(&fresh_new, body(NAVIDROME)).await;
+
+    let asker = Asker::new(&slow_old.uri());
+    let first = asker.proof.ask();
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        asker.settings.set(at(&fresh_new.uri()));
+        asker.proof.ask().await
+    };
+    let (old_answer, new_answer) = tokio::join!(first, second);
+    assert_eq!(old_answer, ServerProof::NoAnswer);
+    assert_eq!(new_answer, ServerProof::Navidrome);
+}
+
+#[tokio::test]
+async fn forget_while_ask_is_in_flight_drops_the_stale_answer() {
+    let server = MockServer::start().await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
+    Mock::given(method("GET"))
+        .and(path("/rest/ping"))
+        .respond_with(move |_: &wiremock::Request| {
+            let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                ResponseTemplate::new(200)
+                    .set_body_string(PLEXSONIC)
+                    .set_delay(Duration::from_millis(100))
+            } else {
+                ResponseTemplate::new(200).set_body_string(NAVIDROME)
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let asker = Asker::new(&server.uri());
+    let first = asker.proof.ask();
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        asker.proof.forget();
+        asker.proof.ask().await
+    };
+    let (a, b) = tokio::join!(first, second);
+    assert_eq!(a, ServerProof::Navidrome);
+    assert_eq!(b, ServerProof::Navidrome);
+}

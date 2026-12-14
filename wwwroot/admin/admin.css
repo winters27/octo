@@ -3673,6 +3673,7 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   box-shadow: 0 0 0 2px var(--bad-wash);
 }
 
+.lp-dot.is-warn,
 .lp-dot.is-off {
   background: var(--warn);
   box-shadow: 0 0 0 2px var(--warn-wash);
@@ -3768,6 +3769,7 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   box-shadow: inset 0 0 0 1px var(--bad-line);
 }
 
+.lp-status-pill.is-warn,
 .lp-status-pill.is-off {
   background: var(--warn-wash);
   color: var(--warn);

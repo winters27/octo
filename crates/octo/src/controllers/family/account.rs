@@ -40,7 +40,8 @@ enum NavidromeSignIn {
     NotAdmin,
     Wrong,
     Limited,
-    /// The server calls the account an admin, but has not shown it is Navidrome.
+    NoAddress,
+    /// The server has not shown it is Navidrome.
     NotNavidrome,
     Unreachable(String),
 }
@@ -58,10 +59,19 @@ async fn navidrome_sign_in(
         .url
         .as_deref()
         .unwrap_or("")
+        .trim()
         .trim_end_matches('/')
         .to_string();
     if url.is_empty() {
-        return NavidromeSignIn::Unreachable("Navidrome's address is not set yet.".into());
+        return NavidromeSignIn::NoAddress;
+    }
+    let proof = state.subsonic_proxy.navidrome_proof();
+    match proof.ask_signing_in(username, password).await.is_navidrome() {
+        Some(true) => {}
+        Some(false) => return NavidromeSignIn::NotNavidrome,
+        None => {
+            return NavidromeSignIn::Unreachable("It did not answer when asked what it is.".into());
+        }
     }
     let payload = json!({ "username": username, "password": password }).to_string();
     // Navidrome limits sign-ins by address, so the call is made for the person signing in.
@@ -85,14 +95,7 @@ async fn navidrome_sign_in(
             Err(e) => NavidromeSignIn::Unreachable(e.to_string()),
             Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
                 Ok(document) if document.get("isAdmin") == Some(&Value::Bool(true)) => {
-                    let proof = state.subsonic_proxy.navidrome_proof();
-                    match proof.ask_signing_in(username, password).await.is_navidrome() {
-                        Some(true) => NavidromeSignIn::Admin(bytes),
-                        Some(false) => NavidromeSignIn::NotNavidrome,
-                        None => {
-                            NavidromeSignIn::Unreachable("It did not answer when asked what it is.".into())
-                        }
-                    }
+                    NavidromeSignIn::Admin(bytes)
                 }
                 Ok(_) => NavidromeSignIn::NotAdmin,
                 Err(e) => NavidromeSignIn::Unreachable(e.to_string()),
@@ -241,6 +244,10 @@ pub async fn sign_in(State(state): State<AppState>, web: Web, body: Bytes) -> Re
         };
     }
     match navidrome_sign_in(&state, web.peer, &username, &request.password).await {
+        NavidromeSignIn::NoAddress => refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Octo doesn't know your Navidrome address yet. Whoever runs Octo can add it on the dashboard's Music server page.",
+        ),
         NavidromeSignIn::Unreachable(why) => {
             warn!("FAMILY page sign-in could not reach Navidrome: {why}");
             refusal(

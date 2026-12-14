@@ -57,7 +57,7 @@ function element(extra = {}) {
 // thrown instead); `confirms` are the confirm dialog's answers in order; `unsaved` holds the page
 // titles of card forms with unsaved edits.
 function world({ answers = [], confirms = [], unsaved = [] } = {}) {
-  const calls = { api: [], confirm: [], loadSettings: 0, navDirty: 0, caret: [] };
+  const calls = { api: [], confirm: [], loadSettings: 0, refreshStatus: 0, refreshLibraryStatus: 0, navDirty: 0, caret: [] };
   const editor = element({ focus() {}, setSelectionRange: (from, to) => calls.caret.push([from, to]) });
   const submit = element();
   const form = element({ querySelector: selector => (selector === 'button[type="submit"]' ? submit : null) });
@@ -98,6 +98,8 @@ function world({ answers = [], confirms = [], unsaved = [] } = {}) {
       return confirms.shift() ?? false;
     },
     loadSettings: async () => { calls.loadSettings += 1; },
+    refreshStatus: () => { calls.refreshStatus += 1; },
+    refreshLibraryStatus: () => { calls.refreshLibraryStatus += 1; },
     updateNavDirty: () => { calls.navDirty += 1; },
     icon: name => `<${name}>`,
     esc: text => String(text),
@@ -116,12 +118,16 @@ test('the editor reads settings.json from its own route and sends its version ba
   assert.equal(w.ids['raw-unreadable'].hidden, true);
   assert.equal(w.ids['raw-missing'].hidden, true);
   await w.save();
+  assert.equal(w.ids['raw-error'].hidden, true);
+  assert.equal(w.rawState().dirty, false);
   assert.equal(w.calls.api[1].url, '/api/admin/settings-file');
   assert.equal(w.calls.api[1].method, 'PUT');
   assert.equal(w.calls.api[1].headers['If-Match'], 'v1');
   assert.equal(w.calls.api[1].body, TEXT);
   assert.match(w.ids['raw-saved-status'].innerHTML, /<span>Saved at .+, 19 bytes<\/span>/);
   assert.equal(w.calls.loadSettings, 1);
+  assert.equal(w.calls.refreshStatus, 1);
+  assert.equal(w.calls.refreshLibraryStatus, 1);
   assert.equal(w.submit.disabled, false);
   await w.save();
   assert.equal(w.calls.api[2].headers['If-Match'], 'v2', 'the next save sends the version the last one answered');

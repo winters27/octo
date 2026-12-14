@@ -796,7 +796,7 @@ fn the_music_server_row_reads_its_card() {
         music_server_row(&services(other_server_row("http://plexsonic:3127"))),
         "warn",
         true,
-        "Connected to http://plexsonic:3127, but it doesn't say it's Navidrome, so its accounts can't open this dashboard.",
+        "Connected to http://plexsonic:3127. Music can still play, but it doesn't say it's Navidrome, so its accounts can't open this dashboard.",
         ("subsonic", "Fix"),
         None,
     );
@@ -1191,6 +1191,24 @@ fn the_summary_counts_the_rows_that_count() {
         ]),
         json!({"required": 3, "done": 1, "missing": 2, "checking": 0,
             "text": "2 steps left before hearts work."})
+    );
+    assert_eq!(
+        summary(vec![
+            row(true, SetupState::Warn),
+            row(true, SetupState::Ok),
+            row(true, SetupState::Ok),
+        ]),
+        json!({"required": 3, "done": 3, "missing": 0, "checking": 0,
+            "text": "1 step needs attention."})
+    );
+    assert_eq!(
+        summary(vec![
+            row(true, SetupState::Warn),
+            row(true, SetupState::Warn),
+            row(false, SetupState::Ok),
+        ]),
+        json!({"required": 2, "done": 2, "missing": 0, "checking": 0,
+            "text": "2 steps need attention."})
     );
 }
 
@@ -1645,4 +1663,87 @@ async fn the_soulseek_link_answers_what_it_was_built_with() {
             address_set: true
         }
     );
+}
+
+#[tokio::test]
+async fn non_navidrome_with_ready_folder_and_source_still_warns() {
+    let plexsonic = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::path("/rest/ping"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "subsonic-response": {
+                "status": "failed",
+                "version": "1.16.1",
+                "type": "Plexsonic",
+                "serverVersion": "0.1.20",
+                "error": { "code": 10, "message": "missing" }
+            }
+        })))
+        .mount(&plexsonic)
+        .await;
+    let mornye = wiremock::MockServer::start().await;
+    for (verb, path, body) in [
+        (
+            "GET",
+            "/api/v1/info",
+            json!({"name": "Mornye", "version": "1.0.5", "api_version": "v1", "multiuser": false, "authenticated": true}),
+        ),
+        (
+            "GET",
+            "/api/v1/extensions",
+            json!({"providers": [{"provider": "ext:example-ext", "installed": true}]}),
+        ),
+        (
+            "POST",
+            "/api/get_signed_sessions",
+            json!({"result": {"sessions": [
+                {"key": "gateway-v2-abc-6836abb49bb0e8c9", "kind": "gateway", "label": "Example",
+                 "extensions": ["example-ext"], "state": "active", "auth_paused_s": 0.0}]}}),
+        ),
+        (
+            "POST",
+            "/api/get_download_services",
+            json!({"result": {"services": [
+                {"id": "ext:example-ext", "label": "Example", "extensions": ["example-ext"]}]}}),
+        ),
+    ] {
+        wiremock::Mock::given(wiremock::matchers::method(verb))
+            .and(wiremock::matchers::path(path))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+            .mount(&mornye)
+            .await;
+    }
+
+    let closed = closed();
+    let mut typed = settings(&closed, false);
+    typed.subsonic.url = Some(plexsonic.uri());
+    typed.subsonic.heart_download_sources = vec![octo_core::settings::HeartDownloadStep {
+        source: HeartDownloadSource::Mornye,
+        enabled: Some(true),
+        song_enabled: Some(true),
+        album_enabled: Some(true),
+    }];
+    typed.spotiflac.url = mornye.uri();
+    typed.spotiflac.enabled = true;
+    typed.soulseek.enabled = false;
+    typed.soulseek.base_url = None;
+    let state = ready(typed, &closed);
+    state.mornye_row.set_wait(std::time::Duration::from_secs(30));
+
+    let body = admin_status(&state).await;
+    assert_eq!(body["services"]["navidrome"]["ok"], true);
+    assert_eq!(body["services"]["navidrome"]["warning"], true);
+    assert_eq!(body["services"]["navidrome"]["state"], "warn");
+    assert_eq!(
+        body["services"]["navidrome"]["fix"],
+        json!({ "tab": "subsonic", "label": "Fix" })
+    );
+    assert_eq!(body["musicBackend"]["kind"], "subsonic");
+    assert_eq!(body["musicBackend"]["name"], "Music Server");
+    assert_eq!(body["musicBackend"]["warning"], true);
+    assert_eq!(body["musicBackend"]["connected"], true);
+    assert_eq!(setup_row(&body, "musicServer")["state"], "warn");
+    assert_eq!(setup_row(&body, "libraryFolder")["state"], "ok");
+    assert_eq!(setup_row(&body, "downloadSource")["state"], "ok");
+    assert_eq!(body["setup"]["summary"]["missing"], 0);
+    assert_eq!(body["setup"]["summary"]["text"], "1 step needs attention.");
 }

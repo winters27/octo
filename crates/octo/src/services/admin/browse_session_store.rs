@@ -450,6 +450,21 @@ impl BrowseSessionStore {
         }
     }
 
+    /// True when `token` names a live session resting on an admin role that no Navidrome has
+    /// vouched for yet.
+    pub fn is_unvouched(&self, token: Option<&str>) -> bool {
+        let Some(token) = token.filter(|t| !t.trim().is_empty()) else {
+            return false;
+        };
+        let now = self.clock.now();
+        self.sessions
+            .lock()
+            .get(&Self::hash(token))
+            .is_some_and(|session| {
+                session.expires > now && !session.vouched && session.kind.rests_on_admin_role()
+            })
+    }
+
     /// Forgets the admin sign-ins of one person that no Navidrome ever vouched for. Answers how
     /// many were ended.
     pub fn revoke_unvouched(&self, user: &str) -> usize {

@@ -107,6 +107,8 @@ test('a card shows the server detail, its dot, its hidden label and its button',
   assert.equal(w.cards.get('slskd').parts['.status-card-state'].textContent, 'Off');
   set('lastfm', probe({ state: 'warn', detail: 'Refused.', fix: { tab: 'lastfm', label: 'Fix' } }));
   assert.equal(w.cards.get('lastfm').parts['.status-card-state'].textContent, 'Recommended');
+  set('navidrome', probe({ ok: true, warning: true, state: 'warn', detail: 'Other server.', fix: { tab: 'subsonic', label: 'Fix' } }));
+  assert.equal(w.cards.get('navidrome').parts['.status-card-state'].textContent, 'Needs attention');
   set('catalog', probe());
   assert.equal(w.cards.get('catalog').parts['.status-card-action'].hidden, true, 'no fix, no button');
   assert.equal(w.cards.get('catalog').parts['.status-card-state'].textContent, 'Done');
@@ -197,6 +199,12 @@ test('the badge counts the probes that are not ok, and an off service does not c
   w.pending[0].resolve(reply({ octo: probe(), services: { navidrome: probe({ ok: false, state: 'bad' }), lidarr: probe({ state: 'off' }) }, downloads: [] }));
   await read;
   assert.equal(w.badge.textContent, '1');
+
+  const warned = world();
+  const readWarn = warned.context.refreshStatus();
+  warned.pending[0].resolve(reply({ octo: probe(), services: { navidrome: probe({ ok: true, warning: true, state: 'warn' }), lidarr: probe({ state: 'off' }) }, downloads: [] }));
+  await readWarn;
+  assert.equal(warned.badge.textContent, '1');
 });
 
 test('Octo was updated: the first read sets the version, a later different one shows the notice', async () => {

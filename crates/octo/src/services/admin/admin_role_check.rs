@@ -107,7 +107,10 @@ impl AdminRoleCheck {
         }
         let now = self.clock.lock().now();
         let key = ordinal_ignore_case_key(user);
-        if self.next_ask.lock().get(&key).is_some_and(|next| now < *next) {
+        let unvouched = self.sessions.is_unvouched(token);
+        if self.next_ask.lock().get(&key).is_some_and(|next| now < *next)
+            && (!unvouched || self.proof.ask().await != ServerProof::OtherMusicServer)
+        {
             return true;
         }
         let role = self.ask(user).await;

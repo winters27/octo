@@ -726,4 +726,56 @@ test('Octo mode scanning renders live scan progress counts honestly, never Scann
   assert.equal(startingModel.quickLine, 'Scanning library...');
   assert.doesNotMatch(startingModel.quickLine, /0 tracks/);
   assert.equal(startingModel.showMoveShortcut, false);
+
+  const warningDetail = 'Connected to http://127.0.0.1:4533. Music can still play, but it does not say it is Navidrome, so its accounts cannot open this dashboard.';
+  const genericModel = L.normalizeBackend({
+    serverMode: 'ExternalSubsonic',
+    services: {
+      navidrome: {
+        ok: true,
+        warning: true,
+        state: 'warn',
+        detail: warningDetail,
+      },
+    },
+    musicBackend: {
+      kind: 'subsonic',
+      name: 'Music Server',
+      warning: true,
+      connected: true,
+      configured: true,
+      webUrl: '/player/',
+    },
+  });
+  assert.equal(genericModel.warning, true);
+  assert.equal(genericModel.statusKind, 'warn');
+  assert.equal(genericModel.statusLabel, 'Action needed');
+  assert.equal(genericModel.subtitle, warningDetail);
+  assert.equal(genericModel.showMoveShortcut, false);
+  assert.doesNotMatch(genericModel.title || '', /Navidrome/);
+
+  const plexsonicModel = L.normalizeBackend({
+    serverMode: 'ExternalSubsonic',
+    services: {
+      navidrome: {
+        ok: true,
+        warning: true,
+        state: 'warn',
+        detail: warningDetail,
+      },
+    },
+    musicBackend: {
+      kind: 'subsonic',
+      name: 'Plexsonic',
+      warning: true,
+      connected: true,
+      configured: true,
+      webUrl: '/player/',
+    },
+  });
+  assert.equal(plexsonicModel.warning, true);
+  assert.equal(plexsonicModel.statusKind, 'warn');
+  assert.equal(plexsonicModel.statusLabel, 'Action needed');
+  assert.equal(plexsonicModel.subtitle, warningDetail);
+  assert.doesNotMatch(plexsonicModel.title || '', /Navidrome/);
 });
