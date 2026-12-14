@@ -111,6 +111,9 @@ pub struct ImportMatcher {
     ask_isrc: Mutex<Option<IsrcRecordings>>,
     /// The ISRCs whose last ask came back with nothing, each with the turn it failed on: asked after the others, the oldest failure first.
     isrc_failed: Mutex<HashMap<String, u64>>,
+    /// Consecutive unanswered outage probe rounds per ISRC; once an ISRC reaches
+    /// [`Self::MAX_ISRC_OUTAGE_ROUNDS`] without an answer it is released from the outage hold.
+    isrc_fail_counts: Mutex<HashMap<String, u32>>,
     /// Counts the failed asks, so the oldest failure is asked first.
     failures: std::sync::atomic::AtomicU64,
     /// How many entries of the failed set the pending read has looked at.
@@ -309,6 +312,7 @@ impl ImportMatcher {
             isrc_recordings: Arc::new(Mutex::new(HashMap::new())),
             ask_isrc: Mutex::new(None),
             isrc_failed: Mutex::new(HashMap::new()),
+            isrc_fail_counts: Mutex::new(HashMap::new()),
             failures: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             failed_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -384,6 +388,9 @@ impl ImportMatcher {
         self.isrc_failed
             .lock()
             .retain(|isrc, _| held.contains(isrc) || !known.failed.contains(isrc));
+        self.isrc_fail_counts
+            .lock()
+            .retain(|isrc, _| held.contains(isrc) || !known.failed.contains(isrc));
         if dropped {
             self.keep_isrc_answers();
         }
@@ -393,12 +400,17 @@ impl ImportMatcher {
     #[cfg(test)]
     pub fn answer_for_tests(&self, isrc: &str, recordings: Vec<IsrcRecording>) {
         self.isrc_failed.lock().remove(isrc);
+        self.isrc_fail_counts.lock().remove(isrc);
         self.isrc_recordings.lock().insert(isrc.to_string(), recordings);
     }
 
     /// How many ISRCs one round of learning asks the music database about, one a second: a
     /// long list is asked about over several rounds.
     pub const ISRC_ASKS_PER_MATCH: usize = 20;
+
+    /// Consecutive unanswered background probe rounds before an ISRC is released from the
+    /// MusicBrainz outage hold so the import queue moves forward.
+    pub const MAX_ISRC_OUTAGE_ROUNDS: u32 = 3;
 
     /// The turn `isrc`'s last ask failed on, one hashed read of the failed set.
     fn failed_turn(&self, isrc: &str) -> Option<u64> {
@@ -430,9 +442,13 @@ impl ImportMatcher {
         let mut seen: HashSet<String> = HashSet::new();
         let mut fresh: Vec<String> = Vec::new();
         let mut again: Vec<(u64, String)> = Vec::new();
+        let fail_counts = self.isrc_fail_counts.lock();
         for track in tracks.iter().filter(|track| track.library_id.is_none()) {
             for isrc in SongIdentity::isrcs(track.isrc.iter()) {
                 if !seen.insert(isrc.clone()) || self.isrc_recordings.lock().contains_key(&isrc) {
+                    continue;
+                }
+                if fail_counts.get(&isrc).copied().unwrap_or(0) >= Self::MAX_ISRC_OUTAGE_ROUNDS {
                     continue;
                 }
                 if carried_counts && index.is_some_and(|index| index.by_isrc.contains_key(&isrc)) {
@@ -448,6 +464,7 @@ impl ImportMatcher {
                 }
             }
         }
+        drop(fail_counts);
         again.sort_by_key(|(turn, _)| *turn);
         fresh.extend(again.into_iter().map(|(_, isrc)| isrc));
         fresh.truncate(most);
@@ -477,6 +494,7 @@ impl ImportMatcher {
                     self.music_database_out
                         .store(false, std::sync::atomic::Ordering::Relaxed);
                     self.isrc_failed.lock().remove(&isrc);
+                    self.isrc_fail_counts.lock().clear();
                     learning.settled += 1;
                     learned.push(recordings.clone());
                     self.isrc_recordings.lock().insert(isrc, recordings);
@@ -485,7 +503,12 @@ impl ImportMatcher {
                     self.music_database_out
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                     let turn = self.failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    self.isrc_failed.lock().insert(isrc, turn);
+                    self.isrc_failed.lock().insert(isrc.clone(), turn);
+                    {
+                        let mut counts = self.isrc_fail_counts.lock();
+                        let count = counts.entry(isrc).or_insert(0);
+                        *count = count.saturating_add(1);
+                    }
                     learning.failed = true;
                     break;
                 }
@@ -1198,9 +1221,8 @@ pub fn isrc_recordings_from(
         Box::pin(async move {
             match music_brainz.isrc_recordings_in_background(&isrc).await.ok()? {
                 IsrcLookup::Found(doc) => Some(isrc_recordings_of(&doc)),
-                IsrcLookup::NotKnown => Some(Vec::new()),
-                IsrcLookup::Refused => Some(Vec::new()),
-                IsrcLookup::Unanswered | IsrcLookup::GaveUp => None,
+                IsrcLookup::NotKnown | IsrcLookup::Refused | IsrcLookup::GaveUp => Some(Vec::new()),
+                IsrcLookup::Unanswered => None,
             }
         })
     })

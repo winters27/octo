@@ -1663,14 +1663,25 @@ impl AcquisitionTracker {
         let now = self.now();
         self.update(provider, external_id, true, |entry| {
             let was = entry.state;
+            let source = source.filter(|s| !blank(s));
+            let source_changed = source.is_some_and(|next| {
+                entry
+                    .source
+                    .as_deref()
+                    .is_some_and(|prev| !blank(prev) && !eq_ignore_case(prev, next))
+            });
             // Back to looking means the last transfer is gone, whatever it had reached.
             if matches!(state, AcquisitionState::Queued | AcquisitionState::Searching) {
                 entry.bytes_done = None;
                 entry.bytes_total = None;
             }
+            if source_changed || state == AcquisitionState::Searching {
+                entry.quality = None;
+                entry.peer = None;
+            }
             entry.state = state;
             entry.progress = None;
-            if let Some(source) = source.filter(|s| !blank(s)) {
+            if let Some(source) = source {
                 entry.source = Some(source.to_string());
             }
             if let Some(note) = note.filter(|n| !blank(n) && entry.note.as_deref() != Some(n.trim())) {
@@ -1747,11 +1758,19 @@ impl AcquisitionTracker {
     ) {
         let now = self.now();
         self.update(provider, external_id, true, |entry| {
+            let source = source.filter(|s| !blank(s));
+            let source_changed = source.is_some_and(|next| {
+                entry
+                    .source
+                    .as_deref()
+                    .is_some_and(|prev| !blank(prev) && !eq_ignore_case(prev, next))
+            });
+            if source_changed {
+                entry.quality = None;
+                entry.peer = None;
+            }
             if entry.state != AcquisitionState::Downloading {
-                let from = source
-                    .filter(|s| !blank(s))
-                    .map(str::to_string)
-                    .or_else(|| entry.source.clone());
+                let from = source.map(str::to_string).or_else(|| entry.source.clone());
                 let text = match (&from, &entry.peer) {
                     (None, _) => "Downloading".to_string(),
                     (Some(from), Some(who)) if from == "Soulseek" => {
@@ -1770,7 +1789,7 @@ impl AcquisitionTracker {
                 );
             }
             entry.state = AcquisitionState::Downloading;
-            if let Some(source) = source.filter(|s| !blank(s)) {
+            if let Some(source) = source {
                 entry.source = Some(source.to_string());
             }
             entry.bytes_done = bytes_done.filter(|b| *b >= 0);

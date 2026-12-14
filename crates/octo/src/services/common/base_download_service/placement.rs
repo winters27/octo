@@ -31,10 +31,10 @@ use crate::services::common::album_identity::{
 use crate::services::common::gate_parked_store::SettleOrigin;
 use crate::services::common::recent_placements::PlacedScope;
 use crate::services::common::soulseek_hold_store::held_root;
-use crate::services::common::track_acquisition_queue::SettleMember;
+use crate::services::common::track_acquisition_queue::{QueueGateClosed, SettleMember};
 use crate::services::gate::check::{GateCancel, PlacementGate, PointOneOutcome, TargetSet};
 use crate::services::gate::gated_fs::{
-    self, CommittedPass, GateAccess, GatedFsError, Made, PassSet, RootFileError, RootMatch, Target,
+    self, CommittedPass, GateAccess, GatedFsError, Made, OsErrno, PassSet, RootFileError, RootMatch, Target,
 };
 use crate::services::gate::library_read::{open_tags_handle, read_identity_tags};
 use crate::services::gate::locks::{LocksRef, Unlocked};
@@ -64,6 +64,125 @@ pub struct LayoutChoice {
     pub track: Option<i32>,
 }
 
+pub(crate) const STORAGE_FULL_MESSAGE: &str = "Your music folder is full";
+pub(crate) const STORAGE_PERMISSION_MESSAGE: &str =
+    "Octo does not have permission to write to your music folder";
+pub(crate) const STORAGE_UNREACHABLE_MESSAGE: &str = "Your music folder is not reachable right now";
+pub(crate) const STORAGE_WRITE_FAILED_MESSAGE: &str = "Octo could not save this song to your music folder";
+
+/// A local storage or filesystem failure while saving a song into the music folder.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{user_message}")]
+pub struct StorageWriteError {
+    pub user_message: &'static str,
+    pub errno: Option<OsErrno>,
+    pub detail: String,
+}
+
+impl StorageWriteError {
+    pub(crate) fn unreachable(detail: String) -> Self {
+        Self {
+            user_message: STORAGE_UNREACHABLE_MESSAGE,
+            errno: None,
+            detail,
+        }
+    }
+
+    pub(crate) fn from_placement_error(err: &anyhow::Error) -> Option<Self> {
+        for cause in err.chain() {
+            if let Some(storage) = cause.downcast_ref::<Self>() {
+                return Some(storage.clone());
+            }
+            if cause.downcast_ref::<QueueGateClosed>().is_some() {
+                return Some(Self::unreachable(err.to_string()));
+            }
+            if let Some(rf) = cause.downcast_ref::<RootFileError>() {
+                if rf.is_not_found() {
+                    return None;
+                }
+                return Some(Self {
+                    user_message: storage_message_for_errno(rf.errno, Some(&rf.source)),
+                    errno: Some(rf.errno),
+                    detail: err.to_string(),
+                });
+            }
+            if let Some(gated) = cause.downcast_ref::<GatedFsError>() {
+                return match gated {
+                    GatedFsError::RootFile(rf) if !rf.is_not_found() => Some(Self {
+                        user_message: storage_message_for_errno(rf.errno, Some(&rf.source)),
+                        errno: Some(rf.errno),
+                        detail: err.to_string(),
+                    }),
+                    GatedFsError::UnrootedIo { source, .. }
+                        if source.kind() != std::io::ErrorKind::NotFound =>
+                    {
+                        let errno = OsErrno::from_io_error(source);
+                        Some(Self {
+                            user_message: storage_message_for_errno(errno, Some(source)),
+                            errno: Some(errno),
+                            detail: err.to_string(),
+                        })
+                    }
+                    _ => None,
+                };
+            }
+            if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+                if io_err.kind() == std::io::ErrorKind::NotFound {
+                    return None;
+                }
+                let errno = OsErrno::from_io_error(io_err);
+                return Some(Self {
+                    user_message: storage_message_for_errno(errno, Some(io_err)),
+                    errno: Some(errno),
+                    detail: err.to_string(),
+                });
+            }
+        }
+        None
+    }
+}
+
+pub(crate) fn storage_message_for_errno(errno: OsErrno, source: Option<&std::io::Error>) -> &'static str {
+    if errno == OsErrno::NoSpc || source.is_some_and(|e| e.kind() == std::io::ErrorKind::StorageFull) {
+        return STORAGE_FULL_MESSAGE;
+    }
+    if matches!(errno, OsErrno::Acces | OsErrno::Perm)
+        || source.is_some_and(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            )
+        })
+    {
+        return STORAGE_PERMISSION_MESSAGE;
+    }
+    STORAGE_WRITE_FAILED_MESSAGE
+}
+
+/// Returns a plain everyday error message when `err` represents a fatal local storage failure,
+/// never matching `NoEnt` from missing temporary or incoming files.
+pub(crate) fn fatal_storage_message(err: &anyhow::Error) -> Option<String> {
+    for cause in err.chain() {
+        if let Some(storage) = cause.downcast_ref::<StorageWriteError>() {
+            return Some(storage.user_message.to_string());
+        }
+        if cause.downcast_ref::<QueueGateClosed>().is_some() {
+            return Some(STORAGE_UNREACHABLE_MESSAGE.to_string());
+        }
+        if let Some(rf) = cause.downcast_ref::<RootFileError>()
+            && !rf.is_not_found()
+        {
+            return Some(storage_message_for_errno(rf.errno, Some(&rf.source)).to_string());
+        }
+        if let Some(GatedFsError::RootFile(rf)) = cause.downcast_ref::<GatedFsError>()
+            && !rf.is_not_found()
+        {
+            return Some(storage_message_for_errno(rf.errno, Some(&rf.source)).to_string());
+        }
+    }
+    None
+}
+
 /// Where a download was placed; whether its album's folder (or its own, in a layout with none)
 /// is new, which is the only place a cover.jpg may go without changing an album that was already
 /// there; and the folder the layout gives its album alone, the only kind of folder a cover.jpg
@@ -78,6 +197,8 @@ pub struct Placement {
     /// Why the file could not be placed (a folder that could not be read, a move that failed):
     /// the download fails, rather than a file being kept where no scan sees it.
     pub failed: Option<String>,
+    /// Structured storage write failure when placement failed due to local storage or permissions.
+    pub storage_error: Option<StorageWriteError>,
     /// A file of the album folder the song joined, read while the folder was settled, whose
     /// album-level facts the song takes before its tags are written. `values` already carry
     /// them.
@@ -92,6 +213,7 @@ impl Placement {
             album_folder: None,
             values: None,
             failed: None,
+            storage_error: None,
             pinned: None,
         }
     }
@@ -1260,7 +1382,12 @@ impl BaseDownloadService {
                     check.forget();
                 }
                 let mut failed = Placement::new(current_path, false);
-                failed.failed = Some(e.to_string());
+                if let Some(storage) = StorageWriteError::from_placement_error(&e) {
+                    failed.failed = Some(storage.user_message.to_string());
+                    failed.storage_error = Some(storage);
+                } else {
+                    failed.failed = Some(e.to_string());
+                }
                 failed
             }
             LoopOutcome::GateClosed(wait) => {
@@ -1269,6 +1396,7 @@ impl BaseDownloadService {
                     wait.line
                 );
                 let mut failed = Placement::new(current_path, false);
+                failed.storage_error = Some(StorageWriteError::unreachable(wait.line.clone()));
                 failed.failed = Some(wait.line);
                 failed
             }
@@ -1315,7 +1443,12 @@ impl BaseDownloadService {
                     check.forget();
                 }
                 let mut failed = Placement::new(current_path, false);
-                failed.failed = Some(e.to_string());
+                if let Some(storage) = StorageWriteError::from_placement_error(&e) {
+                    failed.failed = Some(storage.user_message.to_string());
+                    failed.storage_error = Some(storage);
+                } else {
+                    failed.failed = Some(e.to_string());
+                }
                 Ok(failed)
             }
         }
@@ -2651,7 +2784,22 @@ fn move_unrecorded_with_access<A: GateAccess + ?Sized>(
             }
         },
         Err(err) if err.is_already_exists() || is_gate_or_lost_disk(&err) => Err(err),
-        Err(_) => {
+        Err(err) => {
+            if !err.is_cross_device() {
+                let (claimed, claim_made) = gated_fs::create_new(access, to)?;
+                drop(claimed);
+                match gated_fs::rename(access, from, to) {
+                    Ok(_) => return Ok(()),
+                    Err(rename_err) => {
+                        if !is_gate_or_lost_disk(&rename_err) {
+                            let _ = gated_fs::undo_create(&claim_made);
+                        }
+                        if !rename_err.is_cross_device() {
+                            return Err(rename_err);
+                        }
+                    }
+                }
+            }
             copy_new_with_pass(access, from, to)?;
             match gated_fs::remove_file(access, from) {
                 Ok(()) => Ok(()),
@@ -3359,7 +3507,17 @@ fn move_file_impl(
         }
         Err(err) if err.is_already_exists() => Err(already_there_gated(to)),
         Err(err) if is_gate_or_lost_disk(&err) => Err(err),
-        Err(_) => {
+        Err(err) => {
+            if !err.is_cross_device() {
+                match claim_and_rename_gated(passes, Path::new(from), Path::new(to), want_commit) {
+                    Ok(committed) => return Ok(committed),
+                    Err(rename_err) if rename_err.is_cross_device() => {}
+                    Err(rename_err) if rename_err.is_already_exists() => {
+                        return Err(already_there_gated(to));
+                    }
+                    Err(rename_err) => return Err(rename_err),
+                }
+            }
             let id = uuid::Uuid::new_v4().simple().to_string();
             let staged = beside(to, &format!("{MOVING_PREFIX}{id}"));
             let size = size_of_gated(passes, Path::new(from))?;
@@ -3495,6 +3653,31 @@ fn copy_into_place_gated(
     }
 }
 
+/// Claims `to` with `create_new` (never clobbering an existing file) and renames `from` onto it.
+fn claim_and_rename_gated(
+    passes: &PassSet,
+    from: &Path,
+    to: &Path,
+    commit: bool,
+) -> Result<Option<CommittedPass>, GatedFsError> {
+    let (claimed, claim_made) = gated_fs::create_new(passes, to)?;
+    drop(claimed);
+    let rename_res = if commit {
+        gated_fs::commit_rename(passes, from, to).map(|(_, c)| Some(c))
+    } else {
+        gated_fs::rename(passes, from, to).map(|_| None)
+    };
+    match rename_res {
+        Ok(committed) => Ok(committed),
+        Err(err) => {
+            if !is_gate_or_lost_disk(&err) {
+                let _ = gated_fs::undo_create(&claim_made);
+            }
+            Err(err)
+        }
+    }
+}
+
 /// Gives the whole copy at `staged` the name `to` through `gated_fs`, never overwriting an
 /// existing file.
 fn place_new_gated(
@@ -3516,24 +3699,7 @@ fn place_new_gated(
         }
         Err(err) if err.is_already_exists() => Err(already_there_gated(to)),
         Err(err) if is_gate_or_lost_disk(&err) => Err(err),
-        Err(_) => {
-            let (claimed, claim_made) = gated_fs::create_new(passes, Path::new(to))?;
-            drop(claimed);
-            let rename_res = if commit {
-                gated_fs::commit_rename(passes, staged, Path::new(to)).map(|(_, c)| Some(c))
-            } else {
-                gated_fs::rename(passes, staged, Path::new(to)).map(|_| None)
-            };
-            match rename_res {
-                Ok(committed) => Ok(committed),
-                Err(err) => {
-                    if !is_gate_or_lost_disk(&err) {
-                        let _ = gated_fs::undo_create(&claim_made);
-                    }
-                    Err(err)
-                }
-            }
-        }
+        Err(_) => claim_and_rename_gated(passes, staged, Path::new(to), commit),
     }
 }
 
@@ -3873,7 +4039,7 @@ impl Drop for UnderWay {
 /// Replaces `taken` with `from` through `gated_fs` under `passes`, never losing the song:
 /// renames `taken` aside to a backup receipt, commits `from` onto `taken`, and restores the
 /// backup via `gated_fs::undo_move` (no epoch check, no overwrite) if the move fails.
-fn replace_same_song_commit(
+pub(super) fn replace_same_song_commit(
     passes: &PassSet,
     staging: &Path,
     taken: &str,
@@ -3927,9 +4093,26 @@ fn replace_same_song_commit(
         }
         Err(err) if err.is_already_exists() => Err(already_there_gated(taken)),
         Err(err) if is_gate_or_lost_disk(&err) => Err(err),
-        Err(_) => {
-            copied = true;
-            copy_into_place_gated(passes, from, &staged, taken, &mut record, want_commit)
+        Err(err) => {
+            let renamed = if !err.is_cross_device() {
+                match claim_and_rename_gated(passes, Path::new(from), Path::new(taken), want_commit) {
+                    Ok(committed) => Some(Ok(committed)),
+                    Err(rename_err) if rename_err.is_cross_device() => None,
+                    Err(rename_err) if rename_err.is_already_exists() => {
+                        Some(Err(already_there_gated(taken)))
+                    }
+                    Err(rename_err) => Some(Err(rename_err)),
+                }
+            } else {
+                None
+            };
+            match renamed {
+                Some(result) => result,
+                None => {
+                    copied = true;
+                    copy_into_place_gated(passes, from, &staged, taken, &mut record, want_commit)
+                }
+            }
         }
     };
     let committed = match moved {

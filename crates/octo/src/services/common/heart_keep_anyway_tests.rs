@@ -1153,3 +1153,53 @@ async fn an_imports_hold_held_again_for_its_folder_waits_and_runs_again_once_bac
     assert_eq!(taken[1].place().held_files, [held]);
     stop.cancel();
 }
+
+#[tokio::test]
+async fn keep_heard_audio_preserves_hold_and_shows_honest_storage_error_instead_of_heard_gone() {
+    use crate::services::common::base_download_service::placement::{
+        STORAGE_FULL_MESSAGE, StorageWriteError,
+    };
+    use crate::services::gate::gated_fs::OsErrno;
+
+    let rig = memory_rig();
+    let record = rig
+        .holds
+        .hold(song_hold("help", WaitingFor::AcoustIdOff, &["brandon"]));
+    rig.coordinator.hold_row_for(&record);
+    let key = record.key();
+
+    let (taken, stop) = work(&rig, |_request| {
+        Err(anyhow::Error::new(StorageWriteError {
+            user_message: STORAGE_FULL_MESSAGE,
+            errno: Some(OsErrno::NoSpc),
+            detail: "enospc".into(),
+        }))
+    });
+
+    assert_eq!(
+        rig.coordinator.keep_anyway("soulseek:help", "brandon"),
+        KeepAnyway::Keeping
+    );
+    until(|| !taken.lock().is_empty()).await;
+    until(|| rig.coordinator.resuming.lock().is_empty()).await;
+
+    let kept = rig
+        .holds
+        .get(&key)
+        .expect("hold must be preserved on storage failure");
+    assert!(
+        kept.keep_requested.is_empty(),
+        "failed keep attempt clears keep_requested so user can retry"
+    );
+    assert_eq!(kept.holders.len(), 1);
+    assert!(rig.tracker.is_held("soulseek", "help"));
+    assert_eq!(
+        rig.tracker.note_of("soulseek", "help").as_deref(),
+        Some(STORAGE_FULL_MESSAGE)
+    );
+    assert_ne!(
+        rig.tracker.note_of("soulseek", "help").as_deref(),
+        Some(HEARD_GONE)
+    );
+    stop.cancel();
+}

@@ -44,6 +44,7 @@ use super::{
     AcquisitionHeld, AcquisitionState, AcquisitionTarget, AcquisitionTracker, HeldAcquisition, HeldFiles,
     HeldKind, LosslessMember, SoulseekHoldStore, StarOnArrival,
 };
+use crate::services::common::base_download_service::placement::fatal_storage_message;
 use crate::services::common::base_download_service::{PERSON_OWNED, PersonOwned};
 use crate::services::family::{FamilyPool, LibraryScope, LibraryWriteGate, WriteDecision};
 use crate::services::fingerprint::MusicBrainzClient;
@@ -62,7 +63,7 @@ use crate::services::gate::{
 };
 use crate::services::i_download_service::IDownloadService;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
-use crate::services::imports::trickle_worker::{TrickleCheckLater, WAITING_FOR_ANSWER};
+use crate::services::imports::trickle_worker::{CheckLaterReason, TrickleCheckLater, WAITING_FOR_ANSWER};
 use crate::services::library::heart_ownership::{AlbumHeartCheck, PersonAlbum};
 use crate::services::library::{HeartOwnership, OwnedCopy};
 use crate::services::lidarr::{ILidarrHeartAcquisitionService, LidarrWaits, NOT_BROUGHT_YET, StillFetched};
@@ -136,6 +137,21 @@ pub trait HeartGates: Send + Sync {
             start: self.build(provider, external_id, holder, origin).await,
             imitated: Imitated::of(holder),
         }
+    }
+
+    async fn build_imitating_with_fallback(
+        &self,
+        provider: &str,
+        external_id: &str,
+        holder: &Holder,
+        origin: AcquisitionOrigin,
+        lane_wait: LaneWait,
+        ask: ClipAsk,
+        allow_catalog_fallback: bool,
+    ) -> HolderGate {
+        let _ = allow_catalog_fallback;
+        self.build_imitating(provider, external_id, holder, origin, lane_wait, ask)
+            .await
     }
 
     /// The videos `user`'s imitation of a play tried for the song join their tries in every hold
@@ -1625,6 +1641,7 @@ impl HeartAcquisitionCoordinator {
                     None,
                     lidarr,
                     run,
+                    false,
                 )
                 .await;
         });
@@ -2686,6 +2703,7 @@ impl HeartAcquisitionCoordinator {
                                     ChainRestart::GateList,
                                     None,
                                     run,
+                                    false,
                                 )
                                 .await
                             }
@@ -3646,6 +3664,7 @@ impl HeartAcquisitionCoordinator {
                         None,
                         true,
                         run,
+                        false,
                     )
                     .await;
                 coordinator.resumed(&held, user.as_deref(), chain);
@@ -5341,6 +5360,7 @@ impl HeartAcquisitionCoordinator {
                                     ChainRestart::Own,
                                     None,
                                     None,
+                                    false,
                                 )
                                 .await;
                             (outcome, filed)
@@ -5407,6 +5427,7 @@ impl HeartAcquisitionCoordinator {
                         ChainRestart::Own,
                         None,
                         None,
+                        false,
                     )
                     .await;
                 match ended {
@@ -6444,7 +6465,7 @@ impl HeartAcquisitionCoordinator {
     }
 
     /// [`Self::hold_row_for`] with `line` as the row's line, whatever the hold waits for.
-    fn hold_row_saying(&self, record: &HeldAcquisition, line: &str) {
+    pub(crate) fn hold_row_saying(&self, record: &HeldAcquisition, line: &str) {
         let Some(tracker) = self.tracker() else {
             return;
         };
@@ -6524,6 +6545,7 @@ impl HeartAcquisitionCoordinator {
     /// chain's first enqueue uses `enqueue_reentered` with its kept arrival number; later enqueues
     /// use plain enqueue. An import whose identity MusicBrainz could not answer comes back as
     /// [`TrickleCheckLater`], so the trickle puts it back and starts it again on its next turn.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn acquire_track_for(
         &self,
@@ -6534,6 +6556,54 @@ impl HeartAcquisitionCoordinator {
         target: &AcquisitionTarget,
         origin: AcquisitionOrigin,
         reentry: Option<Reentry>,
+    ) -> anyhow::Result<()> {
+        self.acquire_track_for_with_fallback(
+            provider,
+            external_id,
+            requested_by,
+            held_since_utc,
+            target,
+            origin,
+            reentry,
+            false,
+        )
+        .await
+    }
+
+    /// Starts an import trickle track with an explicit `allow_catalog_fallback` flag once
+    /// MusicBrainz or Deezer has timed out past the trickle wait limit.
+    pub(crate) async fn acquire_track_for_import(
+        &self,
+        provider: &str,
+        external_id: &str,
+        requested_by: Option<&str>,
+        target: &AcquisitionTarget,
+        allow_catalog_fallback: bool,
+    ) -> anyhow::Result<()> {
+        self.acquire_track_for_with_fallback(
+            provider,
+            external_id,
+            requested_by,
+            None,
+            target,
+            AcquisitionOrigin::Import,
+            None,
+            allow_catalog_fallback,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn acquire_track_for_with_fallback(
+        &self,
+        provider: &str,
+        external_id: &str,
+        requested_by: Option<&str>,
+        held_since_utc: Option<DateTime<Utc>>,
+        target: &AcquisitionTarget,
+        origin: AcquisitionOrigin,
+        reentry: Option<Reentry>,
+        allow_catalog_fallback: bool,
     ) -> anyhow::Result<()> {
         let restart = if reentry.is_some() || origin == AcquisitionOrigin::Heart {
             ChainRestart::GateList
@@ -6560,6 +6630,7 @@ impl HeartAcquisitionCoordinator {
                     reentry,
                     true,
                     run,
+                    allow_catalog_fallback,
                 )
                 .await;
             match res {
@@ -6588,6 +6659,7 @@ impl HeartAcquisitionCoordinator {
         reentry: Option<Reentry>,
         lidarr: bool,
         run: Option<HeartRun>,
+        allow_catalog_fallback: bool,
     ) -> anyhow::Result<()> {
         let outcome = self
             .acquire_track_via_unlocked(
@@ -6602,6 +6674,7 @@ impl HeartAcquisitionCoordinator {
                 restart,
                 reentry,
                 run,
+                allow_catalog_fallback,
             )
             .await?;
         if origin == AcquisitionOrigin::Import
@@ -6609,12 +6682,18 @@ impl HeartAcquisitionCoordinator {
             && trickle_waits(waiting)
             && !self.holds_files_of(provider, external_id)
         {
+            let reason = match waiting {
+                WaitingFor::MusicBrainz => CheckLaterReason::MusicBrainz,
+                WaitingFor::Deezer => CheckLaterReason::Deezer,
+                _ => CheckLaterReason::Other,
+            };
             return Err(TrickleCheckLater {
                 detail: match waiting {
                     WaitingFor::MusicBrainz => WAITING_FOR_ANSWER.to_string(),
                     other => waiting_line(other).to_string(),
                 },
                 turn_back: true,
+                reason,
             }
             .into());
         }
@@ -6654,6 +6733,7 @@ impl HeartAcquisitionCoordinator {
                 restart,
                 None,
                 None,
+                false,
             )
             .await
         })
@@ -6714,6 +6794,7 @@ impl HeartAcquisitionCoordinator {
             ChainRestart::Own,
             None,
             None,
+            false,
         )
         .await
     }
@@ -6732,6 +6813,7 @@ impl HeartAcquisitionCoordinator {
         restart: ChainRestart,
         reentry: Option<Reentry>,
         run: Option<HeartRun>,
+        allow_catalog_fallback: bool,
     ) -> anyhow::Result<TrackOutcome> {
         let person = requested_by.map(str::trim).unwrap_or_default();
         if origin == AcquisitionOrigin::Heart && self.taken_back(provider, external_id, requested_by) {
@@ -6797,6 +6879,7 @@ impl HeartAcquisitionCoordinator {
                 restart,
                 reentry,
                 run,
+                allow_catalog_fallback,
             )
             .await;
         // Final outcome removes any persisted `gate-parked.json` record; shutdown cancellation
@@ -7029,6 +7112,7 @@ impl HeartAcquisitionCoordinator {
     /// whether YouTube answered. The ready gates come back with their holders (carrying the
     /// same) and the holds on their imitations' copies. Err with the first wait when nobody's
     /// gate is ready.
+    #[allow(clippy::too_many_arguments)]
     async fn gate_up(
         &self,
         provider: &str,
@@ -7037,6 +7121,7 @@ impl HeartAcquisitionCoordinator {
         origin: AcquisitionOrigin,
         holders: &[Holder],
         filed: &mut Vec<(String, String)>,
+        allow_catalog_fallback: bool,
     ) -> Result<GatesUp, WaitingFor> {
         let Some(builder) = self.extras.gates.clone() else {
             self.gates_up(&track_base_key(provider, external_id), true);
@@ -7082,13 +7167,14 @@ impl HeartAcquisitionCoordinator {
                 },
                 None => {
                     let built = builder
-                        .build_imitating(
+                        .build_imitating_with_fallback(
                             provider,
                             external_id,
                             &holder,
                             origin,
                             self.lane_wait(provider, external_id),
                             ClipAsk::default(),
+                            allow_catalog_fallback,
                         )
                         .await;
                     self.imitation_over(provider, external_id);
@@ -7637,6 +7723,7 @@ impl HeartAcquisitionCoordinator {
         restart: ChainRestart,
         mut reentry: Option<Reentry>,
         mut heart_run: Option<HeartRun>,
+        allow_catalog_fallback: bool,
     ) -> anyhow::Result<TrackOutcome> {
         // What each person heard is kept for as long as the chain runs, from before their gate is
         // built: no sweep takes the copy or the sample its checks compare with.
@@ -7699,7 +7786,15 @@ impl HeartAcquisitionCoordinator {
             holders: up_holders,
             copies,
         } = match self
-            .gate_up(provider, external_id, requested_by, origin, &holders, filed)
+            .gate_up(
+                provider,
+                external_id,
+                requested_by,
+                origin,
+                &holders,
+                filed,
+                allow_catalog_fallback,
+            )
             .await
         {
             Ok(up) => up,
@@ -7866,6 +7961,16 @@ impl HeartAcquisitionCoordinator {
                     }
                     if failure.downcast_ref::<QueueTakenBack>().is_some() {
                         return Ok(TrackOutcome::TakenBack);
+                    }
+                    if let Some(msg) = fatal_storage_message(&failure) {
+                        warn!("Keeping ahead track {provider}:{external_id} hit storage failure: {failure}");
+                        self.fail_song_wants(
+                            provider,
+                            external_id,
+                            &chain_people(requested_by, &holders),
+                            &msg,
+                        );
+                        return Ok(TrackOutcome::Failed(msg));
                     }
                     if let Some(held) = failure.downcast_ref::<AcquisitionHeld>() {
                         return Ok(self.hold_downloaded(
@@ -8208,6 +8313,15 @@ impl HeartAcquisitionCoordinator {
                         }
                         if failure.downcast_ref::<QueueTakenBack>().is_some() {
                             return Ok(TrackOutcome::TakenBack);
+                        }
+                        if let Some(msg) = fatal_storage_message(&failure) {
+                            warn!(
+                                "Heart source {} hit storage failure for track {provider}:{external_id}: {failure}",
+                                source_enum_name(step)
+                            );
+                            let people = chain_people(requested_by, &holders);
+                            self.fail_song_wants(provider, external_id, &people, &msg);
+                            return Ok(TrackOutcome::Failed(msg));
                         }
                         undecided |= holders.iter().any(|holder| {
                             completion.ledger().outcome_for(&holder.user, origin)
@@ -8575,6 +8689,12 @@ impl HeartAcquisitionCoordinator {
                     }
                     if failure.downcast_ref::<QueueTakenBack>().is_some() {
                         return Ok(TrackOutcome::TakenBack);
+                    }
+                    if let Some(msg) = fatal_storage_message(&failure) {
+                        warn!(
+                            "Keeping heard audio for {provider}:{external_id} hit storage failure: {failure}"
+                        );
+                        return Ok(fail(&msg));
                     }
                     if let Some(waits) = failure.downcast_ref::<AcquisitionHeld>() {
                         let moved =
@@ -9667,6 +9787,7 @@ impl ReentryRunner for CoordinatorReentryRunner {
                 }),
                 lidarr,
                 run,
+                false,
             )
             .await;
     }

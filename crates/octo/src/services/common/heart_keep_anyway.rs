@@ -20,6 +20,7 @@ use super::{
     VIDEO_CHANGED, track_base_key,
 };
 use crate::services::common::acquisition_tracker::{AcquisitionSnapshot, key_of};
+use crate::services::common::base_download_service::placement::fatal_storage_message;
 use crate::services::common::folder_token::FileState;
 use crate::services::common::soulseek_hold_store::{Holder, KEPT_FOR_PREFIX};
 use crate::services::common::{AcquisitionHeld, HeldAcquisition, HeldKind};
@@ -793,6 +794,17 @@ impl HeartAcquisitionCoordinator {
                 }
                 Err(failure) if joined && attempt == 0 => {
                     debug!("The keep of {key} for {user} joined another download ({failure}); it runs again");
+                }
+                Err(failure) if fatal_storage_message(&failure).is_some() => {
+                    let msg = fatal_storage_message(&failure).expect("checked above");
+                    warn!("The keep of {key} for {user} failed due to storage error: {failure}");
+                    if let Some(still) = holds.update(&key, |kept| {
+                        kept.keep_requested
+                            .retain(|asker| !eq_ignore_case(asker.trim(), user.trim()))
+                    }) {
+                        self.hold_row_saying(&still, &msg);
+                    }
+                    return;
                 }
                 Err(failure) => {
                     info!("The audio {user} heard of {key} cannot be had: {failure}");

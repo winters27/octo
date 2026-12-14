@@ -459,3 +459,49 @@ fn an_attempt_end_and_a_put_back_in_either_order_neither_lose_nor_requeue_the_so
         "the end of the attempt it left cannot settle its next one"
     );
 }
+
+#[test]
+fn put_back_music_db_uses_short_backoff_and_persists_wait_count() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("imports-trickle.json");
+    let (now, clock) = moving_clock();
+    let queue = TrickleQueue::new(Some(path.clone()));
+    queue.set_clock(clock);
+    queue.add("alice", &[song("a"), song("b")]);
+
+    let before_slot = queue.last_start_utc();
+    assert_eq!(queue.take_next().expect("a").key, "a");
+    assert!(queue.begin_attempt("alice", "a"));
+    *now.lock() += TimeDelta::seconds(2);
+    queue.put_back_music_db(
+        "alice",
+        "a",
+        "Waiting for MusicBrainz to answer",
+        true,
+        TrickleQueue::MUSIC_DB_BACKOFF,
+    );
+
+    let job = queue.get("alice", "a").expect("a");
+    assert_eq!(job.state, import_track_states::QUEUED);
+    assert_eq!(job.attempts, 0);
+    assert_eq!(job.music_db_waits, 1);
+    assert_eq!(
+        queue.last_start_utc(),
+        before_slot,
+        "pre-download MusicBrainz wait restores last_start instead of burning a 5-min slot"
+    );
+    assert_eq!(
+        queue.next_after_utc(),
+        Some(*now.lock() + TrickleQueue::MUSIC_DB_BACKOFF)
+    );
+
+    // Reloading from disk preserves music_db_waits.
+    let reloaded = TrickleQueue::new(Some(path));
+    assert_eq!(reloaded.get("alice", "a").expect("a").music_db_waits, 1);
+
+    // Legacy JSON without MusicDbWaits defaults to 0.
+    let legacy: super::super::TrickleJob =
+        serde_json::from_str(r#"{"Owner":"alice","Key":"legacy","Title":"T","Artist":"A"}"#)
+            .expect("legacy json deserializes");
+    assert_eq!(legacy.music_db_waits, 0);
+}

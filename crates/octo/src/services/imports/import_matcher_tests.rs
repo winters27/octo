@@ -1435,3 +1435,54 @@ async fn a_list_row_still_matches_catalog_library_copy_when_own_language_mapping
     assert!(matcher.match_tracks(&mut tracks).await);
     assert_eq!(tracks[0].library_id.as_deref(), Some("cat-rice"));
 }
+
+#[tokio::test]
+async fn outage_hold_releases_isrc_after_max_outage_rounds_without_deadlocking() {
+    let matcher =
+        matcher_over(vec![]).with_isrc_recordings(Arc::new(|_isrc: String| Box::pin(async { None })));
+    let song = with_isrc(track("Portishead", "Roads", Some(305), None), "GBAAA9400010");
+
+    // Rounds 1 and 2 hold the song in waiting_on_music_database and answer Unanswered.
+    for round in 1..ImportMatcher::MAX_ISRC_OUTAGE_ROUNDS {
+        assert_eq!(
+            matcher.owned_by_isrc("alice", &song).await,
+            IsrcOwnership::Unanswered,
+            "round {round} still holds"
+        );
+        assert_eq!(
+            matcher.waiting_on_music_database(std::slice::from_ref(&song)),
+            HashSet::from([0]),
+            "round {round} stays in waiting_on_music_database"
+        );
+    }
+
+    // Round 3 reaches MAX_ISRC_OUTAGE_ROUNDS: released from outage hold and returns Missing.
+    assert_eq!(
+        matcher.owned_by_isrc("alice", &song).await,
+        IsrcOwnership::Missing,
+        "round 3 releases the ISRC so the import queue moves forward"
+    );
+    assert!(
+        matcher
+            .waiting_on_music_database(std::slice::from_ref(&song))
+            .is_empty(),
+        "released ISRC is no longer held in waiting_on_music_database"
+    );
+}
+
+#[tokio::test]
+async fn isrc_lookup_gave_up_resolves_as_empty_instead_of_unanswered() {
+    use crate::services::fingerprint::music_brainz_client::{MusicBrainzClient, code_question};
+
+    let client = Arc::new(MusicBrainzClient::with_base_url(
+        url::Url::parse("http://127.0.0.1:9/ws/2/").expect("parses"),
+    ));
+    let question = code_question("GBAAA9999999").expect("valid isrc");
+    client.leave_settled(&question, None, std::time::Duration::from_secs(1));
+    let ask = isrc_recordings_from(client);
+    assert_eq!(
+        ask("GBAAA9999999".into()).await,
+        Some(Vec::new()),
+        "GaveUp from MusicBrainz must resolve as empty, never None"
+    );
+}

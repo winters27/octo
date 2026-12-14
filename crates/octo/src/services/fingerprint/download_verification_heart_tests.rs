@@ -1280,3 +1280,182 @@ async fn a_hold_filed_for_the_shim_names_its_video_whichever_way_it_was_heard() 
         "every hold waits for a round, one of them with no video"
     );
 }
+
+struct BusyCatalog;
+
+#[async_trait]
+impl CatalogQuestions for BusyCatalog {
+    async fn album_search(&self, _: &str, _: &str, _: Lane) -> DeezerAsked<Vec<CatalogAlbumHit>> {
+        DeezerAsked::Busy
+    }
+
+    async fn album(&self, _: &str, _: Lane) -> DeezerAsked<(CatalogAlbum, Vec<CatalogTrack>)> {
+        DeezerAsked::Busy
+    }
+}
+
+#[tokio::test]
+async fn import_allow_catalog_fallback_proceeds_names_only_on_musicbrainz_and_deezer_busy() {
+    let mb_server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&mb_server)
+        .await;
+    let base = Url::parse(&format!("{}/ws/2/", mb_server.uri())).expect("parses");
+    let quick = Duration::from_millis(5);
+    let music_brainz =
+        Arc::new(MusicBrainzClient::with_base_url(base).with_pace(quick, Duration::from_millis(200), quick));
+    let heart = heart(Duration::from_millis(10), Some(music_brainz)).await;
+    let id = heart.rig.registry.register(SoulseekRouting {
+        isrc: Some("GBAYE0601465".into()),
+        ..help(Some(139))
+    });
+    let holder = Holder {
+        user: "alice".into(),
+        ..Default::default()
+    };
+
+    // MusicBrainz busy: without fallback Import holds; with fallback Import proceeds names_only.
+    let mut prints = ClipPrints::default();
+    let (held, _, _) = heart
+        .service
+        .build_heart_gate_for_with_fallback(
+            "soulseek",
+            &id,
+            &holder,
+            AcquisitionOrigin::Import,
+            &mut prints,
+            None,
+            None,
+            None,
+            ClipAsk::default(),
+            false,
+        )
+        .await;
+    assert!(matches!(
+        held,
+        GateBuild::Hold {
+            waiting_for: WaitingFor::MusicBrainz,
+            ..
+        }
+    ));
+
+    let (ready, _, _) = heart
+        .service
+        .build_heart_gate_for_with_fallback(
+            "soulseek",
+            &id,
+            &holder,
+            AcquisitionOrigin::Import,
+            &mut prints,
+            None,
+            None,
+            None,
+            ClipAsk::default(),
+            true,
+        )
+        .await;
+    match ready {
+        GateBuild::Ready(gate) => {
+            assert!(gate.r.expect("r").names_only, "fallback must set names_only");
+        }
+        other => panic!("expected Ready names_only fallback on MusicBrainz busy, got {other:?}"),
+    }
+
+    // Heart origin must NEVER fall back even if allow_catalog_fallback is true.
+    let (heart_held, _, _) = heart
+        .service
+        .build_heart_gate_for_with_fallback(
+            "soulseek",
+            &id,
+            &holder,
+            AcquisitionOrigin::Heart,
+            &mut prints,
+            None,
+            None,
+            None,
+            ClipAsk::default(),
+            true,
+        )
+        .await;
+    assert!(matches!(
+        heart_held,
+        GateBuild::Hold {
+            waiting_for: WaitingFor::MusicBrainz,
+            ..
+        }
+    ));
+
+    // Deezer busy: without fallback Import holds; with fallback Import proceeds names_only.
+    let mb_empty = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&mb_empty)
+        .await;
+    let base_empty = Url::parse(&format!("{}/ws/2/", mb_empty.uri())).expect("parses");
+    let mb_none = Arc::new(MusicBrainzClient::with_base_url(base_empty).with_pace(
+        quick,
+        Duration::from_millis(200),
+        quick,
+    ));
+    let mut parts = heart.service.heart.get().expect("parts").clone();
+    parts.catalog = Arc::new(BusyCatalog);
+    let deezer_service = Arc::new(DownloadVerificationService::new(
+        Arc::new(AudioFingerprinter::new()),
+        heart.service.client.clone(),
+        heart.settings.clone(),
+        Some(mb_none),
+        None,
+    ));
+    deezer_service.use_heart(parts);
+    let no_isrc_id = heart.rig.registry.register(SoulseekRouting {
+        album: Some("Help!".into()),
+        ..help(Some(139))
+    });
+
+    let (dz_held, _, _) = deezer_service
+        .build_heart_gate_for_with_fallback(
+            "soulseek",
+            &no_isrc_id,
+            &holder,
+            AcquisitionOrigin::Import,
+            &mut prints,
+            None,
+            None,
+            None,
+            ClipAsk::default(),
+            false,
+        )
+        .await;
+    assert!(matches!(
+        dz_held,
+        GateBuild::Hold {
+            waiting_for: WaitingFor::Deezer,
+            ..
+        }
+    ));
+
+    let (dz_ready, _, _) = deezer_service
+        .build_heart_gate_for_with_fallback(
+            "soulseek",
+            &no_isrc_id,
+            &holder,
+            AcquisitionOrigin::Import,
+            &mut prints,
+            None,
+            None,
+            None,
+            ClipAsk::default(),
+            true,
+        )
+        .await;
+    match dz_ready {
+        GateBuild::Ready(gate) => {
+            assert!(
+                gate.r.expect("r").names_only,
+                "Deezer fallback must set names_only"
+            );
+        }
+        other => panic!("expected Ready names_only fallback on Deezer busy, got {other:?}"),
+    }
+}

@@ -9,7 +9,6 @@ use futures::future::BoxFuture;
 use octo_core::common::Clock;
 use octo_core::common::acquisition_tracker::user_safe;
 use octo_core::common::dotnet::{eq_ignore_case, to_lower_invariant};
-use octo_core::fingerprint::heart_gate::AcquisitionOrigin;
 use octo_core::settings::{HeartDownloadSource, SettingsStore};
 use octo_core::soulseek::soulseek_link::SoulseekLinkState;
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
@@ -37,6 +36,26 @@ use crate::services::spotiflac::SpotiflacClient;
 #[error("{0}")]
 pub struct TrickleHeld(pub String);
 
+/// Why a trickle job could not start yet and was put back to check later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CheckLaterReason {
+    MusicBrainz,
+    Deezer,
+    LibraryUnread,
+    #[default]
+    Other,
+}
+
+impl CheckLaterReason {
+    pub fn is_music_db(self) -> bool {
+        matches!(self, Self::MusicBrainz | Self::Deezer)
+    }
+}
+
+/// How many MusicBrainz or Deezer unanswered waits an import song tolerates before falling back
+/// to name-based matching instead of stalling the queue indefinitely.
+pub const MAX_IMPORT_MB_WAITS: u32 = 3;
+
 /// A job whose song could not be checked yet (the music database did not answer, or the
 /// library could not be read): put back with these words, to be checked again on a later turn.
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +65,7 @@ pub struct TrickleCheckLater {
     /// Whether it gives its turn back, so the next song may start at once: when only songs like
     /// it wait, not when every song would wait the same way.
     pub turn_back: bool,
+    pub reason: CheckLaterReason,
 }
 
 /// What a job says while its song is checked against the music database.
@@ -424,19 +444,27 @@ impl TrickleWorker {
                         Some(&job.title),
                         job.album.as_deref(),
                     );
+                    let allow_catalog_fallback = job.music_db_waits >= MAX_IMPORT_MB_WAITS;
+                    if allow_catalog_fallback {
+                        queue.say_while_running(&job.owner, &job.key, "Searching by track name");
+                    }
                     // An import whose identity MusicBrainz could not answer comes back as
                     // TrickleCheckLater, and is put back for its next turn.
-                    hearts
-                        .acquire_track_for(
+                    if let Err(err) = hearts
+                        .acquire_track_for_import(
                             provider,
                             &external_id,
                             Some(&job.owner),
-                            None,
                             &target,
-                            AcquisitionOrigin::Import,
-                            None,
+                            allow_catalog_fallback,
                         )
-                        .await?;
+                        .await
+                    {
+                        if err.downcast_ref::<TrickleCheckLater>().is_some() {
+                            tracker.leave_row(provider, &external_id, &job.owner);
+                        }
+                        return Err(err);
+                    }
                     Ok(key)
                 })
             }),
@@ -597,6 +625,10 @@ impl TrickleWorker {
         let next = match self.queue.last_start_utc() {
             None => now,
             Some(last) => last + TimeDelta::microseconds((3600.0 / f64::from(per_hour) * 1_000_000.0) as i64),
+        };
+        let next = match self.queue.next_after_utc() {
+            Some(after) if after > next => after,
+            _ => next,
         };
         Some(if next < now { now } else { next })
     }
@@ -764,8 +796,18 @@ impl TrickleWorker {
         .await;
         if let Err(e) = outcome {
             if let Some(later) = e.downcast_ref::<TrickleCheckLater>() {
-                self.queue
-                    .put_back(&job.owner, &job.key, &later.detail, later.turn_back);
+                if later.reason.is_music_db() {
+                    self.queue.put_back_music_db(
+                        &job.owner,
+                        &job.key,
+                        &later.detail,
+                        later.turn_back,
+                        TrickleQueue::MUSIC_DB_BACKOFF,
+                    );
+                } else {
+                    self.queue
+                        .put_back(&job.owner, &job.key, &later.detail, later.turn_back);
+                }
                 info!(
                     "Trickle: '{} - {}' for {} waits ({}); back in the queue.",
                     job.artist, job.title, job.owner, later.detail
@@ -958,11 +1000,13 @@ async fn last_look(
         super::import_matcher::IsrcOwnership::Unanswered => Err(TrickleCheckLater {
             detail: WAITING_FOR_ANSWER.to_string(),
             turn_back: true,
+            reason: CheckLaterReason::MusicBrainz,
         }
         .into()),
         super::import_matcher::IsrcOwnership::LibraryUnread => Err(TrickleCheckLater {
             detail: READING_LIBRARY.to_string(),
             turn_back: false,
+            reason: CheckLaterReason::LibraryUnread,
         }
         .into()),
     }

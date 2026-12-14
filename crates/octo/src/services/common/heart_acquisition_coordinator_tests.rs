@@ -1652,3 +1652,163 @@ mod mornye_steps {
         assert_eq!(with.soulseek_deadline(&steps, 0, None), None);
     }
 }
+
+#[tokio::test]
+async fn storage_write_error_stops_source_loop_without_trying_youtube_or_claiming_heard_gone() {
+    use crate::services::common::base_download_service::placement::{
+        STORAGE_FULL_MESSAGE, StorageWriteError,
+    };
+    use crate::services::gate::gated_fs::OsErrno;
+
+    let queue = new_queue();
+    let tracker = Arc::new(AcquisitionTracker::new(None, Clock::system()));
+    let coordinator = HeartAcquisitionCoordinator::new(
+        store(steps(&[
+            (HeartDownloadSource::Soulseek, true),
+            (HeartDownloadSource::YouTube, true),
+        ])),
+        queue.clone(),
+        Arc::new(FakeDownloads::default()),
+        Arc::new(FakeLidarr::default()),
+        HeartCoordinatorExtras {
+            tracker: Some(tracker.clone()),
+            ..Default::default()
+        },
+    );
+    tracker.begin("soulseek", "disk-full", None, Some("alice"), None, None, None);
+
+    let running = coordinator.clone();
+    let task = tokio::spawn(async move {
+        running
+            .acquire_track_outcome(
+                "soulseek",
+                "disk-full",
+                Some("alice"),
+                None,
+                &AcquisitionTarget::Shared,
+                AcquisitionOrigin::Heart,
+            )
+            .await
+    });
+
+    let first = next_queued(&queue).await.expect("first source queued");
+    assert_eq!(first.source_override, Some(DownloadSource::Soulseek));
+    queue.release(&first);
+    first
+        .completion
+        .try_set_error(anyhow::Error::new(StorageWriteError {
+            user_message: STORAGE_FULL_MESSAGE,
+            errno: Some(OsErrno::NoSpc),
+            detail: "enospc".into(),
+        }));
+
+    let outcome = task.await.expect("joined").expect("outcome");
+    assert_eq!(outcome, TrackOutcome::Failed(STORAGE_FULL_MESSAGE.to_string()));
+    assert!(
+        next_queued(&queue).await.is_none(),
+        "must not burn a second YouTube download after a fatal storage error"
+    );
+    let row = tracker.detail("soulseek:disk-full", Some("alice")).expect("row");
+    assert_eq!(row.state, AcquisitionState::Failed);
+    assert_eq!(row.error.as_deref(), Some(STORAGE_FULL_MESSAGE));
+    assert_ne!(row.error.as_deref(), Some(HEARD_GONE));
+}
+
+#[tokio::test]
+async fn storage_write_error_in_keep_heard_reports_storage_error_instead_of_heard_gone() {
+    use async_trait::async_trait;
+    use octo_core::fingerprint::heart_gate::{
+        ExpectedSeconds, HeardReading, HeardRecord, HeardSource, HeartGate,
+    };
+
+    use crate::services::common::base_download_service::placement::{
+        STORAGE_PERMISSION_MESSAGE, StorageWriteError,
+    };
+    use crate::services::common::soulseek_hold_store::Holder;
+    use crate::services::gate::gated_fs::OsErrno;
+
+    struct HeardGate;
+
+    #[async_trait]
+    impl HeartGates for HeardGate {
+        async fn build(&self, _: &str, _: &str, holder: &Holder, origin: AcquisitionOrigin) -> GateStart {
+            GateStart::Ready(HeartGate {
+                user: holder.user.clone(),
+                origin,
+                r: None,
+                heard: Some(HeardRecord {
+                    heard_at: Utc::now(),
+                    source: HeardSource::Video {
+                        id: "HEARDVID001".into(),
+                        size: Some(1024),
+                        content_type: "audio/mp4".into(),
+                        itag: None,
+                    },
+                    sample_id: None,
+                    seconds: Some(180),
+                    server_made: false,
+                }),
+                heard_seconds: Some(180),
+                expected_seconds: ExpectedSeconds::None,
+                legacy_heard_seconds: None,
+                keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
+                reading: HeardReading::OnlyHeardOrMaster,
+            })
+        }
+    }
+
+    let queue = new_queue();
+    let tracker = Arc::new(AcquisitionTracker::new(None, Clock::system()));
+    let coordinator = HeartAcquisitionCoordinator::new(
+        store(steps(&[(HeartDownloadSource::Soulseek, true)])),
+        queue.clone(),
+        Arc::new(FakeDownloads::default()),
+        Arc::new(FakeLidarr::default()),
+        HeartCoordinatorExtras {
+            tracker: Some(tracker.clone()),
+            gates: Some(Arc::new(HeardGate)),
+            ..Default::default()
+        },
+    );
+    tracker.begin("soulseek", "keep-perm", None, Some("alice"), None, None, None);
+
+    let running = coordinator.clone();
+    let task = tokio::spawn(async move {
+        running
+            .acquire_track_outcome(
+                "soulseek",
+                "keep-perm",
+                Some("alice"),
+                None,
+                &AcquisitionTarget::Shared,
+                AcquisitionOrigin::Heart,
+            )
+            .await
+    });
+
+    // First source fails with a normal peer miss, falling into keep_heard_unlocked.
+    let first = next_queued(&queue).await.expect("first source");
+    queue.release(&first);
+    first.completion.try_set_error(anyhow::anyhow!("no peers"));
+
+    // keep_heard_unlocked enqueues a keeping download which fails with StorageWriteError.
+    let keep_req = next_queued(&queue).await.expect("keep_heard queued");
+    queue.release(&keep_req);
+    keep_req
+        .completion
+        .try_set_error(anyhow::Error::new(StorageWriteError {
+            user_message: STORAGE_PERMISSION_MESSAGE,
+            errno: Some(OsErrno::Acces),
+            detail: "eacces".into(),
+        }));
+
+    let outcome = task.await.expect("joined").expect("outcome");
+    assert_eq!(
+        outcome,
+        TrackOutcome::Failed(STORAGE_PERMISSION_MESSAGE.to_string())
+    );
+    let row = tracker.detail("soulseek:keep-perm", Some("alice")).expect("row");
+    assert_eq!(row.state, AcquisitionState::Failed);
+    assert_eq!(row.error.as_deref(), Some(STORAGE_PERMISSION_MESSAGE));
+    assert_ne!(row.error.as_deref(), Some(HEARD_GONE));
+}

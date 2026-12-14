@@ -1565,3 +1565,162 @@ fn copy_atomic_copies_cleanly_and_leaves_no_partial_target_on_failure() {
         .collect();
     assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
 }
+
+struct LinkIoOps {
+    fail_stat: std::sync::atomic::AtomicBool,
+    fail_rename_noreplace: std::sync::atomic::AtomicBool,
+}
+
+impl FileOps for LinkIoOps {
+    fn stat_at(&self, path: OpPath<'_>) -> Result<FileStat, OpError> {
+        if self.fail_stat.load(Ordering::Acquire) {
+            return Err(OpError::from_errno(OsErrno::Io));
+        }
+        RealFileOps.stat_at(path)
+    }
+
+    fn link_at(&self, _from: OpPath<'_>, _to: OpPath<'_>) -> Result<(), OpError> {
+        Err(OpError::from_errno(OsErrno::Io))
+    }
+
+    fn rename_noreplace_at(&self, from: OpPath<'_>, to: OpPath<'_>) -> Result<(), OpError> {
+        if self.fail_rename_noreplace.load(Ordering::Acquire) {
+            return Err(OpError::from_errno(OsErrno::NoSys));
+        }
+        RealFileOps.rename_noreplace_at(from, to)
+    }
+}
+
+#[test]
+fn link_eio_on_live_mount_normalizes_to_notsup_without_bumping_epoch_and_undo_move_recovers() {
+    let dir = tempdir().expect("tempdir");
+    let music = dir.path().join("music");
+    fs::create_dir_all(&music).expect("music");
+    let src = music.join("src.flac");
+    fs::write(&src, b"audio-bytes").expect("seed src");
+
+    let roots = Roots::new(&music, None);
+    let epoch = Arc::new(AtomicU64::new(1));
+    let ops = Arc::new(LinkIoOps {
+        fail_stat: std::sync::atomic::AtomicBool::new(false),
+        fail_rename_noreplace: std::sync::atomic::AtomicBool::new(true),
+    });
+    let passes = PassSet::new(
+        [make_pass(
+            Target::MusicRoot,
+            &music,
+            Arc::clone(&epoch),
+            &roots,
+            ops.clone(),
+            None,
+        )],
+        roots,
+    )
+    .with_file_ops(ops);
+
+    let err = gated_fs::hard_link(&passes, &src, music.join("dst1.flac")).expect_err("link unsupported");
+    assert_eq!(err.as_root_file().expect("root file").errno, OsErrno::NotSup);
+    assert_eq!(
+        epoch.load(Ordering::Acquire),
+        1,
+        "live mount must not bump lease_epoch"
+    );
+
+    let err = gated_fs::commit_hard_link(&passes, &src, music.join("dst2.flac")).expect_err("commit link");
+    assert_eq!(err.as_root_file().expect("root file").errno, OsErrno::NotSup);
+    assert_eq!(
+        epoch.load(Ordering::Acquire),
+        1,
+        "commit_hard_link must not bump lease_epoch"
+    );
+
+    let backup = music.join(".octo-replacing-1");
+    let moved = gated_fs::rename(&passes, &src, &backup).expect("move to backup");
+    assert!(!src.exists() && backup.exists());
+    gated_fs::undo_move(&moved).expect("undo_move falls through Step 2 Io->NotSup to Step 3 rename");
+    assert_eq!(fs::read(&src).expect("restored"), b"audio-bytes");
+    assert!(!backup.exists());
+    assert_eq!(
+        epoch.load(Ordering::Acquire),
+        1,
+        "undo_move on live mount must not bump lease_epoch"
+    );
+}
+
+#[test]
+fn link_eio_on_dead_disk_still_bumps_epoch_and_aborts() {
+    let dir = tempdir().expect("tempdir");
+    let music = dir.path().join("music");
+    fs::create_dir_all(&music).expect("music");
+    let src = music.join("src.flac");
+    fs::write(&src, b"audio-bytes").expect("seed src");
+
+    let roots = Roots::new(&music, None);
+    let epoch = Arc::new(AtomicU64::new(1));
+    let ops = Arc::new(LinkIoOps {
+        fail_stat: std::sync::atomic::AtomicBool::new(true),
+        fail_rename_noreplace: std::sync::atomic::AtomicBool::new(true),
+    });
+    let passes = PassSet::new(
+        [make_pass(
+            Target::MusicRoot,
+            &music,
+            Arc::clone(&epoch),
+            &roots,
+            ops.clone(),
+            None,
+        )],
+        roots.clone(),
+    )
+    .with_file_ops(ops.clone());
+
+    let before = epoch.load(Ordering::Acquire);
+    let err = gated_fs::hard_link(&passes, &src, music.join("dst.flac")).expect_err("dead disk");
+    assert_eq!(err.as_root_file().expect("root file").errno, OsErrno::Io);
+    assert!(
+        epoch.load(Ordering::Acquire) > before,
+        "dead disk hard_link must bump lease_epoch"
+    );
+
+    let before = epoch.load(Ordering::Acquire);
+    let passes2 = PassSet::new(
+        [make_pass(
+            Target::MusicRoot,
+            &music,
+            Arc::clone(&epoch),
+            &roots,
+            ops.clone(),
+            None,
+        )],
+        roots.clone(),
+    )
+    .with_file_ops(ops.clone());
+    let err = gated_fs::commit_hard_link(&passes2, &src, music.join("dst2.flac")).expect_err("dead disk");
+    assert_eq!(err.as_root_file().expect("root file").errno, OsErrno::Io);
+    assert!(
+        epoch.load(Ordering::Acquire) > before,
+        "dead disk commit_hard_link must bump lease_epoch"
+    );
+
+    let before = epoch.load(Ordering::Acquire);
+    let passes3 = PassSet::new(
+        [make_pass(
+            Target::MusicRoot,
+            &music,
+            Arc::clone(&epoch),
+            &roots,
+            ops.clone(),
+            None,
+        )],
+        roots,
+    )
+    .with_file_ops(ops);
+    let backup = music.join(".octo-replacing-dead");
+    let moved = gated_fs::rename(&passes3, &src, &backup).expect("rename before disconnect");
+    let err = gated_fs::undo_move(&moved).expect_err("dead disk undo_move must abort");
+    assert_eq!(err.as_root_file().expect("root file").errno, OsErrno::Io);
+    assert!(
+        epoch.load(Ordering::Acquire) > before,
+        "dead disk undo_move must bump lease_epoch"
+    );
+}

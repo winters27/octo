@@ -1484,3 +1484,228 @@ async fn an_install_from_before_the_two_switches_keeps_its_download_lyrics() {
     assert!(download_queues_lyrics(true, None).await);
     assert!(!download_queues_lyrics(false, None).await);
 }
+
+struct RcloneLinkIoOps {
+    read_opens: std::sync::atomic::AtomicUsize,
+    rename_xdev: std::sync::atomic::AtomicBool,
+}
+
+impl crate::services::gate::gated_fs::FileOps for RcloneLinkIoOps {
+    fn open_at(
+        &self,
+        path: crate::services::gate::gated_fs::OpPath<'_>,
+        mode: crate::services::gate::gated_fs::OpenMode,
+    ) -> Result<std::fs::File, crate::services::gate::gated_fs::OpError> {
+        if mode == crate::services::gate::gated_fs::OpenMode::Read {
+            self.read_opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        crate::services::gate::gated_fs::RealFileOps.open_at(path, mode)
+    }
+
+    fn link_at(
+        &self,
+        _from: crate::services::gate::gated_fs::OpPath<'_>,
+        _to: crate::services::gate::gated_fs::OpPath<'_>,
+    ) -> Result<(), crate::services::gate::gated_fs::OpError> {
+        Err(crate::services::gate::gated_fs::OpError::from_errno(
+            crate::services::gate::gated_fs::OsErrno::Io,
+        ))
+    }
+
+    fn rename_at(
+        &self,
+        from: crate::services::gate::gated_fs::OpPath<'_>,
+        to: crate::services::gate::gated_fs::OpPath<'_>,
+    ) -> Result<(), crate::services::gate::gated_fs::OpError> {
+        if self.rename_xdev.load(std::sync::atomic::Ordering::SeqCst)
+            && from.display_path().file_name().and_then(|n| n.to_str()) == Some("xdev.flac")
+        {
+            return Err(crate::services::gate::gated_fs::OpError::from_errno(
+                crate::services::gate::gated_fs::OsErrno::XDev,
+            ));
+        }
+        crate::services::gate::gated_fs::RealFileOps.rename_at(from, to)
+    }
+}
+
+#[test]
+fn rclone_link_eio_succeeds_across_all_placement_sites_with_zero_copy_and_no_clobber() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+    use crate::services::gate::gated_fs::PassSet;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let music = dir.path().join("music");
+    let staging = music.join(".octo-incoming");
+    std::fs::create_dir_all(&staging).expect("staging");
+
+    let epoch = Arc::new(AtomicU64::new(1));
+    let ops = Arc::new(RcloneLinkIoOps {
+        read_opens: AtomicUsize::new(0),
+        rename_xdev: AtomicBool::new(false),
+    });
+    let passes = PassSet::music_root_for_tests(&music, Arc::clone(&epoch), ops.clone());
+
+    // 1. commit_move_file (move_file_impl): zero data copy, no clobber.
+    let src1 = staging.join("a.flac");
+    let dst1 = music.join("a.flac");
+    std::fs::write(&src1, b"track-1").expect("seed src1");
+    placement::commit_move_file(
+        &passes,
+        &staging,
+        &src1.to_string_lossy(),
+        &dst1.to_string_lossy(),
+    )
+    .expect("commit_move_file succeeds via claim+rename");
+    assert_eq!(std::fs::read(&dst1).expect("dst1"), b"track-1");
+    assert!(!src1.exists());
+    assert_eq!(
+        ops.read_opens.load(Ordering::SeqCst),
+        0,
+        "zero data copy on move_file_impl"
+    );
+
+    let clobber_src = staging.join("clobber.flac");
+    std::fs::write(&clobber_src, b"new-bytes").expect("seed clobber");
+    let err = placement::commit_move_file(
+        &passes,
+        &staging,
+        &clobber_src.to_string_lossy(),
+        &dst1.to_string_lossy(),
+    )
+    .expect_err("must never clobber existing file");
+    assert!(err.is_already_exists(), "{err:?}");
+    assert_eq!(std::fs::read(&dst1).expect("unchanged"), b"track-1");
+
+    // 2. replace_same_song_commit: zero data copy via claim+rename.
+    let src2 = staging.join("better.flac");
+    std::fs::write(&src2, b"track-1-upgraded").expect("seed src2");
+    placement::replace_same_song_commit(
+        &passes,
+        &staging,
+        &dst1.to_string_lossy(),
+        &src2.to_string_lossy(),
+    )
+    .expect("replace_same_song_commit succeeds via claim+rename");
+    assert_eq!(std::fs::read(&dst1).expect("replaced"), b"track-1-upgraded");
+    assert!(!src2.exists());
+    assert_eq!(
+        ops.read_opens.load(Ordering::SeqCst),
+        0,
+        "zero data copy on replace_same_song_commit"
+    );
+
+    // 3. copy_new_with_pass: falls back cleanly without clobbering.
+    let dst_copy = music.join("copied.flac");
+    placement::copy_new_with_pass(&passes, &dst1, &dst_copy).expect("copy_new_with_pass succeeds");
+    assert_eq!(std::fs::read(&dst_copy).expect("copied"), b"track-1-upgraded");
+    let err = placement::copy_new_with_pass(&passes, &dst1, &dst_copy).expect_err("no clobber");
+    assert!(err.is_already_exists(), "{err:?}");
+
+    // 4. Cross-device rename fallback: when link gives NotSup and rename gives XDev, falls back to copy.
+    ops.read_opens.store(0, Ordering::SeqCst);
+    ops.rename_xdev.store(true, Ordering::SeqCst);
+    let src_xdev = staging.join("xdev.flac");
+    let dst_xdev = music.join("xdev.flac");
+    std::fs::write(&src_xdev, b"cross-mount").expect("seed xdev");
+    placement::commit_move_file(
+        &passes,
+        &staging,
+        &src_xdev.to_string_lossy(),
+        &dst_xdev.to_string_lossy(),
+    )
+    .expect("falls back to cross-device copy when rename returns EXDEV");
+    assert_eq!(std::fs::read(&dst_xdev).expect("xdev dst"), b"cross-mount");
+    assert!(!src_xdev.exists());
+    assert!(
+        ops.read_opens.load(Ordering::SeqCst) > 0,
+        "cross-device fallback copied data"
+    );
+
+    assert_eq!(
+        epoch.load(Ordering::Acquire),
+        1,
+        "live mount never bumped lease_epoch"
+    );
+}
+
+#[test]
+fn fatal_storage_message_classifies_storage_errors_and_ignores_not_found() {
+    use crate::services::common::base_download_service::placement::{
+        STORAGE_FULL_MESSAGE, STORAGE_PERMISSION_MESSAGE, STORAGE_UNREACHABLE_MESSAGE,
+        STORAGE_WRITE_FAILED_MESSAGE, StorageWriteError, fatal_storage_message,
+    };
+    use crate::services::common::track_acquisition_queue::QueueGateClosed;
+    use crate::services::gate::gated_fs::{OsErrno, RootFileError, Target};
+
+    let root_err = |errno: OsErrno, io: std::io::Error| {
+        anyhow::Error::new(RootFileError {
+            target: Target::MusicRoot,
+            errno,
+            op: "create_new",
+            path: PathBuf::from("/music/song.flac"),
+            source: io,
+        })
+    };
+
+    assert_eq!(
+        fatal_storage_message(&root_err(
+            OsErrno::NoSpc,
+            std::io::Error::from(std::io::ErrorKind::StorageFull)
+        ))
+        .as_deref(),
+        Some(STORAGE_FULL_MESSAGE)
+    );
+    assert_eq!(
+        fatal_storage_message(&root_err(
+            OsErrno::Acces,
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+        ))
+        .as_deref(),
+        Some(STORAGE_PERMISSION_MESSAGE)
+    );
+    assert_eq!(
+        fatal_storage_message(&root_err(
+            OsErrno::Other(None),
+            std::io::Error::from(std::io::ErrorKind::ReadOnlyFilesystem)
+        ))
+        .as_deref(),
+        Some(STORAGE_PERMISSION_MESSAGE)
+    );
+    assert_eq!(
+        fatal_storage_message(&root_err(OsErrno::Io, std::io::Error::other("io"))).as_deref(),
+        Some(STORAGE_WRITE_FAILED_MESSAGE)
+    );
+    assert_eq!(
+        fatal_storage_message(&anyhow::Error::new(QueueGateClosed {
+            target: Target::MusicRoot,
+            line: "music folder gone".into(),
+        }))
+        .as_deref(),
+        Some(STORAGE_UNREACHABLE_MESSAGE)
+    );
+    assert_eq!(
+        fatal_storage_message(&anyhow::Error::new(StorageWriteError {
+            user_message: STORAGE_FULL_MESSAGE,
+            errno: Some(OsErrno::NoSpc),
+            detail: "enospc".into(),
+        }))
+        .as_deref(),
+        Some(STORAGE_FULL_MESSAGE)
+    );
+    assert_eq!(
+        fatal_storage_message(&root_err(
+            OsErrno::NoEnt,
+            std::io::Error::from(std::io::ErrorKind::NotFound)
+        )),
+        None,
+        "NoEnt must never be treated as a fatal storage write error"
+    );
+    assert_eq!(
+        StorageWriteError::from_placement_error(&root_err(
+            OsErrno::NoEnt,
+            std::io::Error::from(std::io::ErrorKind::NotFound)
+        )),
+        None
+    );
+}

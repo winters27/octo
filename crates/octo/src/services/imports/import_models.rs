@@ -212,6 +212,13 @@ pub struct TrickleJob {
     /// True when `seconds` is only the YouTube upload's listed video duration.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub video_length_only: bool,
+    /// How many times MusicBrainz or Deezer could not answer before this song could start.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub music_db_waits: u32,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl Default for TrickleJob {
@@ -234,6 +241,7 @@ impl Default for TrickleJob {
             started_utc: None,
             video_id: None,
             video_length_only: false,
+            music_db_waits: 0,
         }
     }
 }

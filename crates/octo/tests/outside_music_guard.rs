@@ -332,7 +332,11 @@ const FIRST: [(&str, &str, &str); 6] = [
     ),
 ];
 
-const MOVERS: [(&str, &str); 41] = [
+const MOVERS: [(&str, &str); 42] = [
+    (
+        "services/common/base_download_service/placement.rs",
+        "claim_and_rename_gated",
+    ),
     (
         "services/common/base_download_service/placement.rs",
         "copy_into_place_gated",

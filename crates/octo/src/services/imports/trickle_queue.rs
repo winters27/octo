@@ -77,6 +77,9 @@ struct State {
     last_start: Option<DateTime<Utc>>,
     /// `last_start` before the latest `take_next`, so a song put back gives its turn back.
     start_before: Option<DateTime<Utc>>,
+    /// Short backoff floor set when a pre-download music-database check puts a song back
+    /// without consuming a full trickle pacing slot.
+    next_after: Option<DateTime<Utc>>,
     /// The song `take_next` handed out that has not begun its attempt yet: it is still being
     /// checked, so taking back its list, or skipping it, takes it back too.
     checking: Option<String>,
@@ -100,6 +103,10 @@ fn key_of(owner: &str, key: &str) -> String {
 }
 
 impl TrickleQueue {
+    /// Short backoff when a song is put back before its download starts because MusicBrainz or
+    /// Deezer did not answer, avoiding burning a full trickle pacing slot.
+    pub const MUSIC_DB_BACKOFF: TimeDelta = TimeDelta::seconds(20);
+
     /// No path keeps the queue in memory only, as the tests build it.
     pub fn new(path: Option<PathBuf>) -> Self {
         let mut state = State {
@@ -107,6 +114,7 @@ impl TrickleQueue {
             paused: DotnetDictionary::new(),
             last_start: None,
             start_before: None,
+            next_after: None,
             checking: None,
         };
         if let Some(path) = path.as_deref().filter(|p| p.exists()) {
@@ -276,6 +284,7 @@ impl TrickleQueue {
         let next = job.clone();
         state.start_before = state.last_start;
         state.last_start = Some(now);
+        state.next_after = None;
         state.checking = Some(key);
         self.write(&state);
         Some(next)
@@ -368,6 +377,56 @@ impl TrickleQueue {
             }
         }
         self.write(&state);
+    }
+
+    /// Gives back a running song that waited on MusicBrainz or Deezer before a download started:
+    /// increments `music_db_waits`, and when `turn_back` is true after `begin_attempt` restores
+    /// `last_start` with only a short backoff instead of consuming a full trickle pacing slot.
+    pub fn put_back_music_db(
+        &self,
+        owner: &str,
+        key: &str,
+        detail: &str,
+        turn_back: bool,
+        backoff: TimeDelta,
+    ) {
+        let now = self.now();
+        let mut state = self.state.lock();
+        let id = key_of(owner, key);
+        let checked = state.checking.as_deref() == Some(id.as_str());
+        let Some(job) = state
+            .jobs
+            .get_mut(&id)
+            .filter(|job| job.state == import_track_states::DOWNLOADING)
+        else {
+            return;
+        };
+        job.state = import_track_states::QUEUED.to_string();
+        job.detail = Some(detail.to_string());
+        job.queued_utc = now;
+        job.updated_utc = now;
+        job.music_db_waits = job.music_db_waits.saturating_add(1);
+        if !checked {
+            job.attempts = (job.attempts - 1).max(0);
+            job.acquisition_key = None;
+            let restored = state.start_before.take();
+            if turn_back {
+                state.last_start = restored;
+                state.next_after = Some(now + backoff);
+            }
+        } else {
+            state.checking = None;
+            let restored = state.start_before.take();
+            if turn_back {
+                state.last_start = restored;
+            }
+        }
+        self.write(&state);
+    }
+
+    /// Earliest instant a short-backoff retry may start, if one is active.
+    pub fn next_after_utc(&self) -> Option<DateTime<Utc>> {
+        self.state.lock().next_after
     }
 
     /// Sets the words on queued songs, each named by its owner and key, with one write: None

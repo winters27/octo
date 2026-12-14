@@ -167,7 +167,7 @@ pub(crate) use placement::{
     Filed, PLACEMENT, RecoveryReport, choose_loose, copy_under_way_with_pass, file_values, mapping_at,
     recover_replacements, values_from_tags,
 };
-pub use placement::{LayoutChoice, Placement, Placing};
+pub use placement::{LayoutChoice, Placement, Placing, StorageWriteError};
 pub use tagging::{CatalogBlanks, MeterPreview};
 
 /// The name a download was asked for under, captured before anything corrects it.
@@ -3627,6 +3627,9 @@ impl BaseDownloadService {
                 }
             },
         };
+        if let Some(storage) = placement.storage_error {
+            return Err(anyhow::Error::new(storage));
+        }
         if let Some(why) = placement.failed.as_deref() {
             anyhow::bail!("The song could not be filed in the library: {why}");
         }

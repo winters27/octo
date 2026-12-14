@@ -1586,6 +1586,26 @@ impl PassSet {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn music_root_for_tests(
+        root: &Path,
+        lease_epoch: Arc<AtomicU64>,
+        ops: Arc<dyn FileOps>,
+    ) -> Self {
+        let roots = Roots::new(root, None);
+        let root_dir = Arc::new(RootDir::open(root).expect("open test root"));
+        let issued_epoch = lease_epoch.load(Ordering::Acquire);
+        let pass = GatePass::new(
+            Target::MusicRoot,
+            root.to_path_buf(),
+            root_dir,
+            lease_epoch,
+            issued_epoch,
+        )
+        .with_file_ops(Arc::clone(&ops));
+        Self::new([pass], roots).with_file_ops(ops)
+    }
+
     /// Attaches a violation sink that records undeclared `NeedsGate`, escaped `..`, and unrooted
     /// refusals.
     #[allow(dead_code)]
@@ -2003,6 +2023,16 @@ impl MadeLocation {
         }
     }
 
+    fn parent_op_path(&self) -> Option<OpPath<'_>> {
+        match self {
+            Self::Rooted { root_dir, rel, .. } => Some(OpPath::Rooted {
+                root: root_dir,
+                rel: rel.parent().unwrap_or_else(|| Path::new("")),
+            }),
+            Self::Unrooted { path } => path.parent().map(OpPath::Unrooted),
+        }
+    }
+
     fn full_path(&self) -> PathBuf {
         match self {
             Self::Rooted { root, rel, .. } => {
@@ -2167,6 +2197,20 @@ fn resolve_location<A: GateAccess + ?Sized>(access: &A, path: &Path) -> Result<M
                 })
             }
         }
+    }
+}
+
+fn normalize_link_error(ops: &dyn FileOps, from: &MadeLocation, to: &MadeLocation, err: OpError) -> OpError {
+    if err.errno != OsErrno::Io {
+        return err;
+    }
+    let Some(to_parent) = to.parent_op_path() else {
+        return err;
+    };
+    if ops.stat_at(from.as_op_path()).is_ok() && ops.stat_at(to_parent).is_ok() {
+        OpError::from_errno(OsErrno::NotSup)
+    } else {
+        err
     }
 }
 
@@ -2600,7 +2644,10 @@ pub fn hard_link<A: GateAccess + ?Sized>(
     let to_loc = resolve_location(access, to.as_ref())?;
     let ops = access.file_ops();
     ops.link_at(from_loc.as_op_path(), to_loc.as_op_path())
-        .map_err(|err| map_two_path_err("hard_link", &from_loc, &to_loc, err))?;
+        .map_err(|err| {
+            let err = normalize_link_error(ops.as_ref(), &from_loc, &to_loc, err);
+            map_two_path_err("hard_link", &from_loc, &to_loc, err)
+        })?;
     report_at(access, || {
         to_loc.rooted_abs().map(|path| MusicEvent::Linked { path })
     });
@@ -2618,7 +2665,10 @@ pub fn commit_hard_link<A: CreateAccess + ?Sized>(
     let committed = build_committed_pass(access, &to_loc)?;
     let ops = access.file_ops();
     ops.link_at(from_loc.as_op_path(), to_loc.as_op_path())
-        .map_err(|err| map_two_path_err("commit_hard_link", &from_loc, &to_loc, err))?;
+        .map_err(|err| {
+            let err = normalize_link_error(ops.as_ref(), &from_loc, &to_loc, err);
+            map_two_path_err("commit_hard_link", &from_loc, &to_loc, err)
+        })?;
     report_at(access, || {
         to_loc.rooted_abs().map(|path| MusicEvent::Linked { path })
     });
@@ -3369,7 +3419,10 @@ pub fn undo_move(made: &Made) -> Result<(), GatedFsError> {
 
     // Step 2: atomic link + unlink for files (NFS, FUSE with LINK, portable backend).
     if !is_dir {
-        match ops.link_at(hidden.as_op_path(), dest.as_op_path()) {
+        match ops
+            .link_at(hidden.as_op_path(), dest.as_op_path())
+            .map_err(|err| normalize_link_error(ops.as_ref(), hidden, dest, err))
+        {
             Ok(()) => {
                 if let Err(uerr) = ops.unlink_at(hidden.as_op_path()) {
                     hidden.bump_if_lost_disk(uerr.errno);

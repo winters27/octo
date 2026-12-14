@@ -833,6 +833,7 @@ async fn a_job_put_back_for_a_check_is_queued_again_and_says_why() {
                 Err(TrickleCheckLater {
                     detail: CHECKING.to_string(),
                     turn_back: true,
+                    reason: CheckLaterReason::MusicBrainz,
                 }
                 .into())
             })
@@ -856,6 +857,7 @@ async fn three_turns_while_the_music_database_is_busy_fetch_nothing() {
                 Err(TrickleCheckLater {
                     detail: CHECKING.to_string(),
                     turn_back: true,
+                    reason: CheckLaterReason::MusicBrainz,
                 }
                 .into())
             })
@@ -957,6 +959,7 @@ async fn a_song_taken_back_while_it_is_checked_never_starts_and_never_comes_back
                 Err(TrickleCheckLater {
                     detail: WAITING_FOR_ANSWER.to_string(),
                     turn_back: true,
+                    reason: CheckLaterReason::MusicBrainz,
                 }
                 .into())
             })
@@ -1002,6 +1005,7 @@ async fn a_song_put_back_while_the_library_cannot_be_read_waits_for_its_next_tur
                 Err(TrickleCheckLater {
                     detail: READING_LIBRARY.to_string(),
                     turn_back: false,
+                    reason: CheckLaterReason::LibraryUnread,
                 }
                 .into())
             })
@@ -1125,6 +1129,7 @@ async fn a_song_put_back_while_a_tick_works_out_the_hold_is_not_taken_again_in_t
                 Err(TrickleCheckLater {
                     detail: WAITING_FOR_ANSWER.to_string(),
                     turn_back: true,
+                    reason: CheckLaterReason::MusicBrainz,
                 }
                 .into())
             })
@@ -1389,4 +1394,259 @@ async fn while_saves_are_off_the_trickle_takes_nothing_stamps_nothing_and_says_w
     set_outside_music(&rig.settings, OutsideMusic::StreamAndSave);
     assert!(rig.tick().await);
     assert_eq!(*rig.started.lock(), ["a"]);
+}
+
+#[tokio::test]
+async fn pre_download_music_db_check_later_uses_short_backoff_and_falls_back_after_limit() {
+    let rig = rig();
+    let waits_seen = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let seen = waits_seen.clone();
+    let queue_ref = rig.queue.clone();
+    let rows_ref = rig.rows.clone();
+    rig.worker.configure(move |seams| {
+        seams.start = Arc::new(move |job| {
+            let seen = seen.clone();
+            let queue_ref = queue_ref.clone();
+            let rows_ref = rows_ref.clone();
+            Box::pin(async move {
+                seen.lock().push(job.music_db_waits);
+                if job.music_db_waits < MAX_IMPORT_MB_WAITS {
+                    return Err(TrickleCheckLater {
+                        detail: WAITING_FOR_ANSWER.to_string(),
+                        turn_back: true,
+                        reason: CheckLaterReason::MusicBrainz,
+                    }
+                    .into());
+                }
+                let key = format!("soulseek:{}", job.key);
+                queue_ref.say_while_running(&job.owner, &job.key, "Searching by track name");
+                rows_ref
+                    .lock()
+                    .insert(key.clone(), row(&key, AcquisitionState::Done));
+                Ok(key)
+            })
+        });
+    });
+    rig.add(&["a"]);
+
+    for round in 1..=MAX_IMPORT_MB_WAITS {
+        assert!(rig.tick().await, "round {round} starts");
+        let job = rig.queue.get("alice", "a").expect("a");
+        assert_eq!(job.state, import_track_states::QUEUED);
+        assert_eq!(job.music_db_waits, round);
+        assert_eq!(job.attempts, 0);
+        // Short backoff blocks immediate re-pick within 10s, without burning a 5-min slot.
+        rig.advance(TimeDelta::seconds(10));
+        assert!(!rig.tick().await, "short backoff still active at 10s");
+        rig.advance(TimeDelta::seconds(15));
+    }
+
+    // Round 4 (music_db_waits == MAX_IMPORT_MB_WAITS) proceeds via fallback.
+    assert!(rig.tick().await, "fallback round starts");
+    let job = rig.queue.get("alice", "a").expect("a");
+    assert_eq!(job.state, import_track_states::DONE);
+    assert_ne!(job.detail.as_deref(), Some(WAITING_FOR_ANSWER));
+    assert_eq!(*waits_seen.lock(), vec![0, 1, 2, 3]);
+}
+
+#[tokio::test]
+async fn library_unread_check_later_does_not_increment_music_db_waits() {
+    let rig = rig();
+    rig.worker.configure(|seams| {
+        seams.owned = Arc::new(|_| {
+            Box::pin(async {
+                Err(TrickleCheckLater {
+                    detail: READING_LIBRARY.to_string(),
+                    turn_back: false,
+                    reason: CheckLaterReason::LibraryUnread,
+                }
+                .into())
+            })
+        });
+    });
+    rig.add(&["a"]);
+    assert!(rig.tick().await);
+    let job = rig.queue.get("alice", "a").expect("a");
+    assert_eq!(
+        job.music_db_waits, 0,
+        "LibraryUnread must never increment music_db_waits"
+    );
+}
+
+#[tokio::test]
+async fn wired_trickle_closes_unstarted_tracker_row_on_check_later_and_threads_fallback_flag() {
+    use async_trait::async_trait;
+    use octo_core::common::Clock;
+    use octo_core::fingerprint::heart_gate::{
+        AcquisitionOrigin, ExpectedSeconds, HeardReading, HeardRecording, HeartGate, WaitingFor,
+    };
+    use octo_core::settings::{AppSettings, HeartDownloadSource, HeartDownloadStep, SubsonicSettings};
+
+    use crate::services::common::soulseek_hold_store::Holder;
+    use crate::services::common::test_fakes::{FakeDownloads, FakeLidarr, OffLink};
+    use crate::services::common::{
+        GateStart, HeartAcquisitionCoordinator, HeartCoordinatorExtras, HeartGates, HolderGate,
+    };
+    use crate::services::fingerprint::catalog_clip::ClipAsk;
+    use crate::services::fingerprint::imitation_play::{Imitated, LaneWait};
+    use crate::services::library::LibraryOwnership;
+    use crate::services::local::test_support::FakeLocalLibrary;
+    use crate::services::soulseek::ExternalIdRegistry;
+
+    struct FallbackObservingGates {
+        saw_fallback: Arc<Mutex<Vec<bool>>>,
+    }
+
+    #[async_trait]
+    impl HeartGates for FallbackObservingGates {
+        async fn build(&self, _: &str, _: &str, holder: &Holder, origin: AcquisitionOrigin) -> GateStart {
+            GateStart::Hold {
+                gate: HeartGate {
+                    user: holder.user.clone(),
+                    origin,
+                    r: None,
+                    heard: None,
+                    heard_seconds: None,
+                    expected_seconds: ExpectedSeconds::None,
+                    legacy_heard_seconds: None,
+                    keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
+                    reading: HeardReading::NotHeard,
+                },
+                waiting_for: WaitingFor::MusicBrainz,
+                line: WAITING_FOR_ANSWER.to_string(),
+                question: None,
+            }
+        }
+
+        async fn build_imitating_with_fallback(
+            &self,
+            provider: &str,
+            external_id: &str,
+            holder: &Holder,
+            origin: AcquisitionOrigin,
+            _lane_wait: LaneWait,
+            _ask: ClipAsk,
+            allow_catalog_fallback: bool,
+        ) -> HolderGate {
+            self.saw_fallback.lock().push(allow_catalog_fallback);
+            let start = if allow_catalog_fallback {
+                GateStart::Ready(HeartGate {
+                    user: holder.user.clone(),
+                    origin,
+                    r: Some(HeardRecording {
+                        names_only: true,
+                        ..Default::default()
+                    }),
+                    heard: None,
+                    heard_seconds: None,
+                    expected_seconds: ExpectedSeconds::None,
+                    legacy_heard_seconds: None,
+                    keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
+                    reading: HeardReading::NotHeard,
+                })
+            } else {
+                self.build(provider, external_id, holder, origin).await
+            };
+            HolderGate {
+                start,
+                imitated: Imitated::of(holder),
+            }
+        }
+    }
+
+    let now = Arc::new(Mutex::new(
+        DateTime::parse_from_rfc3339("2026-12-14T12:00:00Z")
+            .expect("time")
+            .with_timezone(&Utc),
+    ));
+    let tick_now = now.clone();
+    let clock = Clock::new(move || *tick_now.lock());
+    let queue = Arc::new(TrickleQueue::default());
+    queue.set_clock(clock.clone());
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        subsonic: SubsonicSettings {
+            heart_download_sources: vec![HeartDownloadStep {
+                source: HeartDownloadSource::YouTube,
+                song_enabled: Some(true),
+                album_enabled: Some(false),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    let tracker = Arc::new(AcquisitionTracker::new(None, clock.clone()));
+    let direct_queue = Arc::new(TrackAcquisitionQueue::new());
+    let saw_fallback = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let hearts = HeartAcquisitionCoordinator::new(
+        settings.clone(),
+        direct_queue.clone(),
+        Arc::new(FakeDownloads::default()),
+        Arc::new(FakeLidarr::default()),
+        HeartCoordinatorExtras {
+            tracker: Some(tracker.clone()),
+            gates: Some(Arc::new(FallbackObservingGates {
+                saw_fallback: saw_fallback.clone(),
+            })),
+            ..Default::default()
+        },
+    );
+    let ids = Arc::new(ExternalIdRegistry::new(None::<std::path::PathBuf>));
+    let owned = Arc::new(LibraryOwnership::new(
+        settings.clone(),
+        None,
+        Arc::new(FakeLocalLibrary::default()),
+    ));
+    let worker = TrickleWorker::wired(
+        queue.clone(),
+        settings,
+        TrickleServices {
+            owned,
+            matcher: None,
+            ids,
+            hearts,
+            downloads: direct_queue.clone(),
+            tracker: tracker.clone(),
+            soulseek: Arc::new(OffLink),
+            spotiflac: None,
+        },
+    );
+    worker.configure(|seams| {
+        seams.clock = clock;
+        seams.owned = Arc::new(|_| Box::pin(async { Ok(None) }));
+    });
+    queue.add("alice", &[song("a")]);
+
+    // First 3 rounds: MusicBrainz busy -> TrickleCheckLater, ghost tracker row closed, short backoff.
+    for round in 1..=MAX_IMPORT_MB_WAITS {
+        assert!(worker.tick().await, "round {round} runs");
+        worker.drain().await;
+        assert!(
+            tracker.for_user("alice").is_empty(),
+            "ghost AcquisitionTracker row must be closed after pre-download TrickleCheckLater (round {round})"
+        );
+        let job = queue.get("alice", "a").expect("a");
+        assert_eq!(job.state, import_track_states::QUEUED);
+        assert_eq!(job.music_db_waits, round);
+        *now.lock() += TrickleQueue::MUSIC_DB_BACKOFF + TimeDelta::seconds(1);
+    }
+
+    // Round 4: allow_catalog_fallback = true -> proceeds into download queue!
+    assert!(worker.tick().await, "round 4 proceeds via catalog fallback");
+    let req = tokio::time::timeout(
+        Duration::from_secs(5),
+        direct_queue.dequeue(&CancellationToken::new()),
+    )
+    .await
+    .expect("dequeued")
+    .expect("request");
+    direct_queue.release(&req);
+    tracker.complete(&req.provider, &req.external_id, Some("lib-1"));
+    req.completion.try_set_result("/music/a.flac");
+    worker.drain().await;
+
+    assert_eq!(*saw_fallback.lock(), vec![false, false, false, true]);
+    let done = queue.get("alice", "a").expect("a");
+    assert_eq!(done.state, import_track_states::DONE);
+    assert_ne!(done.detail.as_deref(), Some(WAITING_FOR_ANSWER));
 }
