@@ -626,104 +626,122 @@ impl ChartPlaylistService {
             }
 
             // Search what no earlier list of this listener searched, four at a time.
-            let queries: Vec<String> = rows
+            let candidates: Vec<Vec<(String, String, String)>> = rows
                 .iter()
-                .map(|r| library_query(&r.song.artist, &r.song.title))
-                .collect();
-            let missing: Vec<String> = {
-                let mut seen = Vec::new();
-                for q in &queries {
-                    if searched.contains_key(q) || seen.contains(q) {
-                        continue;
-                    }
-                    if session.skips(q) {
-                        // The library already said it lacks this song.
-                        searched.insert(q.clone(), Some(Vec::new()));
-                    } else {
-                        seen.push(q.clone());
-                    }
-                }
-                seen
-            };
-            // Four at a time, as plain futures behind a semaphore (see `match_library`).
-            let gate = tokio::sync::Semaphore::new(LIBRARY_SEARCHES_AT_ONCE);
-            let asks = missing.into_iter().map(|query| {
-                let (proxy, auth, gate) = (self.inner.proxy.clone(), auth.clone(), &gate);
-                async move {
-                    let _turn = gate.acquire().await.ok();
-                    let found = search_library(&proxy, &auth, &query, LIBRARY_SONGS).await;
-                    (query, found)
-                }
-            });
-            let answers: Vec<(String, Option<Vec<Value>>)> = futures::future::join_all(asks).await;
-            searched.extend(answers);
-
-            // A row the library answered without its copy is searched once more by the bare
-            // title where that can find one (a copy filed under another name of the artist). The
-            // songs found join the row's own answer, so the same rule judges them, later lists
-            // reuse them and the row stays one recorded answer; a second search that got no
-            // answer leaves the row unanswered.
-            let mut retries: Vec<(String, String)> = Vec::new();
-            for (row, query) in rows.iter().zip(&queries) {
-                if title_searched.contains(query) || retries.iter().any(|(first, _)| first == query) {
-                    continue;
-                }
-                let Some(Some(hits)) = searched.get(query) else {
-                    continue;
-                };
-                if session.skips(query) || library_hit(&row.song.artist, &row.song.title, hits).is_some() {
-                    continue;
-                }
-                if let Some(by_title) = library_title_retry(&row.song.artist, &row.song.title, hits) {
-                    retries.push((query.clone(), by_title));
-                }
-            }
-            let mut by_title_queries: Vec<String> = Vec::new();
-            for (_, by_title) in &retries {
-                if !by_title_found.contains_key(by_title) && !by_title_queries.contains(by_title) {
-                    by_title_queries.push(by_title.clone());
-                }
-            }
-            let gate = tokio::sync::Semaphore::new(LIBRARY_SEARCHES_AT_ONCE);
-            let asks = by_title_queries.into_iter().map(|query| {
-                let (proxy, auth, gate) = (self.inner.proxy.clone(), auth.clone(), &gate);
-                async move {
-                    let _turn = gate.acquire().await.ok();
-                    let found = search_library(&proxy, &auth, &query, LIBRARY_TITLE_SONGS).await;
-                    (query, found)
-                }
-            });
-            by_title_found.extend(futures::future::join_all(asks).await);
-            for (query, by_title) in retries {
-                title_searched.insert(query.clone());
-                match by_title_found.get(&by_title).cloned().flatten() {
-                    Some(more) => {
-                        if let Some(Some(hits)) = searched.get_mut(&query) {
-                            hits.extend(more);
-                        }
-                    }
-                    None => {
-                        searched.insert(query, None);
-                    }
-                }
-            }
-
-            let mut unanswered = 0;
-            let mut library: Vec<Option<Value>> = rows
-                .iter()
-                .zip(&queries)
-                .map(|(row, query)| match searched.get(query).cloned().flatten() {
-                    Some(hits) => {
-                        let hit = library_hit(&row.song.artist, &row.song.title, &hits).cloned();
-                        session.record(query, hit.as_ref());
-                        hit
-                    }
-                    None => {
-                        unanswered += 1;
-                        None
-                    }
+                .map(|r| {
+                    session
+                        .candidate_names(&r.song.artist, &r.song.title)
+                        .into_iter()
+                        .map(|(artist, title)| {
+                            let query = library_query(&artist, &title);
+                            (artist, title, query)
+                        })
+                        .collect()
                 })
                 .collect();
+            let max_candidates = candidates.iter().map(Vec::len).max().unwrap_or(0);
+            let mut library: Vec<Option<Value>> = vec![None; rows.len()];
+            let mut row_answered: Vec<bool> = vec![false; rows.len()];
+            for step in 0..max_candidates {
+                let active: Vec<(usize, &(String, String, String))> = candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| library[*idx].is_none())
+                    .filter_map(|(idx, list)| list.get(step).map(|pair| (idx, pair)))
+                    .collect();
+                if active.is_empty() {
+                    break;
+                }
+                let missing: Vec<String> = {
+                    let mut seen = Vec::new();
+                    for (_, (_, _, q)) in &active {
+                        if searched.contains_key(q) || seen.contains(q) {
+                            continue;
+                        }
+                        if session.skips(q) {
+                            // The library already said it lacks this song.
+                            searched.insert(q.clone(), Some(Vec::new()));
+                        } else {
+                            seen.push(q.clone());
+                        }
+                    }
+                    seen
+                };
+                // Four at a time, as plain futures behind a semaphore (see `match_library`).
+                let gate = tokio::sync::Semaphore::new(LIBRARY_SEARCHES_AT_ONCE);
+                let asks = missing.into_iter().map(|query| {
+                    let (proxy, auth, gate) = (self.inner.proxy.clone(), auth.clone(), &gate);
+                    async move {
+                        let _turn = gate.acquire().await.ok();
+                        let found = search_library(&proxy, &auth, &query, LIBRARY_SONGS).await;
+                        (query, found)
+                    }
+                });
+                let answers: Vec<(String, Option<Vec<Value>>)> = futures::future::join_all(asks).await;
+                searched.extend(answers);
+
+                // A row the library answered without its copy is searched once more by the bare
+                // title where that can find one (a copy filed under another name of the artist).
+                // The songs found join the row's own answer, so the same rule judges them, later
+                // lists reuse them and the row stays one recorded answer; a second search that got
+                // no answer leaves the row unanswered.
+                let mut retries: Vec<(String, String)> = Vec::new();
+                for (_, (artist, title, query)) in &active {
+                    if title_searched.contains(query) || retries.iter().any(|(first, _)| first == query) {
+                        continue;
+                    }
+                    let Some(Some(hits)) = searched.get(query) else {
+                        continue;
+                    };
+                    if session.skips(query) || library_hit(artist, title, hits).is_some() {
+                        continue;
+                    }
+                    if let Some(by_title) = library_title_retry(artist, title, hits) {
+                        retries.push((query.clone(), by_title));
+                    }
+                }
+                let mut by_title_queries: Vec<String> = Vec::new();
+                for (_, by_title) in &retries {
+                    if !by_title_found.contains_key(by_title) && !by_title_queries.contains(by_title) {
+                        by_title_queries.push(by_title.clone());
+                    }
+                }
+                let gate = tokio::sync::Semaphore::new(LIBRARY_SEARCHES_AT_ONCE);
+                let asks = by_title_queries.into_iter().map(|query| {
+                    let (proxy, auth, gate) = (self.inner.proxy.clone(), auth.clone(), &gate);
+                    async move {
+                        let _turn = gate.acquire().await.ok();
+                        let found = search_library(&proxy, &auth, &query, LIBRARY_TITLE_SONGS).await;
+                        (query, found)
+                    }
+                });
+                by_title_found.extend(futures::future::join_all(asks).await);
+                for (query, by_title) in retries {
+                    title_searched.insert(query.clone());
+                    match by_title_found.get(&by_title).cloned().flatten() {
+                        Some(more) => {
+                            if let Some(Some(hits)) = searched.get_mut(&query) {
+                                hits.extend(more);
+                            }
+                        }
+                        None => {
+                            searched.insert(query, None);
+                        }
+                    }
+                }
+
+                for (idx, (artist, title, query)) in active {
+                    if let Some(hits) = searched.get(query).cloned().flatten() {
+                        row_answered[idx] = true;
+                        let hit = library_hit(artist, title, &hits).cloned();
+                        session.record(query, hit.as_ref());
+                        if hit.is_some() {
+                            library[idx] = hit;
+                        }
+                    }
+                }
+            }
+            let unanswered = row_answered.iter().filter(|answered| !**answered).count();
             one_row_per_library_song(&mut library);
 
             let before = self.current(username, &list_id);

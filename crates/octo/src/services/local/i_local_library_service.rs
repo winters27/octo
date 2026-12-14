@@ -28,6 +28,28 @@ pub trait ILocalLibraryService: Send + Sync {
         None
     }
 
+    /// The mappings of the songs whose names were looked up in their own language
+    /// ([`LocalSongMapping::catalog_names`]), renamed or not. None while they are not read yet.
+    fn mappings_in_their_own_language(&self) -> Vec<LocalSongMapping> {
+        Vec::new()
+    }
+
+    /// The songs Octo filed under names of their own language that the catalog calls `title` by
+    /// `artist`.
+    fn filed_in_its_own_language(&self, artist: &str, title: &str) -> Vec<LocalSongMapping> {
+        let song = octo_core::common::SongIdentity::match_key(artist, title);
+        self.mappings_in_their_own_language()
+            .into_iter()
+            .filter(|filed| {
+                filed.is_renamed()
+                    && octo_core::common::SongIdentity::match_key(
+                        filed.catalog_artist(),
+                        filed.catalog_title(),
+                    ) == song
+            })
+            .collect()
+    }
+
     /// Checks if an external song already exists locally
     async fn get_local_path_for_external_song(
         &self,

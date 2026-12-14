@@ -23,6 +23,7 @@ use super::committer::TagCommitter;
 use octo_core::fingerprint::VerificationResult;
 use octo_core::models::domain::Song;
 
+use octo_core::common::CatalogNames;
 use octo_core::common::layout::song_year;
 use octo_core::common::song_identity::SongIdentity;
 
@@ -32,7 +33,7 @@ use super::credit_names;
 use super::field_names::{self, FieldName};
 use super::release_fact_tags;
 use super::tag_file::{TagError, TagFile, TagPicture};
-use super::tag_writer_extras::{self as extras, TagFields};
+use super::tag_writer_extras::{self as extras, SortName, TagFields};
 
 /// What the genre step decided for the genre frame: the genre plan's action, or, with the
 /// feature off, the song's own genre (`Write` of that one genre) or nothing (`Keep`).
@@ -44,6 +45,19 @@ pub enum GenreWrite {
     Write(Vec<String>),
     /// Remove every genre: destructive, so the caller logs it.
     Clear,
+}
+
+/// The names a song filed in its own language is sorted by, which the library server also searches:
+/// the catalog's title and album ("Party Animal" for 派對動物), and the artists in Latin letters.
+fn write_sort_names(file: &mut TagFile, names: &CatalogNames) {
+    for (sort, name) in [
+        (SortName::TITLE, &names.title),
+        (SortName::ALBUM, &names.album),
+        (SortName::ARTIST, &names.artist_sort),
+        (SortName::ALBUM_ARTIST, &names.album_artist_sort),
+    ] {
+        extras::set_sort_name(file, sort, name);
+    }
 }
 
 /// The tag body of a download: the Song's fields onto the open file, in a fixed order (a new
@@ -93,6 +107,9 @@ pub fn write_song(file: &mut TagFile, song: &Song, genres: &GenreWrite, filed_el
     // The file's own other names for what was just written would be second values the library
     // server reads beside it, and split the album from tracks that lack them.
     credit_names::tidy_written(file, &credits, written);
+    if let Some(names) = &song.catalog_names {
+        write_sort_names(file, names);
+    }
 
     // Only write the track number when we actually have one, and only pair the total with it
     //: avoids a bogus "0/11" when Deezer's search result carried the album total but not this

@@ -9,6 +9,6 @@ pub mod sync_catalog_response;
 pub mod xml;
 
 pub use subsonic_credential::SubsonicCredential;
-pub use subsonic_model_mapper::{Row, SubsonicModelMapper};
+pub use subsonic_model_mapper::{Row, SearchAliases, SubsonicModelMapper};
 pub use subsonic_request_parser::{Parameters, RequestParts, StringValuesCollection};
 pub use subsonic_response_builder::{IdRegistry, ReplyKind, SubsonicReply, SubsonicResponseBuilder};

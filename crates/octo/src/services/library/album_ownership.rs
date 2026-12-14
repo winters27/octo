@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use indexmap::IndexMap;
+use octo_core::common::CatalogNames;
 use octo_core::common::dotnet::is_null_or_white_space;
 use octo_core::common::song_identity::{ArtistAgreement, SongIdentity, SongMatchOptions, SongRef};
 use octo_core::metadata::apple_as_deezer::apple_id;
@@ -22,6 +23,7 @@ use super::library_ownership::LibraryOwnership;
 use super::library_snapshot::LibrarySnapshot;
 use super::quality_upgrade_worker::LibrarySongRow;
 use crate::services::family::LibraryScope;
+use crate::services::local::LocalSongMapping;
 use crate::services::metadata::DeezerMetadataService;
 use crate::services::soulseek::ExternalIdRegistry;
 
@@ -46,6 +48,11 @@ pub struct LibraryAlbumIndex {
     albums_by_name: HashMap<String, Vec<Arc<LibraryAlbum>>>,
     albums_by_base: HashMap<String, Vec<Arc<LibraryAlbum>>>,
     artists: HashSet<String>,
+    /// The catalog's names of the songs Octo filed under their names in their own language: their
+    /// artists, and each album's base name with its artist.
+    catalog_artists: HashSet<String>,
+    catalog_albums: HashMap<String, Vec<String>>,
+    catalog_same_albums: HashMap<String, Vec<(String, Arc<LibraryAlbum>)>>,
     song_count: usize,
     rows: Vec<Arc<LibrarySongRow>>,
     /// Whether no Navidrome scan ran or changed the library while it was read.
@@ -167,6 +174,76 @@ impl LibraryAlbumIndex {
             );
         }
         index
+    }
+
+    /// The index with every song of `named` found by the catalog's names too. A song is the file's
+    /// own artist, title and album; its names are what the catalog calls it.
+    pub fn also_named(mut self, named: &[LocalSongMapping]) -> Self {
+        let names: HashMap<(String, String), &CatalogNames> = named
+            .iter()
+            .filter_map(|mapping| Some((mapping, mapping.catalog_names.as_ref()?)))
+            .filter(|(_, names)| names.changed_any())
+            .map(|(mapping, names)| {
+                let song = SongIdentity::match_key(&mapping.artist, &mapping.title);
+                ((song, SongIdentity::key(&mapping.album)), names)
+            })
+            .collect();
+        if names.is_empty() {
+            return self;
+        }
+        for row in &self.rows {
+            let album = row.album.as_deref().unwrap_or_default();
+            let song = SongIdentity::match_key(&row.artist, &row.title);
+            let Some(names) = names.get(&(song, SongIdentity::key(album))) else {
+                continue;
+            };
+            let or_own = |name: &str, own: &str| {
+                if name.is_empty() {
+                    own.to_string()
+                } else {
+                    name.to_string()
+                }
+            };
+            let artist = or_own(&names.artist, &row.artist);
+            let title = or_own(&names.title, &row.title);
+            let own_album_artist = row.album_artist.as_deref().unwrap_or(&artist);
+            let album_artist = or_own(&names.album_artist, own_album_artist);
+            add(&mut self.by_key, SongIdentity::match_key(&artist, &title), row);
+            add(
+                &mut self.by_title,
+                SongIdentity::parse_title(&title, Some(&artist)).key,
+                row,
+            );
+            self.catalog_artists.extend(artist_keys(Some(&artist)));
+            self.catalog_artists.extend(artist_keys(Some(&album_artist)));
+            let albums = self
+                .catalog_albums
+                .entry(AlbumOwnership::base_key(Some(&or_own(&names.album, album))))
+                .or_default();
+            if !albums.contains(&album_artist) {
+                albums.push(album_artist.clone());
+            }
+            if let Some(album_id) = row.album_id.as_deref()
+                && let Some(lib_album) = self.albums.get(album_id)
+            {
+                let exact_album = SongIdentity::key(&or_own(&names.album, album));
+                if !exact_album.is_empty() {
+                    let entries = self.catalog_same_albums.entry(exact_album).or_default();
+                    if !entries.iter().any(|(artist, existing)| {
+                        existing.id == lib_album.id
+                            && SongIdentity::key(artist) == SongIdentity::key(&album_artist)
+                    }) {
+                        entries.push((album_artist, Arc::clone(lib_album)));
+                    }
+                }
+            }
+        }
+        self
+    }
+
+    /// Whether a song's or album's own tags name this artist, the catalog's other names aside.
+    pub fn files_artist(&self, name: &str) -> bool {
+        self.artists.contains(&SongIdentity::key(name))
     }
 
     /// The index marked as built from a read no scan touched.
@@ -296,6 +373,34 @@ impl LibraryAlbumIndex {
             .unwrap_or_default()
     }
 
+    /// [`Self::same_album`] plus albums filed in their own language that are known under `name`
+    /// and `artist` in catalogs.
+    pub fn same_album_or_own_language(
+        &self,
+        name: Option<&str>,
+        artist: Option<&str>,
+    ) -> Vec<Arc<LibraryAlbum>> {
+        let exact = self.same_album(name, artist);
+        if !exact.is_empty() {
+            return exact;
+        }
+        let key = SongIdentity::key(name.unwrap_or(""));
+        if key.is_empty() {
+            return Vec::new();
+        }
+        let mut seen = HashSet::new();
+        self.catalog_same_albums
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .filter(|(catalog_artist, album)| {
+                (share_an_artist(Some(catalog_artist), artist) || shares_artist(album, artist))
+                    && seen.insert(album.id.clone())
+            })
+            .map(|(_, album)| Arc::clone(album))
+            .collect()
+    }
+
     /// Whether the library may well hold songs of this catalog album, judged on names alone: an
     /// album of the same name once edition tags are set aside ("HABIBTI" and "HABIBTI (FOMO)"),
     /// or a song named as the album (a single), by an artist the two share. Only ever decides
@@ -309,6 +414,10 @@ impl LibraryAlbumIndex {
             .albums_by_base
             .get(&key)
             .is_some_and(|albums| albums.iter().any(|album| shares_artist(album, artist)))
+            || self
+                .catalog_albums
+                .get(&key)
+                .is_some_and(|by| by.iter().any(|named| share_an_artist(Some(named), artist)))
         {
             return true;
         }
@@ -321,7 +430,9 @@ impl LibraryAlbumIndex {
 
     /// Whether any library song or album credits one of this credit's artists.
     pub fn knows_artist(&self, artist: Option<&str>) -> bool {
-        artist_keys(artist).iter().any(|key| self.artists.contains(key))
+        artist_keys(artist)
+            .iter()
+            .any(|key| self.artists.contains(key) || self.catalog_artists.contains(key))
     }
 }
 

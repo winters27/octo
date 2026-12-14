@@ -2249,13 +2249,19 @@ impl BaseDownloadService {
             .filter(|v| v.verdict == VerificationVerdict::Confirmed)
             .and_then(|v| v.r#match.as_ref());
 
+        let was = song.catalog_names.as_deref().cloned().unwrap_or_default();
+        let renamed_artist = !was.artist.is_empty();
         if name_from_match && let Some(matched) = matched {
             return LayoutChoice {
-                folder_artist: matched
-                    .primary_artist()
-                    .map(str::to_string)
-                    .or_else(|| song.primary_artist.clone())
-                    .unwrap_or_else(|| song.artist.clone()),
+                folder_artist: if renamed_artist {
+                    Self::primary_credit(&song.artist, &[song.primary_artist.as_deref()])
+                } else {
+                    matched
+                        .primary_artist()
+                        .map(str::to_string)
+                        .or_else(|| song.primary_artist.clone())
+                        .unwrap_or_else(|| song.artist.clone())
+                },
                 file_artist: song.artist.clone(),
                 title: song.title.clone(),
                 album: song.album.clone(),
@@ -2264,17 +2270,32 @@ impl BaseDownloadService {
         }
 
         let from_request = !requested.album.is_empty();
+        let album_renamed = !was.album.is_empty();
         LayoutChoice {
-            folder_artist: Self::primary_credit(
-                &requested.artist,
-                &[
-                    matched.and_then(|m| m.primary_artist()),
-                    song.primary_artist.as_deref(),
-                ],
-            ),
-            file_artist: requested.artist.clone(),
-            title: requested.title.clone(),
-            album: if from_request {
+            folder_artist: if renamed_artist {
+                Self::primary_credit(&song.artist, &[song.primary_artist.as_deref()])
+            } else {
+                Self::primary_credit(
+                    &requested.artist,
+                    &[
+                        matched.and_then(|m| m.primary_artist()),
+                        song.primary_artist.as_deref(),
+                    ],
+                )
+            },
+            file_artist: if renamed_artist {
+                song.artist.clone()
+            } else {
+                requested.artist.clone()
+            },
+            title: if was.title.is_empty() {
+                requested.title.clone()
+            } else {
+                song.title.clone()
+            },
+            album: if from_request && album_renamed {
+                song.album.clone()
+            } else if from_request {
                 requested.album.clone()
             } else {
                 song.album.clone()
@@ -2479,11 +2500,15 @@ impl BaseDownloadService {
                 (Some(provider), Some(id)) => Some(key_of(provider, id)),
                 _ => None,
             };
+            let listed = song.as_the_catalog_names_it();
             let job = LyricsJob::new(
                 &placement.path,
-                song.primary_artist.clone().unwrap_or_else(|| song.artist.clone()),
-                LyricsText::query_title(&song.title, &song.artist),
-                Some(song.album.clone()),
+                listed
+                    .primary_artist
+                    .clone()
+                    .unwrap_or_else(|| listed.artist.clone()),
+                LyricsText::query_title(&listed.title, &listed.artist),
+                Some(listed.album.clone()),
                 song.duration,
             )
             .with_acquisition(row);

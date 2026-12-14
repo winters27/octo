@@ -10,7 +10,7 @@ use octo_core::models::domain::{Album, Artist, Song, explicit_status};
 use octo_core::models::search::SearchResult;
 use octo_core::models::subsonic::ExternalPlaylist;
 use octo_core::settings::ExplicitFilter;
-use octo_subsonic::subsonic_model_mapper::{Row, SearchRows, SubsonicModelMapper};
+use octo_subsonic::subsonic_model_mapper::{Row, SearchAliases, SearchRows, SubsonicModelMapper};
 use octo_subsonic::subsonic_response_builder::AlbumShape;
 use octo_subsonic::subsonic_response_builder::{SUBSONIC_NAMESPACE, SUBSONIC_VERSION};
 use octo_subsonic::sync_catalog_response;
@@ -286,14 +286,16 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
         && songs_done.is_some()
         && let Some(order_key) = song_order_key(&state, &call, search_endpoint, &clean_query).await?
     {
+        let aliases = search_aliases(&state);
         state.search_song_order_cache.set(
             &order_key,
-            SearchSongOrder::from(
+            SearchSongOrder::from_with_aliases(
                 Arc::clone(&built),
                 requested_songs,
                 local_song_target,
                 external_share,
                 &local_parsed.0,
+                &aliases,
             ),
         );
     }
@@ -545,12 +547,14 @@ async fn search_later_song_page(
             return Ok(None);
         };
         let built = built.unwrap_or_default();
-        let rebuilt = SearchSongOrder::from(
+        let aliases = search_aliases(state);
+        let rebuilt = SearchSongOrder::from_with_aliases(
             built,
             requested_songs,
             local_target,
             external_share,
             &prefix_songs,
+            &aliases,
         );
         if let Some(key) = &key {
             state.search_song_order_cache.set(key, rebuilt.clone());
@@ -659,6 +663,55 @@ fn count(value: i32) -> usize {
     usize::try_from(value).unwrap_or(0)
 }
 
+fn search_aliases(state: &AppState) -> SearchAliases {
+    let mut aliases = SearchAliases::default();
+    for mapping in state.local_library.mappings_in_their_own_language() {
+        let Some(names) = &mapping.catalog_names else {
+            continue;
+        };
+        if !names.changed_any() {
+            continue;
+        }
+        aliases.add_song(
+            &mapping.artist,
+            &mapping.title,
+            mapping.catalog_artist(),
+            mapping.catalog_title(),
+        );
+        if !names.artist.is_empty() {
+            aliases.add_artist(&mapping.artist, &names.artist);
+        }
+        if !names.album_artist.is_empty()
+            && let Some(own_aa) = mapping
+                .layout
+                .as_ref()
+                .and_then(|layout| layout.album_artist.as_deref())
+                .filter(|name| !dotnet::is_blank(name))
+        {
+            aliases.add_artist(own_aa, &names.album_artist);
+        }
+        let own_aa = mapping
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.album_artist.as_deref())
+            .filter(|name| !dotnet::is_blank(name))
+            .unwrap_or(&mapping.artist);
+        let cat_aa = if names.album_artist.is_empty() {
+            mapping.catalog_artist()
+        } else {
+            &names.album_artist
+        };
+        aliases.add_album(own_aa, &mapping.album, cat_aa, mapping.catalog_album());
+        aliases.add_album(
+            &mapping.artist,
+            &mapping.album,
+            mapping.catalog_artist(),
+            mapping.catalog_album(),
+        );
+    }
+    aliases
+}
+
 #[allow(clippy::too_many_arguments)]
 fn merge_search_results(
     state: &AppState,
@@ -672,7 +725,8 @@ fn merge_search_results(
     trailing_local_songs: Option<Vec<Row>>,
 ) -> Response {
     let is_json = format == "json" || local_content_type.is_some_and(|c| c.contains("json"));
-    let (merged_songs, merged_albums, merged_artists) = mapper.merge_search_results(
+    let aliases = search_aliases(state);
+    let (merged_songs, merged_albums, merged_artists) = mapper.merge_search_results_with_aliases(
         local_songs,
         local_albums,
         local_artists,
@@ -681,6 +735,7 @@ fn merge_search_results(
         is_json,
         trailing_local_songs,
         AlbumShape::of_search(envelope),
+        &aliases,
     );
 
     if is_json {

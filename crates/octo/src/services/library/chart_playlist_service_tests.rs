@@ -73,11 +73,27 @@ impl Lists {
 
     /// Lists whose Deezer answers its chart with `chart`.
     async fn with_deezer(charts: &str, chart: &str) -> Lists {
-        Self::build_with(charts, true, ExplicitFilter::All, false, Some(chart)).await
+        Self::build_with(charts, true, ExplicitFilter::All, false, Some(chart), None).await
+    }
+
+    async fn with_deezer_filed(
+        charts: &str,
+        chart: &str,
+        library: Arc<dyn crate::services::local::ILocalLibraryService>,
+    ) -> Lists {
+        Self::build_with(
+            charts,
+            true,
+            ExplicitFilter::All,
+            true,
+            Some(chart),
+            Some(library),
+        )
+        .await
     }
 
     async fn build(charts: &str, discovery: bool, filter: ExplicitFilter, remembers: bool) -> Lists {
-        Self::build_with(charts, discovery, filter, remembers, None).await
+        Self::build_with(charts, discovery, filter, remembers, None, None).await
     }
 
     async fn build_with(
@@ -86,6 +102,7 @@ impl Lists {
         filter: ExplicitFilter,
         remembers: bool,
         deezer_chart: Option<&str>,
+        filed: Option<Arc<dyn crate::services::local::ILocalLibraryService>>,
     ) -> Lists {
         let deezer_server = match deezer_chart {
             Some(body) => Some(
@@ -158,7 +175,10 @@ impl Lists {
             Arc::clone(&settings),
             Clock::new(move || *clock_now.lock()),
         );
-        let matches = Arc::new(LibraryMatchCache::new());
+        let matches = Arc::new(match filed {
+            Some(library) => LibraryMatchCache::new().with_filed_names(library),
+            None => LibraryMatchCache::new(),
+        });
         let service = if remembers {
             service.with_library_matches(Arc::clone(&matches))
         } else {
@@ -1359,4 +1379,84 @@ async fn a_new_own_country_leaves_pinned_lists_be() {
     );
     let ids = |songs: Vec<Song>| songs.into_iter().map(|s| s.id).collect::<Vec<_>>();
     assert_eq!(ids(lists.service.outside_songs("alice", "34@jp")), ids(japan));
+}
+
+#[tokio::test]
+async fn chart_playlist_recognizes_a_song_filed_in_its_own_language() {
+    use octo_core::common::CatalogNames;
+
+    use crate::services::local::LocalSongMapping;
+    use crate::services::local::test_support::FakeLocalLibrary;
+
+    const CHART: &str = r#"{"data":[
+      {"id":11,"title":"Rice Field","duration":223,"explicit_lyrics":false,
+       "artist":{"id":27,"name":"Jay Chou"},"album":{"id":302,"title":"Capricorn","cover_xl":"https://cdn/xl.jpg"}}
+    ]}"#;
+    let library = FakeLocalLibrary::default();
+    library.own_named.lock().push(LocalSongMapping {
+        title: "稻香".into(),
+        artist: "周杰倫".into(),
+        album: "魔杰座".into(),
+        catalog_names: Some(CatalogNames {
+            title: "Rice Field".into(),
+            artist: "Jay Chou".into(),
+            album: "Capricorn".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let lists = Lists::with_deezer_filed("", CHART, Arc::new(library)).await;
+    let mut moved = (*lists.settings.current()).clone();
+    moved.generated_playlists.chart_country = "gb".into();
+    lists.settings.set(moved);
+    lists
+        .library(vec![(
+            "周杰倫 稻香",
+            json!([{"id": "rice-1", "artist": "周杰倫", "title": "稻香", "album": "魔杰座", "duration": 223}]),
+        )])
+        .await;
+
+    let songs = lists.service.songs("alice", OVERALL, &auth()).await;
+    assert_eq!(songs.len(), 1);
+    assert_eq!(songs[0]["id"], "rice-1");
+}
+
+#[tokio::test]
+async fn chart_playlist_falls_back_to_catalog_names_when_own_language_lookup_misses() {
+    use octo_core::common::CatalogNames;
+
+    use crate::services::local::LocalSongMapping;
+    use crate::services::local::test_support::FakeLocalLibrary;
+
+    const CHART: &str = r#"{"data":[
+      {"id":11,"title":"Rice Field","duration":223,"explicit_lyrics":false,
+       "artist":{"id":27,"name":"Jay Chou"},"album":{"id":302,"title":"Capricorn","cover_xl":"https://cdn/xl.jpg"}}
+    ]}"#;
+    let library = FakeLocalLibrary::default();
+    library.own_named.lock().push(LocalSongMapping {
+        title: "稻香".into(),
+        artist: "周杰倫".into(),
+        album: "魔杰座".into(),
+        catalog_names: Some(CatalogNames {
+            title: "Rice Field".into(),
+            artist: "Jay Chou".into(),
+            album: "Capricorn".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let lists = Lists::with_deezer_filed("", CHART, Arc::new(library)).await;
+    let mut moved = (*lists.settings.current()).clone();
+    moved.generated_playlists.chart_country = "gb".into();
+    lists.settings.set(moved);
+    lists
+        .library(vec![(
+            "Jay Chou Rice Field",
+            json!([{"id": "rice-catalog", "artist": "Jay Chou", "title": "Rice Field", "album": "Capricorn", "duration": 223}]),
+        )])
+        .await;
+
+    let songs = lists.service.songs("alice", OVERALL, &auth()).await;
+    assert_eq!(songs.len(), 1);
+    assert_eq!(songs[0]["id"], "rice-catalog");
 }

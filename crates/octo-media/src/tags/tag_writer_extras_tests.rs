@@ -496,3 +496,162 @@ fn an_id3v23_artist_frame_with_a_slash_is_seen() {
     file.save_fixture().expect("saved");
     assert!(!extras::artist_frame_splits_on_slash(&open(&flac)));
 }
+
+#[test]
+fn sort_names_write_across_id3_xiph_and_mp4() {
+    use octo_core::common::CatalogNames;
+    use octo_core::models::domain::Song;
+
+    use super::song_tags::{GenreWrite, write_song};
+    use super::test_support::fixtures;
+
+    let song = Song {
+        title: "稻香".into(),
+        artist: "周杰倫".into(),
+        album: "魔杰座".into(),
+        album_artist: Some("周杰倫".into()),
+        catalog_names: Some(Box::new(CatalogNames {
+            title: "Rice Field".into(),
+            artist: "Jay Chou".into(),
+            album: "Capricorn".into(),
+            album_artist: "Jay Chou".into(),
+            artist_sort: "Chou, Jay".into(),
+            album_artist_sort: "Chou, Jay".into(),
+        })),
+        ..Default::default()
+    };
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for format in ["mp3", "flac", "opus", "m4a"] {
+        let src = fixtures().join("input").join(format!("input.{format}"));
+        let dst = dir.path().join(format!("own.{format}"));
+        std::fs::copy(&src, &dst).expect("copied");
+        let mut file = open(&dst);
+        write_song(&mut file, &song, &GenreWrite::Keep, false);
+        file.save_fixture().expect("saved");
+
+        let reopened = open(&dst);
+        match format {
+            "mp3" => {
+                let id3 = reopened.id3v2.as_ref().expect("id3");
+                assert_eq!(text(id3, "TSOT").as_deref(), Some("Rice Field"));
+                assert_eq!(text(id3, "TSOA").as_deref(), Some("Capricorn"));
+                assert_eq!(text(id3, "TSOP").as_deref(), Some("Chou, Jay"));
+                assert_eq!(text(id3, "TSO2").as_deref(), Some("Chou, Jay"));
+            }
+            "flac" | "opus" => {
+                let xiph = reopened.xiph.as_ref().expect("xiph");
+                assert_eq!(
+                    xiph.first_field("TITLESORT").as_deref(),
+                    Some("Rice Field"),
+                    "{format}"
+                );
+                assert_eq!(
+                    xiph.first_field("ALBUMSORT").as_deref(),
+                    Some("Capricorn"),
+                    "{format}"
+                );
+                assert_eq!(
+                    xiph.first_field("ARTISTSORT").as_deref(),
+                    Some("Chou, Jay"),
+                    "{format}"
+                );
+                assert_eq!(
+                    xiph.first_field("ALBUMARTISTSORT").as_deref(),
+                    Some("Chou, Jay"),
+                    "{format}"
+                );
+            }
+            "m4a" => {
+                let apple = reopened.apple.as_ref().expect("apple");
+                assert_eq!(apple.first_text(*b"sonm").as_deref(), Some("Rice Field"));
+                assert_eq!(apple.first_text(*b"soal").as_deref(), Some("Capricorn"));
+                assert_eq!(apple.first_text(*b"soar").as_deref(), Some("Chou, Jay"));
+                assert_eq!(apple.first_text(*b"soaa").as_deref(), Some("Chou, Jay"));
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn sort_names_upgrade_an_id3v23_mp3_and_stay_readable_by_the_library() {
+    use octo_core::common::CatalogNames;
+    use octo_core::models::domain::Song;
+    use octo_library::LibPath;
+    use octo_library::derive::NavidromeDeriver;
+    use octo_library::extract::RustExtractor;
+    use octo_library::read::{DeriveInput, Deriver, Extractor, ParseBudget};
+    use octo_library::rules::{LibraryRules, NavidromeSettings, newest_table};
+
+    use super::song_tags::{GenreWrite, write_song};
+    use super::test_support::fixtures;
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let dst = dir.path().join("arrived_v23.mp3");
+    std::fs::copy(fixtures().join("input").join("input.mp3"), &dst).expect("copied");
+
+    {
+        let mut seed = open(&dst);
+        seed.id3v2.as_mut().expect("id3").version = 3;
+        seed.set_title(Some("Rice Field"));
+        seed.set_performers(&strings(&["Jay Chou"]));
+        seed.save_fixture().expect("saved v2.3");
+    }
+
+    let on_disk = open(&dst);
+    assert_eq!(on_disk.id3v2.as_ref().expect("id3").version, 3);
+
+    let song = Song {
+        title: "稻香".into(),
+        artist: "周杰倫".into(),
+        album: "魔杰座".into(),
+        album_artist: Some("周杰倫".into()),
+        catalog_names: Some(Box::new(CatalogNames {
+            title: "Rice Field".into(),
+            artist: "Jay Chou".into(),
+            album: "Capricorn".into(),
+            album_artist: "Jay Chou".into(),
+            artist_sort: "Chou, Jay".into(),
+            album_artist_sort: "Chou, Jay".into(),
+        })),
+        ..Default::default()
+    };
+
+    let mut writing = open(&dst);
+    write_song(&mut writing, &song, &GenreWrite::Keep, false);
+    writing.save_fixture().expect("saved with sort names");
+
+    let reopened = open(&dst);
+    let id3 = reopened.id3v2.as_ref().expect("id3");
+    assert_eq!(id3.version, 4);
+    assert_eq!(text(id3, "TSOT").as_deref(), Some("Rice Field"));
+    assert_eq!(text(id3, "TSOA").as_deref(), Some("Capricorn"));
+    assert_eq!(text(id3, "TSOP").as_deref(), Some("Chou, Jay"));
+    assert_eq!(text(id3, "TSO2").as_deref(), Some("Chou, Jay"));
+
+    let size = std::fs::metadata(&dst).expect("stat").len();
+    let mut handle = std::fs::File::open(&dst).expect("open");
+    let lib_path = LibPath::from_text("arrived_v23.mp3");
+    let raw = RustExtractor::new(None)
+        .extract(&mut handle, &lib_path, size, &ParseBudget::new())
+        .expect("extract");
+    let facts = NavidromeDeriver::new()
+        .derive(
+            &DeriveInput {
+                raw: &raw,
+                navidrome_path: &lib_path,
+                navidrome_library_id: 1,
+            },
+            &NavidromeSettings::default(),
+            &LibraryRules::defaults(newest_table()),
+        )
+        .expect("derive");
+    assert_eq!(facts.title, "稻香");
+    assert_eq!(facts.artist, "周杰倫");
+    assert_eq!(facts.album, "魔杰座");
+    assert_eq!(facts.sort_title, "Rice Field");
+    assert_eq!(facts.sort_album_name, "Capricorn");
+    assert_eq!(facts.sort_artist_name, "Chou, Jay");
+    assert_eq!(facts.sort_album_artist_name, "Chou, Jay");
+}

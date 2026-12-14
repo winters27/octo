@@ -27,6 +27,7 @@ use crate::services::library::navidrome_song_walk::{
     PageSink, ReadAll, WalkFailure, WalkStep, read_all_over, read_all_over_pages,
 };
 use crate::services::library::quality_upgrade_worker::LibrarySongRow;
+use crate::services::local::ILocalLibraryService;
 
 /// One page of the library; None when Navidrome could not be read. Tests answer from a list.
 pub type ReadPage =
@@ -103,6 +104,8 @@ pub struct ImportMatcher {
     read_all: Mutex<ReadAll>,
     clock: Mutex<Clock>,
     scope: Option<ScopeResolver>,
+    /// Where Octo keeps which songs it filed under names of their own language.
+    filed: Option<Arc<dyn ILocalLibraryService>>,
     /// The music database's recordings for each ISRC asked about; the answers that name recordings are kept in the answers file across restarts.
     isrc_recordings: Arc<Mutex<HashMap<String, Vec<IsrcRecording>>>>,
     ask_isrc: Mutex<Option<IsrcRecordings>>,
@@ -302,6 +305,7 @@ impl ImportMatcher {
             read_all: Mutex::new(read_all),
             clock: Mutex::new(Clock::system()),
             scope: None,
+            filed: None,
             isrc_recordings: Arc::new(Mutex::new(HashMap::new())),
             ask_isrc: Mutex::new(None),
             isrc_failed: Mutex::new(HashMap::new()),
@@ -566,8 +570,7 @@ impl ImportMatcher {
         };
         let recordings = self.known_recordings(track);
         let found = self.within(owner, |visible| {
-            index
-                .find_known(track, &recordings, visible)
+            self.find_known_or_filed(&index, track, &recordings, visible)
                 .map(|row| row.id.clone())
         });
         if let Some(id) = found {
@@ -598,6 +601,37 @@ impl ImportMatcher {
             .filter_map(|isrc| known.get(&isrc).cloned())
             .flatten()
             .collect()
+    }
+
+    /// Looks for a list's song by the names Octo filed it under, when those are its own
+    /// language's and not the list's.
+    pub fn with_filed_names(mut self, library: Arc<dyn ILocalLibraryService>) -> Self {
+        self.filed = Some(library);
+        self
+    }
+
+    fn find_known_or_filed<'i>(
+        &self,
+        index: &'i LibraryIndex,
+        track: &ImportTrack,
+        recordings: &[IsrcRecording],
+        visible: &dyn Fn(&LibrarySongRow) -> bool,
+    ) -> Option<&'i LibrarySongRow> {
+        if let Some(library) = &self.filed {
+            for filed in library.filed_in_its_own_language(&track.artist, &track.title) {
+                let as_filed = ImportTrack {
+                    key: ImportKeys::for_words(Some(&filed.artist), Some(&filed.title)),
+                    artist: filed.artist,
+                    title: filed.title,
+                    album: track.album.as_ref().map(|_| filed.album),
+                    ..track.clone()
+                };
+                if let Some(hit) = index.find_known(&as_filed, recordings, visible) {
+                    return Some(hit);
+                }
+            }
+        }
+        index.find_known(track, recordings, visible)
     }
 
     /// Matches each person's lists against their own scope of the library.
@@ -654,8 +688,8 @@ impl ImportMatcher {
         };
         for track in tracks.iter_mut() {
             let recordings = self.known_recordings(track);
-            track.library_id = index
-                .find_known(track, &recordings, &|_| true)
+            track.library_id = self
+                .find_known_or_filed(&index, track, &recordings, &|_| true)
                 .map(|row| row.id.clone());
         }
         true
@@ -671,8 +705,8 @@ impl ImportMatcher {
             tracks.iter().map(|track| self.known_recordings(track)).collect();
         self.within(owner, |visible| {
             for (track, recordings) in tracks.iter_mut().zip(&known) {
-                track.library_id = index
-                    .find_known(track, recordings, visible)
+                track.library_id = self
+                    .find_known_or_filed(&index, track, recordings, visible)
                     .map(|row| row.id.clone());
             }
         });
@@ -705,8 +739,8 @@ impl ImportMatcher {
         };
         self.within(owner, |visible| {
             for track in tracks {
-                track.library_id = index
-                    .find_known(track, &self.known_recordings(track), visible)
+                track.library_id = self
+                    .find_known_or_filed(&index, track, &self.known_recordings(track), visible)
                     .map(|row| row.id.clone());
             }
         });

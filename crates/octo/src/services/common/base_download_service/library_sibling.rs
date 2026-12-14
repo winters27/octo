@@ -80,6 +80,30 @@ impl BaseDownloadService {
         }
     }
 
+    /// The library as last read, for checking which artist spellings it files under: the shared
+    /// library, or for one member's own download that member's view. Never waits.
+    pub(super) fn library_now(&self, scope: &PlacedScope) -> Option<Arc<LibraryAlbumIndex>> {
+        let snapshot = &self.library_sources.get()?.snapshot;
+        match scope {
+            PlacedScope::Shared => snapshot.shared_latest(),
+            PlacedScope::Members(members) if members.len() == 1 => {
+                let shared = snapshot.shared_latest()?;
+                let own = snapshot.own_rows(&members[0]);
+                if own.is_empty() {
+                    return Some(shared);
+                }
+                Some(Arc::new(LibraryAlbumIndex::new(
+                    shared
+                        .rows()
+                        .iter()
+                        .map(|row| (**row).clone())
+                        .chain(own.into_iter().map(|row| (*row).clone())),
+                )))
+            }
+            PlacedScope::Members(_) => snapshot.shared_latest(),
+        }
+    }
+
     /// One file of the album the song joins, taken from a library song of that album or a file
     /// placed lately: the song's album by the album identity, among the library's albums of that
     /// name its scope sees, and the files placed for that scope. None when the library route is

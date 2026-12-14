@@ -14,6 +14,13 @@ pub struct MetadataSettings {
     /// provider decide from the server's IP.
     pub language: String,
 
+    /// File new downloads under their names in their own language ("派對動物" by 五月天, where the
+    /// catalog says "Party Animal" by Mayday), when the catalog or MusicBrainz has them. A name
+    /// nobody has stays the catalog's, an album or artist already in the library keeps its name,
+    /// and no file already there is renamed.
+    /// Environment variable: OWN_LANGUAGE_NAMES
+    pub own_language_names: bool,
+
     /// A download that still has no album after Deezer and its own tags is filed as a single
     /// under its title, instead of joining every other album-less track in Navidrome's one
     /// "[Unknown Album]" (#50). A single filed under its title is a real release, and it gives
@@ -166,6 +173,7 @@ impl Default for MetadataSettings {
     fn default() -> Self {
         Self {
             language: "en".to_string(),
+            own_language_names: false,
             album_from_title: true,
             use_cover_art_archive: true,
             replace_video_covers: true,

@@ -12,6 +12,7 @@
 //! bookkeeping; `placement` where a file goes; `tagging` what it is and what is written to it.
 
 mod library_sibling;
+mod names;
 pub(crate) mod placement;
 mod tagging;
 
@@ -576,6 +577,9 @@ pub struct DownloadServices {
     pub playlist_sync: Option<Arc<dyn PlaylistTrackSync>>,
     pub deezer: Option<Arc<DeezerMetadataService>>,
     pub music_brainz: Option<Arc<MusicBrainzClient>>,
+    /// Where a song's names in its own language are looked up; `None` files every song under the
+    /// catalog's.
+    pub own_names: Option<Arc<crate::services::metadata::own_names::OwnNamesLookup>>,
     /// Built on the spot from the catalog and the music database above when `None`.
     pub release_identifier: Option<Arc<ReleaseIdentifier>>,
     pub loudness_meter: Option<Arc<dyn ILoudnessMeter>>,
@@ -1439,6 +1443,12 @@ pub struct BaseDownloadService {
     /// the app has built it. Empty, the download never looks at the library.
     library_sources: OnceLock<library_sibling::LibrarySources>,
 
+    /// How the albums being fetched are named, so all of an album's songs are named alike.
+    album_namings: names::AlbumNamings,
+
+    /// How long a landed song waits for its names in its own language.
+    names_wait: Mutex<Duration>,
+
     /// How long the catalog may take to list a song's album, when only that listing can say how
     /// many discs the album has.
     disc_count_wait: Mutex<Duration>,
@@ -1560,6 +1570,8 @@ impl BaseDownloadService {
             gate_parts,
             identifier: OnceLock::new(),
             library_sources: OnceLock::new(),
+            album_namings: names::AlbumNamings::default(),
+            names_wait: Mutex::new(Self::NAMES_WAIT),
             disc_count_wait: Mutex::new(Self::DISC_COUNT_WAIT),
             finished_for: Mutex::new(Self::FINISHED_FOR),
             #[cfg(test)]
@@ -3214,6 +3226,9 @@ impl BaseDownloadService {
                 )
             };
             self.start_album_pick(&song_snapshot, &requested);
+            if !options.prefetch && options.replacement.is_none() {
+                self.start_own_names(&song_snapshot);
+            }
             state.requested = Some(requested);
         }
 

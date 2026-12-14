@@ -4,12 +4,14 @@
 //! are current. The library's state is its last scan time plus the folders the listener can see.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 use serde_json::Value;
 
 use octo_subsonic::subsonic_request_parser::Parameters;
 
+use crate::services::local::ILocalLibraryService;
 use crate::services::subsonic::SubsonicProxyService;
 
 /// The most decisions kept for one listener.
@@ -22,6 +24,8 @@ const SIGN_IN_KEYS: [&str; 8] = ["u", "p", "t", "s", "apiKey", "jwt", "v", "c"];
 pub struct LibraryMatchCache {
     by_user: Mutex<HashMap<String, UserMatches>>,
     cap: usize,
+    /// Where Octo keeps which songs it filed under names of their own language.
+    filed: Option<Arc<dyn ILocalLibraryService>>,
 }
 
 struct UserMatches {
@@ -75,7 +79,14 @@ impl LibraryMatchCache {
         LibraryMatchCache {
             by_user: Mutex::new(HashMap::new()),
             cap,
+            filed: None,
         }
+    }
+
+    /// The cache whose sessions ask the library for a song by the names Octo filed it under.
+    pub fn with_filed_names(mut self, library: Arc<dyn ILocalLibraryService>) -> Self {
+        self.filed = Some(library);
+        self
     }
 
     /// The listener's library state read now, as the listener, and the decisions that go with
@@ -89,18 +100,20 @@ impl LibraryMatchCache {
     ) -> MatchSession<'_> {
         let user = username.trim().to_lowercase();
         if user.is_empty() {
-            return MatchSession::none();
+            return MatchSession::none().naming(self.filed.clone());
         }
-        match library_key(proxy, parameters).await {
+        let session = match library_key(proxy, parameters).await {
             Some(key) => MatchSession {
                 kept: Some(Kept {
                     cache: self,
                     user,
                     key,
                 }),
+                filed: None,
             },
             None => MatchSession::none(),
-        }
+        };
+        session.naming(self.filed.clone())
     }
 
     /// A session for `username` under the library state `key`, with no library read.
@@ -112,6 +125,7 @@ impl LibraryMatchCache {
                 user: username.to_string(),
                 key: key.to_string(),
             }),
+            filed: self.filed.clone(),
         }
     }
 
@@ -146,6 +160,7 @@ impl LibraryMatchCache {
 /// One build's or request's view of a listener's decisions.
 pub struct MatchSession<'a> {
     kept: Option<Kept<'a>>,
+    filed: Option<Arc<dyn ILocalLibraryService>>,
 }
 
 struct Kept<'a> {
@@ -154,10 +169,48 @@ struct Kept<'a> {
     key: String,
 }
 
-impl MatchSession<'_> {
+impl<'a> MatchSession<'a> {
     /// A session that remembers nothing: every query is searched.
     pub fn none() -> MatchSession<'static> {
-        MatchSession { kept: None }
+        MatchSession {
+            kept: None,
+            filed: None,
+        }
+    }
+
+    fn naming(self, filed: Option<Arc<dyn ILocalLibraryService>>) -> MatchSession<'a> {
+        MatchSession { filed, ..self }
+    }
+
+    /// The artist and title pairs to search for a catalog's song: own-language names when Octo
+    /// filed it that way, followed by the catalog's own names as a fallback.
+    pub fn candidate_names(&self, artist: &str, title: &str) -> Vec<(String, String)> {
+        let mut names: Vec<(String, String)> = Vec::new();
+        let mut push_unique = |a: String, t: String| {
+            let key = octo_core::common::SongIdentity::match_key(&a, &t);
+            if !names
+                .iter()
+                .any(|(ka, kt)| octo_core::common::SongIdentity::match_key(ka, kt) == key)
+            {
+                names.push((a, t));
+            }
+        };
+        if let Some(library) = self.filed.as_ref() {
+            for filed in library.filed_in_its_own_language(artist, title) {
+                push_unique(filed.artist, filed.title);
+            }
+        }
+        push_unique(artist.to_string(), title.to_string());
+        names
+    }
+
+    /// The artist and title the library has a catalog's song under: the names of its own language
+    /// when Octo filed it so, else the catalog's.
+    pub fn names_in_the_library(&self, artist: &str, title: &str) -> (String, String) {
+        self.candidate_names(artist, title)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| (artist.to_string(), title.to_string()))
     }
 
     /// Whether the library already answered that it has no such song.

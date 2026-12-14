@@ -239,3 +239,49 @@ async fn an_unnamed_caller_uses_no_cache() {
     assert_eq!(nav.searches().await, 2);
     assert_eq!(cache.kept_for(""), 0);
 }
+
+#[tokio::test]
+async fn with_filed_names_resolves_a_song_filed_in_its_own_language() {
+    use octo_core::common::CatalogNames;
+
+    use crate::services::local::LocalSongMapping;
+    use crate::services::local::test_support::FakeLocalLibrary;
+
+    let library = FakeLocalLibrary::default();
+    library.own_named.lock().push(LocalSongMapping {
+        title: "稻香".into(),
+        artist: "周杰倫".into(),
+        album: "魔杰座".into(),
+        catalog_names: Some(CatalogNames {
+            title: "Rice Field".into(),
+            artist: "Jay Chou".into(),
+            album: "Capricorn".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let cache = LibraryMatchCache::new().with_filed_names(Arc::new(library));
+    let session = cache.session_for_tests("alice", "k1");
+    assert_eq!(
+        session.names_in_the_library("Jay Chou", "Rice Field"),
+        ("周杰倫".to_string(), "稻香".to_string())
+    );
+    assert_eq!(
+        session.candidate_names("Jay Chou", "Rice Field"),
+        vec![
+            ("周杰倫".to_string(), "稻香".to_string()),
+            ("Jay Chou".to_string(), "Rice Field".to_string()),
+        ]
+    );
+    assert_eq!(
+        session.names_in_the_library("Taylor Swift", "Blank Space"),
+        ("Taylor Swift".to_string(), "Blank Space".to_string())
+    );
+    let plain = LibraryMatchCache::new();
+    assert_eq!(
+        plain
+            .session_for_tests("alice", "k1")
+            .names_in_the_library("Jay Chou", "Rice Field"),
+        ("Jay Chou".to_string(), "Rice Field".to_string())
+    );
+}

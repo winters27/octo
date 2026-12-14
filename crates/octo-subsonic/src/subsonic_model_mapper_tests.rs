@@ -744,3 +744,108 @@ fn outside_songs_are_never_merged_with_each_other_and_a_typo_stays() {
         mapper().merge_search_results(local, vec![], vec![], &result, &[], true, None, AlbumShape::Id3);
     assert_eq!(ids(&merged.0), ["l-believer", "e-1", "e-2", "e-typo"]);
 }
+
+#[test]
+fn merge_search_results_with_aliases_drops_catalog_duplicates_of_own_language_rows() {
+    use octo_core::models::domain::{Album, Artist};
+
+    use crate::subsonic_model_mapper::SearchAliases;
+
+    let mut aliases = SearchAliases::default();
+    aliases.add_song("周杰倫", "稻香", "Jay Chou", "Rice Field");
+    aliases.add_album("周杰倫", "魔杰座", "Jay Chou", "Capricorn");
+    aliases.add_artist("周杰倫", "Jay Chou");
+
+    let ext = SearchResult {
+        songs: vec![
+            timed("ext-rice", "Jay Chou", "Rice Field", Some(223)),
+            timed("ext-other", "Jay Chou", "Blue and White Porcelain", Some(239)),
+        ],
+        albums: vec![
+            Album {
+                id: "ext-capricorn".into(),
+                external_id: Some("ext-capricorn".into()),
+                title: "Capricorn".into(),
+                artist: "Jay Chou".into(),
+                ..Default::default()
+            },
+            Album {
+                id: "ext-fantasy".into(),
+                external_id: Some("ext-fantasy".into()),
+                title: "Fantasy".into(),
+                artist: "Jay Chou".into(),
+                ..Default::default()
+            },
+        ],
+        artists: vec![
+            Artist {
+                id: "ext-jay".into(),
+                external_id: Some("ext-jay".into()),
+                name: "Jay Chou".into(),
+                ..Default::default()
+            },
+            Artist {
+                id: "ext-mayday".into(),
+                external_id: Some("ext-mayday".into()),
+                name: "Mayday".into(),
+                ..Default::default()
+            },
+        ],
+    };
+
+    let local_songs = json_rows(vec![
+        json!({"id": "lib-rice", "artist": "周杰倫", "title": "稻香", "duration": 223}),
+    ]);
+    let local_albums = json_rows(vec![
+        json!({"id": "lib-capricorn", "artist": "周杰倫", "name": "魔杰座"}),
+    ]);
+    let local_artists = json_rows(vec![json!({"id": "lib-jay", "name": "周杰倫"})]);
+
+    let merged_json = mapper().merge_search_results_with_aliases(
+        local_songs,
+        local_albums,
+        local_artists,
+        &ext,
+        &[],
+        true,
+        None,
+        AlbumShape::Id3,
+        &aliases,
+    );
+    assert_eq!(ids(&merged_json.0), ["lib-rice", "ext-other"]);
+    assert_eq!(ids(&merged_json.1), ["lib-capricorn", "ext-fantasy"]);
+    assert_eq!(ids(&merged_json.2), ["lib-jay", "ext-mayday"]);
+
+    let xml_songs = vec![Row::Xml(
+        XElement::new("song")
+            .attr("id", "lib-rice")
+            .attr("artist", "周杰倫")
+            .attr("title", "稻香")
+            .attr("duration", "223"),
+    )];
+    let xml_albums = vec![Row::Xml(
+        XElement::new("album")
+            .attr("id", "lib-capricorn")
+            .attr("artist", "周杰倫")
+            .attr("name", "魔杰座"),
+    )];
+    let xml_artists = vec![Row::Xml(
+        XElement::new("artist")
+            .attr("id", "lib-jay")
+            .attr("name", "周杰倫"),
+    )];
+    let merged_xml = mapper().merge_search_results_with_aliases(
+        xml_songs,
+        xml_albums,
+        xml_artists,
+        &ext,
+        &[],
+        false,
+        None,
+        AlbumShape::Id3,
+        &aliases,
+    );
+    assert_eq!(ids(&merged_xml.0), ["lib-rice", "ext-other"]);
+    assert_eq!(ids(&merged_xml.1), ["lib-capricorn", "ext-fantasy"]);
+    assert_eq!(ids(&merged_xml.2), ["lib-jay", "ext-mayday"]);
+}

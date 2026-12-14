@@ -32,6 +32,25 @@ pub struct TagField {
     pub mp4: &'static str,
 }
 
+/// The name something is sorted by, in the frame, the field and the atom players read it from.
+#[derive(Debug, Clone, Copy)]
+pub struct SortName {
+    frame: &'static str,
+    field: &'static str,
+    atom: [u8; 4],
+}
+
+impl SortName {
+    pub const TITLE: SortName = SortName::new("TSOT", "TITLESORT", *b"sonm");
+    pub const ALBUM: SortName = SortName::new("TSOA", "ALBUMSORT", *b"soal");
+    pub const ARTIST: SortName = SortName::new("TSOP", "ARTISTSORT", *b"soar");
+    pub const ALBUM_ARTIST: SortName = SortName::new("TSO2", "ALBUMARTISTSORT", *b"soaa");
+
+    const fn new(frame: &'static str, field: &'static str, atom: [u8; 4]) -> SortName {
+        SortName { frame, field, atom }
+    }
+}
+
 const fn txxx(description: &'static str, vorbis: &'static str, mp4: &'static str) -> TagField {
     TagField {
         id3_frame: None,
@@ -220,6 +239,25 @@ pub fn set_text(file: &mut TagFile, field: TagField, value: Option<&str>) {
     }
     if let Some(apple) = tags.apple {
         apple.set_dash_box(APPLE_MEAN, field.mp4, Some(text));
+    }
+}
+
+/// The name something is sorted by, in the frame, the field and the atom players read it from.
+pub fn set_sort_name(file: &mut TagFile, sort: SortName, value: &str) {
+    let Some(text) = trimmed(Some(value)) else {
+        return;
+    };
+    let tags = native_tags(file);
+    if let Some(id3) = tags.id3 {
+        // TSOT/TSOA/TSOP are ID3v2.4 frames that Lofty discards when saving ID3v2.3.
+        id3.version = id3.version.max(4);
+        id3.set_text_frame(sort.frame, &[text]);
+    }
+    if let Some(xiph) = tags.xiph {
+        xiph.set_field(sort.field, &[text]);
+    }
+    if let Some(apple) = tags.apple {
+        apple.set_text(sort.atom, Some(text));
     }
 }
 

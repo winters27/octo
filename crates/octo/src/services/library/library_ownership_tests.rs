@@ -842,3 +842,68 @@ async fn find_excluding_skips_excluded_own_download_and_finds_another_mapping() 
         "two non-excluded download mappings must remain ambiguous"
     );
 }
+
+#[tokio::test]
+async fn find_excluding_skips_excluded_own_language_download_and_finds_another_mapping() {
+    use octo_core::common::CatalogNames;
+
+    let root = Root::new();
+    let offered_import = root.path("import-own.flac");
+    let genuine_copy = root.path("owned-own.flac");
+    std::fs::write(&offered_import, [1]).expect("written");
+    std::fs::write(&genuine_copy, [1]).expect("written");
+
+    let catalog = CatalogNames {
+        artist: "Jay Chou".into(),
+        title: "Rice Field".into(),
+        album: "Capricorn".into(),
+        ..Default::default()
+    };
+    let local = Arc::new(FakeLocalLibrary::default());
+    let import_map = LocalSongMapping {
+        external_provider: "soulseek".into(),
+        external_id: "rice-1".into(),
+        artist: "周杰倫".into(),
+        title: "稻香".into(),
+        album: "魔杰座".into(),
+        local_path: offered_import.clone(),
+        catalog_names: Some(catalog.clone()),
+        ..Default::default()
+    };
+    let genuine_map = LocalSongMapping {
+        external_id: "rice-2".into(),
+        local_path: genuine_copy.clone(),
+        ..import_map.clone()
+    };
+    local
+        .own_named
+        .lock()
+        .extend([import_map.clone(), genuine_map.clone()]);
+    local
+        .by_tags
+        .lock()
+        .push(("周杰倫".into(), "稻香".into(), None, import_map));
+    local
+        .by_tags
+        .lock()
+        .push(("周杰倫".into(), "稻香".into(), None, genuine_map));
+
+    let ownership = LibraryOwnership::new(
+        Arc::new(SettingsStore::for_tests(AppSettings::default())),
+        None,
+        local,
+    );
+    ownership.set_search(search_from(None));
+
+    let found = ownership
+        .find_excluding(
+            Some("Jay Chou"),
+            Some("Rice Field"),
+            Some(223),
+            None,
+            Some(&offered_import),
+        )
+        .await
+        .expect("genuine own-language copy should still surface when offered copy is excluded");
+    assert_eq!(found.absolute_path, genuine_copy);
+}

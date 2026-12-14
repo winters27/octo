@@ -1958,3 +1958,89 @@ async fn find_mapping_by_tags_excluding_returns_none_when_two_other_files_remain
         "two remaining live files after exclusion must stay ambiguous and return None"
     );
 }
+
+#[tokio::test]
+async fn catalog_names_round_trip_and_survive_replacement() {
+    use octo_core::common::CatalogNames;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("周杰倫/魔杰座/01 - 稻香.flac");
+    std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&file, b"audio").expect("written");
+    let file_str = file.to_string_lossy().into_owned();
+
+    let mut first = Song {
+        id: "s1".into(),
+        title: "稻香".into(),
+        artist: "周杰倫".into(),
+        album: "魔杰座".into(),
+        external_provider: Some("soulseek".into()),
+        external_id: Some("rice-1".into()),
+        catalog_names: Some(Box::new(CatalogNames {
+            title: "Rice Field".into(),
+            artist: "Jay Chou".into(),
+            album: "Capricorn".into(),
+            album_artist: "Jay Chou".into(),
+            artist_sort: "Chou, Jay".into(),
+            album_artist_sort: "Chou, Jay".into(),
+        })),
+        ..Default::default()
+    };
+
+    let service = service_for("http://127.0.0.1:0", dir.path());
+    service
+        .register_downloaded_song(&first, &file_str)
+        .await
+        .expect("registered");
+
+    let by_catalog = service.filed_in_its_own_language("Jay Chou", "Rice Field");
+    assert_eq!(by_catalog.len(), 1);
+    assert_eq!(by_catalog[0].title, "稻香");
+    assert_eq!(by_catalog[0].artist, "周杰倫");
+
+    let reloaded = service_for("http://127.0.0.1:0", dir.path());
+    assert_eq!(reloaded.load_now_for_test().await, LoadState::Loaded);
+    let after_restart = reloaded.filed_in_its_own_language("Jay Chou", "Rice Field");
+    assert_eq!(after_restart.len(), 1);
+    assert_eq!(after_restart[0].catalog_album(), "Capricorn");
+
+    first.catalog_names = None;
+    reloaded
+        .register_downloaded_song(&first, &file_str)
+        .await
+        .expect("replaced");
+    let kept = reloaded.filed_in_its_own_language("Jay Chou", "Rice Field");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].catalog_title(), "Rice Field");
+    assert_eq!(kept[0].catalog_artist(), "Jay Chou");
+
+    first.catalog_names = Some(Box::default());
+    reloaded
+        .register_downloaded_song(&first, &file_str)
+        .await
+        .expect("replaced with empty catalog_names");
+    let still_kept = reloaded.filed_in_its_own_language("Jay Chou", "Rice Field");
+    assert_eq!(still_kept.len(), 1);
+    assert_eq!(still_kept[0].catalog_title(), "Rice Field");
+
+    let plain_path = dir.path().join("Taylor Swift/1989/02 - Blank Space.flac");
+    std::fs::create_dir_all(plain_path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&plain_path, b"audio").expect("written");
+    let plain = Song {
+        id: "s2".into(),
+        title: "Blank Space".into(),
+        artist: "Taylor Swift".into(),
+        album: "1989".into(),
+        external_provider: Some("soulseek".into()),
+        external_id: Some("blank-1".into()),
+        catalog_names: Some(Box::default()),
+        ..Default::default()
+    };
+    reloaded
+        .register_downloaded_song(&plain, &plain_path.to_string_lossy())
+        .await
+        .expect("register plain");
+    let own_mappings = reloaded.mappings_in_their_own_language();
+    assert_eq!(own_mappings.len(), 1);
+    assert_eq!(own_mappings[0].title, "稻香");
+}

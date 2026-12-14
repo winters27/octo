@@ -1059,6 +1059,17 @@ impl MusicBrainzClient {
         }
     }
 
+    /// MusicBrainz's answer to a question about names (`octo_core::common::own_names`), asked on
+    /// `lane` and not kept here: whoever asks keeps the few names it reads.
+    pub async fn names_document(&self, question: &str, lane: Lane) -> MusicBrainzFact<Value> {
+        match self.ask_on(question, "names lookup", lane).await {
+            Ok(Asked::Answer(doc)) => MusicBrainzFact::Known(doc),
+            Ok(Asked::NotKnown | Asked::Refused) => MusicBrainzFact::NotKnown,
+            Ok(Asked::GaveUp) => MusicBrainzFact::GaveUp,
+            Ok(Asked::Busy { .. }) | Err(_) => MusicBrainzFact::Busy,
+        }
+    }
+
     /// The artist credits of these recordings, asked 100 to a search: every id asked gets an
     /// answer, empty when MusicBrainz does not know the recording. None when it could not be
     /// asked. Answers are kept for the life of the process.

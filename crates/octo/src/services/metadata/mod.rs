@@ -17,6 +17,7 @@ pub mod genre_backfill_journal;
 pub mod genre_backfill_state;
 pub mod genre_backfill_worker;
 pub mod outside_wait;
+pub mod own_names;
 #[cfg(test)]
 pub(crate) mod race_rig;
 

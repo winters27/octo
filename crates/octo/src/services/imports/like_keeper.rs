@@ -19,6 +19,7 @@ use crate::services::accounts::AccountService;
 use crate::services::family::MemberCredentials;
 use crate::services::family::library_index::LibraryScope;
 use crate::services::library::{AlbumOwnership, GeneratedPlaylistService};
+use crate::services::local::{ILocalLibraryService, LocalSongMapping};
 use crate::services::migration::model::AnnotationKind;
 use crate::services::migration::universal::{allowed_libraries_for_user, match_item_stars};
 use crate::services::own_library::service::OwnLibraryService;
@@ -38,6 +39,7 @@ pub struct OwnLikeKeeper {
     pub own_library: Arc<OwnLibraryService>,
     pub accounts: Arc<AccountService>,
     pub playlists: Arc<GeneratedPlaylistService>,
+    pub local_library: Option<Arc<dyn ILocalLibraryService>>,
 }
 
 fn item_type(kind: LikeKind) -> ItemType {
@@ -81,14 +83,42 @@ impl LikeKeeper for OwnLikeKeeper {
             .iter()
             .map(|name| AnnotationKind::Artist { name: name.clone() });
         let kinds: Vec<AnnotationKind> = albums.chain(artists).collect();
-        let mut albums: Vec<Option<String>> = store
-            .read(move |conn| match_item_stars(conn, &kinds, libraries.as_deref()))
-            .await
-            .ok()?
-            .into_iter()
-            .map(|ids| ids.into_iter().next())
-            .collect();
-        let artists = albums.split_off(beside.albums.len());
+        let mut albums: Vec<Option<String>> = {
+            let libs = libraries.clone();
+            store
+                .read(move |conn| match_item_stars(conn, &kinds, libs.as_deref()))
+                .await
+                .ok()?
+                .into_iter()
+                .map(|ids| ids.into_iter().next())
+                .collect()
+        };
+        let mut artists = albums.split_off(beside.albums.len());
+        if let Some(local) = &self.local_library
+            && (albums.iter().any(Option::is_none) || artists.iter().any(Option::is_none))
+        {
+            let mappings = local.mappings_in_their_own_language();
+            let missing_albums: Vec<bool> = albums.iter().map(Option::is_none).collect();
+            let missing_artists: Vec<bool> = artists.iter().map(Option::is_none).collect();
+            let (extra_kinds, album_slots, artist_offset, artist_slots) =
+                own_language_annotation_kinds(beside, &mappings, &missing_albums, &missing_artists);
+            if !extra_kinds.is_empty()
+                && let Ok(matched) = store
+                    .read(move |conn| match_item_stars(conn, &extra_kinds, libraries.as_deref()))
+                    .await
+            {
+                for (slot, ids) in album_slots.into_iter().zip(&matched[..artist_offset]) {
+                    if albums[slot].is_none() {
+                        albums[slot] = ids.first().cloned();
+                    }
+                }
+                for (slot, ids) in artist_slots.into_iter().zip(&matched[artist_offset..]) {
+                    if artists[slot].is_none() {
+                        artists[slot] = ids.first().cloned();
+                    }
+                }
+            }
+        }
         Some(FoundBeside { albums, artists })
     }
 
@@ -121,6 +151,7 @@ pub struct NavidromeLikeKeeper {
     members: Arc<MemberCredentials>,
     albums: Arc<AlbumOwnership>,
     playlists: Arc<GeneratedPlaylistService>,
+    filed: Option<Arc<dyn ILocalLibraryService>>,
     /// The sign-ins of people who are not in the family, by lowercase name, with when they used
     /// them. Never written anywhere.
     held: Mutex<HashMap<String, (SubsonicCredential, Instant)>>,
@@ -150,8 +181,14 @@ impl NavidromeLikeKeeper {
             members,
             albums,
             playlists,
+            filed: None,
             held: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn with_filed_names(mut self, library: Arc<dyn ILocalLibraryService>) -> Self {
+        self.filed = Some(library);
+        self
     }
 
     fn credential(&self, user: &str) -> Option<SubsonicCredential> {
@@ -235,7 +272,7 @@ impl LikeKeeper for NavidromeLikeKeeper {
                 .iter()
                 .map(|album| {
                     library
-                        .same_album(Some(&album.title), Some(&album.artist))
+                        .same_album_or_own_language(Some(&album.title), Some(&album.artist))
                         .first()
                         .map(|album| album.id.clone())
                 })
@@ -264,10 +301,36 @@ impl LikeKeeper for NavidromeLikeKeeper {
                     }
                 }
             }
+            let own_mappings = self
+                .filed
+                .as_ref()
+                .map(|library| library.mappings_in_their_own_language())
+                .unwrap_or_default();
             beside
                 .artists
                 .iter()
-                .map(|name| by_name.get(&SongIdentity::key(name)).cloned())
+                .map(|name| {
+                    let target_key = SongIdentity::key(name);
+                    by_name.get(&target_key).cloned().or_else(|| {
+                        own_mappings.iter().find_map(|mapping| {
+                            let names = mapping.catalog_names.as_ref()?;
+                            if SongIdentity::key(mapping.catalog_artist()) == target_key {
+                                return by_name.get(&SongIdentity::key(&mapping.artist)).cloned();
+                            }
+                            if !names.album_artist.is_empty()
+                                && SongIdentity::key(&names.album_artist) == target_key
+                                && let Some(own_aa) = mapping
+                                    .layout
+                                    .as_ref()
+                                    .and_then(|layout| layout.album_artist.as_deref())
+                                    .filter(|value| !value.trim().is_empty())
+                            {
+                                return by_name.get(&SongIdentity::key(own_aa)).cloned();
+                            }
+                            None
+                        })
+                    })
+                })
                 .collect()
         };
         Some(FoundBeside { albums, artists })
@@ -304,6 +367,94 @@ impl LikeKeeper for NavidromeLikeKeeper {
     fn changed(&self, user: &str) {
         self.playlists.forget_marks(user);
     }
+}
+
+fn own_language_annotation_kinds(
+    beside: &SavedBeside,
+    mappings: &[LocalSongMapping],
+    missing_albums: &[bool],
+    missing_artists: &[bool],
+) -> (Vec<AnnotationKind>, Vec<usize>, usize, Vec<usize>) {
+    let mut extra_kinds: Vec<AnnotationKind> = Vec::new();
+    let mut album_slots: Vec<usize> = Vec::new();
+    let mut seen_albums: HashSet<(usize, String, String)> = HashSet::new();
+    for (idx, album) in beside.albums.iter().enumerate() {
+        if !missing_albums.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        let album_key = SongIdentity::key(&album.title);
+        let artist_key = SongIdentity::key(&album.artist);
+        for mapping in mappings {
+            let Some(names) = &mapping.catalog_names else {
+                continue;
+            };
+            let cat_album = if names.album.is_empty() {
+                &mapping.album
+            } else {
+                &names.album
+            };
+            let cat_aa = if names.album_artist.is_empty() {
+                mapping.catalog_artist()
+            } else {
+                &names.album_artist
+            };
+            if SongIdentity::key(cat_album) == album_key
+                && (SongIdentity::key(cat_aa) == artist_key
+                    || SongIdentity::key(mapping.catalog_artist()) == artist_key)
+            {
+                let own_aa = mapping
+                    .layout
+                    .as_ref()
+                    .and_then(|layout| layout.album_artist.as_deref())
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or(&mapping.artist);
+                if seen_albums.insert((idx, SongIdentity::key(&mapping.album), SongIdentity::key(own_aa))) {
+                    extra_kinds.push(AnnotationKind::Album {
+                        title: mapping.album.clone(),
+                        album_artist: own_aa.to_string(),
+                        year: None,
+                    });
+                    album_slots.push(idx);
+                }
+            }
+        }
+    }
+    let artist_offset = extra_kinds.len();
+    let mut artist_slots: Vec<usize> = Vec::new();
+    let mut seen_artists: HashSet<(usize, String)> = HashSet::new();
+    let mut push_artist = |idx: usize, own_name: &str| {
+        let key = SongIdentity::key(own_name);
+        if !key.is_empty() && seen_artists.insert((idx, key)) {
+            extra_kinds.push(AnnotationKind::Artist {
+                name: own_name.to_string(),
+            });
+            artist_slots.push(idx);
+        }
+    };
+    for (idx, name) in beside.artists.iter().enumerate() {
+        if !missing_artists.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        let target_key = SongIdentity::key(name);
+        for mapping in mappings {
+            let Some(names) = &mapping.catalog_names else {
+                continue;
+            };
+            if SongIdentity::key(mapping.catalog_artist()) == target_key {
+                push_artist(idx, &mapping.artist);
+            } else if !names.album_artist.is_empty()
+                && SongIdentity::key(&names.album_artist) == target_key
+                && let Some(own_aa) = mapping
+                    .layout
+                    .as_ref()
+                    .and_then(|layout| layout.album_artist.as_deref())
+                    .filter(|value| !value.trim().is_empty())
+            {
+                push_artist(idx, own_aa);
+            }
+        }
+    }
+    (extra_kinds, album_slots, artist_offset, artist_slots)
 }
 
 #[cfg(test)]

@@ -322,6 +322,19 @@ impl LibraryOwnership {
                     return Ok(Some(copy));
                 }
             }
+            if let Some(copy) = self
+                .in_its_own_language(
+                    artist,
+                    title,
+                    duration_seconds,
+                    album,
+                    &in_scope,
+                    exclude.as_deref(),
+                )
+                .await?
+            {
+                return Ok(Some(copy));
+            }
             Ok(self
                 .in_own_downloads(artist, title, album, &in_scope, exclude.as_deref())
                 .await)
@@ -334,6 +347,47 @@ impl LibraryOwnership {
         });
         self.remember(key, copy.clone());
         copy
+    }
+
+    /// The library's copy of a song Octo filed under its names in its own language, looked for by
+    /// those names: a library server knows nothing of the catalog's.
+    async fn in_its_own_language(
+        &self,
+        artist: &str,
+        title: &str,
+        duration: Option<i32>,
+        album: Option<&str>,
+        in_scope: &(dyn Fn(Option<&str>, &str) -> bool + Send + Sync),
+        exclude: Option<&str>,
+    ) -> anyhow::Result<Option<OwnedCopy>> {
+        let asked = SongIdentity::key(album.unwrap_or_default());
+        for filed in self.library.filed_in_its_own_language(artist, title) {
+            let same_album = !asked.is_empty() && SongIdentity::key(filed.catalog_album()) == asked;
+            let own_album = if same_album {
+                Some(filed.album.as_str())
+            } else {
+                album
+            };
+            let wanted = Wanted {
+                artist: &filed.artist,
+                title: &filed.title,
+                duration,
+                album: own_album,
+                isrcs: &[],
+            };
+            let query = format!("{} {}", filed.artist, filed.title);
+            if let Some(copy) = self.in_navidrome(&query, &wanted, in_scope).await? {
+                return Ok(Some(copy));
+            }
+            if (same_album || asked.is_empty())
+                && let Some(copy) = self
+                    .in_own_downloads(&filed.artist, &filed.title, own_album, in_scope, exclude)
+                    .await
+            {
+                return Ok(Some(copy));
+            }
+        }
+        Ok(None)
     }
 
     /// The library's copy of a song found by R's ids under artist names written in another script

@@ -98,6 +98,10 @@ impl BaseDownloadService {
         file_path: &str,
         album: Option<&AlbumTagContext<Loudness>>,
     ) {
+        if song.catalog_names.is_some() {
+            *song = song.as_the_catalog_names_it().into_owned();
+            song.catalog_names = None;
+        }
         // Last.fm/YouTube titles often carry a redundant "Artist - " prefix (e.g. "Radiohead - No
         // Surprises") which mislabels the file, so it goes from the written title. The lookup
         // gets the title whole: the catalog tries it without "(Official Video)" and guests on its
@@ -244,6 +248,17 @@ impl BaseDownloadService {
                 .and_then(|plan| plan.notes.get(notes_before..))
                 .unwrap_or_default()
                 .to_vec();
+        }
+        self.name_in_its_own_language(song, requested, file_path, album, sibling.is_some())
+            .await;
+        if let Some(album) = album
+            && song
+                .catalog_names
+                .as_deref()
+                .is_some_and(|names| !names.album_artist.is_empty())
+            && let Some(own_aa) = song.album_artist.as_deref()
+        {
+            album.update_own_album_artist(own_aa);
         }
     }
 
@@ -459,7 +474,7 @@ impl BaseDownloadService {
     /// album by the album identity; its facts as read, with its path. The file is the one
     /// placement takes the album's facts from too ([`placement::folder_fact_file`]), never the
     /// landed file itself.
-    fn album_sibling(
+    pub(super) fn album_sibling(
         &self,
         song: &Song,
         requested: &RequestedIdentity,
@@ -809,8 +824,9 @@ impl BaseDownloadService {
         let (existing, embedded, filed_elsewhere) = match open_tags(file_path) {
             Ok(mut file) => {
                 let arrived_album = file.album();
-                let filed_elsewhere =
-                    release_fact_tags::filed_elsewhere(arrived_album.as_deref(), Some(&song.album));
+                let filed_elsewhere = [&*song.album, song.catalog_album()]
+                    .iter()
+                    .all(|album| release_fact_tags::filed_elsewhere(arrived_album.as_deref(), Some(album)));
                 // The file's own cover is judged before the chain replaces it; whether it came
                 // from the album the file was filed away from goes with it.
                 let embedded = front_cover(&file).map(|picture| picture.data);
@@ -884,7 +900,9 @@ impl BaseDownloadService {
             // Only pay for the lookup when nothing usable survived. Last.fm's top tags are weaker
             // evidence than a real genre frame and earn a turn only when there is no frame left.
             if plan.action != GenreTagAction::Write && genre_settings.fallback != GenreFallbackSource::None {
-                let fallback = self.resolve_genre_fallback(song, &genre_settings).await;
+                let fallback = self
+                    .resolve_genre_fallback(&song.as_the_catalog_names_it(), &genre_settings)
+                    .await;
                 if !fallback.is_empty() {
                     plan = GenreNormalizer::plan(
                         &existing,
@@ -942,7 +960,7 @@ impl BaseDownloadService {
         if let Some(resolver) = &self.services.cover_resolver
             && let Some(cover) = resolver
                 .choose(
-                    song,
+                    &song.as_the_catalog_names_it(),
                     &CoversOnHand {
                         arrived: embedded.as_deref(),
                         arrived_from_other_album: filed_elsewhere,
@@ -1251,7 +1269,7 @@ fn stray_recording_id(file: &mut TagFile, song: &Song) -> Option<String> {
     (!ours.is_some_and(|ours| dotnet::eq_ignore_case(ours, &theirs))).then_some(theirs)
 }
 
-fn pin_to_sibling(song: &mut Song, sibling: &AlbumSiblingFile) {
+pub(super) fn pin_to_sibling(song: &mut Song, sibling: &AlbumSiblingFile) {
     let facts = &sibling.facts;
     if let Some(year) = facts.year.filter(|y| *y > 0) {
         song.year = Some(year);
@@ -1306,7 +1324,7 @@ fn pin_to_sibling(song: &mut Song, sibling: &AlbumSiblingFile) {
 }
 
 /// The sibling's disc count, for a song whose own release did not say how many discs it has.
-fn take_disc_count(song: &mut Song, sibling: &AlbumSiblingFile) {
+pub(super) fn take_disc_count(song: &mut Song, sibling: &AlbumSiblingFile) {
     if song.total_discs.is_some_and(|count| count > 0) {
         return;
     }
@@ -1323,7 +1341,7 @@ fn take_disc_count(song: &mut Song, sibling: &AlbumSiblingFile) {
 /// The values the library server groups the folder's album by, read the way it reads them, so
 /// the new track carries exactly the same ones and lands in that album rather than one of its
 /// own. Not a matching decision, so a rehearsal keeps it too.
-fn join_album(song: &mut Song, sibling: &AlbumSiblingFile) {
+pub(super) fn join_album(song: &mut Song, sibling: &AlbumSiblingFile) {
     take_spelling(song, sibling);
     let Some(grouping) = sibling.grouping.clone() else {
         return;

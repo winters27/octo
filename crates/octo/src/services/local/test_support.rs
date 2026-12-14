@@ -26,6 +26,8 @@ pub(crate) struct FakeLocalLibrary {
     pub restored: Mutex<Vec<String>>,
     /// The `library.db` store the fake answers [`ILocalLibraryService::own_store`] with.
     pub own: Mutex<Option<octo_store::Store>>,
+    /// The songs filed under names of their own language.
+    pub own_named: Mutex<Vec<LocalSongMapping>>,
 }
 
 impl FakeLocalLibrary {
@@ -52,6 +54,10 @@ impl FakeLocalLibrary {
 impl ILocalLibraryService for FakeLocalLibrary {
     fn own_store(&self) -> Option<octo_store::Store> {
         self.own.lock().clone()
+    }
+
+    fn mappings_in_their_own_language(&self) -> Vec<LocalSongMapping> {
+        self.own_named.lock().clone()
     }
 
     fn kept_version(

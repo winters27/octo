@@ -450,7 +450,9 @@ impl VerificationResult {
     pub fn album_is_from_release(song: &Song) -> bool {
         match song.music_brainz_album_title.as_deref() {
             Some(title) if !crate::common::dotnet::is_blank(title) => {
-                SongIdentity::key(&song.album) == SongIdentity::key(title)
+                let release = SongIdentity::key(title);
+                SongIdentity::key(&song.album) == release
+                    || SongIdentity::key(song.catalog_album()) == release
             }
             _ => false,
         }

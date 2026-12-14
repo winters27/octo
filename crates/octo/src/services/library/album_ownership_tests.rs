@@ -914,3 +914,60 @@ async fn quiet_deezer_an_apple_coded_album_is_left_uncounted_unless_apple_answer
         Some(apple_coded(HANS_ZIMMER))
     );
 }
+
+// ---- songs filed under names of their own language -----------------------------------------
+
+fn filed_in_chinese() -> LibraryAlbumIndex {
+    use octo_core::common::CatalogNames;
+
+    use crate::services::local::LocalSongMapping;
+
+    let row = |title: &str| LibrarySongRow {
+        id: title.into(),
+        path: format!("周杰倫/魔杰座/{title}.flac"),
+        title: title.into(),
+        artist: "周杰倫".into(),
+        album: Some("魔杰座".into()),
+        album_id: Some("capricorn".into()),
+        album_artist: Some("周杰倫".into()),
+        duration: Some(223),
+        ..Default::default()
+    };
+    let named = LocalSongMapping {
+        title: "稻香".into(),
+        artist: "周杰倫".into(),
+        album: "魔杰座".into(),
+        catalog_names: Some(CatalogNames {
+            title: "Rice Field".into(),
+            artist: "Jay Chou".into(),
+            album: "Capricorn".into(),
+            album_artist: "Jay Chou".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    LibraryAlbumIndex::new([row("稻香"), row("蛇舞")]).also_named(&[named])
+}
+
+#[test]
+fn a_song_filed_in_its_own_language_is_the_librarys_by_the_catalogs_names_too() {
+    let index = filed_in_chinese();
+    assert!(index.likely(Some("Capricorn"), Some("Jay Chou")));
+    assert!(index.likely(Some("魔杰座"), Some("周杰倫")));
+    assert!(!index.likely(Some("Capricorn"), Some("Mike Oldfield")));
+    assert!(index.knows_artist(Some("Jay Chou")));
+    assert!(!index.files_artist("Jay Chou"));
+    assert!(index.files_artist("周杰倫"));
+}
+
+#[test]
+fn the_catalogs_track_of_a_song_filed_in_its_own_language_is_owned() {
+    let tracks = [CatalogTrack::new("Rice Field", Some("Jay Chou"), Some(223), None)];
+    let album = drake::outside("Capricorn", "Jay Chou", 1);
+    let standing = AlbumOwnership::judge_album(&album, &tracks, &filed_in_chinese());
+    assert!(standing.fully_owned(), "{standing:?}");
+
+    let matched = filed_in_chinese().same_album_or_own_language(Some("Capricorn"), Some("Jay Chou"));
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].id, "capricorn");
+}

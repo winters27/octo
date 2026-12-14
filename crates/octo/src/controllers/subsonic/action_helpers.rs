@@ -732,7 +732,8 @@ pub async fn materialize_picks(
         proxy.clone(),
         state.metadata_service.clone(),
         state.external_id_registry.clone(),
-    );
+    )
+    .with_filed_names(state.local_library.clone());
     let snapshot = state.settings.current();
     // A station is its owner's: a kid profile's stations are clean whatever the server's filter.
     let explicit_filter = crate::services::family::kid_filter::explicit_filter_for(

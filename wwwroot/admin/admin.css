@@ -671,7 +671,7 @@ input[type="number"].set-input { max-width: 160px; }
   inset: 0;
   border-radius: var(--r-pill);
   background: var(--ink-4);
-  box-shadow: inset 0 0.5px 1.5px rgba(0, 0, 0, 0.22), inset 0 0 0 0.5px rgba(255, 255, 255, 0.06);
+  box-shadow: inset 0 0.5px 1.5px rgba(0, 0, 0, 0.22), inset 0 0 0 1px rgba(255, 255, 255, 0.16);
   transition: background-color var(--t-swap) var(--ease), box-shadow var(--t-swap) var(--ease);
 }
 .sw-thumb {
@@ -805,6 +805,8 @@ input[type="number"].set-input { max-width: 160px; }
   gap: var(--s-page);
   padding: var(--s-xl) var(--s-2xl);
 }
+.set-card .set-row:has(> .switch) { align-items: flex-start; }
+.set-card .set-row > .switch { margin-top: -1px; }
 /* A hairline above every part of a card that follows something shown, so a hidden first row never
  * leaves a line at the top. */
 .set-card > :not([hidden]):not([data-manage-hidden]):not([type="hidden"]) ~ :not([type="hidden"]) { border-top: 1px solid var(--hairline); }
@@ -938,10 +940,12 @@ input[type="number"].set-input { max-width: 160px; }
   transition: opacity 150ms var(--ease), visibility 0s;
 }
 .set-saved .icon { width: 15px; height: 15px; color: var(--good); }
+.set-card .set-row:has(> .switch) > .set-saved { margin-top: 2px; }
 .set-save-error { margin-top: var(--s-xs); font-size: var(--t-meta); color: var(--bad-ink); line-height: 1.5; max-width: 62ch; overflow-wrap: anywhere; }
 @media (max-width: 760px) {
   :has(> .set-saved) { position: relative; }
   .set-saved { position: absolute; top: var(--s-xs); right: var(--s-2xl); min-width: 0; pointer-events: none; }
+  .set-card .set-row:has(> .switch) > .set-saved { top: calc(var(--s-l) + 25px); right: 14px; margin-top: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
   .set-saved, .set-saved.is-shown { transition: none; }
@@ -955,6 +959,7 @@ input[type="number"].set-input { max-width: 160px; }
 
 /* ── Hints: the rest of a description, folded behind "More" ── */
 .hint-toggle {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 2px;
@@ -6017,6 +6022,7 @@ a.app-tile:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px;
   .discovery-pill::after { content: ""; position: absolute; inset: -9px 0; }
   .seg button::after { content: ""; position: absolute; inset: -4px 0; }
   .btn-icon::after { content: ""; position: absolute; inset: -5px -3px; }
+  .hint-toggle::after { content: ""; position: absolute; inset: -11px -8px; }
   .link-button { padding-block: 10px; margin-block: -10px; }
   code { font-size: var(--t-label); }
 }

@@ -1118,24 +1118,41 @@ impl TopSongsService {
         let gate = tokio::sync::Semaphore::new(LIBRARY_SEARCHES_AT_ONCE);
         let search_songs = &search_songs;
         let searches = rows.iter().map(|row| {
-            let (artist, title) = (row.song.artist.clone(), row.song.title.clone());
-            let query = library_query(&artist, &title);
-            let search = (!session.skips(&query)).then(|| search_songs(query.clone(), LIBRARY_SONGS));
+            let mut candidates = session.candidate_names(&row.song.artist, &row.song.title);
+            let first = (!candidates.is_empty()).then(|| candidates.remove(0));
+            let first_query = first.as_ref().map(|(artist, title)| library_query(artist, title));
+            let first_search = first_query
+                .as_ref()
+                .filter(|query| !session.skips(query))
+                .map(|query| search_songs(query.clone(), LIBRARY_SONGS));
             let gate = &gate;
             async move {
-                let search = search?;
-                // Both searches of a row run in one turn, so no more than four run at once.
-                let _turn = gate.acquire().await.ok()?;
-                let hits = search.await?;
-                let mut hit = library_hit(&artist, &title, &hits).cloned();
-                if hit.is_none()
-                    && let Some(by_title) = library_title_retry(&artist, &title, &hits)
-                {
-                    let more = search_songs(by_title, LIBRARY_TITLE_SONGS).await?;
-                    hit = library_hit(&artist, &title, &more).cloned();
+                let first_attempt = first
+                    .zip(first_query)
+                    .filter(|_| first_search.is_some())
+                    .map(|((artist, title), query)| (artist, title, query, first_search));
+                let rest = candidates.into_iter().filter_map(|(artist, title)| {
+                    let query = library_query(&artist, &title);
+                    (!session.skips(&query)).then_some((artist, title, query, None))
+                });
+                for (artist, title, query, started) in first_attempt.into_iter().chain(rest) {
+                    let search = started.unwrap_or_else(|| search_songs(query.clone(), LIBRARY_SONGS));
+                    // Both searches of a row run in one turn, so no more than four run at once.
+                    let _turn = gate.acquire().await.ok()?;
+                    let hits = search.await?;
+                    let mut hit = library_hit(&artist, &title, &hits).cloned();
+                    if hit.is_none()
+                        && let Some(by_title) = library_title_retry(&artist, &title, &hits)
+                    {
+                        let more = search_songs(by_title, LIBRARY_TITLE_SONGS).await?;
+                        hit = library_hit(&artist, &title, &more).cloned();
+                    }
+                    session.record(&query, hit.as_ref());
+                    if hit.is_some() {
+                        return hit;
+                    }
                 }
-                session.record(&query, hit.as_ref());
-                hit
+                None
             }
         });
         let mut found: Vec<Option<Value>> = futures::future::join_all(searches).await;

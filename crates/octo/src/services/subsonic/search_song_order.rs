@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use octo_core::models::domain::Song;
-use octo_subsonic::subsonic_model_mapper::{LocalSongs, Row, SubsonicModelMapper};
+use octo_subsonic::subsonic_model_mapper::{LocalSongs, Row, SearchAliases, SubsonicModelMapper};
 use parking_lot::Mutex;
 
 use super::expiring_cache::ExpiringCache;
@@ -58,13 +58,32 @@ impl SearchSongOrder {
         external_target: i32,
         local_songs: &[Row],
     ) -> SearchSongOrder {
+        Self::from_with_aliases(
+            built,
+            requested_songs,
+            local_target,
+            external_target,
+            local_songs,
+            &SearchAliases::default(),
+        )
+    }
+
+    /// [`Self::from`] with catalog-name aliases for own-language library songs.
+    pub fn from_with_aliases(
+        built: Arc<Vec<Song>>,
+        requested_songs: i32,
+        local_target: i32,
+        external_target: i32,
+        local_songs: &[Row],
+        aliases: &SearchAliases,
+    ) -> SearchSongOrder {
         let shown = Self::page_one_external_count(
             built.len() as i32,
             local_target,
             external_target,
             local_songs.len() as i32,
         );
-        let owned = SubsonicModelMapper::local_song_keys(local_songs);
+        let owned = SubsonicModelMapper::local_song_keys_with_aliases(local_songs, aliases);
         let later = built
             .iter()
             .skip(shown.max(0) as usize)

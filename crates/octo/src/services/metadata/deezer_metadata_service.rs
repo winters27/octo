@@ -2013,18 +2013,37 @@ impl DeezerMetadataService {
         response
     }
 
+    /// One page of the catalog (`track/<id>`, `album/<id>`) as it reads in `language`, whatever
+    /// Tag language says: the names it has for that very track or album there. Not cached here.
+    pub async fn page_in(&self, path: &str, language: &str) -> DeezerAsked<Value> {
+        let url = format!("{}/{path}", self.base());
+        let response = self
+            .fetch_json_in(&url, AskFor::lane(false), true, Some(language))
+            .await;
+        self.note_answer(response.transient);
+        response.asked()
+    }
+
     async fn fetch_json_once(&self, url: &str, purpose: AskFor, after_permit: bool) -> DeezerResponse {
         // Genre names in album payloads localize to the caller's IP country
         // unless this header pins them. Read per request, so a settings
         // change reaches the next lookup without a restart.
         let language = accept_language_header::header_value(&self.inner.settings.current().metadata);
+        self.fetch_json_in(url, purpose, after_permit, language.as_deref())
+            .await
+    }
+
+    async fn fetch_json_in(
+        &self,
+        url: &str,
+        purpose: AskFor,
+        after_permit: bool,
+        language: Option<&str>,
+    ) -> DeezerResponse {
         let asked = if after_permit {
-            self.inner
-                .http
-                .get_after_permit_for(url, purpose, language.as_deref())
-                .await
+            self.inner.http.get_after_permit_for(url, purpose, language).await
         } else {
-            self.inner.http.get_for(url, purpose, language.as_deref()).await
+            self.inner.http.get_for(url, purpose, language).await
         };
         let answer = match asked {
             Ok(answer) => answer,

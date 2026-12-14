@@ -21,6 +21,7 @@ use tracing::debug;
 pub use octo_core::last_fm::last_fm_radio_track_resolver::is_same_recording;
 
 use crate::services::i_music_metadata_service::IMusicMetadataService;
+use crate::services::local::ILocalLibraryService;
 use crate::services::soulseek::{ExternalIdRegistry, SoulseekMetadataService, TakeOffer};
 use crate::services::subsonic::SubsonicProxyService;
 use crate::services::you_tube::YouTubeHit;
@@ -53,6 +54,8 @@ pub struct LastFmRadioTrackResolver {
     metadata: Arc<dyn IMusicMetadataService>,
     registry: Arc<ExternalIdRegistry>,
     lookups: Option<Arc<LocalLookups>>,
+    /// Where Octo keeps which songs it filed under names of their own language.
+    filed: Option<Arc<dyn ILocalLibraryService>>,
 }
 
 impl LastFmRadioTrackResolver {
@@ -66,7 +69,14 @@ impl LastFmRadioTrackResolver {
             metadata,
             registry,
             lookups: None,
+            filed: None,
         }
+    }
+
+    /// The resolver that also looks for a library copy by the names Octo filed it under.
+    pub fn with_filed_names(mut self, library: Arc<dyn ILocalLibraryService>) -> Self {
+        self.filed = Some(library);
+        self
     }
 
     /// This resolver, keeping each library lookup it makes from now on for the copies made from
@@ -314,6 +324,30 @@ impl LastFmRadioTrackResolver {
     }
 
     async fn look_up_local(
+        &self,
+        artist: &str,
+        title: &str,
+        authenticated_parameters: &IndexMap<String, String>,
+    ) -> LocalLookup {
+        let filed = self.filed.as_ref().and_then(|library| {
+            library
+                .filed_in_its_own_language(artist, title)
+                .into_iter()
+                .next()
+        });
+        if let Some(filed) = filed {
+            let own = self
+                .look_up_by_name(&filed.artist, &filed.title, authenticated_parameters)
+                .await;
+            if !matches!(own, LocalLookup::NotOwned) {
+                return own;
+            }
+        }
+        self.look_up_by_name(artist, title, authenticated_parameters)
+            .await
+    }
+
+    async fn look_up_by_name(
         &self,
         artist: &str,
         title: &str,
@@ -1018,5 +1052,45 @@ mod tests {
         assert_eq!(song.external_provider.as_deref(), Some("soulseek"));
         let song = matching.resolve_scrobble("navidrome-id", &IndexMap::new()).await;
         assert!(song.is_none());
+    }
+
+    #[tokio::test]
+    async fn resolver_finds_a_song_filed_in_its_own_language() {
+        use octo_core::common::CatalogNames;
+
+        use crate::services::local::LocalSongMapping;
+        use crate::services::local::test_support::FakeLocalLibrary;
+
+        let library = FakeLocalLibrary::default();
+        library.own_named.lock().push(LocalSongMapping {
+            title: "稻香".into(),
+            artist: "周杰倫".into(),
+            album: "魔杰座".into(),
+            catalog_names: Some(CatalogNames {
+                title: "Rice Field".into(),
+                artist: "Jay Chou".into(),
+                album: "Capricorn".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let metadata = Arc::new(FakeMetadata::default());
+        let (base, _server) = resolver(
+            r#"{"subsonic-response":{"status":"ok","searchResult3":{"song":[{"id":"rice-1","artist":"周杰倫","title":"稻香","album":"魔杰座","duration":223}]}}}"#,
+            metadata,
+        )
+        .await;
+        assert!(
+            base.try_find_local_match("Jay Chou", "Rice Field", &IndexMap::new())
+                .await
+                .is_none()
+        );
+        let with_names = base.with_filed_names(Arc::new(library));
+        let found = with_names
+            .try_find_local_match("Jay Chou", "Rice Field", &IndexMap::new())
+            .await
+            .expect("the own-language copy");
+        assert_eq!(found.id, "rice-1");
+        assert_eq!(found.title, "稻香");
     }
 }

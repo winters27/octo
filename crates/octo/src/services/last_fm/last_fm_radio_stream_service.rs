@@ -318,7 +318,8 @@ impl LastFmRadioStreamService {
             parts.proxy.clone(),
             parts.metadata.clone(),
             parts.registry.clone(),
-        );
+        )
+        .with_filed_names(Arc::clone(&parts.library));
         LastFmRadioStreamService {
             shared: Arc::new(Shared_ {
                 state: parts.state,
@@ -358,7 +359,8 @@ impl LastFmRadioStreamService {
                 proxy.clone(),
                 self.shared.metadata.clone(),
                 self.shared.registry.clone(),
-            ),
+            )
+            .with_filed_names(Arc::clone(&self.shared.library)),
             proxy,
             pool_warmers: Arc::new(Mutex::new(HashSet::new())),
             #[cfg(test)]

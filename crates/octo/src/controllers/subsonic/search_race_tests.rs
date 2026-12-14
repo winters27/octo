@@ -135,3 +135,123 @@ async fn search3_lists_apples_artists_and_albums_when_deezer_goes_quiet() {
         code_apple_id(HANS_ZIMMER)
     );
 }
+
+#[tokio::test]
+async fn search3_hides_catalog_duplicates_for_own_language_songs_and_artists() {
+    use octo_core::common::CatalogNames;
+    use octo_core::models::domain::Song;
+
+    let library = MockServer::start().await;
+    Mock::given(path("/rest/ping"))
+        .respond_with(ok(NAVIDROME_OK))
+        .mount(&library)
+        .await;
+    Mock::given(path("/rest/search3"))
+        .respond_with(ok(r#"{
+            "subsonic-response":{
+                "status":"ok","version":"1.16.1","type":"navidrome",
+                "searchResult3":{
+                    "artist":[{"id":"lib-jay","name":"周杰倫","sortName":"Chou, Jay"}],
+                    "album":[{"id":"lib-capricorn","name":"魔杰座","artist":"周杰倫"}],
+                    "song":[{"id":"lib-rice","title":"稻香","artist":"周杰倫","album":"魔杰座","duration":223}]
+                }
+            }
+        }"#))
+        .mount(&library)
+        .await;
+
+    let deezer = MockServer::start().await;
+    Mock::given(path("/search"))
+        .respond_with(ok(r#"{"data":[
+            {"id":1,"title":"Rice Field","duration":223,"explicit_lyrics":false,
+             "artist":{"id":27,"name":"Jay Chou"},"album":{"id":302,"title":"Capricorn"}},
+            {"id":2,"title":"Blue and White Porcelain","duration":239,"explicit_lyrics":false,
+             "artist":{"id":27,"name":"Jay Chou"},"album":{"id":303,"title":"On the Run"}}
+        ]}"#))
+        .mount(&deezer)
+        .await;
+    Mock::given(path("/search/album"))
+        .respond_with(ok(r#"{"data":[
+            {"id":302,"title":"Capricorn","artist":{"id":27,"name":"Jay Chou"}}
+        ]}"#))
+        .mount(&deezer)
+        .await;
+    Mock::given(path("/search/artist"))
+        .respond_with(ok(r#"{"data":[
+            {"id":27,"name":"Jay Chou"},
+            {"id":28,"name":"Mayday"}
+        ]}"#))
+        .mount(&deezer)
+        .await;
+    let apple = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ok(EMPTY_LIST))
+        .mount(&apple)
+        .await;
+
+    let state = state_over(&library, &deezer, &apple);
+    let music_dir = tempfile::tempdir().expect("temp dir");
+    let song_path = music_dir.path().join("rice.flac");
+    std::fs::write(&song_path, b"audio").expect("write");
+    let own = Song {
+        id: "rice-1".into(),
+        title: "稻香".into(),
+        artist: "周杰倫".into(),
+        album: "魔杰座".into(),
+        external_provider: Some("deezer".into()),
+        external_id: Some("1".into()),
+        catalog_names: Some(Box::new(CatalogNames {
+            title: "Rice Field".into(),
+            artist: "Jay Chou".into(),
+            album: "Capricorn".into(),
+            album_artist: "Jay Chou".into(),
+            artist_sort: "Chou, Jay".into(),
+            album_artist_sort: "Chou, Jay".into(),
+        })),
+        ..Default::default()
+    };
+    state
+        .local_library
+        .register_downloaded_song(&own, &song_path.to_string_lossy())
+        .await
+        .expect("register own-language mapping");
+
+    let reply = get(
+        &app(&state),
+        &format!(
+            "/rest/search3.view?{AUTH}&f=json&query=Jay%20Chou&artistCount=20&albumCount=20&songCount=20"
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let body: Value = reply.json();
+    let result = &body["subsonic-response"]["searchResult3"];
+    let song_titles: Vec<&str> = result["song"]
+        .as_array()
+        .expect("songs")
+        .iter()
+        .filter_map(|row| row["title"].as_str())
+        .collect();
+    assert!(song_titles.contains(&"稻香"), "{song_titles:?}");
+    assert!(
+        song_titles.contains(&"Blue and White Porcelain"),
+        "{song_titles:?}"
+    );
+    assert!(
+        !song_titles.contains(&"Rice Field"),
+        "duplicate external song must be dropped: {song_titles:?}"
+    );
+
+    let artist_names: Vec<&str> = result["artist"]
+        .as_array()
+        .expect("artists")
+        .iter()
+        .filter_map(|row| row["name"].as_str())
+        .collect();
+    assert!(artist_names.contains(&"周杰倫"), "{artist_names:?}");
+    assert!(artist_names.contains(&"Mayday"), "{artist_names:?}");
+    assert!(
+        !artist_names.contains(&"Jay Chou"),
+        "duplicate external artist must be dropped: {artist_names:?}"
+    );
+}

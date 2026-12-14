@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use indexmap::IndexMap;
 use octo_core::common::dotnet::{self, eq_ignore_case, escape_data_string};
-use octo_core::common::{LayoutValues, PathHelper, SongIdentity};
+use octo_core::common::{CatalogNames, LayoutValues, PathHelper, SongIdentity};
 use octo_core::fingerprint::heart_gate::{HeardRecord, HeardRecording, HeardSource};
 use octo_core::fingerprint::verification::marks_octo_plays;
 use octo_core::json::{self, datetime};
@@ -97,6 +97,11 @@ pub struct LocalSongMapping {
     /// File layout task files it again from the same names. Written only when set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub layout: Option<LayoutValues>,
+
+    /// What the catalog calls the song, when Octo filed it under its names in their own language
+    /// (`title`, `artist` and `album` are those). Written only when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_names: Option<CatalogNames>,
 }
 
 /// The hearts and plays a file was kept for: who, the recording their gate judged it against, and
@@ -139,6 +144,32 @@ impl KeptHeart {
 }
 
 impl LocalSongMapping {
+    /// The catalog's name for one of the file's, or the file's own where Octo changed none.
+    fn in_the_catalog<'a>(&'a self, name: impl Fn(&'a CatalogNames) -> &'a String, own: &'a str) -> &'a str {
+        self.catalog_names
+            .as_ref()
+            .map(name)
+            .filter(|name| !name.is_empty())
+            .map_or(own, String::as_str)
+    }
+
+    pub fn catalog_title(&self) -> &str {
+        self.in_the_catalog(|names| &names.title, &self.title)
+    }
+
+    pub fn catalog_artist(&self) -> &str {
+        self.in_the_catalog(|names| &names.artist, &self.artist)
+    }
+
+    pub fn catalog_album(&self) -> &str {
+        self.in_the_catalog(|names| &names.album, &self.album)
+    }
+
+    /// Whether Octo filed the song under names of its own language that are not the catalog's.
+    pub fn is_renamed(&self) -> bool {
+        self.catalog_names.as_ref().is_some_and(CatalogNames::changed_any)
+    }
+
     /// The version this mapping is of, beside the song's other versions: the heard identity of a
     /// file kept as heard (the video that played, or the copy and when it was ready), else the
     /// recording the file was proven to be. None for a mapping with neither, which keeps the
@@ -227,6 +258,7 @@ impl Default for LocalSongMapping {
             proof_mark: None,
             heart: None,
             layout: None,
+            catalog_names: None,
         }
     }
 }
@@ -352,6 +384,8 @@ pub struct LocalLibraryService {
 struct Mapped {
     all: DotnetDictionary<LocalSongMapping>,
     by_song: HashMap<String, Vec<String>>,
+    /// The songs filed under names of their own language, by the match key of the catalog's.
+    by_catalog_name: HashMap<String, Vec<String>>,
     generation: u64,
 }
 
@@ -360,6 +394,7 @@ impl Mapped {
         let mut mapped = Mapped {
             all,
             by_song: HashMap::new(),
+            by_catalog_name: HashMap::new(),
             generation: 0,
         };
         mapped.reindex();
@@ -369,7 +404,12 @@ impl Mapped {
     /// Builds the index again; answers the external ids whose mappings changed.
     fn reindex(&mut self) -> Vec<String> {
         let mut by_song: HashMap<String, Vec<String>> = HashMap::new();
+        self.by_catalog_name.clear();
         for (key, mapping) in self.all.iter() {
+            if mapping.is_renamed() {
+                let name = SongIdentity::match_key(mapping.catalog_artist(), mapping.catalog_title());
+                self.by_catalog_name.entry(name).or_default().push(key.clone());
+            }
             by_song
                 .entry(format!("{}:{}", mapping.external_provider, mapping.external_id))
                 .or_default()
@@ -961,6 +1001,25 @@ impl LocalLibraryService {
         }
     }
 
+    /// The catalog's names of the copy a new file of the same names takes the place of, so a
+    /// better copy of a song filed in its own language is still found by the catalog's names.
+    fn kept_catalog_names(&self, song: &Song) -> Option<CatalogNames> {
+        let key = SongIdentity::match_key(&song.artist, &song.title);
+        let album = SongIdentity::key(&song.album);
+        self.read_loaded(|mapped| {
+            mapped
+                .all
+                .values()
+                .filter(|old| old.is_renamed())
+                .find(|old| {
+                    SongIdentity::match_key(&old.artist, &old.title) == key
+                        && SongIdentity::key(&old.album) == album
+                })
+                .and_then(|old| old.catalog_names.clone())
+        })
+        .flatten()
+    }
+
     async fn register_downloaded_song_inner(
         &self,
         song: &Song,
@@ -992,6 +1051,12 @@ impl LocalLibraryService {
                 .map(str::to_string),
             heart,
             layout: song.layout_values.as_deref().cloned(),
+            catalog_names: song
+                .catalog_names
+                .as_deref()
+                .filter(|names| names.changed_any())
+                .cloned()
+                .or_else(|| self.kept_catalog_names(song)),
         };
         let key = mapping.key();
         let version = mapping.version();
@@ -2099,6 +2164,36 @@ impl ILocalLibraryService for LocalLibraryService {
         }
 
         (false, None, None, None)
+    }
+
+    fn filed_in_its_own_language(&self, artist: &str, title: &str) -> Vec<LocalSongMapping> {
+        self.ensure_loaded_if_unstarted_sync();
+        self.read_loaded(|mapped| {
+            if mapped.by_catalog_name.is_empty() {
+                return Vec::new();
+            }
+            mapped
+                .by_catalog_name
+                .get(&SongIdentity::match_key(artist, title))
+                .into_iter()
+                .flatten()
+                .filter_map(|key| mapped.all.get(key).cloned())
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    fn mappings_in_their_own_language(&self) -> Vec<LocalSongMapping> {
+        self.ensure_loaded_if_unstarted_sync();
+        self.read_loaded(|mapped| {
+            mapped
+                .all
+                .values()
+                .filter(|mapping| mapping.is_renamed())
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
     }
 
     async fn get_mappings(&self) -> Vec<LocalSongMapping> {

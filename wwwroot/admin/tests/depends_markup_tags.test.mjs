@@ -89,3 +89,24 @@ test('renderGenreMappings holds new rows again and marks their remove buttons', 
   assert.equal(removes.length, 2);
   assert.ok(removes.every(tag => /\bdata-held-too\b/.test(tag)), 'each remove button is held with the group');
 });
+
+test('Names in their own language is one switch that says what it leaves alone', () => {
+  const pane = tagsPane();
+  assert.equal(count(html, 'name="Metadata.OwnLanguageNames"'), 1);
+  const row = pane.slice(pane.indexOf('Names in their own language'), pane.indexOf('name="Metadata.OwnLanguageNames"'));
+  for (const promise of ['Albums and artists already in your library keep their names', 'no file you have is renamed']) {
+    assert.ok(row.includes(promise), promise);
+  }
+});
+
+test('Switch rows align to their heading line, coarse hints reach 40px, and tags keywords include own language', () => {
+  const css = readFileSync(new URL('../admin.css', import.meta.url), 'utf8');
+  const js = readFileSync(new URL('../admin.js', import.meta.url), 'utf8');
+  assert.match(css, /\.set-card\s+\.set-row:has\(>\s*\.switch\)\s*\{\s*align-items:\s*flex-start;\s*\}/);
+  assert.match(css, /\.set-card\s+\.set-row\s*>\s*\.switch\s*\{\s*margin-top:\s*-1px;\s*\}/);
+  assert.match(css, /\.set-card\s+\.set-row:has\(>\s*\.switch\)\s*>\s*\.set-saved\s*\{[^}]*top:\s*calc\(var\(--s-l\)\s*\+\s*25px\)/);
+  assert.match(css, /\.hint-toggle\s*\{[^}]*position:\s*relative;/);
+  assert.match(css, /\.hint-toggle::after\s*\{\s*content:\s*"";\s*position:\s*absolute;\s*inset:\s*-11px\s+-8px;\s*\}/);
+  assert.match(css, /\.sw-track\s*\{[^}]*inset\s+0\s+0\s+0\s+1px\s+rgba\(255,\s*255,\s*255,\s*0\.16\)/);
+  assert.match(js, /tags:\s*'[^']*own language script chinese japanese korean'/);
+});

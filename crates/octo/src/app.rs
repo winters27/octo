@@ -174,6 +174,7 @@ use crate::services::manage::edit_journal::EditJournal;
 use crate::services::manage::service::{
     ManageClock, ManageParts, ManageService, SystemClock as ManageSystemClock,
 };
+use crate::services::metadata::own_names::OwnNamesLookup;
 use crate::services::metadata::{
     DeezerExplicitCatalog, DeezerMetadataService, DeezerPublishedTempo, DeezerRateLimitHandler,
     DeezerRateLimiter, DeezerReach, DeezerStandIn, DoorInfos,
@@ -1361,6 +1362,10 @@ impl Acquisition {
                         playlist_sync: None,
                         deezer: Some(clients.deezer_metadata.clone()),
                         music_brainz: Some(clients.music_brainz.clone()),
+                        own_names: Some(OwnNamesLookup::new(
+                            clients.deezer_metadata.clone(),
+                            clients.music_brainz.clone(),
+                        )),
                         release_identifier: Some(downloads.tagging.release_identifier.clone()),
                         loudness_meter: Some(downloads.tagging.loudness_meter.clone()),
                         cover_resolver: Some(downloads.tagging.download_cover_resolver.clone()),
@@ -3275,6 +3280,7 @@ impl Imports {
         let matcher = Arc::new({
             let matcher = ImportMatcher::new(navidrome.navidrome_playlist_api.clone())
                 .with_library_scope(navidrome.library_scope.clone())
+                .with_filed_names(Arc::clone(&navidrome.local_library))
                 .with_isrc_file(file("imports-isrc.json"));
             match music_brainz {
                 Some(music_brainz) => matcher.with_isrc_recordings(
@@ -3899,7 +3905,8 @@ impl Charts {
         .with_genre_names(Arc::new(GenreNames::new(Some(
             config_dir.join("genre-names.json"),
         ))));
-        let library_matches = Arc::new(LibraryMatchCache::new());
+        let library_matches =
+            Arc::new(LibraryMatchCache::new().with_filed_names(Arc::clone(&navidrome.local_library)));
         let playlists = ChartPlaylistService::new(
             top_songs.clone(),
             Arc::clone(&stores.subsonic_response_builder),
@@ -4331,15 +4338,19 @@ impl AppInner {
                 own_library: Arc::clone(&self.own_library),
                 accounts: Arc::clone(&self.accounts),
                 playlists: Arc::clone(&self.generated_playlists),
+                local_library: Some(Arc::clone(&self.local_library)),
             })
         } else {
-            Arc::new(NavidromeLikeKeeper::new(
-                self.subsonic_proxy.clone(),
-                self.navidrome_identity.clone(),
-                Arc::clone(&self.family_credentials),
-                Arc::clone(&self.album_ownership),
-                Arc::clone(&self.generated_playlists),
-            ))
+            Arc::new(
+                NavidromeLikeKeeper::new(
+                    self.subsonic_proxy.clone(),
+                    self.navidrome_identity.clone(),
+                    Arc::clone(&self.family_credentials),
+                    Arc::clone(&self.album_ownership),
+                    Arc::clone(&self.generated_playlists),
+                )
+                .with_filed_names(Arc::clone(&self.local_library)),
+            )
         }
     }
 
@@ -5004,6 +5015,10 @@ impl AppState {
         let library_snapshot = Arc::new(
             LibrarySnapshot::new(Arc::clone(&navidrome.navidrome_playlist_api))
                 .with_scope(navidrome.library_scope.clone())
+                .with_own_named({
+                    let local = Arc::clone(&navidrome.local_library);
+                    Arc::new(move || local.mappings_in_their_own_language())
+                })
                 .with_scan_probe(scan_probe(Arc::clone(&navidrome.local_library))),
         );
         let album_rule = album_rules(&navidrome, &config_dir, &library_snapshot);
@@ -6089,7 +6104,11 @@ impl AppState {
         let library_snapshot = overrides.library_snapshot.clone().unwrap_or_else(|| {
             Arc::new(
                 LibrarySnapshot::new(Arc::clone(&navidrome.navidrome_playlist_api))
-                    .with_scope(navidrome.library_scope.clone()),
+                    .with_scope(navidrome.library_scope.clone())
+                    .with_own_named({
+                        let local = Arc::clone(&navidrome.local_library);
+                        Arc::new(move || local.mappings_in_their_own_language())
+                    }),
             )
         });
         let album_rule = overrides.album_rule.clone().unwrap_or_else(|| {

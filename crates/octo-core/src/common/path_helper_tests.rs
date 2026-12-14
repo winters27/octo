@@ -957,3 +957,36 @@ fn a_long_path_shrinks_only_the_file_name() {
     assert!(!stem.ends_with(' '));
     assert!(6 + 1 + stem.chars().count() + 5 <= PATH_BUDGET);
 }
+
+/// Ext4 counts a name's bytes and a Windows share its UTF-16 units: one letter is three bytes in
+/// Chinese, Korean and Hindi and two in Arabic and Cyrillic, and a Hindi letter may be several
+/// characters.
+#[test]
+fn a_long_name_in_any_script_fits_every_folder_and_file() {
+    for word in [
+        "派對動物",
+        "재회하는 날",
+        "前前前世",
+        "Группа крови ",
+        "تملى معاك ",
+        "तुम ही हो ",
+        "ชีวิต",
+    ] {
+        let long = word.repeat(90);
+        let path = PathHelper::build_layout_path(
+            FolderStructure::Organized,
+            LAYOUT_ROOT,
+            &long,
+            &long,
+            &long,
+            Some(1),
+            ".flac",
+        );
+        for name in path.trim_start_matches(LAYOUT_ROOT).split('/') {
+            assert!(name.len() <= 255, "{word}: {} bytes", name.len());
+            assert!(name.encode_utf16().count() <= 255, "{word}");
+            assert!(!name.ends_with([' ', '.']), "{word}: {name}");
+        }
+        assert!(path.ends_with(".flac"), "{path}");
+    }
+}

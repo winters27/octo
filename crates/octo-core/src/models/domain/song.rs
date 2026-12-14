@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::common::own_names::CatalogNames;
 use crate::common::song_identity::SongIdentity;
 use crate::fingerprint::verification::VerificationResult;
 use crate::tagging::release_fact_tags::AlbumGrouping;
@@ -179,6 +180,11 @@ pub struct Song {
     pub replay_gain_album_gain_db: Option<f64>,
     pub replay_gain_album_peak: Option<f64>,
 
+    /// What the catalog calls the song, when Octo filed it under its names in their own language.
+    /// Some with no name in it for a song those names were looked up for and changed nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_names: Option<Box<CatalogNames>>,
+
     /// How the download was identified and what the tags came from, carried through the download
     /// so the fetched-songs log can show it. Never serialized.
     #[serde(skip)]
@@ -261,6 +267,42 @@ impl PinnedFrom {
 }
 
 impl Song {
+    /// The song under the names the catalog has for it, for asking a catalog about it.
+    pub fn as_the_catalog_names_it(&self) -> std::borrow::Cow<'_, Song> {
+        let Some(names) = self.catalog_names.as_deref().filter(|names| names.changed_any()) else {
+            return std::borrow::Cow::Borrowed(self);
+        };
+        let mut song = self.clone();
+        let or_own = |name: &String, own: &String| {
+            if name.is_empty() {
+                own.clone()
+            } else {
+                name.clone()
+            }
+        };
+        song.title = or_own(&names.title, &self.title);
+        song.artist = or_own(&names.artist, &self.artist);
+        song.album = or_own(&names.album, &self.album);
+        if !names.album_artist.is_empty() {
+            song.album_artist = Some(names.album_artist.clone());
+        }
+        if !names.artist.is_empty() {
+            song.primary_artist = Some(SongIdentity::primary_artist(&names.artist));
+            song.artists.clear();
+        }
+        song.catalog_names = None;
+        std::borrow::Cow::Owned(song)
+    }
+
+    /// The album's name as the catalog has it, which an album being fetched is known by.
+    pub fn catalog_album(&self) -> &str {
+        self.catalog_names
+            .as_deref()
+            .map(|names| names.album.as_str())
+            .filter(|album| !album.is_empty())
+            .unwrap_or(&self.album)
+    }
+
     /// What a Subsonic response lists under OpenSubsonic's `isrc`: the library's own list
     /// untouched when there is one, otherwise the song's ISRC when it is a valid one.
     pub fn isrcs_for_clients(&self) -> Vec<String> {

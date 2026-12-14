@@ -1372,3 +1372,66 @@ fn video_length_only_youtube_entry_still_matches_owned_studio_track() {
         "an official video with a 52s intro must still match the owned studio copy"
     );
 }
+
+#[tokio::test]
+async fn a_song_filed_in_its_own_language_is_found_by_a_lists_names() {
+    use octo_core::common::CatalogNames;
+
+    use crate::services::local::LocalSongMapping;
+    use crate::services::local::test_support::FakeLocalLibrary;
+
+    let filed = LocalSongMapping {
+        title: "稻香".into(),
+        artist: "周杰倫".into(),
+        album: "魔杰座".into(),
+        catalog_names: Some(CatalogNames {
+            title: "Rice Field".into(),
+            artist: "Jay Chou".into(),
+            album: "Capricorn".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let library = FakeLocalLibrary::default();
+    library.own_named.lock().push(filed);
+    let rows = || vec![r("rice", "周杰倫", "稻香", 223)];
+    let listed = || vec![track("Jay Chou", "Rice Field", Some(223), Some("Capricorn"))];
+
+    let mut tracks = listed();
+    let matcher = matcher_over(rows()).with_filed_names(Arc::new(library));
+    assert!(matcher.match_tracks(&mut tracks).await);
+    assert_eq!(tracks[0].library_id.as_deref(), Some("rice"));
+
+    let mut tracks = listed();
+    assert!(matcher_over(rows()).match_tracks(&mut tracks).await);
+    assert_eq!(tracks[0].library_id, None);
+}
+
+#[tokio::test]
+async fn a_list_row_still_matches_catalog_library_copy_when_own_language_mapping_misses() {
+    use octo_core::common::CatalogNames;
+
+    use crate::services::local::LocalSongMapping;
+    use crate::services::local::test_support::FakeLocalLibrary;
+
+    let filed = LocalSongMapping {
+        title: "稻香".into(),
+        artist: "周杰倫".into(),
+        album: "魔杰座".into(),
+        catalog_names: Some(CatalogNames {
+            title: "Rice Field".into(),
+            artist: "Jay Chou".into(),
+            album: "Capricorn".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let library = FakeLocalLibrary::default();
+    library.own_named.lock().push(filed);
+
+    let catalog_rows = vec![r("cat-rice", "Jay Chou", "Rice Field", 223)];
+    let mut tracks = vec![track("Jay Chou", "Rice Field", Some(223), Some("Capricorn"))];
+    let matcher = matcher_over(catalog_rows).with_filed_names(Arc::new(library));
+    assert!(matcher.match_tracks(&mut tracks).await);
+    assert_eq!(tracks[0].library_id.as_deref(), Some("cat-rice"));
+}

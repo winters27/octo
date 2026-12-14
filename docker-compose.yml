@@ -375,6 +375,9 @@ services:
 
       # ----- Metadata language (genre tags etc. from Deezer / Last.fm) -----
       Metadata__Language: ${METADATA_LANGUAGE:-en}
+      # File new downloads under the names their artists use (派對動物 by 五月天, not Party
+      # Animal by Mayday). Off keeps the names the music catalog lists.
+      Metadata__OwnLanguageNames: ${OWN_LANGUAGE_NAMES:-false}
       # A download with no album anywhere is filed as a single under its title, instead
       # of joining Navidrome's one [Unknown Album]. Never applied to a compilation.
       Metadata__AlbumFromTitle: ${ALBUM_FROM_TITLE:-true}

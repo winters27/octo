@@ -81,6 +81,7 @@ fn resolver(state: &AppState, call: &SubsonicCall) -> LastFmRadioTrackResolver {
         state.music_metadata.clone(),
         state.external_id_registry.clone(),
     )
+    .with_filed_names(state.local_library.clone())
 }
 
 /// What a favorite of an outside artist answers: Octo can only favorite what is in the library.

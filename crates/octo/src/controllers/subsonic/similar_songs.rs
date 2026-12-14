@@ -121,7 +121,8 @@ pub async fn get_similar_songs(State(state): State<AppState>, req: Request) -> R
         call.proxy.clone(),
         state.metadata_service.clone(),
         state.external_id_registry.clone(),
-    );
+    )
+    .with_filed_names(state.local_library.clone());
     let (is_external, provider, external_id) = state.local_library.parse_song_id(&id);
     // An outside artist (an artist row of a search or a chart) is a radio of the artists like
     // them, as a library artist is: the seed is the artist alone.

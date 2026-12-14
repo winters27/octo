@@ -118,6 +118,9 @@ pub struct AlbumTagContext<L = ()> {
     year: Option<i32>,
     cover_url: Option<String>,
     settled: Mutex<SettledRelease>,
+    /// Own-language album artist learned from the first renamed track, kept apart from
+    /// `settled` so `pin` hands later tracks the catalog album artist before they are named.
+    own_album_artist: Mutex<Option<String>>,
     /// Each placed track's path and loudness, keyed ignoring case, in the order first placed.
     loudness: Mutex<indexmap::IndexMap<String, (String, Option<L>)>>,
     /// Each placed track's path and the song as it was written, keyed ignoring case, in the
@@ -137,6 +140,7 @@ impl<L: Clone> AlbumTagContext<L> {
             year: None,
             cover_url: None,
             settled: Mutex::new(SettledRelease::default()),
+            own_album_artist: Mutex::new(None),
             loudness: Mutex::new(indexmap::IndexMap::new()),
             placed: Mutex::new(indexmap::IndexMap::new()),
         }
@@ -200,7 +204,7 @@ impl<L: Clone> AlbumTagContext<L> {
 
     /// Whether the song is filed under the walk's album.
     pub fn holds(&self, song: &Song) -> bool {
-        SongIdentity::key(&song.album) == SongIdentity::key(&self.album_title)
+        SongIdentity::key(song.catalog_album()) == SongIdentity::key(&self.album_title)
     }
 
     /// Whether a release's album is the walk's album by name, not another edition of it.
@@ -402,6 +406,18 @@ impl<L: Clone> AlbumTagContext<L> {
         }
     }
 
+    /// Keeps the own-language album artist once a track is renamed so final album settlement
+    /// unifies onto it without changing what [`Self::pin`] hands later tracks before they are named.
+    pub fn update_own_album_artist(&self, album_artist: &str) {
+        if is_blank(album_artist) {
+            return;
+        }
+        let mut own = self.own_album_artist.lock();
+        if own.is_none() {
+            *own = Some(album_artist.to_string());
+        }
+    }
+
     fn pin_with(&self, facts: &SettledRelease, song: &mut Song) {
         let same_release = match (
             song.music_brainz_release_id.as_deref(),
@@ -435,7 +451,13 @@ impl<L: Clone> AlbumTagContext<L> {
             song.total_discs = Some(discs);
         }
         song.music_brainz_album_artist_ids = facts.album_artist_ids.clone();
-        if let Some(album_artist) = &facts.album_artist {
+        let named_in_its_own_language = song
+            .catalog_names
+            .as_deref()
+            .is_some_and(|names| !names.album_artist.is_empty());
+        if let Some(album_artist) = &facts.album_artist
+            && !named_in_its_own_language
+        {
             song.album_artist = Some(album_artist.clone());
         }
         song.is_compilation = facts.is_compilation;
@@ -445,8 +467,29 @@ impl<L: Clone> AlbumTagContext<L> {
     /// no track matched the album's own release, each fact from the first placed track that has
     /// it. None before any track of the album was placed.
     pub fn walk_facts(&self) -> Option<SettledRelease> {
-        let settled = self.settled();
+        let mut settled = self.settled();
+        let own_album_artist = {
+            let placed = self.placed.lock();
+            placed
+                .values()
+                .map(|(_, song)| song)
+                .filter(|song| self.holds(song))
+                .find(|song| {
+                    song.catalog_names
+                        .as_deref()
+                        .is_some_and(|names| !names.album_artist.is_empty())
+                        && song
+                            .album_artist
+                            .as_deref()
+                            .is_some_and(|artist| !is_blank(artist))
+                })
+                .and_then(|song| song.album_artist.clone())
+        }
+        .or_else(|| self.own_album_artist.lock().clone());
         if settled.captured {
+            if let Some(artist) = own_album_artist {
+                settled.album_artist = Some(artist);
+            }
             return Some(settled);
         }
         let placed = self.placed.lock();
@@ -457,6 +500,9 @@ impl<L: Clone> AlbumTagContext<L> {
         let mut facts = SettledRelease::of(songs.next()?);
         for song in songs {
             facts.fill_from(song);
+        }
+        if let Some(artist) = own_album_artist {
+            facts.album_artist = Some(artist);
         }
         Some(facts)
     }
@@ -892,5 +938,65 @@ mod tests {
                 .iter()
                 .all(|(_, song)| song.year == Some(2020) && song.label.as_deref() == Some("Warner"))
         );
+    }
+
+    #[test]
+    fn own_language_album_artist_stays_unified_across_walk_and_settlement() {
+        use crate::common::CatalogNames;
+
+        let context: AlbumTagContext = AlbumTagContext::new(Some("2"), "Capricorn", Some("Jay Chou"));
+        let mut chosen = scored("r-cap", "g-cap", "2008-10-15");
+        chosen.candidate.release_title = Some("Capricorn".into());
+        let first_plan = plan(chosen, vec![]);
+        let mut first = Song {
+            album: "Capricorn".into(),
+            album_artist: Some("Jay Chou".into()),
+            year: Some(2008),
+            label: Some("JVR Music".into()),
+            music_brainz_release_id: Some("r-cap".into()),
+            music_brainz_release_group_id: Some("g-cap".into()),
+            ..Default::default()
+        };
+        context.capture(&first_plan, &first);
+        assert!(context.captured());
+
+        first.album = "魔杰座".into();
+        first.album_artist = Some("周杰倫".into());
+        first.catalog_names = Some(Box::new(CatalogNames {
+            album: "Capricorn".into(),
+            album_artist: "Jay Chou".into(),
+            ..Default::default()
+        }));
+        context.update_own_album_artist("周杰倫");
+        context.set_placed("/m/01.flac", &first);
+
+        let mut second = Song {
+            album: "Capricorn".into(),
+            album_artist: None,
+            ..Default::default()
+        };
+        context.pin(&mut second);
+        assert_eq!(second.album_artist.as_deref(), Some("Jay Chou"));
+
+        let early = Song {
+            album: "Capricorn".into(),
+            album_artist: None,
+            ..Default::default()
+        };
+        context.set_placed("/m/02.flac", &early);
+        let facts = context.walk_facts().expect("facts");
+        assert_eq!(facts.album_artist.as_deref(), Some("周杰倫"));
+
+        let unsettled = context.unsettled();
+        let second_rewritten = unsettled
+            .iter()
+            .find(|(path, _)| path == "/m/02.flac")
+            .expect("second track rewritten");
+        assert_eq!(second_rewritten.1.album_artist.as_deref(), Some("周杰倫"));
+        assert!(
+            !unsettled.iter().any(|(path, _)| path == "/m/01.flac"),
+            "first own-language track keeps its album artist without retagging"
+        );
+        assert_eq!(first.album_artist, second_rewritten.1.album_artist);
     }
 }

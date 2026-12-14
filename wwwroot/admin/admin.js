@@ -16207,7 +16207,7 @@ document.getElementById('art-wall')?.addEventListener('click', async event => {
     smartplaylists: 'rules dynamic auto playlists caps limits',
     health: 'duplicates broken split albums missing tags audit check',
     lossy: 'upgrade flac mp3 bitrate quality replace better copy',
-    tags: 'genres mappings blocklist explicit tidy metadata musicbrainz',
+    tags: 'genres mappings blocklist explicit tidy metadata musicbrainz own language script chinese japanese korean',
     covers: 'artwork album art animated canvas upgrade images',
     lyrics: 'lrc lrclib synced kugou netease text',
     libraryactions: 'trash removed review duplicates delete retention cleanup',

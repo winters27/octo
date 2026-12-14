@@ -538,6 +538,7 @@ pub fn render(
         "Metadata".into(),
         n_obj([
             ("Language", n_str(&metadata.language)),
+            ("OwnLanguageNames", Node::Bool(metadata.own_language_names)),
             ("AlbumFromTitle", Node::Bool(metadata.album_from_title)),
             ("UseCoverArtArchive", Node::Bool(metadata.use_cover_art_archive)),
             ("ReplaceVideoCovers", Node::Bool(metadata.replace_video_covers)),
