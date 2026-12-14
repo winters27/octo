@@ -15,7 +15,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
-use crate::services::gate::file_lock::{FileKey, file_locks};
+use crate::services::gate::library_read::while_child_reads;
 use crate::services::prefetch::converted_copies::source_key_file;
 
 use super::transcode::safe_ffmpeg_input_path;
@@ -96,32 +96,34 @@ pub async fn source_of(path: &Path) -> std::io::Result<String> {
 /// ffprobe cannot read it whole.
 pub async fn frames_length(path: &Path) -> Option<u64> {
     let meta = tokio::fs::metadata(path).await.ok()?;
-    let _held = file_locks().shared(FileKey::of_path(path, &meta)).await;
-    let mut child = tokio::process::Command::new("ffprobe")
-        .args(["-v", "fatal", "-select_streams", "a:0", "-show_entries"])
-        .arg(
-            "packet=duration,size,pos:packet_side_data=skip_samples,discard_padding:\
-             stream=time_base,sample_rate:format=duration",
-        )
-        .args(["-of", "compact"])
-        .arg(safe_ffmpeg_input_path(path))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
-    let mut lines = BufReader::new(child.stdout.take()?).lines();
-    let frames = tokio::time::timeout(READ_LIMIT, async {
-        let mut frames = Frames::default();
-        while let Some(line) = lines.next_line().await.ok()? {
-            frames.note(&line);
-        }
-        child.wait().await.ok().filter(|status| status.success())?;
-        Some(frames)
+    let frames = while_child_reads(path, async {
+        let mut child = tokio::process::Command::new("ffprobe")
+            .args(["-v", "fatal", "-select_streams", "a:0", "-show_entries"])
+            .arg(
+                "packet=duration,size,pos:packet_side_data=skip_samples,discard_padding:\
+                 stream=time_base,sample_rate:format=duration",
+            )
+            .args(["-of", "compact"])
+            .arg(safe_ffmpeg_input_path(path))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let mut lines = BufReader::new(child.stdout.take()?).lines();
+        tokio::time::timeout(READ_LIMIT, async {
+            let mut frames = Frames::default();
+            while let Some(line) = lines.next_line().await.ok()? {
+                frames.note(&line);
+            }
+            child.wait().await.ok().filter(|status| status.success())?;
+            Some(frames)
+        })
+        .await
+        .ok()?
     })
-    .await
-    .ok()??;
+    .await?;
     frames.length_ms(meta.len())
 }
 
