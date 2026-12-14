@@ -284,6 +284,27 @@ fn create_artist_response_json_format_returns_artist_data() {
     assert_eq!(data["id"], "artist123");
     assert_eq!(data["name"], "Test Artist");
     assert_eq!(data["albumCount"], 2);
+    assert!(
+        data.get("artistImageUrl").is_none(),
+        "missing artistImageUrl must be omitted instead of JSON null: {data}"
+    );
+
+    let mut with_empty = artist.clone();
+    with_empty.image_url = Some(String::new());
+    let empty_json = json_of(&builder().create_artist_response("json", &with_empty, &two_albums()));
+    assert!(
+        empty_json["subsonic-response"]["artist"]
+            .get("artistImageUrl")
+            .is_none()
+    );
+
+    let mut with_url = artist;
+    with_url.image_url = Some("https://cdn.example/artist.jpg".into());
+    let url_json = json_of(&builder().create_artist_response("json", &with_url, &two_albums()));
+    assert_eq!(
+        url_json["subsonic-response"]["artist"]["artistImageUrl"],
+        "https://cdn.example/artist.jpg"
+    );
 }
 
 #[test]

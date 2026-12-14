@@ -50,7 +50,7 @@ pub struct Device {
 }
 
 /// Subsonic clients Octo names by their `c` parameter, matched ignoring case at the start.
-const KNOWN_CLIENTS: [(&str, &str); 11] = [
+const KNOWN_CLIENTS: [(&str, &str); 12] = [
     ("symfonium", "Symfonium"),
     ("feishin", "Feishin"),
     ("amperfy", "Amperfy"),
@@ -59,6 +59,7 @@ const KNOWN_CLIENTS: [(&str, &str); 11] = [
     ("dsub", "DSub"),
     ("ultrasonic", "Ultrasonic"),
     ("play:sub", "play:Sub"),
+    ("playsub", "play:Sub"),
     ("sonixd", "Sonixd"),
     ("supersonic", "Supersonic"),
     ("navidromeui", "Navidrome"),
@@ -340,6 +341,14 @@ mod tests {
         );
         assert_eq!(app_label("NavidromeUI", "Mozilla/5.0"), "Navidrome");
         assert_eq!(app_label("DSub", ""), "DSub");
+        assert_eq!(
+            app_label(
+                "playSub_iPhone12Pro",
+                "playSub/4087 CFNetwork/3896.200.61 Darwin/27.2.0"
+            ),
+            "play:Sub 4087"
+        );
+        assert_eq!(app_label("play:Sub", ""), "play:Sub");
     }
 
     #[test]
