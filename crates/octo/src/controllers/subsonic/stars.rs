@@ -51,6 +51,7 @@ use crate::services::library::liked_songs::Listed;
 use crate::services::library::{IgnoredRating, RatingActionRequest, RatingIgnored};
 use crate::services::listening::{self, AlbumLookup, Play as ListeningPlay};
 use crate::services::outside_music::{OUTSIDE_OFF, action_saves_outside, outside_saves};
+use crate::services::playlists::entries::snapshot_of_routing;
 use crate::services::soulseek::SoulseekMetadataService;
 use crate::services::subsonic::RelayError;
 use octo_core::family::abilities::RequestQuality;
@@ -442,11 +443,12 @@ async fn liked_copies(state: &AppState, call: &SubsonicCall, ids: &[(&str, Strin
         .filter_map(|(_, id)| {
             let routing = state.external_id_registry.lookup(id)?.snapshot();
             (routing.kind == RoutingKind::Song).then(|| {
+                let row = snapshot_of_routing(&routing);
                 let listed = Listed {
-                    title: routing.title.unwrap_or_default(),
-                    artist: routing.artist.unwrap_or_default(),
-                    seconds: routing.shown_duration.or(routing.duration).map(f64::from),
-                    isrcs: routing.isrc.into_iter().collect(),
+                    title: row.title,
+                    artist: row.artist,
+                    seconds: row.seconds.map(f64::from),
+                    isrcs: row.isrcs,
                     words: explicit_status::for_clients(routing.explicit_content).to_string(),
                 };
                 (id.as_str(), listed)
