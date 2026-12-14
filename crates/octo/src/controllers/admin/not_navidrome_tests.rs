@@ -247,6 +247,20 @@ async fn an_account_of_another_server_never_opens_the_dashboard() {
     )
     .await;
     assert_eq!(facts.json()["isNavidrome"], false);
+    let status = send(
+        &octo.app,
+        Method::GET,
+        "/api/admin/status",
+        &[("Cookie", &cookie)],
+        None,
+    )
+    .await;
+    let card = &status.json()["services"]["navidrome"];
+    assert_eq!(
+        (&card["ok"], &card["warning"]),
+        (&json!(true), &json!(true)),
+        "{card}"
+    );
 
     octo.server.becomes(Being::Navidrome);
     octo.later(NavidromeProof::KEEP_NO);

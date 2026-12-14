@@ -28,8 +28,8 @@ use super::system::{
     SOULSEEK_TURNED_OFF, SOULSEEK_TURNED_ON, SUBMISSION_KEY_REFUSED, ServiceProbe, SetupRow, SetupState,
     SonicFinding, download_source_row, get_status, heart_source_entries, last_fm_row,
     library_folder_setup_row, library_status, lidarr_row, lidarr_set_up, music_server_row, navidrome_row,
-    notifications_row, own_library_row, probe_mornye, radio_row, setup_answer, shim_row, slskd_row,
-    song_check_row, sonic_row, soulseek_restart_pending,
+    notifications_row, other_server_row, own_library_row, probe_mornye, radio_row, setup_answer, shim_row,
+    slskd_row, song_check_row, sonic_row, soulseek_restart_pending,
 };
 use crate::app::{AppState, TestServices};
 use crate::middleware::admin_sign_in_gate::Caller;
@@ -790,6 +790,14 @@ fn the_music_server_row_reads_its_card() {
         true,
         "Connected to http://navidrome:4533.",
         ("subsonic", "Open"),
+        None,
+    );
+    assert_row(
+        music_server_row(&services(other_server_row("http://plexsonic:3127"))),
+        "warn",
+        true,
+        "Connected to http://plexsonic:3127, but it doesn't say it's Navidrome, so its accounts can't open this dashboard.",
+        ("subsonic", "Fix"),
         None,
     );
     let down = navidrome_row(NAVIDROME, Some(Err(ProbeMiss::NoAnswer)));

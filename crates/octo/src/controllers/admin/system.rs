@@ -503,16 +503,21 @@ async fn probe_navidrome(state: &AppState) -> ServiceProbe {
     let answer = probe_get(state, &target).await;
     let row = navidrome_row(&url, Some(answer));
     if row.ok && state.subsonic_proxy.navidrome_proof().ask().await.is_navidrome() == Some(false) {
-        return ServiceProbe::new(
-            true,
-            format!(
-                "Connected to {url}, but it doesn't say it's Navidrome, so its accounts can't open this dashboard."
-            ),
-        )
-        .warning(true)
-        .fix(MUSIC_SERVER_TAB);
+        return other_server_row(&url);
     }
     row
+}
+
+/// The Music server card for a server at `url` that answers and has not shown it is Navidrome.
+pub(super) fn other_server_row(url: &str) -> ServiceProbe {
+    ServiceProbe::new(
+        true,
+        format!(
+            "Connected to {url}, but it doesn't say it's Navidrome, so its accounts can't open this dashboard."
+        ),
+    )
+    .warning(true)
+    .fix(MUSIC_SERVER_TAB)
 }
 
 /// The Music server card for Navidrome at `url`: `answer` is None while no address is set.
@@ -1886,10 +1891,12 @@ async fn library_folder_row(state: &AppState, unlocked: &mut Unlocked) -> Folder
 /// The music server row: the Music server card's answer and words.
 pub(super) fn music_server_row(services: &serde_json::Value) -> SetupRow {
     let navidrome = &services["navidrome"];
-    let state = if navidrome["ok"] == true {
-        SetupState::Ok
-    } else {
+    let state = if navidrome["ok"] != true {
         SetupState::Bad
+    } else if navidrome["warning"] == true {
+        SetupState::Warn
+    } else {
+        SetupState::Ok
     };
     let text = navidrome["detail"].as_str().unwrap_or_default();
     SetupRow::new("musicServer", "Music server", true, state, text, MUSIC_SERVER_TAB)
