@@ -3413,7 +3413,7 @@ pub fn undo_move(made: &Made) -> Result<(), GatedFsError> {
             }
             return Err(map_two_path_err("undo_move_noreplace", hidden, dest, err));
         }
-        Err(err) if matches!(err.errno, OsErrno::Inval | OsErrno::NoSys) => {}
+        Err(err) if matches!(err.errno, OsErrno::Inval | OsErrno::NoSys | OsErrno::NotSup) => {}
         Err(err) => return Err(map_two_path_err("undo_move_noreplace", hidden, dest, err)),
     }
 

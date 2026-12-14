@@ -1486,3 +1486,92 @@ async fn isrc_lookup_gave_up_resolves_as_empty_instead_of_unanswered() {
         "GaveUp from MusicBrainz must resolve as empty, never None"
     );
 }
+
+#[tokio::test]
+async fn multi_song_outage_releases_entire_playlist_after_three_rounds_and_recovers_when_mb_answers() {
+    let answers = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let on = answers.clone();
+    let asks = Arc::new(AtomicUsize::new(0));
+    let counted = asks.clone();
+    // Seed library with song 5 tagged ONLY by MusicBrainz recording ID (different title, no ISRC),
+    // proving ISRC->recording identification works immediately upon recovery.
+    let lib_song_5 = tagged_with(r("lib-song-5", "Band", "Track 06", 200), "rec-song-5");
+    let matcher = matcher_over(vec![lib_song_5]).with_isrc_recordings(Arc::new(move |isrc: String| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        let answer = on.load(Ordering::SeqCst).then(|| {
+            if isrc == "GBAAA9400005" {
+                vec![IsrcRecording {
+                    id: "rec-song-5".into(),
+                    title: "Song 5".into(),
+                    seconds: Some(200),
+                }]
+            } else {
+                Vec::new()
+            }
+        });
+        Box::pin(async move { answer })
+    }));
+    let songs: Vec<ImportTrack> = (0..30)
+        .map(|i| {
+            with_isrc(
+                track("Band", &format!("Song {i}"), Some(200), None),
+                &format!("GBAAA94{i:05}"),
+            )
+        })
+        .collect();
+    let all_indices: HashSet<usize> = (0..30).collect();
+
+    // Rounds 1 and 2: each learn_isrcs probe fails once and holds all 30 songs.
+    for round in 1..ImportMatcher::MAX_ISRC_OUTAGE_ROUNDS {
+        assert!(matcher.learn_isrcs(&songs).await.failed);
+        assert_eq!(
+            matcher.waiting_on_music_database(&songs),
+            all_indices,
+            "round {round} holds all 30 songs"
+        );
+    }
+
+    // Round 3: releases ALL 30 songs immediately in O(1) outage rounds, not O(N).
+    assert!(matcher.learn_isrcs(&songs).await.failed);
+    assert!(
+        matcher.waiting_on_music_database(&songs).is_empty(),
+        "round 3 releases all 30 songs"
+    );
+    let asks_before = asks.load(Ordering::SeqCst);
+    for song in &songs {
+        assert_eq!(matcher.owned_by_isrc("alice", song).await, IsrcOwnership::Missing);
+    }
+    assert_eq!(
+        asks.load(Ordering::SeqCst),
+        asks_before,
+        "released owned_by_isrc must not fire doomed MusicBrainz probes per song"
+    );
+    assert!(
+        matcher.has_pending_isrcs(&songs),
+        "pending_isrcs still allows background probes to detect MusicBrainz recovery"
+    );
+
+    // When MusicBrainz answers again, recovery resets outage_rounds = 0 and resolves ISRC ownership accurately.
+    answers.store(true, Ordering::SeqCst);
+    let recovered = matcher.learn_isrcs(&songs).await;
+    assert!(recovered.settled > 0);
+    assert!(!matcher.music_database_out());
+    assert_eq!(
+        matcher.owned_by_isrc("alice", &songs[5]).await,
+        IsrcOwnership::Owned("lib-song-5".into()),
+        "recovered MusicBrainz ISRC lookup must match library track by recording ID"
+    );
+
+    // A later outage starts fresh from round 0 (holds again on rounds 1..2).
+    answers.store(false, Ordering::SeqCst);
+    let fresh_song = with_isrc(track("Band", "Fresh Song", Some(200), None), "GBAAA9999001");
+    assert_eq!(
+        matcher.owned_by_isrc("alice", &fresh_song).await,
+        IsrcOwnership::Unanswered,
+        "after recovery reset, a new outage holds on round 1"
+    );
+    assert_eq!(
+        matcher.waiting_on_music_database(std::slice::from_ref(&fresh_song)),
+        HashSet::from([0])
+    );
+}

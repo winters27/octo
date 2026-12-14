@@ -4298,9 +4298,16 @@ pub(crate) fn recover_replacements(staging: &Path, passes: &PassSet) -> Result<R
                 }
             }
             let backup = Path::new(&record.backup);
-            let renamed = !unfinished
+            let backup_exists =
+                !record.backup.is_empty() && ours(backup) && gated_fs::exists(passes, backup)?;
+            let empty_claim = backup_exists
+                && record.size > 0
                 && gated_fs::is_file(passes, original)?
-                && (record.backup.is_empty() || (ours(backup) && gated_fs::exists(passes, backup)?));
+                && size_of_gated(passes, original)? == 0;
+            let renamed = !unfinished
+                && !empty_claim
+                && gated_fs::is_file(passes, original)?
+                && (record.backup.is_empty() || backup_exists);
             if renamed && pool_move_cut_short_gated(passes, &record, original)? {
                 if !take_back_copy_gated(passes, original)? {
                     continue;
@@ -4308,8 +4315,8 @@ pub(crate) fn recover_replacements(staging: &Path, passes: &PassSet) -> Result<R
             } else if renamed && !remove_copied_source_gated(passes, staging, &record, original)? {
                 continue;
             }
-            if !record.backup.is_empty() && ours(backup) && gated_fs::exists(passes, backup)? {
-                if gated_fs::exists(passes, original)? {
+            if backup_exists {
+                if !empty_claim && gated_fs::exists(passes, original)? {
                     if let Err(e) = flush_folder_of_gated(passes, original) {
                         if is_gate_or_lost_disk(&e) {
                             return Err(e);
@@ -4341,6 +4348,12 @@ pub(crate) fn recover_replacements(staging: &Path, passes: &PassSet) -> Result<R
                             record.original, record.backup
                         );
                         continue;
+                    }
+                    if let Err(e) = flush_folder_of_gated(passes, original) {
+                        if is_gate_or_lost_disk(&e) {
+                            return Err(e);
+                        }
+                        warn!("Could not flush the folder of {}: {e}", record.original);
                     }
                     info!(
                         "Put {} back: Octo stopped before its new copy moved in",

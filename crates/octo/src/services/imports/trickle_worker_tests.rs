@@ -1650,3 +1650,185 @@ async fn wired_trickle_closes_unstarted_tracker_row_on_check_later_and_threads_f
     assert_eq!(done.state, import_track_states::DONE);
     assert_ne!(done.detail.as_deref(), Some(WAITING_FOR_ANSWER));
 }
+
+#[tokio::test]
+async fn multi_song_playlist_enters_fallback_after_three_consecutive_rounds_not_three_per_song() {
+    use async_trait::async_trait;
+    use octo_core::common::Clock;
+    use octo_core::fingerprint::heart_gate::{
+        AcquisitionOrigin, ExpectedSeconds, HeardReading, HeardRecording, HeartGate, WaitingFor,
+    };
+    use octo_core::settings::{AppSettings, HeartDownloadSource, HeartDownloadStep, SubsonicSettings};
+
+    use crate::services::common::soulseek_hold_store::Holder;
+    use crate::services::common::test_fakes::{FakeDownloads, FakeLidarr, OffLink};
+    use crate::services::common::{
+        GateStart, HeartAcquisitionCoordinator, HeartCoordinatorExtras, HeartGates, HolderGate,
+    };
+    use crate::services::fingerprint::catalog_clip::ClipAsk;
+    use crate::services::fingerprint::imitation_play::{Imitated, LaneWait};
+    use crate::services::library::LibraryOwnership;
+    use crate::services::local::test_support::FakeLocalLibrary;
+    use crate::services::soulseek::ExternalIdRegistry;
+
+    struct AlwaysOutageGates {
+        saw_fallback: Arc<Mutex<Vec<bool>>>,
+    }
+
+    #[async_trait]
+    impl HeartGates for AlwaysOutageGates {
+        async fn build(&self, _: &str, _: &str, holder: &Holder, origin: AcquisitionOrigin) -> GateStart {
+            GateStart::Hold {
+                gate: HeartGate {
+                    user: holder.user.clone(),
+                    origin,
+                    r: None,
+                    heard: None,
+                    heard_seconds: None,
+                    expected_seconds: ExpectedSeconds::None,
+                    legacy_heard_seconds: None,
+                    keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
+                    reading: HeardReading::NotHeard,
+                },
+                waiting_for: WaitingFor::MusicBrainz,
+                line: WAITING_FOR_ANSWER.to_string(),
+                question: None,
+            }
+        }
+
+        async fn build_imitating_with_fallback(
+            &self,
+            provider: &str,
+            external_id: &str,
+            holder: &Holder,
+            origin: AcquisitionOrigin,
+            _lane_wait: LaneWait,
+            _ask: ClipAsk,
+            allow_catalog_fallback: bool,
+        ) -> HolderGate {
+            self.saw_fallback.lock().push(allow_catalog_fallback);
+            let start = if allow_catalog_fallback {
+                GateStart::Ready(HeartGate {
+                    user: holder.user.clone(),
+                    origin,
+                    r: Some(HeardRecording {
+                        names_only: true,
+                        ..Default::default()
+                    }),
+                    heard: None,
+                    heard_seconds: None,
+                    expected_seconds: ExpectedSeconds::None,
+                    legacy_heard_seconds: None,
+                    keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
+                    reading: HeardReading::NotHeard,
+                })
+            } else {
+                self.build(provider, external_id, holder, origin).await
+            };
+            HolderGate {
+                start,
+                imitated: Imitated::of(holder),
+            }
+        }
+    }
+
+    let now = Arc::new(Mutex::new(
+        DateTime::parse_from_rfc3339("2026-12-14T12:00:00Z")
+            .expect("time")
+            .with_timezone(&Utc),
+    ));
+    let tick_now = now.clone();
+    let clock = Clock::new(move || *tick_now.lock());
+    let queue = Arc::new(TrickleQueue::default());
+    queue.set_clock(clock.clone());
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        subsonic: SubsonicSettings {
+            heart_download_sources: vec![HeartDownloadStep {
+                source: HeartDownloadSource::YouTube,
+                song_enabled: Some(true),
+                album_enabled: Some(false),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    let tracker = Arc::new(AcquisitionTracker::new(None, clock.clone()));
+    let direct_queue = Arc::new(TrackAcquisitionQueue::new());
+    let saw_fallback = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let hearts = HeartAcquisitionCoordinator::new(
+        settings.clone(),
+        direct_queue.clone(),
+        Arc::new(FakeDownloads::default()),
+        Arc::new(FakeLidarr::default()),
+        HeartCoordinatorExtras {
+            tracker: Some(tracker.clone()),
+            gates: Some(Arc::new(AlwaysOutageGates {
+                saw_fallback: saw_fallback.clone(),
+            })),
+            ..Default::default()
+        },
+    );
+    let ids = Arc::new(ExternalIdRegistry::new(None::<std::path::PathBuf>));
+    let owned = Arc::new(LibraryOwnership::new(
+        settings.clone(),
+        None,
+        Arc::new(FakeLocalLibrary::default()),
+    ));
+    let worker = TrickleWorker::wired(
+        queue.clone(),
+        settings,
+        TrickleServices {
+            owned,
+            matcher: None,
+            ids,
+            hearts,
+            downloads: direct_queue.clone(),
+            tracker: tracker.clone(),
+            soulseek: Arc::new(OffLink),
+            spotiflac: None,
+        },
+    );
+    worker.configure(|seams| {
+        seams.clock = clock;
+        seams.owned = Arc::new(|_| Box::pin(async { Ok(None) }));
+    });
+    let playlist: Vec<ImportTrack> = (0..10).map(|i| song(&format!("s{i}"))).collect();
+    queue.add("alice", &playlist);
+
+    // 3 short-backoff rounds across distinct songs (s0, s1, s2) hit MAX_IMPORT_MB_WAITS.
+    for round in 1..=MAX_IMPORT_MB_WAITS {
+        assert!(worker.tick().await, "round {round} runs");
+        worker.drain().await;
+        assert_eq!(queue.consecutive_music_db_waits(), round);
+        *now.lock() += TrickleQueue::MUSIC_DB_BACKOFF + TimeDelta::seconds(1);
+    }
+
+    // Round 4 (song s3, whose own music_db_waits is still 0!) starts downloading via fallback
+    // immediately after 3 rounds (~60s) instead of waiting 3 * 10 = 30 rounds!
+    assert!(worker.tick().await, "round 4 proceeds via queue-wide fallback");
+    let req = tokio::time::timeout(
+        Duration::from_secs(5),
+        direct_queue.dequeue(&CancellationToken::new()),
+    )
+    .await
+    .expect("dequeued on round 4")
+    .expect("request");
+    direct_queue.release(&req);
+    tracker.complete(&req.provider, &req.external_id, Some("lib-4"));
+    req.completion.try_set_result("/music/s3.flac");
+    worker.drain().await;
+
+    assert_eq!(*saw_fallback.lock(), vec![false, false, false, true]);
+    let done_jobs: Vec<TrickleJob> = queue
+        .snapshot(Some("alice"))
+        .into_iter()
+        .filter(|job| job.state == import_track_states::DONE)
+        .collect();
+    assert_eq!(
+        done_jobs.len(),
+        1,
+        "a song with 0 individual waits must complete on round 4 via queue-wide fallback"
+    );
+    assert_eq!(done_jobs[0].music_db_waits, 0);
+}

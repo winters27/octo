@@ -111,9 +111,9 @@ pub struct ImportMatcher {
     ask_isrc: Mutex<Option<IsrcRecordings>>,
     /// The ISRCs whose last ask came back with nothing, each with the turn it failed on: asked after the others, the oldest failure first.
     isrc_failed: Mutex<HashMap<String, u64>>,
-    /// Consecutive unanswered outage probe rounds per ISRC; once an ISRC reaches
-    /// [`Self::MAX_ISRC_OUTAGE_ROUNDS`] without an answer it is released from the outage hold.
-    isrc_fail_counts: Mutex<HashMap<String, u32>>,
+    /// Consecutive unanswered outage rounds; once this reaches [`Self::MAX_ISRC_OUTAGE_ROUNDS`],
+    /// queued songs are released from the outage hold until MusicBrainz answers again.
+    outage_rounds: std::sync::atomic::AtomicU32,
     /// Counts the failed asks, so the oldest failure is asked first.
     failures: std::sync::atomic::AtomicU64,
     /// How many entries of the failed set the pending read has looked at.
@@ -312,7 +312,7 @@ impl ImportMatcher {
             isrc_recordings: Arc::new(Mutex::new(HashMap::new())),
             ask_isrc: Mutex::new(None),
             isrc_failed: Mutex::new(HashMap::new()),
-            isrc_fail_counts: Mutex::new(HashMap::new()),
+            outage_rounds: std::sync::atomic::AtomicU32::new(0),
             failures: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             failed_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -388,9 +388,6 @@ impl ImportMatcher {
         self.isrc_failed
             .lock()
             .retain(|isrc, _| held.contains(isrc) || !known.failed.contains(isrc));
-        self.isrc_fail_counts
-            .lock()
-            .retain(|isrc, _| held.contains(isrc) || !known.failed.contains(isrc));
         if dropped {
             self.keep_isrc_answers();
         }
@@ -400,7 +397,7 @@ impl ImportMatcher {
     #[cfg(test)]
     pub fn answer_for_tests(&self, isrc: &str, recordings: Vec<IsrcRecording>) {
         self.isrc_failed.lock().remove(isrc);
-        self.isrc_fail_counts.lock().remove(isrc);
+        self.outage_rounds.store(0, std::sync::atomic::Ordering::Relaxed);
         self.isrc_recordings.lock().insert(isrc.to_string(), recordings);
     }
 
@@ -442,13 +439,9 @@ impl ImportMatcher {
         let mut seen: HashSet<String> = HashSet::new();
         let mut fresh: Vec<String> = Vec::new();
         let mut again: Vec<(u64, String)> = Vec::new();
-        let fail_counts = self.isrc_fail_counts.lock();
         for track in tracks.iter().filter(|track| track.library_id.is_none()) {
             for isrc in SongIdentity::isrcs(track.isrc.iter()) {
                 if !seen.insert(isrc.clone()) || self.isrc_recordings.lock().contains_key(&isrc) {
-                    continue;
-                }
-                if fail_counts.get(&isrc).copied().unwrap_or(0) >= Self::MAX_ISRC_OUTAGE_ROUNDS {
                     continue;
                 }
                 if carried_counts && index.is_some_and(|index| index.by_isrc.contains_key(&isrc)) {
@@ -464,7 +457,6 @@ impl ImportMatcher {
                 }
             }
         }
-        drop(fail_counts);
         again.sort_by_key(|(turn, _)| *turn);
         fresh.extend(again.into_iter().map(|(_, isrc)| isrc));
         fresh.truncate(most);
@@ -493,8 +485,8 @@ impl ImportMatcher {
                 Some(recordings) => {
                     self.music_database_out
                         .store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.outage_rounds.store(0, std::sync::atomic::Ordering::Relaxed);
                     self.isrc_failed.lock().remove(&isrc);
-                    self.isrc_fail_counts.lock().clear();
                     learning.settled += 1;
                     learned.push(recordings.clone());
                     self.isrc_recordings.lock().insert(isrc, recordings);
@@ -502,13 +494,13 @@ impl ImportMatcher {
                 None => {
                     self.music_database_out
                         .store(true, std::sync::atomic::Ordering::Relaxed);
+                    let _ = self.outage_rounds.try_update(
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                        |n| Some(n.saturating_add(1)),
+                    );
                     let turn = self.failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    self.isrc_failed.lock().insert(isrc.clone(), turn);
-                    {
-                        let mut counts = self.isrc_fail_counts.lock();
-                        let count = counts.entry(isrc).or_insert(0);
-                        *count = count.saturating_add(1);
-                    }
+                    self.isrc_failed.lock().insert(isrc, turn);
                     learning.failed = true;
                     break;
                 }
@@ -549,12 +541,16 @@ impl ImportMatcher {
         self.music_database_out.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    fn outage_released(&self) -> bool {
+        self.outage_rounds.load(std::sync::atomic::Ordering::Relaxed) >= Self::MAX_ISRC_OUTAGE_ROUNDS
+    }
+
     /// Which of these tracks wait for the music database while it is out, by their place in
     /// `tracks`: an ISRC of theirs has no answer yet. Empty while it answers, so nothing waits.
     /// Reads only the library index already kept, never the library itself: without one, a
     /// song the library carries an ISRC for waits too, and its last look still finds it.
     pub fn waiting_on_music_database(&self, tracks: &[ImportTrack]) -> HashSet<usize> {
-        if !self.music_database_out() {
+        if !self.music_database_out() || self.outage_released() {
             return HashSet::new();
         }
         let index = self.index.lock().as_ref().map(|(index, _)| Arc::clone(index));
@@ -587,7 +583,9 @@ impl ImportMatcher {
         if isrcs.is_empty() {
             return IsrcOwnership::Missing;
         }
-        self.learn_isrcs(std::slice::from_ref(track)).await;
+        if !self.outage_released() {
+            self.learn_isrcs(std::slice::from_ref(track)).await;
+        }
         let Some(index) = self.library_index().await else {
             return IsrcOwnership::LibraryUnread;
         };
@@ -601,9 +599,10 @@ impl ImportMatcher {
         }
         // A code the library already answers, or one with no music database to ask, is as good
         // as answered; only a code still waiting for its answer holds the song.
-        if self
-            .pending_isrcs(Some(&index), std::slice::from_ref(track), 1)
-            .is_empty()
+        if self.outage_released()
+            || self
+                .pending_isrcs(Some(&index), std::slice::from_ref(track), 1)
+                .is_empty()
         {
             IsrcOwnership::Missing
         } else {

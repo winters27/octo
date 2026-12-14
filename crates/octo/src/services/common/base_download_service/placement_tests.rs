@@ -1709,3 +1709,149 @@ fn fatal_storage_message_classifies_storage_errors_and_ignores_not_found() {
         None
     );
 }
+
+#[test]
+fn recover_replacements_restores_backup_over_zero_byte_claim_file() {
+    use std::sync::atomic::AtomicU64;
+
+    use crate::services::gate::gated_fs::{PassSet, RealFileOps};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let music = dir.path().join("music");
+    let staging = music.join(".octo-incoming");
+    let replacing_dir = staging.join(placement::REPLACING_FOLDER);
+    std::fs::create_dir_all(&replacing_dir).expect("replacing dir");
+
+    let original = music.join("01 - Song.flac");
+    let backup = music.join(".octo-replacing-crash1");
+    let staged = music.join(".octo-replacing-crash1.new");
+    let source = staging.join("new-upload.flac");
+
+    // Simulate interruption right between create_new(original) (0-byte claim) and commit_rename(from, original).
+    std::fs::write(&backup, b"original-lossless-audio-bytes").expect("backup");
+    std::fs::write(&original, b"").expect("0-byte claim");
+    std::fs::write(&source, b"new-audio-bytes").expect("source");
+
+    let record_json = serde_json::json!({
+        "original": original.to_string_lossy(),
+        "backup": backup.to_string_lossy(),
+        "staged": staged.to_string_lossy(),
+        "source": source.to_string_lossy(),
+        "size": 15u64,
+        "whole": false,
+    });
+    let record_path = replacing_dir.join("crash1.json");
+    std::fs::write(
+        &record_path,
+        serde_json::to_vec(&record_json).expect("serialize record"),
+    )
+    .expect("write record");
+
+    let epoch = Arc::new(AtomicU64::new(1));
+    let passes = PassSet::music_root_for_tests(&music, epoch, Arc::new(RealFileOps));
+
+    placement::recover_replacements(&staging, &passes).expect("recover_replacements succeeds");
+
+    assert_eq!(
+        std::fs::read(&original).expect("restored original"),
+        b"original-lossless-audio-bytes",
+        "must restore backup over 0-byte claim instead of deleting backup"
+    );
+    assert!(!backup.exists(), "backup moved back to original");
+    assert!(!record_path.exists(), "recovery record cleaned up");
+    assert!(source.exists(), "source was not mistaken for a completed rename");
+}
+
+#[tokio::test]
+async fn base_download_service_places_cleanly_on_rclone_link_eio_without_epoch_bump_or_extra_copy() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use tokio_util::sync::CancellationToken;
+
+    use crate::services::common::music_folder::MusicFolder;
+    use crate::services::gate::check::{GateCancel, GateOptions, PlacementGate, PointOneOutcome};
+    use crate::services::gate::gated_fs::Target;
+    use crate::services::gate::locks::Locks;
+    use crate::services::gate::test_kit::ScriptedChecker;
+    use crate::services::gate::{GateParts, RootSpawner};
+
+    let root = Root::new();
+    let pool = root.join(".pool-unused");
+    let ops = Arc::new(RcloneLinkIoOps {
+        read_opens: AtomicUsize::new(0),
+        rename_xdev: AtomicBool::new(false),
+    });
+    let app_settings = AppSettings {
+        subsonic: SubsonicSettings {
+            folder_structure: FolderStructure::Organized,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let store = octo_core::settings::SettingsStore::for_tests(app_settings.clone());
+    store.set_raw("Library:DownloadPath", Some(&root.path().to_string_lossy()));
+    let settings = Arc::new(store);
+    let music_folder = MusicFolder::new(&settings);
+    let locks = Locks::new();
+    let spawner = RootSpawner::new(locks.clone(), CancellationToken::new());
+    let checker = Arc::new(ScriptedChecker::new(root.path().to_path_buf(), pool));
+    let gate = PlacementGate::with_options(
+        Arc::clone(&settings),
+        music_folder,
+        locks.clone(),
+        spawner.clone(),
+        CancellationToken::new(),
+        GateOptions {
+            checker: Some(checker),
+            sleeper: None,
+            file_ops: Some(ops.clone()),
+            handle_tracker: None,
+            violations: None,
+        },
+    );
+
+    let probe_pass = {
+        let gate_ref = Arc::clone(&gate);
+        gate.run_root(|mut unlocked| async move {
+            gate_ref
+                .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+                .await
+        })
+        .await
+    };
+    let before_pass = match probe_pass {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected open pass before placement, got {other:?}"),
+    };
+
+    let harness = build(
+        root.path(),
+        app_settings,
+        None,
+        None,
+        DownloadServices {
+            gate_parts: Some(GateParts::new(Arc::clone(&gate), locks, spawner)),
+            ..Default::default()
+        },
+    );
+
+    let landed = root.landed("incoming.flac", &flac());
+    ops.read_opens.store(0, Ordering::SeqCst);
+    let placed = harness
+        .service
+        .place_in_library(
+            &song("Massive Attack", "Teardrop"),
+            &requested("Massive Attack", "Teardrop", "Mezzanine", Some(3)),
+            &landed,
+        )
+        .await;
+
+    assert_eq!(placed.failed, None, "placement must succeed on rclone link EIO");
+    assert_eq!(placed.storage_error, None);
+    assert!(Path::new(&placed.path).is_file(), "placed file exists");
+    assert!(!Path::new(&landed).exists(), "incoming source moved cleanly");
+    assert!(
+        !before_pass.get(Target::MusicRoot).expect("pass").is_stale(),
+        "live-mount rclone link EIO must not bump lease_epoch"
+    );
+}

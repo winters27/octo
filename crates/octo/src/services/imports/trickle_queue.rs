@@ -80,6 +80,9 @@ struct State {
     /// Short backoff floor set when a pre-download music-database check puts a song back
     /// without consuming a full trickle pacing slot.
     next_after: Option<DateTime<Utc>>,
+    /// Consecutive queue-wide MusicBrainz/Deezer put-backs without a normal start or check finish,
+    /// so multi-song playlists reach fallback after 3 rounds instead of `3 * N` rounds.
+    consecutive_music_db_waits: u32,
     /// The song `take_next` handed out that has not begun its attempt yet: it is still being
     /// checked, so taking back its list, or skipping it, takes it back too.
     checking: Option<String>,
@@ -115,6 +118,7 @@ impl TrickleQueue {
             last_start: None,
             start_before: None,
             next_after: None,
+            consecutive_music_db_waits: 0,
             checking: None,
         };
         if let Some(path) = path.as_deref().filter(|p| p.exists()) {
@@ -321,6 +325,7 @@ impl TrickleQueue {
         if state.checking.as_deref() == Some(key_of(owner, key).as_str()) {
             state.checking = None;
             state.start_before = None;
+            state.consecutive_music_db_waits = 0;
         }
     }
 
@@ -409,12 +414,14 @@ impl TrickleQueue {
         if !checked {
             job.attempts = (job.attempts - 1).max(0);
             job.acquisition_key = None;
+            state.consecutive_music_db_waits = state.consecutive_music_db_waits.saturating_add(1);
             let restored = state.start_before.take();
             if turn_back {
                 state.last_start = restored;
                 state.next_after = Some(now + backoff);
             }
         } else {
+            state.consecutive_music_db_waits = state.consecutive_music_db_waits.saturating_add(1);
             state.checking = None;
             let restored = state.start_before.take();
             if turn_back {
@@ -427,6 +434,17 @@ impl TrickleQueue {
     /// Earliest instant a short-backoff retry may start, if one is active.
     pub fn next_after_utc(&self) -> Option<DateTime<Utc>> {
         self.state.lock().next_after
+    }
+
+    /// Consecutive queue-wide MusicBrainz/Deezer put-backs since the last normal completion or
+    /// empty queue.
+    pub fn consecutive_music_db_waits(&self) -> u32 {
+        self.state.lock().consecutive_music_db_waits
+    }
+
+    /// Resets the queue-wide consecutive MusicBrainz/Deezer wait counter.
+    pub fn reset_consecutive_music_db_waits(&self) {
+        self.state.lock().consecutive_music_db_waits = 0;
     }
 
     /// Sets the words on queued songs, each named by its owner and key, with one write: None
@@ -505,6 +523,7 @@ impl TrickleQueue {
                 job.state = import_track_states::QUEUED.to_string();
                 job.detail = None;
                 job.attempts = 0;
+                job.music_db_waits = 0;
                 job.queued_utc = now;
             },
         )

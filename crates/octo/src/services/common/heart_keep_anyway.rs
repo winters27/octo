@@ -642,6 +642,17 @@ impl HeartAcquisitionCoordinator {
                 Err(failure) if joined && attempt == 0 => {
                     debug!("The keep of {key} joined another download ({failure}); it runs again");
                 }
+                Err(failure) if fatal_storage_message(&failure).is_some() => {
+                    let msg = fatal_storage_message(&failure).expect("checked above");
+                    warn!("The keep of {key} failed due to storage error: {failure}");
+                    if let Some(still) = holds.update(&key, |kept| {
+                        kept.keep_requested
+                            .retain(|asker| !eq_ignore_case(asker.trim(), user))
+                    }) {
+                        self.hold_row_saying(&still, &msg);
+                    }
+                    return;
+                }
                 Err(failure) => {
                     warn!("The keep of {key} could not land its file: {failure}");
                     break;

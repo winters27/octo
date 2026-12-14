@@ -444,7 +444,8 @@ impl TrickleWorker {
                         Some(&job.title),
                         job.album.as_deref(),
                     );
-                    let allow_catalog_fallback = job.music_db_waits >= MAX_IMPORT_MB_WAITS;
+                    let allow_catalog_fallback = job.music_db_waits >= MAX_IMPORT_MB_WAITS
+                        || queue.consecutive_music_db_waits() >= MAX_IMPORT_MB_WAITS;
                     if allow_catalog_fallback {
                         queue.say_while_running(&job.owner, &job.key, "Searching by track name");
                     }
@@ -464,6 +465,9 @@ impl TrickleWorker {
                             tracker.leave_row(provider, &external_id, &job.owner);
                         }
                         return Err(err);
+                    }
+                    if !allow_catalog_fallback {
+                        queue.reset_consecutive_music_db_waits();
                     }
                     Ok(key)
                 })
@@ -695,6 +699,9 @@ impl TrickleWorker {
                 !held.contains(&id) && !passed.contains(&id)
             }) else {
                 *self.waiting_for.lock() = trickle_states::IDLE;
+                if held.is_empty() && passed.is_empty() {
+                    self.queue.reset_consecutive_music_db_waits();
+                }
                 return false;
             };
             let id = held_id(&job.owner, &job.key);

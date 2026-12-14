@@ -1675,7 +1675,9 @@ impl AcquisitionTracker {
                 entry.bytes_done = None;
                 entry.bytes_total = None;
             }
-            if source_changed || state == AcquisitionState::Searching {
+            let reentered_search = matches!(state, AcquisitionState::Queued | AcquisitionState::Searching)
+                && !matches!(was, AcquisitionState::Searching);
+            if source_changed || reentered_search {
                 entry.quality = None;
                 entry.peer = None;
             }
@@ -2444,6 +2446,12 @@ impl AcquisitionTracker {
         else {
             return;
         };
+        if entry.state != AcquisitionState::Searching {
+            entry.bytes_done = None;
+            entry.bytes_total = None;
+            entry.progress = None;
+        }
+        entry.state = AcquisitionState::Searching;
         entry.quality = candidate.quality();
         entry.peer = candidate.peer.clone();
         entry.updated_at = now;

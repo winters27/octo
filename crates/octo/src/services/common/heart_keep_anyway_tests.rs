@@ -1203,3 +1203,39 @@ async fn keep_heard_audio_preserves_hold_and_shows_honest_storage_error_instead_
     );
     stop.cancel();
 }
+
+#[tokio::test]
+async fn keep_held_file_preserves_hold_and_shows_honest_storage_error() {
+    use crate::services::common::base_download_service::placement::{
+        STORAGE_PERMISSION_MESSAGE, StorageWriteError,
+    };
+    use crate::services::gate::gated_fs::OsErrno;
+
+    let rig = memory_rig();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let held = held_file(&dir, "help");
+    let key = help_holding(&rig, &held).key();
+
+    let (taken, stop) = work(&rig, |_request| {
+        Err(anyhow::Error::new(StorageWriteError {
+            user_message: STORAGE_PERMISSION_MESSAGE,
+            errno: Some(OsErrno::Acces),
+            detail: "eacces".into(),
+        }))
+    });
+
+    assert_eq!(
+        rig.coordinator.keep_anyway("soulseek:help", "brandon"),
+        KeepAnyway::Keeping
+    );
+    until(|| !taken.lock().is_empty()).await;
+    until(|| rig.coordinator.resuming.lock().is_empty()).await;
+
+    let kept = rig.holds.get(&key).expect("hold preserved");
+    assert!(kept.keep_requested.is_empty());
+    assert_eq!(
+        rig.tracker.note_of("soulseek", "help").as_deref(),
+        Some(STORAGE_PERMISSION_MESSAGE)
+    );
+    stop.cancel();
+}

@@ -1812,3 +1812,65 @@ async fn storage_write_error_in_keep_heard_reports_storage_error_instead_of_hear
     assert_eq!(row.error.as_deref(), Some(STORAGE_PERMISSION_MESSAGE));
     assert_ne!(row.error.as_deref(), Some(HEARD_GONE));
 }
+
+#[tokio::test]
+async fn dead_disk_root_file_io_aborts_source_loop_without_trying_youtube_or_claiming_heard_gone() {
+    use crate::services::common::base_download_service::placement::STORAGE_WRITE_FAILED_MESSAGE;
+    use crate::services::gate::gated_fs::{OsErrno, RootFileError, Target};
+
+    let queue = new_queue();
+    let tracker = Arc::new(AcquisitionTracker::new(None, Clock::system()));
+    let coordinator = HeartAcquisitionCoordinator::new(
+        store(steps(&[
+            (HeartDownloadSource::Soulseek, true),
+            (HeartDownloadSource::YouTube, true),
+        ])),
+        queue.clone(),
+        Arc::new(FakeDownloads::default()),
+        Arc::new(FakeLidarr::default()),
+        HeartCoordinatorExtras {
+            tracker: Some(tracker.clone()),
+            ..Default::default()
+        },
+    );
+    tracker.begin("soulseek", "dead-disk", None, Some("alice"), None, None, None);
+
+    let running = coordinator.clone();
+    let task = tokio::spawn(async move {
+        running
+            .acquire_track_outcome(
+                "soulseek",
+                "dead-disk",
+                Some("alice"),
+                None,
+                &AcquisitionTarget::Shared,
+                AcquisitionOrigin::Heart,
+            )
+            .await
+    });
+
+    let first = next_queued(&queue).await.expect("first source queued");
+    assert_eq!(first.source_override, Some(DownloadSource::Soulseek));
+    queue.release(&first);
+    first.completion.try_set_error(anyhow::Error::new(RootFileError {
+        target: Target::MusicRoot,
+        errno: OsErrno::Io,
+        op: "hard_link",
+        path: std::path::PathBuf::from("/music/song.flac"),
+        source: std::io::Error::other("input/output error"),
+    }));
+
+    let outcome = task.await.expect("joined").expect("outcome");
+    assert_eq!(
+        outcome,
+        TrackOutcome::Failed(STORAGE_WRITE_FAILED_MESSAGE.to_string())
+    );
+    assert!(
+        next_queued(&queue).await.is_none(),
+        "dead-disk EIO must not burn YouTube retries"
+    );
+    let row = tracker.detail("soulseek:dead-disk", Some("alice")).expect("row");
+    assert_eq!(row.state, AcquisitionState::Failed);
+    assert_eq!(row.error.as_deref(), Some(STORAGE_WRITE_FAILED_MESSAGE));
+    assert_ne!(row.error.as_deref(), Some(HEARD_GONE));
+}

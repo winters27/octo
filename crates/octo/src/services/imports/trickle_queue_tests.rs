@@ -504,4 +504,11 @@ fn put_back_music_db_uses_short_backoff_and_persists_wait_count() {
         serde_json::from_str(r#"{"Owner":"alice","Key":"legacy","Title":"T","Artist":"A"}"#)
             .expect("legacy json deserializes");
     assert_eq!(legacy.music_db_waits, 0);
+
+    // retry() resets music_db_waits back to 0.
+    queue.update("alice", "a", |job| {
+        job.state = import_track_states::NOT_FOUND.to_string();
+    });
+    assert_eq!(queue.retry("alice", &["a"]), 1);
+    assert_eq!(queue.get("alice", "a").expect("a").music_db_waits, 0);
 }

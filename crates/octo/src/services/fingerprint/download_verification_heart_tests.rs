@@ -1459,3 +1459,145 @@ async fn import_allow_catalog_fallback_proceeds_names_only_on_musicbrainz_and_de
         other => panic!("expected Ready names_only fallback on Deezer busy, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn import_fallback_never_bypasses_reachable_musicbrainz_and_names_only_still_rejects_wrong_song() {
+    use octo_core::fingerprint::heart_gate::GateVerdict;
+
+    let mb_ok_server = MockServer::start().await;
+    Mock::given(path("/ws/2/isrc/GBAYE0601465"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!(
+                r#"{{"isrc":"GBAYE0601465","recordings":[{{"id":"{HELP_2009}","title":"Help!","length":139000,"artist-credit":[{{"name":"The Beatles"}}]}}],"releases":[]}}"#
+            ),
+            "application/json",
+        ))
+        .mount(&mb_ok_server)
+        .await;
+    let base_ok = Url::parse(&format!("{}/ws/2/", mb_ok_server.uri())).expect("parses");
+    let quick = Duration::from_millis(5);
+    let mb_ok = Arc::new(MusicBrainzClient::with_base_url(base_ok).with_pace(
+        quick,
+        Duration::from_millis(200),
+        quick,
+    ));
+    let heart_ok = heart(Duration::from_millis(10), Some(mb_ok)).await;
+    let id_ok = heart_ok.rig.registry.register(SoulseekRouting {
+        isrc: Some("GBAYE0601465".into()),
+        ..help(Some(139))
+    });
+    let holder = Holder {
+        user: "alice".into(),
+        ..Default::default()
+    };
+
+    // Part A: With MusicBrainz reachable, even allow_catalog_fallback == true MUST still query
+    // MusicBrainz ISRC and produce full recording proof (names_only == false).
+    let mut prints = ClipPrints::default();
+    let (built_ok, _, _) = heart_ok
+        .service
+        .build_heart_gate_for_with_fallback(
+            "soulseek",
+            &id_ok,
+            &holder,
+            AcquisitionOrigin::Import,
+            &mut prints,
+            None,
+            None,
+            None,
+            ClipAsk::default(),
+            true,
+        )
+        .await;
+    let GateBuild::Ready(gate_ok) = built_ok else {
+        panic!("expected Ready gate with reachable MusicBrainz, got {built_ok:?}");
+    };
+    let r_ok = gate_ok.r.expect("recording proof");
+    assert!(
+        !r_ok.names_only,
+        "reachable MusicBrainz must never fall back to names_only even with allow_catalog_fallback=true"
+    );
+    assert!(
+        r_ok.ids.iter().any(|id| id == HELP_2009),
+        "must preserve full MusicBrainz ISRC recording ID: {:?}",
+        r_ok.ids
+    );
+    assert!(
+        !mb_ok_server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty(),
+        "MusicBrainz ISRC endpoint must be queried"
+    );
+
+    // Part B: During a MusicBrainz outage fallback (names_only == true), strict artist/title/duration
+    // metadata is preserved AND AcoustID verification STILL rejects a wrong song.
+    let mb_down_server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&mb_down_server)
+        .await;
+    let base_down = Url::parse(&format!("{}/ws/2/", mb_down_server.uri())).expect("parses");
+    let mb_down = Arc::new(MusicBrainzClient::with_base_url(base_down).with_pace(
+        quick,
+        Duration::from_millis(200),
+        quick,
+    ));
+    let heart_down = heart(Duration::from_millis(10), Some(mb_down)).await;
+    let id_down = heart_down.rig.registry.register(SoulseekRouting {
+        isrc: Some("GBAYE0601465".into()),
+        ..help(Some(139))
+    });
+    heart_down.rig.registry.remember_catalog(
+        &id_down,
+        Some(139),
+        octo_core::soulseek::catalog_length::CatalogSource::Import,
+    );
+    let (built_fallback, _, _) = heart_down
+        .service
+        .build_heart_gate_for_with_fallback(
+            "soulseek",
+            &id_down,
+            &holder,
+            AcquisitionOrigin::Import,
+            &mut prints,
+            None,
+            None,
+            None,
+            ClipAsk::default(),
+            true,
+        )
+        .await;
+    let GateBuild::Ready(fallback_gate) = built_fallback else {
+        panic!("expected Ready names_only fallback gate, got {built_fallback:?}");
+    };
+    let r_fb = fallback_gate.r.as_ref().expect("fallback r");
+    assert!(r_fb.names_only);
+    assert_eq!(r_fb.title, "Help!");
+    assert_eq!(r_fb.artist, "The Beatles");
+    assert_eq!(fallback_gate.expected_seconds, ExpectedSeconds::Some(139));
+
+    acoust_id_answers(
+        &heart_down,
+        ok(r#"{"status":"ok","results":[{"id":"fp-wrong","score":0.97,"recordings":[
+            {"id":"wonderwall-id","title":"Wonderwall","artists":[{"id":"oasis","name":"Oasis"}],"duration":258,"sources":900}]}]}"#),
+    )
+    .await;
+    let wrong_file = heart_down._dir.path().join("wrong-song.m4a");
+    std::fs::write(&wrong_file, song_bytes(258.0, 3)).expect("write wrong audio");
+    let candidate = HeartCandidate {
+        labels: LabelSource::TheFile,
+        identity: None,
+        acquisition_key: format!("soulseek:{id_down}"),
+    };
+    let check = heart_down
+        .service
+        .verify_for_heart(&wrong_file, &candidate, &fallback_gate)
+        .await;
+    assert!(
+        matches!(check.verdict, GateVerdict::Refuse(_)),
+        "names_only fallback must still refuse a wrong song from AcoustID, got {:?}",
+        check.verdict
+    );
+}

@@ -1965,19 +1965,29 @@ async fn while_saves_are_off_a_queued_row_says_it_waits_for_them() {
 }
 
 #[test]
-fn switching_source_or_reentering_search_clears_stale_quality_and_peer_pills() {
+fn soulseek_searching_preserves_peer_and_quality_while_source_switch_or_research_clears_them() {
     use octo_core::models::download::AcquisitionCandidate;
 
-    let candidate = || AcquisitionCandidate {
+    let peer1 = || AcquisitionCandidate {
         source: "Soulseek".into(),
-        peer: Some("peer_flac".into()),
+        peer: Some("peer1".into()),
         format: Some("FLAC".into()),
         bit_rate: Some(1000),
+        ..Default::default()
+    };
+    let peer2 = || AcquisitionCandidate {
+        source: "Soulseek".into(),
+        peer: Some("peer2".into()),
+        format: Some("MP3".into()),
+        bit_rate: Some(320),
         ..Default::default()
     };
 
     let tracker = new_tracker();
     begin(&tracker, "t1", "alice");
+
+    // Normal Soulseek flow: stage(Searching) -> trying(FLAC, peer1) -> stage(Searching, None)
+    // -> stage(Searching, Some("Waiting...")) -> transfer("Soulseek") -> Verifying -> Importing.
     tracker.stage(
         "soulseek",
         "t1",
@@ -1985,12 +1995,39 @@ fn switching_source_or_reentering_search_clears_stale_quality_and_peer_pills() {
         Some("Soulseek"),
         None,
     );
-    tracker.trying("soulseek", "t1", candidate(), "Trying peer_flac", None);
+    tracker.trying("soulseek", "t1", peer1(), "Trying peer1", None);
+    tracker.stage(
+        "soulseek",
+        "t1",
+        AcquisitionState::Searching,
+        Some("Soulseek"),
+        None,
+    );
+    tracker.stage(
+        "soulseek",
+        "t1",
+        AcquisitionState::Searching,
+        Some("Soulseek"),
+        Some("Waiting for peer1"),
+    );
     let row = tracker.detail("soulseek:t1", None).expect("row");
-    assert_eq!(row.peer.as_deref(), Some("peer_flac"));
-    assert!(row.quality.is_some());
+    assert_eq!(row.peer.as_deref(), Some("peer1"));
+    assert_eq!(row.quality.as_deref(), Some("FLAC 1000 kbps"));
 
-    // Advancing stage on the same source preserves quality and peer.
+    tracker.transfer("soulseek", "t1", Some(1024), Some(4096), None, Some("Soulseek"));
+    let row = tracker.detail("soulseek:t1", None).expect("row");
+    assert_eq!(row.peer.as_deref(), Some("peer1"));
+    assert_eq!(row.quality.as_deref(), Some("FLAC 1000 kbps"));
+    assert!(
+        row.events
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|ev| ev.text == "Downloading from Soulseek (peer1)"),
+        "transfer log should include peer1: {:?}",
+        row.events
+    );
+
     tracker.stage(
         "soulseek",
         "t1",
@@ -1998,11 +2035,49 @@ fn switching_source_or_reentering_search_clears_stale_quality_and_peer_pills() {
         Some("Soulseek"),
         None,
     );
+    tracker.stage(
+        "soulseek",
+        "t1",
+        AcquisitionState::Importing,
+        Some("Soulseek"),
+        None,
+    );
     let row = tracker.detail("soulseek:t1", None).expect("row");
-    assert_eq!(row.peer.as_deref(), Some("peer_flac"));
-    assert!(row.quality.is_some());
+    assert_eq!(row.peer.as_deref(), Some("peer1"));
+    assert_eq!(row.quality.as_deref(), Some("FLAC 1000 kbps"));
 
-    // Switching to another source in stage() clears both quality and peer.
+    // Peer 1 Downloading -> trying(MP3, peer2) -> stage(Searching, "Soulseek", None) keeps peer2 pills.
+    tracker.transfer("soulseek", "t1", Some(2048), Some(4096), None, Some("Soulseek"));
+    tracker.trying("soulseek", "t1", peer2(), "Trying peer2", None);
+    tracker.stage(
+        "soulseek",
+        "t1",
+        AcquisitionState::Searching,
+        Some("Soulseek"),
+        None,
+    );
+    let row = tracker.detail("soulseek:t1", None).expect("row");
+    assert_eq!(row.state, AcquisitionState::Searching);
+    assert_eq!(row.peer.as_deref(), Some("peer2"));
+    assert_eq!(row.quality.as_deref(), Some("MP3 320 kbps"));
+    assert_eq!(row.bytes_done, None);
+    assert_eq!(row.bytes_total, None);
+
+    // Re-entering Searching directly from Downloading clears stale pills.
+    tracker.transfer("soulseek", "t1", Some(512), Some(4096), None, Some("Soulseek"));
+    tracker.stage(
+        "soulseek",
+        "t1",
+        AcquisitionState::Searching,
+        Some("Soulseek"),
+        Some("Looking again"),
+    );
+    let row = tracker.detail("soulseek:t1", None).expect("row");
+    assert_eq!(row.quality, None);
+    assert_eq!(row.peer, None);
+
+    // Switching from Soulseek to YouTube in stage() clears both quality and peer.
+    tracker.trying("soulseek", "t1", peer1(), "Trying peer1", None);
     tracker.stage(
         "soulseek",
         "t1",
@@ -2015,30 +2090,15 @@ fn switching_source_or_reentering_search_clears_stale_quality_and_peer_pills() {
     assert_eq!(row.quality, None);
     assert_eq!(row.peer, None);
 
-    // Re-entering Searching on the same source clears both quality and peer.
-    tracker.trying("soulseek", "t1", candidate(), "Trying peer_flac", None);
-    assert!(tracker.detail("soulseek:t1", None).expect("row").peer.is_some());
+    // Switching from Soulseek to YouTube in transfer() clears both quality and peer.
     tracker.stage(
         "soulseek",
         "t1",
         AcquisitionState::Searching,
-        Some("YouTube"),
-        None,
-    );
-    let row = tracker.detail("soulseek:t1", None).expect("row");
-    assert_eq!(row.quality, None);
-    assert_eq!(row.peer, None);
-
-    // Switching source in transfer() clears both quality and peer.
-    tracker.stage(
-        "soulseek",
-        "t1",
-        AcquisitionState::Downloading,
         Some("Soulseek"),
         None,
     );
-    tracker.trying("soulseek", "t1", candidate(), "Trying peer_flac", None);
-    assert!(tracker.detail("soulseek:t1", None).expect("row").peer.is_some());
+    tracker.trying("soulseek", "t1", peer1(), "Trying peer1", None);
     tracker.transfer("soulseek", "t1", Some(1024), Some(4096), None, Some("YouTube"));
     let row = tracker.detail("soulseek:t1", None).expect("row");
     assert_eq!(row.source.as_deref(), Some("YouTube"));
