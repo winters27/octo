@@ -2294,6 +2294,23 @@ async fn public_playlist_cross_library_access_and_security_invariants() {
         })
         .await
         .expect("create bob");
+    harness
+        .state
+        .family_store
+        .upsert_member(crate::services::family::family_store::Member {
+            username: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            preset: octo_core::family::abilities::Preset::Member,
+            edits: serde_json::Map::new(),
+            navidrome_user_id: String::new(),
+            navidrome_password: String::new(),
+            personal_library_id: Some(2),
+            shared_libraries: crate::services::family::family_store::SharedLibraries::All,
+            account_password: String::new(),
+            created: chrono::Utc::now(),
+            suspended: false,
+            ntfy_topic: String::new(),
+        });
 
     // Seed library 2 (Alice's personal library) with real MP3 files + embedded art + .lrc lyrics.
     let alice_root = harness._temp.path().join("alice-music");
@@ -2956,7 +2973,7 @@ async fn public_playlist_cross_library_access_and_security_invariants() {
     assert_eq!(remove_track.envelope()["status"], "ok");
     assert_bob_revoked("track removed").await;
 
-    // Re-add song-alice-pub, then 10c: Alice deletes the playlist.
+    // Re-add song-alice-pub, then 10c: suspending Alice in Family immediately revokes access.
     let re_add = get(
         app,
         &format!(
@@ -2972,6 +2989,123 @@ async fn public_playlist_cross_library_access_and_security_invariants() {
             .envelope()["status"],
         "ok"
     );
+    if let Some(mut member) = harness.state.family_store.member("alice") {
+        member.suspended = true;
+        harness.state.family_store.upsert_member(member);
+    }
+    assert_bob_revoked("member suspended").await;
+    if let Some(mut member) = harness.state.family_store.member("alice") {
+        member.suspended = false;
+        harness.state.family_store.upsert_member(member);
+    }
+    assert_eq!(
+        get(app, &format!("/rest/getSong?{bob_auth}&f=json&id=song-alice-pub"))
+            .await
+            .envelope()["status"],
+        "ok"
+    );
+
+    // 10d. An admins_only = 1 library granted to Alice MUST NEVER leak to Bob via Alice's public
+    //      playlist (only Alice's own Family personal library is shareable).
+    let restricted_root = harness._temp.path().join("restricted-books");
+    let restricted_mp3 = restricted_root
+        .join("Author")
+        .join("Secret Book")
+        .join("01 - Locked.mp3");
+    write_tagged_mp3(
+        &restricted_mp3,
+        "Locked Chapter",
+        "Author",
+        "Secret Book",
+        1,
+        1,
+        2024,
+        "Spoken",
+        None,
+    );
+    let restricted_root_bytes = octo_library::LibPath::from_os(restricted_root.as_os_str()).into_bytes();
+    let store = harness.state.own_library.live_store().expect("live library.db");
+    store
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO library (lib, name, root, created_utc, admins_only)
+                 VALUES (3, 'Restricted Books', ?1, 0, 1)",
+                [&restricted_root_bytes],
+            )?;
+            tx.execute(
+                "INSERT INTO album (ak, lib, id, name, album_artist, rule, created_utc, updated_utc, discs)
+                 VALUES (301, 3, 'alb-restricted', 'Secret Book', 'Author', 'musicbrainz_albumid|albumartistid,album,albumversion', 1700000000000, 1700000000000, '{}')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO song (
+                    sk, id, id_source, lib, rel_path, last_rel_path, album_fk,
+                    birth_utc, created_utc, created_source, updated_utc,
+                    title, album, artist, album_artist, year, duration, genre, order_title,
+                    suffix, has_cover_art
+                 ) VALUES (
+                    3001, 'song-restricted', 'minted', 3, ?1, ?1, 301,
+                    1700000000000, 1700000000000, 'first-sight', 1700000000000,
+                    'Locked Chapter', 'Secret Book', 'Author', 'Author',
+                    2024, 10.0, 'Spoken', 'locked chapter', 'mp3', 0
+                 )",
+                rusqlite::params![b"Author/Secret Book/01 - Locked.mp3".as_slice()],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed restricted library 3");
+    let alice_user = harness
+        .state
+        .accounts
+        .get_user_by_username("alice")
+        .await
+        .expect("read alice")
+        .expect("alice exists");
+    harness
+        .state
+        .accounts
+        .update_user_by_id(
+            &alice_user.id,
+            crate::services::accounts::UpdateUserInput {
+                library_ids: Some(vec![1, 2, 3]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("grant alice restricted lib 3");
+    let add_restricted = get(
+        app,
+        &format!(
+            "/rest/updatePlaylist?{alice_auth}&f=json&playlistId={}&songIdToAdd=song-restricted",
+            pub_pl.id
+        ),
+    )
+    .await;
+    assert_eq!(add_restricted.envelope()["status"], "ok");
+    let bob_view_with_restricted = get(
+        app,
+        &format!("/rest/getPlaylist?{bob_auth}&f=json&id={}", pub_pl.id),
+    )
+    .await;
+    let bob_view_ids: Vec<&str> = bob_view_with_restricted.envelope()["playlist"]["entry"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter_map(|e| e["id"].as_str())
+        .collect();
+    assert!(
+        !bob_view_ids.contains(&"song-restricted"),
+        "admins_only library must never leak through public playlist: {bob_view_ids:?}"
+    );
+    assert_eq!(
+        get(app, &format!("/rest/stream?{bob_auth}&f=json&id=song-restricted"))
+            .await
+            .envelope()["error"]["code"],
+        70
+    );
+
+    // 10e. Alice deletes the playlist.
     let del_pl = get(
         app,
         &format!("/rest/deletePlaylist?{alice_auth}&f=json&id={}", pub_pl.id),

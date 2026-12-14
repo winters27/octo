@@ -5417,6 +5417,7 @@ impl AppState {
         );
         library_server.set_artist_images(crate::services::manage::artist_images::images_dir(&config_dir));
         library_server.set_converted_copies(Arc::clone(&stores.library_conversions));
+        library_server.set_family_store(Arc::clone(&stores.family_store));
         follow_own_library(&radio.song_radio, &own_library);
         {
             use crate::services::library_server::artist_info::{ArtistInfoParts, ArtistInfoService};
@@ -6316,6 +6317,7 @@ impl AppState {
         );
         library_server.set_artist_images(crate::services::manage::artist_images::images_dir(&config_dir));
         library_server.set_converted_copies(Arc::clone(&stores.library_conversions));
+        library_server.set_family_store(Arc::clone(&stores.family_store));
         follow_own_library(&radio.song_radio, &own_library);
         if let Some(hosts) = overrides.artist_info_hosts.clone() {
             use crate::services::library_server::artist_info::{ArtistInfoParts, ArtistInfoService};

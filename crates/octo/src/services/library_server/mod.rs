@@ -170,6 +170,7 @@ pub struct LibraryServer {
     settings: Arc<SettingsStore>,
     external_ids: Option<Arc<ExternalIdRegistry>>,
     artist_images: std::sync::OnceLock<std::path::PathBuf>,
+    family_store: std::sync::OnceLock<Arc<crate::services::family::family_store::FamilyStore>>,
     zip_slots: zip_download::ZipSlots,
     artist_info: std::sync::OnceLock<Arc<artist_info::ArtistInfoService>>,
     shuffles: shuffles::Shuffles,
@@ -190,6 +191,7 @@ impl LibraryServer {
             settings,
             external_ids: None,
             artist_images: std::sync::OnceLock::new(),
+            family_store: std::sync::OnceLock::new(),
             zip_slots: zip_download::ZipSlots::default(),
             artist_info: std::sync::OnceLock::new(),
             shuffles: shuffles::Shuffles::default(),
@@ -213,6 +215,7 @@ impl LibraryServer {
             settings,
             external_ids: Some(external_ids),
             artist_images: std::sync::OnceLock::new(),
+            family_store: std::sync::OnceLock::new(),
             zip_slots: zip_download::ZipSlots::default(),
             artist_info: std::sync::OnceLock::new(),
             shuffles: shuffles::Shuffles::default(),
@@ -230,6 +233,12 @@ impl LibraryServer {
     /// them first, and `getArtistInfo` links them. Set once at start-up.
     pub fn set_artist_images(&self, dir: std::path::PathBuf) {
         let _ = self.artist_images.set(dir);
+    }
+
+    /// Attaches the Family store so manual public playlists only extend cross-library access
+    /// to an active Family member's own personal library (never to `admins_only` libraries).
+    pub fn set_family_store(&self, family: Arc<crate::services::family::family_store::FamilyStore>) {
+        let _ = self.family_store.set(family);
     }
 
     /// The live id of artist `artist` (a live id or an alias a merge left), when it has a row in
@@ -1454,29 +1463,65 @@ impl LibraryServer {
     // Public-playlist cross-library authorization
     // -------------------------------------------------------------------------
 
-    /// Effective library scope of a playlist's owner: active admins see all libraries, active
-    /// non-admins see their assigned `library_ids`, and missing or disabled accounts see none.
-    async fn owner_library_scope(&self, owner: &str) -> LibraryScope {
-        match self.accounts.get_user_by_username(owner).await {
-            Ok(Some(user)) if !user.disabled => {
-                if user.is_admin {
-                    LibraryScope::All
-                } else {
-                    LibraryScope::Only(user.library_ids)
-                }
-            }
-            _ => LibraryScope::Only(Vec::new()),
+    /// Libraries that `owner`'s manual public playlists may share across library boundaries.
+    ///
+    /// Only an active Family member's own personal library (`personal_library_id`) is eligible,
+    /// and never any `admins_only = 1` restricted library. Disabled/suspended accounts and admins
+    /// without a personal library grant no cross-library access, preserving strict isolation of
+    /// admin-only extra libraries.
+    async fn owner_public_playlist_scope(&self, owner: &str) -> LibraryScope {
+        let Ok(Some(user)) = self.accounts.get_user_by_username(owner).await else {
+            return LibraryScope::Only(Vec::new());
+        };
+        if user.disabled {
+            return LibraryScope::Only(Vec::new());
         }
+        let allowed_libs: Vec<i64> = if let Some(family) = self.family_store.get() {
+            match family.member(owner) {
+                Some(member) if !member.suspended => match member.personal_library_id {
+                    Some(personal_lib) if user.is_admin || user.library_ids.contains(&personal_lib) => {
+                        vec![personal_lib]
+                    }
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            }
+        } else if !user.is_admin {
+            user.library_ids.clone()
+        } else {
+            Vec::new()
+        };
+        if allowed_libs.is_empty() {
+            return LibraryScope::Only(Vec::new());
+        }
+        let Some(store) = self.own_library.live_store() else {
+            return LibraryScope::Only(Vec::new());
+        };
+        let filtered = store
+            .read(move |conn| {
+                let mut stmt = conn.prepare_cached("SELECT lib FROM library WHERE admins_only = 1")?;
+                let restricted: HashSet<i64> = stmt
+                    .query_map([], |row| row.get::<_, i64>(0))?
+                    .collect::<rusqlite::Result<HashSet<_>>>()?;
+                Ok(allowed_libs
+                    .into_iter()
+                    .filter(|id| !restricted.contains(id))
+                    .collect::<Vec<_>>())
+            })
+            .await
+            .unwrap_or_default();
+        LibraryScope::Only(filtered)
     }
 
     /// Read scope for a playlist: manual public playlists union the caller's scope with the
-    /// playlist owner's actual library scope; private and smart playlists stay caller-scoped.
+    /// playlist owner's shareable personal-library scope; private and smart playlists stay
+    /// caller-scoped.
     async fn manual_public_scope(&self, pl: &PlaylistRecord, scope: &LibraryScope) -> LibraryScope {
         if !pl.is_smart() && pl.public {
             if matches!(scope, LibraryScope::All) {
                 return LibraryScope::All;
             }
-            let owner_scope = self.owner_library_scope(&pl.owner).await;
+            let owner_scope = self.owner_public_playlist_scope(&pl.owner).await;
             scope_union(scope, &owner_scope)
         } else {
             scope.clone()
@@ -1595,7 +1640,7 @@ impl LibraryServer {
             .await
             .unwrap_or_default();
         for owner in owners {
-            if scope_contains(&self.owner_library_scope(&owner).await, song_lib) {
+            if scope_contains(&self.owner_public_playlist_scope(&owner).await, song_lib) {
                 return true;
             }
         }
@@ -1680,7 +1725,7 @@ impl LibraryServer {
             .await
             .unwrap_or_default();
         for owner in owners {
-            if scope_contains(&self.owner_library_scope(&owner).await, album_lib) {
+            if scope_contains(&self.owner_public_playlist_scope(&owner).await, album_lib) {
                 return true;
             }
         }
