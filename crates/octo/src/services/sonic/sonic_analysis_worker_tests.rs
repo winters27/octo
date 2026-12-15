@@ -889,7 +889,7 @@ async fn an_outside_song_that_lands_gets_its_profile_under_its_key_first() {
     std::fs::write(&landed, b"some sound").expect("writes");
     let landed = landed.to_string_lossy().into_owned();
     let arrivals = DownloadArrivals::default();
-    t.worker.listen_to(&arrivals);
+    t.worker.listen_to(&arrivals, None);
     arrivals.arrived("youtube:abc", &landed);
 
     t.tick().await;
@@ -907,6 +907,24 @@ async fn an_outside_song_that_lands_gets_its_profile_under_its_key_first() {
     arrivals.arrived("youtube:abc", &landed);
     t.tick().await;
     assert_eq!(t.sidecar.analysed(), ["landed.mp3", "a.flac"]);
+}
+
+#[tokio::test]
+async fn split_root_analyzes_indexed_songs_and_ignores_download_arrivals() {
+    let t = make(None);
+    *t.sidecar.transition.lock() = Some(1);
+    t.library.add("indexed", "indexed.flac", Some(200), true);
+    let staging = tempfile::tempdir().expect("staging");
+    let landed = staging.path().join("landed.mp3");
+    std::fs::write(&landed, b"some sound").expect("writes");
+    let arrivals = DownloadArrivals::default();
+    t.worker.listen_to(&arrivals, Some(&t.library.directory));
+    arrivals.arrived("youtube:abc", &landed.to_string_lossy());
+
+    t.ticks_until_done().await;
+
+    assert_eq!(t.sidecar.analysed(), ["indexed.flac"]);
+    assert!(profile_of(&t, "youtube:abc").is_none());
 }
 
 #[tokio::test]

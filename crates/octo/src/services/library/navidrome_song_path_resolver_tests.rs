@@ -399,6 +399,42 @@ fn row_of(relative: &str, size: i64) -> LibrarySongRow {
 }
 
 #[test]
+fn analysis_root_uses_published_copy_even_if_the_reported_library_points_to_staging() {
+    let staging = Fixture::new();
+    let published = Fixture::new();
+    let staged = staging.write_file("song.flac", 4096);
+    let indexed = published.write_file("song.flac", 4096);
+    let r = resolver_over(&staging.root);
+    let mut row = row_of("song.flac", 4096);
+    row.library_path = Some(staging.root.clone());
+
+    assert_eq!(r.verify_row(&row).expect("staged").absolute_path, staged);
+    let resolved = r
+        .verify_row_at_root(&row, Path::new(&published.root))
+        .expect("published");
+    assert_eq!(
+        Path::new(&resolved.absolute_path),
+        Path::new(&indexed).canonicalize().expect("published path")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn analysis_root_rejects_a_symlink_into_staging() {
+    let staging = Fixture::new();
+    let published = Fixture::new();
+    let staged = staging.write_file("song.flac", 4096);
+    std::os::unix::fs::symlink(staged, Path::new(&published.root).join("song.flac")).expect("symlink");
+    let row = row_of("song.flac", 4096);
+
+    assert!(
+        resolver_over(&staging.root)
+            .verify_row_at_root(&row, Path::new(&published.root))
+            .is_none()
+    );
+}
+
+#[test]
 fn the_native_answer_hands_back_its_own_path_and_library_and_the_subsonic_one_neither() {
     let f = Fixture::new();
     let file = f.write_file("Massive Attack/Mezzanine/Teardrop.flac", 4096);

@@ -21,6 +21,7 @@
 //! changed file is read before the songs read again.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -107,11 +108,20 @@ pub fn file_tempo_tags(path: &str) -> (Option<i32>, Vec<String>) {
 pub struct NavidromeSonicLibrary {
     api: Arc<dyn LibraryApi>,
     resolver: Arc<dyn LibraryApi>,
+    analysis_root: Option<PathBuf>,
 }
 
 impl NavidromeSonicLibrary {
-    pub fn new(api: Arc<dyn LibraryApi>, resolver: Arc<dyn LibraryApi>) -> Self {
-        NavidromeSonicLibrary { api, resolver }
+    pub fn new(
+        api: Arc<dyn LibraryApi>,
+        resolver: Arc<dyn LibraryApi>,
+        analysis_root: Option<PathBuf>,
+    ) -> Self {
+        NavidromeSonicLibrary {
+            api,
+            resolver,
+            analysis_root,
+        }
     }
 }
 
@@ -149,7 +159,10 @@ impl ISonicLibrary for NavidromeSonicLibrary {
     /// The verified local file of a song from Navidrome's song list; None when Octo cannot read
     /// it here (Sounds alike sends only files it can name to octo-sonic).
     fn local_file(&self, row: &LibrarySongRow) -> Option<SonicFile> {
-        let resolved = self.resolver.verify_row(row)?;
+        let resolved = match &self.analysis_root {
+            Some(root) => self.resolver.verify_row_at_root(row, root),
+            None => self.resolver.verify_row(row),
+        }?;
         SonicFile::stat(&resolved.absolute_path)
     }
 }
@@ -495,8 +508,12 @@ impl SonicAnalysisWorker {
         *self.outside_look.hold.lock() = Some(hold);
     }
 
-    /// Hears every song from outside the library that lands in the music folder.
-    pub fn listen_to(self: &Arc<Self>, arrivals: &DownloadArrivals) {
+    /// Hears new downloads when Octo and Sonic share a music root.
+    pub fn listen_to(self: &Arc<Self>, arrivals: &DownloadArrivals, analysis_root: Option<&Path>) {
+        // In split-root deployments downloads may still be awaiting import review.
+        if analysis_root.is_some() {
+            return;
+        }
         let weak: Weak<SonicAnalysisWorker> = Arc::downgrade(self);
         arrivals.subscribe(Arc::new(move |key, path| {
             if let Some(worker) = weak.upgrade() {

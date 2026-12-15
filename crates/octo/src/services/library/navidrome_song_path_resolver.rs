@@ -693,10 +693,23 @@ impl NavidromeSongPathResolver {
     /// distinct audio files agreeing byte-for-byte on length is not a thing that happens by
     /// accident.
     pub(crate) fn verify(&self, candidate: &Candidate, root: &str, quiet: bool) -> Option<ResolvedSongFile> {
-        for attempt in Self::candidate_paths(candidate, root) {
-            let full = get_full_path(&attempt);
+        self.verify_with_path(candidate, root, quiet, |full| {
+            (is_inside(&full, root) || self.is_allowed(&full)).then_some(full)
+        })
+    }
 
-            if (!is_inside(&full, root) && !self.is_allowed(&full)) || self.is_pool_internal(&full) {
+    fn verify_with_path(
+        &self,
+        candidate: &Candidate,
+        root: &str,
+        quiet: bool,
+        resolve_path: impl Fn(String) -> Option<String>,
+    ) -> Option<ResolvedSongFile> {
+        for attempt in Self::candidate_paths(candidate, root) {
+            let Some(full) = resolve_path(get_full_path(&attempt)) else {
+                continue;
+            };
+            if self.is_pool_internal(&full) {
                 continue;
             }
 
@@ -746,6 +759,20 @@ impl NavidromeSongPathResolver {
     /// the row says and with its suffix. Asks nobody.
     pub fn verify_row(&self, row: &LibrarySongRow) -> Option<ResolvedSongFile> {
         self.verify(&row_candidate(row), &self.music_root(), true)
+    }
+
+    /// A row verified under a caller-provided read-only root, such as Octo's isolated Sonic
+    /// analysis mount. The normal download/library root remains unchanged.
+    pub fn verify_row_at_root(&self, row: &LibrarySongRow, root: &Path) -> Option<ResolvedSongFile> {
+        let root = root.canonicalize().ok()?;
+        self.verify_with_path(&row_candidate(row), root.to_str()?, true, |full| {
+            let path = Path::new(&full).canonicalize().ok()?;
+            let relative = path.strip_prefix(&root).ok()?;
+            if relative.as_os_str().is_empty() {
+                return None;
+            }
+            path.into_os_string().into_string().ok()
+        })
     }
 
     /// Where a row's file is on disk, whatever size it has now: the same proof as
