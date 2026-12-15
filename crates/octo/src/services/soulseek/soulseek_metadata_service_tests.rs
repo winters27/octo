@@ -182,9 +182,99 @@ const CREDIT_DETAIL: &str = r#"{"id":19,"isrc":"USUM72214830","contributors":[
 impl Harness {
     async fn warm_credits(&self, id: &str) {
         self.service.warm_artist_credits(id);
-        // Join the lookup if it has not already finished.
-        self.service.inner.credit_lookups.run(id, async {}).await;
+        self.service.wait_for_credits(id).await;
     }
+}
+
+impl SoulseekMetadataService {
+    pub(crate) async fn wait_for_credits(&self, id: &str) {
+        // Join the lookup if it has not already finished.
+        self.inner.credit_lookups.run(id, async {}).await;
+    }
+}
+
+#[tokio::test]
+async fn a_joined_name_gets_its_guests_from_the_recording_not_the_remix() {
+    let search = r#"{"data":[
+        {"id":20,"title":"Bubbly (Remix)","artist":{"name":"Young Thug"},"duration":165},
+        {"id":1522872382,"title":"Bubbly (with Drake & Travis Scott)",
+         "artist":{"name":"Young Thug"},"duration":165}]}"#;
+    let detail = r#"{"id":1522872382,"contributors":[
+        {"name":"Young Thug","role":"Main"},{"name":"Drake","role":"Featured"},
+        {"name":"Travis Scott","role":"Featured"}]}"#;
+    let h = build_service(vec![("/search?", search), ("/track/1522872382", detail)]).await;
+    let artist = "Young Thug, Drake, Travis Scott";
+    let id = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some(artist.into()),
+        title: Some("Bubbly".into()),
+        duration: Some(165),
+        ..Default::default()
+    });
+    h.warm_credits(&id).await;
+    let song = h.service.get_song(PROVIDER, &id).await.unwrap();
+    assert_eq!(song.artist, artist);
+    assert_eq!(song.credited_artists, ["Young Thug", "Drake", "Travis Scott"]);
+    assert_eq!(h.calls("/track/"), 1);
+    assert_eq!(h.calls("/track/20"), 0);
+}
+
+#[tokio::test]
+async fn a_busy_catalog_can_be_asked_again_but_a_missing_recording_is_remembered() {
+    let busy = r#"{"error":{"code":4,"message":"Quota limit exceeded"}}"#;
+    let missing = r#"{"error":{"code":800,"message":"No data"}}"#;
+    let h = build_service(vec![("/track/19", busy), ("/track/20", missing)]).await;
+    for (number, title) in [(19, "Busy"), (20, "Missing")] {
+        let id = h.registry.register(SoulseekRouting {
+            kind: RoutingKind::Song,
+            artist: Some("Earth, Wind & Fire".into()),
+            title: Some(title.into()),
+            deezer_recording: DeezerRecording::new(Some(number), None),
+            ..Default::default()
+        });
+        h.warm_credits(&id).await;
+        h.warm_credits(&id).await;
+        let song = h.service.get_song(PROVIDER, &id).await.unwrap();
+        assert_eq!(song.artist, "Earth, Wind & Fire");
+        assert!(song.credited_artists.is_empty());
+    }
+    assert_eq!(h.calls("/track/19"), 2);
+    assert_eq!(h.calls("/track/20"), 1);
+    assert_eq!(h.calls("/search"), 0);
+}
+
+#[tokio::test]
+async fn source_then_catalog_then_video_without_mixing_their_guests() {
+    let h = build_service(vec![("/track/19", CREDIT_DETAIL)]).await;
+    let mut routing = SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Lead".into()),
+        title: Some("Together".into()),
+        deezer_recording: DeezerRecording::new(Some(19), None),
+        ..Default::default()
+    };
+    let id = h.registry.register(routing.clone());
+    let hit = YouTubeHit {
+        video_id: "release".into(),
+        song_row: true,
+        artists: vec!["Lead".into(), "Video".into()],
+        ..Default::default()
+    };
+    assert!(h.registry.remember_hit_from(&id, &hit));
+    let names = || h.registry.row_facts_raw(&id).unwrap().credited_artists;
+    h.warm_credits(&id).await;
+    assert_eq!(names(), ["Lead", "Video"]);
+    assert_eq!(h.calls("/track/"), 0);
+
+    let _ = h.service.inner.deezer.clip_track("19").await;
+    assert_eq!(names(), ["Lead", "Guest"]);
+    routing.artists = vec!["Lead".into(), "Source".into()];
+    assert_eq!(h.registry.register(routing), id);
+    assert_eq!(names(), ["Lead", "Source"]);
+    h.service.inner.deezer.clear_caches();
+    h.warm_credits(&id).await;
+    assert_eq!(names(), ["Lead", "Source"]);
+    assert_eq!(h.calls("/track/"), 1);
 }
 
 #[tokio::test]

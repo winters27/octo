@@ -569,7 +569,7 @@ impl LengthUpstream {
 }
 
 struct LengthFixture {
-    _server: MockServer,
+    server: MockServer,
     upstream: LengthUpstream,
     state: octo_gate_ticket::Guarded<AppState>,
     app: App,
@@ -615,7 +615,7 @@ async fn length_fixture_with(change: impl FnOnce(&mut AppSettings)) -> LengthFix
     // One `/health` read: the shim's features are known before any length is asked.
     let _ = state.you_tube_resolver.busy().await;
     LengthFixture {
-        _server: server,
+        server,
         upstream,
         app: app((*state).clone()),
         state,
@@ -651,7 +651,7 @@ async fn search3_lengths(fixture: &LengthFixture) -> HashMap<String, Option<i64>
     lengths(&body["subsonic-response"]["searchResult3"]["song"])
 }
 
-async fn playlist_lengths(fixture: &LengthFixture) -> HashMap<String, Option<i64>> {
+async fn station_entries(fixture: &LengthFixture) -> Value {
     let body = get(
         &fixture.app,
         &format!(
@@ -661,7 +661,11 @@ async fn playlist_lengths(fixture: &LengthFixture) -> HashMap<String, Option<i64
     )
     .await
     .json();
-    lengths(&body["subsonic-response"]["playlist"]["entry"])
+    body["subsonic-response"]["playlist"]["entry"].clone()
+}
+
+async fn playlist_lengths(fixture: &LengthFixture) -> HashMap<String, Option<i64>> {
+    lengths(&station_entries(fixture).await)
 }
 
 #[tokio::test]
@@ -1176,17 +1180,9 @@ async fn station_song_ids(fixture: &LengthFixture, songs: &[(&str, &str)]) -> Ha
             ..Default::default()
         }],
     );
-    let body = get(
-        &fixture.app,
-        &format!(
-            "/rest/getPlaylist?id={}&u=alice&t=token&s=salt&f=json",
-            station_id("alice", "your-mix")
-        ),
-    )
-    .await
-    .json();
+    let entries = station_entries(fixture).await;
     fixture.state.music_metadata.last_length_warm().await;
-    body["subsonic-response"]["playlist"]["entry"]
+    entries
         .as_array()
         .unwrap()
         .iter()
@@ -1219,6 +1215,90 @@ async fn get_song_an_outside_song_with_no_known_length_takes_its_videos_length()
 
     assert_eq!(song["duration"], 211, "{song}");
     assert_eq!(song["artists"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn get_song_learns_one_recordings_guests_and_the_station_serves_them_on_return() {
+    let fixture = length_fixture_with(|s| s.subsonic.wait_for_search_durations = false).await;
+    let ids = station_song_ids(&fixture, &[("JID", "Just In Time"), ("Justice", "Genesis")]).await;
+    let id = &ids["Just In Time"];
+    let registry = &fixture.state.external_id_registry;
+    registry.lookup(id).unwrap().lock().isrc = Some("USUM72214830".into());
+    let other = registry.lookup(&ids["Genesis"]).unwrap();
+    other.lock().isrc = Some("FR0000000001".into());
+    let detail = json!({
+        "id": 1993227437, "isrc": "USUM72214830",
+        "contributors": [
+            {"name": "JID", "role": "Main"},
+            {"name": "Kenny Mason", "role": "Main"},
+            {"name": "Lil Wayne", "role": "Featured"}
+        ]
+    });
+    Mock::given(wiremock::matchers::path("/deezer/track/isrc:USUM72214830"))
+        .respond_with(json_reply(detail.to_string()))
+        .with_priority(1)
+        .mount(&fixture.server)
+        .await;
+
+    let first = station_entries(&fixture).await;
+    for song_id in ids.values() {
+        fixture.state.music_metadata.wait_for_credits(song_id).await;
+    }
+    assert_eq!(first.as_array().unwrap().len(), 2);
+    let requests = fixture.server.received_requests().await.unwrap();
+    let track = |r: &wiremock::Request| r.url.path().starts_with("/deezer/track/");
+    assert!(!requests.iter().any(track));
+
+    let _ = song_by_id(&fixture, id).await;
+    fixture.state.music_metadata.wait_for_credits(id).await;
+    let song = song_by_id(&fixture, id).await;
+    assert_eq!(song["id"], id.as_str());
+    assert_eq!(song["artist"], "JID");
+    let artists = song["artists"].as_array().unwrap();
+    let names = artists.iter().map(|a| a["name"].as_str().unwrap());
+    assert_eq!(names.collect::<Vec<_>>(), ["JID", "Kenny Mason", "Lil Wayne"]);
+    for artist in artists {
+        let artist_id = artist["id"].as_str().unwrap();
+        let route = registry.lookup(artist_id).unwrap().snapshot();
+        assert_eq!(route.kind, RoutingKind::Artist);
+        assert_eq!(route.artist.as_deref(), artist["name"].as_str());
+    }
+
+    let again = station_entries(&fixture).await;
+    let rows = again.as_array().unwrap();
+    let entry = rows.iter().find(|row| row["id"] == id.as_str()).unwrap();
+    assert_eq!(entry["artists"], song["artists"]);
+    for song_id in ids.values() {
+        fixture.state.music_metadata.wait_for_credits(song_id).await;
+    }
+    let requests = fixture.server.received_requests().await.unwrap();
+    assert_eq!(requests.iter().filter(|r| track(r)).count(), 1);
+}
+
+#[tokio::test]
+async fn a_play_without_get_song_learns_the_recordings_guests() {
+    use octo_core::metadata::deezer_metadata_service::DeezerRecording;
+
+    let fixture = length_fixture().await;
+    let id = pinned_station_song(&fixture, "Teardrop").await;
+    let registry = &fixture.state.external_id_registry;
+    let routing = registry.lookup(&id).unwrap();
+    routing.lock().deezer_recording = DeezerRecording::new(Some(19), None);
+    let detail = json!({
+        "id": 19,
+        "contributors": [{"name": "Massive Attack"}, {"name": "Elizabeth Fraser"}]
+    });
+    Mock::given(wiremock::matchers::path("/deezer/track/19"))
+        .respond_with(json_reply(detail.to_string()))
+        .with_priority(1)
+        .mount(&fixture.server)
+        .await;
+    let url = format!("/rest/stream?id={id}&u=alice&t=token&s=salt");
+    let stream = get(&fixture.app, &url).await;
+    assert_eq!(stream.status, StatusCode::OK);
+    fixture.state.music_metadata.wait_for_credits(&id).await;
+    let facts = registry.row_facts_raw(&id).unwrap();
+    assert_eq!(facts.credited_artists, ["Massive Attack", "Elizabeth Fraser"]);
 }
 
 #[tokio::test]

@@ -435,6 +435,37 @@ fn the_catalog_of_a_song_is_never_a_named_videos_mint_length() {
 }
 
 #[test]
+fn the_catalog_recording_and_the_pinned_videos_guests_survive_a_restart() {
+    use octo_core::metadata::deezer_metadata_service::DeezerRecording;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("external-ids.json");
+    let recording = DeezerRecording::new(Some(19), Some("USUM72214830"));
+    let id = {
+        let registry = ExternalIdRegistry::new(Some(&path));
+        let id = registry.register(SoulseekRouting {
+            deezer_recording: recording.clone(),
+            ..song("Lead", "Together")
+        });
+        let hit = YouTubeHit {
+            video_id: "release".into(),
+            song_row: true,
+            artists: vec!["Lead".into(), "Guest".into()],
+            ..Default::default()
+        };
+        assert!(registry.remember_hit_from(&id, &hit));
+        registry.flush();
+        id
+    };
+    let registry = ExternalIdRegistry::new(Some(&path));
+    let restored = registry.peek(&id).expect("still registered").snapshot();
+    assert_eq!(restored.credit_recording(), recording);
+    assert_eq!(registry.register(song("Lead", "Together")), id);
+    let facts = registry.row_facts_raw(&id).unwrap();
+    assert_eq!(facts.credited_artists, ["Lead", "Guest"]);
+}
+
+#[test]
 fn only_the_next_videos_credits_fill_a_missing_source_list() {
     let registry = ExternalIdRegistry::in_memory();
     let id = registry.register(song("A", "Track"));
