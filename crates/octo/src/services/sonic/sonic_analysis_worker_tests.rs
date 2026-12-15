@@ -170,6 +170,7 @@ impl ISonicClient for Sidecar {
 }
 
 struct Library {
+    indexed_only: bool,
     directory: std::path::PathBuf,
     rows: Mutex<Vec<LibrarySongRow>>,
     arrivals: Mutex<HashMap<String, LibrarySongRow>>,
@@ -260,6 +261,10 @@ impl Library {
 
 #[async_trait]
 impl ISonicLibrary for Library {
+    fn allows_outside_profiles(&self) -> bool {
+        !self.indexed_only
+    }
+
     async fn list_all(&self) -> Result<Vec<LibrarySongRow>, (WalkFailure, bool)> {
         collect_pages(|start, count| async move { self.page(start, count) }).await
     }
@@ -355,11 +360,16 @@ impl T {
 }
 
 fn make(settings: Option<RadioSourceSettings>) -> T {
+    make_worker(settings, false)
+}
+
+fn make_worker(settings: Option<RadioSourceSettings>, indexed_only: bool) -> T {
     let dir = tempfile::tempdir().expect("a temp dir");
     let store = Arc::new(SonicStore::new(dir.path().join("state.json")));
     let transitions = Arc::new(TransitionStore::new(dir.path().join("profiles")));
     let sidecar = Arc::new(Sidecar::default());
     let library = Arc::new(Library {
+        indexed_only,
         directory: dir.path().to_path_buf(),
         rows: Mutex::default(),
         arrivals: Mutex::default(),
@@ -889,7 +899,7 @@ async fn an_outside_song_that_lands_gets_its_profile_under_its_key_first() {
     std::fs::write(&landed, b"some sound").expect("writes");
     let landed = landed.to_string_lossy().into_owned();
     let arrivals = DownloadArrivals::default();
-    t.worker.listen_to(&arrivals, None);
+    t.worker.listen_to(&arrivals);
     arrivals.arrived("youtube:abc", &landed);
 
     t.tick().await;
@@ -910,21 +920,24 @@ async fn an_outside_song_that_lands_gets_its_profile_under_its_key_first() {
 }
 
 #[tokio::test]
-async fn split_root_analyzes_indexed_songs_and_ignores_download_arrivals() {
-    let t = make(None);
+async fn split_root_analyzes_indexed_songs_and_ignores_outside_files() {
+    let t = make_worker(None, true);
     *t.sidecar.transition.lock() = Some(1);
     t.library.add("indexed", "indexed.flac", Some(200), true);
     let staging = tempfile::tempdir().expect("staging");
     let landed = staging.path().join("landed.mp3");
     std::fs::write(&landed, b"some sound").expect("writes");
     let arrivals = DownloadArrivals::default();
-    t.worker.listen_to(&arrivals, Some(&t.library.directory));
+    t.worker.listen_to(&arrivals);
     arrivals.arrived("youtube:abc", &landed.to_string_lossy());
+    t.worker
+        .arrived_outside("youtube:requested", &landed.to_string_lossy());
 
     t.ticks_until_done().await;
 
     assert_eq!(t.sidecar.analysed(), ["indexed.flac"]);
     assert!(profile_of(&t, "youtube:abc").is_none());
+    assert!(profile_of(&t, "youtube:requested").is_none());
 }
 
 #[tokio::test]

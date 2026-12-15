@@ -403,12 +403,18 @@ fn analysis_root_uses_published_copy_even_if_the_reported_library_points_to_stag
     let staging = Fixture::new();
     let published = Fixture::new();
     let staged = staging.write_file("song.flac", 4096);
-    let indexed = published.write_file("song.flac", 4096);
     let r = resolver_over(&staging.root);
     let mut row = row_of("song.flac", 4096);
     row.library_path = Some(staging.root.clone());
 
     assert_eq!(r.verify_row(&row).expect("staged").absolute_path, staged);
+    let absolute_row = row_of(&staged, 4096);
+    assert!(
+        r.verify_row_at_root(&absolute_row, Path::new(&published.root))
+            .is_none()
+    );
+
+    let indexed = published.write_file("song.flac", 4096);
     let resolved = r
         .verify_row_at_root(&row, Path::new(&published.root))
         .expect("published");

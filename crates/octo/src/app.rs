@@ -3536,14 +3536,14 @@ impl Radio {
             Arc::new(NavidromeSonicLibrary::new(
                 navidrome.navidrome_playlist_api.clone(),
                 navidrome.navidrome_song_path_resolver.clone(),
-                sonic_library_root.clone(),
+                sonic_library_root,
             )),
             acquisition.acquisition_activity.clone(),
             settings.clone(),
             Some(&acquisition.acquisition_tracker),
             Clock::system(),
         );
-        sonic_worker.listen_to(&stores.download_arrivals, sonic_library_root.as_deref());
+        sonic_worker.listen_to(&stores.download_arrivals);
         sonic_worker.use_published_tempo(Arc::new(DeezerPublishedTempo::new(Arc::clone(deezer))));
         // Radio's suggestion sources, asked together and blended (multi-source radio).
         let listen_brainz = Arc::new(match &overrides.listen_brainz_radio_urls {

@@ -21,7 +21,7 @@
 //! changed file is read before the songs read again.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -82,6 +82,7 @@ pub trait ISonicLibrary: Send + Sync {
     async fn list_all(&self) -> Result<Vec<LibrarySongRow>, (WalkFailure, bool)>;
     async fn arrived(&self, id: &str) -> Option<LibrarySongRow>;
     fn local_file(&self, row: &LibrarySongRow) -> Option<SonicFile>;
+    fn allows_outside_profiles(&self) -> bool;
 }
 
 /// A song's published tempo by its ISRCs. A trait so the worker can be tested without a
@@ -154,6 +155,10 @@ impl ISonicLibrary for NavidromeSonicLibrary {
             album: Some(file.album),
             ..Default::default()
         })
+    }
+
+    fn allows_outside_profiles(&self) -> bool {
+        self.analysis_root.is_none()
     }
 
     /// The verified local file of a song from Navidrome's song list; None when Octo cannot read
@@ -402,6 +407,9 @@ impl SonicAnalysisWorker {
     /// the newest file. Once [`OUTSIDE_PRUNE_AT`] wait, or twice what the last look left, the
     /// ones whose file is gone are looked for on the blocking pool.
     pub fn arrived_outside(&self, key: &str, path: &str) {
+        if !self.library.allows_outside_profiles() {
+            return;
+        }
         let waiting = {
             let mut line = self.outside.lock();
             match line.waiting.iter().position(|(k, _)| k == key) {
@@ -509,9 +517,9 @@ impl SonicAnalysisWorker {
     }
 
     /// Hears new downloads when Octo and Sonic share a music root.
-    pub fn listen_to(self: &Arc<Self>, arrivals: &DownloadArrivals, analysis_root: Option<&Path>) {
+    pub fn listen_to(self: &Arc<Self>, arrivals: &DownloadArrivals) {
         // In split-root deployments downloads may still be awaiting import review.
-        if analysis_root.is_some() {
+        if !self.library.allows_outside_profiles() {
             return;
         }
         let weak: Weak<SonicAnalysisWorker> = Arc::downgrade(self);
