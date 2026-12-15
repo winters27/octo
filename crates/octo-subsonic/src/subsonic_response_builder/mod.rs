@@ -343,8 +343,9 @@ pub fn with_outside_music_extension(reply: SubsonicReply, format: &str, version:
     }
 }
 
-/// Fields only a file in the library can truthfully have: an outside row never carries `path`
-/// or `created`, and carries `size` only when the stream's exact size is known.
+/// Fields only a file in the library can truthfully have: an outside row carries `path` and
+/// `created` only for a client that cannot list a song without them ([`ServeShape::FileFacts`]),
+/// and `size` only when the stream's exact size is known.
 pub const FILE_ONLY_FIELDS: &[&str] = &["path", "size", "created"];
 
 /// The private key a row made for this answer carries until it is written, so a stored-rows
@@ -1698,11 +1699,47 @@ impl SubsonicResponseBuilder {
         for key in ["played", "path", "created"] {
             fields.shift_remove(key);
         }
+        if self.id_registry.serve_shape() == ServeShape::FileFacts {
+            self.write_file_facts(fields);
+        }
         fields.insert("isExternal".into(), true.into());
 
         if wanted.size || wanted.seconds || wanted.loudness {
             self.id_registry.facts_wanted(song_id, wanted);
         }
+    }
+
+    /// An outside row's `path` and `created` for a [`ServeShape::FileFacts`] client, placed where
+    /// Navidrome writes them: the path as a library song's reads (artist, album, title and the
+    /// declared suffix, no empty part), `created` now, as an outside album's.
+    fn write_file_facts(&self, fields: &mut Fields) {
+        let part = |key: &str, fallback: &str| {
+            fields
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .unwrap_or(fallback)
+                .to_string()
+        };
+        let path = format!(
+            "{}/{}/{}.{}",
+            part("artist", "Unknown Artist"),
+            part("album", "Unknown Album"),
+            part("title", "Unknown Title"),
+            part("suffix", "m4a"),
+        );
+        let after = ["bitRate", "duration", "suffix"]
+            .into_iter()
+            .find(|key| fields.contains_key(*key))
+            .unwrap_or("suffix");
+        put_after(fields, after, "path", path.into());
+        let after = if fields.contains_key("discNumber") {
+            "discNumber"
+        } else {
+            "path"
+        };
+        put_after(fields, after, "created", millis(&self.clock.now()).into());
     }
 
     /// An album as an AlbumID3 row (getArtist, search3, the ID3 lists), for this answer's client.

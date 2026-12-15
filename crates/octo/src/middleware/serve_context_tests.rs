@@ -324,6 +324,27 @@ fn shapes_follow_navidromes_client_rules() {
         "minimal is songs only"
     );
     assert_eq!(context("Octo").song_shape(), ServeShape::Full);
+    assert_eq!(context("playSub_iPhone12Pro").song_shape(), ServeShape::FileFacts);
+    assert_eq!(context("play:Sub").song_shape(), ServeShape::FileFacts);
+    assert_eq!(
+        context("playSub_iPhone12Pro").album_shape(),
+        ServeShape::Full,
+        "file facts are songs only"
+    );
+    assert_eq!(context("Amperfy").song_shape(), ServeShape::Full);
+}
+
+#[test]
+fn play_sub_is_known_by_its_client_or_its_user_agent() {
+    assert!(needs_file_facts("playSub_iPhone12Pro", ""));
+    assert!(needs_file_facts("PLAY:SUB", ""));
+    assert!(needs_file_facts(
+        "",
+        "playSub/4087 CFNetwork/3896.200.61 Darwin/27.2.0"
+    ));
+    assert!(!needs_file_facts("Feishin", "Mozilla/5.0 playSub-ish"));
+    assert!(!needs_file_facts("", ""));
+    assert!(!needs_file_facts("Symfonium", "Symfonium/12"));
 }
 
 #[tokio::test]

@@ -58,12 +58,19 @@ pub enum ServeShape {
     /// Every field, and a `duration` on every song row Octo makes, 0 when no length is known:
     /// for an app that cannot start a song without a number there (Psysonic).
     NumericLength,
+    /// Every field, and an outside song's row carries a `path` and a `created` as every library
+    /// song's row does: for an app that files each song it lists under those two and stops when
+    /// one is missing (play:Sub, issue #219).
+    FileFacts,
 }
 
 impl ServeShape {
-    /// Whether rows keep every field (the full shape, with or without a numeric length).
+    /// Whether rows keep every field (the full shape, with a numeric length or file facts or not).
     pub fn is_full(self) -> bool {
-        matches!(self, ServeShape::Full | ServeShape::NumericLength)
+        matches!(
+            self,
+            ServeShape::Full | ServeShape::NumericLength | ServeShape::FileFacts
+        )
     }
 }
 
@@ -83,6 +90,7 @@ mod tests {
         );
         assert_eq!(ServeShape::default(), ServeShape::Full);
         assert!(ServeShape::NumericLength.is_full() && ServeShape::Full.is_full());
+        assert!(ServeShape::FileFacts.is_full());
         assert!(!ServeShape::Legacy.is_full() && !ServeShape::Minimal.is_full());
         assert_eq!(RowFacts::default().wanted, FactsWanted::default());
     }

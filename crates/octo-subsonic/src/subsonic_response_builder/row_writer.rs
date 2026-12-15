@@ -249,7 +249,8 @@ fn empty(value: &Value) -> bool {
 /// and only a song takes the minimal one.
 fn kept(kind: RowKind, name: &str, shape: ServeShape) -> bool {
     match (shape, kind) {
-        (ServeShape::Full | ServeShape::NumericLength, _) | (_, RowKind::Playlist) => true,
+        (ServeShape::Full | ServeShape::NumericLength | ServeShape::FileFacts, _)
+        | (_, RowKind::Playlist) => true,
         (ServeShape::Minimal, RowKind::Song) => MINIMAL_SONG.contains(&name),
         (ServeShape::Minimal, _) => true,
         (ServeShape::Legacy, _) => !rule(kind, name).is_some_and(|rule| rule.open_subsonic),

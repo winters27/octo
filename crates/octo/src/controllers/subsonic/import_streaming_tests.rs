@@ -305,6 +305,63 @@ async fn import_streaming_unknown_duration_is_numeric_for_psysonic_playback() {
     assert_eq!(entries[1]["duration"].as_f64(), Some(0.0), "{entries}");
 }
 
+/// play:Sub files every song it lists under its `path` and `created` and stops on a row without
+/// them (issue #219): an outside entry carries both for it, in JSON and XML, known by its `c` or
+/// its User-Agent, and no other app's rows change.
+#[tokio::test]
+async fn import_streaming_outside_entries_carry_path_and_created_for_play_sub() {
+    let r = rig().await;
+    let play_sub = auth("alice", "good", "playSub_iPhone12Pro");
+    let endpoint = format!("/rest/getPlaylist.view?{play_sub}&id={}", r.playlist_id);
+    let playlist = get(&r.app, &format!("{endpoint}&f=json")).await.envelope()["playlist"].clone();
+    let entries = playlist["entry"].as_array().unwrap();
+    let outside = &entries[1];
+    assert_eq!(outside["id"], r.preview);
+    assert_eq!(outside["isExternal"], true);
+    let path = outside["path"].as_str().expect("a path");
+    assert!(!path.is_empty() && !path.contains("//"), "{outside}");
+    assert!(
+        path.ends_with(&format!(".{}", outside["suffix"].as_str().unwrap())),
+        "{outside}"
+    );
+    assert!(
+        outside["created"]
+            .as_str()
+            .is_some_and(|created| created.ends_with('Z')),
+        "{outside}"
+    );
+    assert!(entries[0]["path"].is_string(), "library rows keep their own");
+    let xml = get(&r.app, &endpoint).await.text();
+    let tag = entry_tag(&xml, &r.preview);
+    assert!(tag.contains(" path=") && tag.contains(" created="), "{xml}");
+
+    let by_agent = auth("alice", "good", "desktop");
+    let reply = send(
+        &r.app,
+        Method::GET,
+        &format!("/rest/getPlaylist.view?{by_agent}&id={}&f=json", r.playlist_id),
+        &[("User-Agent", "playSub/4087 CFNetwork/3896.200.61 Darwin/27.2.0")],
+        Body::empty(),
+    )
+    .await;
+    let entries = reply.envelope()["playlist"]["entry"].clone();
+    assert!(entries[1]["path"].is_string(), "{entries}");
+
+    for client in ["Feishin", "Amperfy", "Psysonic", "Octo"] {
+        let auth = auth("alice", "good", client);
+        let playlist = get(
+            &r.app,
+            &format!("/rest/getPlaylist.view?{auth}&f=json&id={}", r.playlist_id),
+        )
+        .await
+        .envelope()["playlist"]
+            .clone();
+        let outside = &playlist["entry"][1];
+        assert!(outside.get("path").is_none(), "{client}: {outside}");
+        assert!(outside.get("created").is_none(), "{client}: {outside}");
+    }
+}
+
 /// Any other app gets no `duration` for an outside entry with no known length, as Navidrome
 /// leaves a 0 out: never a made-up one.
 #[tokio::test]

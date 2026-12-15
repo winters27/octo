@@ -110,7 +110,8 @@ impl ServeContext {
 
     /// The shape song rows take: Navidrome's minimal clients by exact name, its legacy clients
     /// by exact name, an app that needs a number for a song's length (by its `c` or its
-    /// User-Agent) every field with a length on every row.
+    /// User-Agent) every field with a length on every row, an app that files songs by their
+    /// path and date added (by its `c` or its User-Agent) every field with both on every row.
     pub fn song_shape(&self) -> ServeShape {
         if in_list(MINIMAL_CLIENTS, &self.client) {
             ServeShape::Minimal
@@ -118,6 +119,8 @@ impl ServeContext {
             ServeShape::Legacy
         } else if needs_numeric_length(&self.client, &self.user_agent) {
             ServeShape::NumericLength
+        } else if needs_file_facts(&self.client, &self.user_agent) {
+            ServeShape::FileFacts
         } else {
             ServeShape::Full
         }
@@ -151,6 +154,21 @@ pub(crate) fn needs_numeric_length(client: &str, user_agent: &str) -> bool {
         let name = name.to_lowercase();
         client.trim().eq_ignore_ascii_case(&name) || user_agent.contains(&name)
     })
+}
+
+/// The apps that file every song they list under its `path` and `created`, and stop when a row
+/// has none: play:Sub, whose `c` is `play:Sub` or `playSub_<device>` and whose User-Agent starts
+/// `playSub/` (issue #219).
+const FILE_FACTS_CLIENTS: &[&str] = &["play:sub", "playsub"];
+
+/// Whether the caller is one of [`FILE_FACTS_CLIENTS`]: its `c` starts with the name, or its
+/// User-Agent does, ignoring case.
+pub(crate) fn needs_file_facts(client: &str, user_agent: &str) -> bool {
+    let client = client.trim().to_lowercase();
+    let user_agent = user_agent.trim().to_lowercase();
+    FILE_FACTS_CLIENTS
+        .iter()
+        .any(|name| client.starts_with(name) || user_agent.starts_with(name))
 }
 
 /// The request's serve context, when it has one.

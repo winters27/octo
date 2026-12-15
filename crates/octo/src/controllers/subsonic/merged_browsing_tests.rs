@@ -763,6 +763,37 @@ async fn get_album_marks_the_songs_the_library_does_not_hold() {
     assert_eq!(song["title"], "Two");
     assert_eq!(song["isExternal"], true);
     assert!(song.get("path").is_none());
+
+    // play:Sub files every song under its path and date added (issue #219): its outside rows
+    // carry both, in getAlbum's XML and getSong's JSON, and its library rows stay Navidrome's.
+    let play_sub = fixture
+        .album_xml(&format!(
+            "/rest/getAlbum.view?{AUTH}&id=al-1&c=playSub_iPhone12Pro"
+        ))
+        .await;
+    let rows: HashMap<String, &XElement> = children(child(&play_sub, "album"), "song")
+        .into_iter()
+        .map(|s| (s.attribute("title").unwrap_or_default().to_string(), s))
+        .collect();
+    assert_eq!(
+        rows["One"].attribute("path"),
+        Some("Test Artist/Test Album/01 One.flac")
+    );
+    assert_eq!(rows["Two"].attribute("isExternal"), Some("true"));
+    let path = rows["Two"].attribute("path").expect("a path");
+    assert!(path.contains("/Two.") && !path.contains("//"), "{path}");
+    assert!(rows["Two"].attribute("created").is_some_and(|c| c.ends_with('Z')));
+    let opened = fixture
+        .json(&format!(
+            "/rest/getSong.view?{AUTH}&f=json&id={two_id}&c=playSub_iPhone12Pro"
+        ))
+        .await;
+    let song = &opened["subsonic-response"]["song"];
+    assert!(
+        song["path"].as_str().is_some_and(|p| p.contains("/Two.")),
+        "{song}"
+    );
+    assert!(song["created"].is_string(), "{song}");
 }
 
 #[tokio::test]
