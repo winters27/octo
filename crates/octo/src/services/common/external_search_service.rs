@@ -416,15 +416,18 @@ async fn build(
     let searched = started.elapsed();
 
     let mut songs = Vec::with_capacity(collected.len());
-    for (artist, title, seconds) in &collected {
+    for row in collected {
         // A row from the catalog's own track search is that track: its length is the catalog's.
-        let catalog = seconds.map(|seconds| (seconds, CatalogSource::Deezer));
+        let catalog = row.seconds.map(|seconds| (seconds, CatalogSource::Deezer));
         if let Some(hit) = metadata
-            .search_songs_by_artist_title(artist, title, 1, None, catalog)
+            .search_songs_by_artist_title(&row.artist, &row.title, 1, None, catalog)
             .await
             .into_iter()
             .next()
         {
+            if let Some(recording) = row.recording {
+                metadata.remember_recording(&hit.id, recording);
+            }
             songs.push(hit);
         }
     }
@@ -524,7 +527,7 @@ async fn song_rows(
     metadata: &Arc<dyn IMusicMetadataService>,
     last_fm_wait: Duration,
     shared: &BuildShared,
-) -> (Vec<(String, String, Option<i32>)>, SongSource) {
+) -> (Vec<CatalogHit>, SongSource) {
     let Some(last_fm) = last_fm else {
         return (
             catalog_rows(query, metadata).await,
@@ -570,14 +573,7 @@ async fn song_rows(
                     recent.remove(&key);
                 }
             });
-            (
-                deduped(
-                    ordered_hits(query, rows)
-                        .into_iter()
-                        .map(|hit| (hit.artist, hit.title, hit.seconds)),
-                ),
-                SongSource::Deezer,
-            )
+            (deduped(ordered_hits(query, rows).into_iter()), SongSource::Deezer)
         }
         _ => (
             last_fm_rows(query, &answer.await.unwrap_or_default(), last_fm).await,
@@ -588,20 +584,11 @@ async fn song_rows(
 
 /// Rows from the catalog's own track search (Deezer's, or Apple's standing in): the best match
 /// for the query first, and the catalog's own order among equal matches.
-async fn catalog_rows(
-    query: &str,
-    metadata: &Arc<dyn IMusicMetadataService>,
-) -> Vec<(String, String, Option<i32>)> {
+async fn catalog_rows(query: &str, metadata: &Arc<dyn IMusicMetadataService>) -> Vec<CatalogHit> {
     metadata
         .search_catalog_tracks(query, BUILD_SIZE)
         .await
-        .map(|rows| {
-            deduped(
-                ordered_hits(query, rows)
-                    .into_iter()
-                    .map(|hit| (hit.artist, hit.title, hit.seconds)),
-            )
-        })
+        .map(|rows| deduped(ordered_hits(query, rows).into_iter()))
         .unwrap_or_default()
 }
 
@@ -613,11 +600,7 @@ fn ordered_hits(query: &str, hits: Vec<CatalogHit>) -> Vec<CatalogHit> {
 
 /// Rows from Last.fm's track.search answer: names put right, most listened first, padded with
 /// the artist's top tracks when thin.
-async fn last_fm_rows(
-    query: &str,
-    answer: &[SimilarTrack],
-    last_fm: &LastFmService,
-) -> Vec<(String, String, Option<i32>)> {
+async fn last_fm_rows(query: &str, answer: &[SimilarTrack], last_fm: &LastFmService) -> Vec<CatalogHit> {
     // Last.fm's search carries rows from mislabelled scrobbles; put their names right first,
     // or they reach the results, the player and each listener's Last.fm as they are. Then
     // songs titled what was typed first, then songs by the artist typed, then the songs that
@@ -627,7 +610,12 @@ async fn last_fm_rows(
     // last (see LastFmSearchRanking).
     let tracks = LastFmSearchRanking::rank(query, LastFmSearchCleanup::clean(answer));
     // Last.fm's search names no catalog length of the track.
-    let mut collected = deduped(tracks.iter().map(|t| (t.artist.clone(), t.title.clone(), None)));
+    let named = |t: &SimilarTrack| CatalogHit {
+        artist: t.artist.clone(),
+        title: t.title.clone(),
+        ..Default::default()
+    };
+    let mut collected = deduped(tracks.iter().map(named));
 
     if collected.len() < THIN_SEARCH_THRESHOLD {
         // Use the first track-search hit's artist as the canonical anchor
@@ -635,30 +623,24 @@ async fn last_fm_rows(
         // track.search came back empty.
         let anchor = tracks.first().map_or(query, |t| t.artist.as_str());
         let top_tracks = last_fm.search_artist_top_tracks(anchor, BUILD_SIZE * 2).await;
-        collected = deduped(
-            collected.into_iter().chain(
-                top_tracks
-                    .iter()
-                    .map(|t| (t.artist.clone(), t.title.clone(), None)),
-            ),
-        );
+        collected = deduped(collected.into_iter().chain(top_tracks.iter().map(named)));
     }
     collected
 }
 
-/// Artist, title and catalog length rows, each song once by `SongIdentity::match_key`, at most
+/// Catalog hits or Last.fm names, each song once by `SongIdentity::match_key`, at most
 /// [`BUILD_SIZE`].
-fn deduped(rows: impl Iterator<Item = (String, String, Option<i32>)>) -> Vec<(String, String, Option<i32>)> {
+fn deduped(rows: impl Iterator<Item = CatalogHit>) -> Vec<CatalogHit> {
     // HashSet<string>(OrdinalIgnoreCase) over the match keys.
     let mut seen = HashSet::new();
     let mut collected = Vec::new();
-    for (artist, title, seconds) in rows {
+    for row in rows {
         if collected.len() >= BUILD_SIZE as usize {
             break;
         }
-        let key = SongIdentity::match_key(&fold_every_form(&artist), &fold_every_form(&title));
+        let key = SongIdentity::match_key(&fold_every_form(&row.artist), &fold_every_form(&row.title));
         if seen.insert(ordinal_ignore_case_key(&key)) {
-            collected.push((artist, title, seconds));
+            collected.push(row);
         }
     }
     collected

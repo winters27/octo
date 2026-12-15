@@ -20,7 +20,7 @@ use octo_core::metadata::deezer_image::deezer_image;
 use octo_core::metadata::deezer_metadata_service::normalized_record_type;
 pub use octo_core::metadata::deezer_metadata_service::{
     AlbumAnswer, AlbumDetail, AlbumHit, AlbumLookup, AlbumTrack, ArtistHit, ArtistMeta, CatalogCandidates,
-    FullTrackMeta, TrackMeta, release_rank, release_types,
+    DeezerRecording, FullTrackMeta, TrackMeta, release_rank, release_types,
 };
 use octo_core::models::domain::explicit_status;
 use octo_core::settings::{ExplicitFilter, SettingsStore};
@@ -94,6 +94,7 @@ enum Cached {
     Album(AlbumLookup),
     Chart(Arc<Vec<octo_core::charts::top_songs::CatalogTrack>>),
     Tempo(Option<f64>),
+    Credits(DeezerRecording, Vec<String>),
 }
 
 /// Result of one Deezer call. Deezer answers HTTP 200 even when it is refusing the
@@ -482,6 +483,7 @@ impl DeezerMetadataService {
                     year_unresolved = year_transient;
                 }
                 meta = Some(TrackMeta {
+                    recording: recording_of(&t),
                     title: str_prop(&t, "title")?.map(str::to_string),
                     album_id: (alb_id > 0).then_some(alb_id),
                     album_title: alb_title.map(str::to_string),
@@ -718,21 +720,7 @@ impl DeezerMetadataService {
                 if let Some(code) = isrc.as_deref().and_then(SongIdentity::normalize_isrc) {
                     self.put(generation, tempo_key(&code), Cached::Tempo(bpm), POSITIVE_TTL);
                 }
-                if let Some(people @ Value::Array(_)) = try_get_property(track, "contributors")? {
-                    let mut names: Vec<String> = Vec::new();
-                    for person in enumerate_array(people)? {
-                        if !matches!(str_prop(person, "role")?, None | Some("Main") | Some("Featured")) {
-                            continue;
-                        }
-                        let Some(name) = str_prop(person, "name")?.filter(|n| !is_blank(n)) else {
-                            continue;
-                        };
-                        if !names.iter().any(|known| dotnet::eq_ignore_case(known, name)) {
-                            names.push(name.to_string());
-                        }
-                    }
-                    contributors = Some(names);
-                }
+                contributors = track_contributors(track)?;
             }
         }
 
@@ -1528,6 +1516,7 @@ impl DeezerMetadataService {
                             None => None,
                         };
                         tracks.push(AlbumTrack {
+                            deezer_id: deezer_track_id(t),
                             title: t_title.to_string(),
                             artist: t_artist.map_or_else(|| artist.clone(), str::to_string),
                             duration: int(t, "duration")?,
@@ -2008,7 +1997,16 @@ impl DeezerMetadataService {
     }
 
     async fn fetch_json(&self, url: &str, purpose: AskFor, after_permit: bool) -> DeezerResponse {
+        let generation = self.generation();
         let response = self.fetch_json_once(url, purpose, after_permit).await;
+        if !response.transient
+            && let Some(track) = response.doc.as_ref()
+            && let Some(key) = url
+                .strip_prefix(self.base())
+                .and_then(|path| path.strip_prefix("/track/"))
+        {
+            self.keep_credits(generation, key, track);
+        }
         self.note_answer(response.transient);
         response
     }
@@ -2022,6 +2020,46 @@ impl DeezerMetadataService {
             .await;
         self.note_answer(response.transient);
         response.asked()
+    }
+
+    // A detail read for tagging, tempo or clip verification can answer a later credit lookup.
+    fn keep_credits(&self, generation: u64, key: &str, track: &Value) {
+        let Some(recording) = recording_of(track) else {
+            return;
+        };
+        let matches = match key.strip_prefix("isrc:") {
+            Some(code) => recording.isrc.as_deref() == Some(code),
+            None => recording.id.is_some_and(|id| id.to_string() == key),
+        };
+        if !matches {
+            return;
+        }
+        let Ok(Some(names)) = track_contributors(track) else {
+            return;
+        };
+        let credits = Cached::Credits(recording.clone(), names);
+        if let Some(id) = recording.id {
+            self.put(generation, format!("credits|{id}"), credits.clone(), POSITIVE_TTL);
+        }
+        if let Some(code) = recording.isrc {
+            self.put(generation, format!("credits|{code}"), credits, POSITIVE_TTL);
+        }
+    }
+
+    pub fn cached_credits(&self, recording: &DeezerRecording) -> Option<Vec<String>> {
+        let cached = recording
+            .id
+            .and_then(|id| self.get_cached(&format!("credits|{id}")))
+            .or_else(|| self.get_cached(&format!("credits|{}", recording.isrc.as_ref()?)))?;
+        let Cached::Credits(found, names) = cached else {
+            return None;
+        };
+        if let (Some(a), Some(b)) = (&recording.isrc, &found.isrc)
+            && a != b
+        {
+            return None;
+        }
+        Some(names)
     }
 
     async fn fetch_json_once(&self, url: &str, purpose: AskFor, after_permit: bool) -> DeezerResponse {
@@ -2215,9 +2253,11 @@ impl DeezerMetadataService {
                     Some(du @ Value::Number(_)) => Some(get_int32(du)?),
                     _ => None,
                 };
+                let recording = recording_of(hit);
                 let key = Self::track_key(artist, title);
                 if self.get_cached(&key).is_none() {
                     let meta = TrackMeta {
+                        recording: recording.clone(),
                         album_id: (alb_id > 0).then_some(alb_id),
                         album_title: alb_title.map(str::to_string),
                         album_cover_url: cover.map(str::to_string),
@@ -2235,6 +2275,7 @@ impl DeezerMetadataService {
                     self.put(generation, key, Cached::Track(Some(meta)), POSITIVE_TTL);
                 }
                 found.push(crate::services::i_music_metadata_service::CatalogHit {
+                    recording,
                     artist: artist.to_string(),
                     title: title.to_string(),
                     seconds: duration.filter(|seconds| *seconds > 0),
@@ -2711,6 +2752,41 @@ fn all_matches(
         }
     }
     Ok(hits)
+}
+
+fn deezer_track_id(track: &Value) -> Option<i64> {
+    track
+        .get("id")?
+        .as_i64()
+        .filter(|id| *id > 0 && !apple_as_deezer::is_apple_number(*id))
+}
+
+fn recording_of(track: &Value) -> Option<DeezerRecording> {
+    if apple_as_deezer::is_marked(track) {
+        return None;
+    }
+    let id = track.get("id").and_then(Value::as_i64);
+    let isrc = track.get("isrc").and_then(Value::as_str);
+    DeezerRecording::new(id, isrc)
+}
+
+fn track_contributors(track: &Value) -> ElementResult<Option<Vec<String>>> {
+    let Some(people @ Value::Array(_)) = try_get_property(track, "contributors")? else {
+        return Ok(None);
+    };
+    let mut names: Vec<String> = Vec::new();
+    for person in enumerate_array(people)? {
+        if !matches!(str_prop(person, "role")?, None | Some("Main") | Some("Featured")) {
+            continue;
+        }
+        let Some(name) = str_prop(person, "name")?.filter(|n| !is_blank(n)) else {
+            continue;
+        };
+        if !names.iter().any(|known| dotnet::eq_ignore_case(known, name)) {
+            names.push(name.to_string());
+        }
+    }
+    Ok(Some(names))
 }
 
 /// An element's numeric `id` as text, when it has one.

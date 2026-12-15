@@ -14,7 +14,7 @@ use futures::future::{BoxFuture, Shared};
 use octo_core::common::{SongIdentity, dotnet};
 use octo_core::metadata::apple_as_deezer::apple_id;
 use octo_core::metadata::deezer_metadata_service::{
-    AlbumAnswer, AlbumHit, ArtistHit, TrackMeta, titled_release_types,
+    AlbumAnswer, AlbumHit, ArtistHit, DeezerRecording, TrackMeta, titled_release_types,
 };
 use octo_core::models::domain::{Album, Artist, Song, explicit_status};
 use octo_core::models::search::SearchResult;
@@ -1534,6 +1534,19 @@ impl IMusicMetadataService for SoulseekMetadataService {
         inner.warm_lengths(first_missed.chain(cold));
     }
 
+    fn remember_recording(&self, id: &str, recording: DeezerRecording) {
+        let Some(routing) = self.inner.lookup(id) else {
+            return;
+        };
+        let mut r = routing.lock();
+        if r.kind != RoutingKind::Song || r.deezer_recording.is_some() {
+            return;
+        }
+        r.deezer_recording = Some(recording);
+        drop(r);
+        self.inner.id_registry.mark_changed(id);
+    }
+
     async fn search_catalog_tracks(&self, query: &str, limit: i32) -> Option<Vec<CatalogHit>> {
         self.inner.deezer.search_tracks(query, limit).await
     }
@@ -2014,11 +2027,19 @@ impl IMusicMetadataService for SoulseekMetadataService {
             .resolve_song(external_id, false)?
             .snapshot();
 
+        let mut credits = routing.artists.clone();
+        if credits.len() < 2
+            && let Some(record) = routing.credit_recording()
+            && let Some(names) = self.inner.deezer.cached_credits(&record)
+            && names.len() > 1
+        {
+            credits = names;
+        }
         Some(Song {
             id: external_id.to_string(),
             title: routing.title.clone().unwrap_or_default(),
             artist: routing.artist.clone().unwrap_or_default(),
-            credited_artists: routing.artists.clone(),
+            credited_artists: credits,
             // Carried from the routing so an album download tags the album the user
             // actually hearted rather than whatever Deezer guesses from artist+title,
             // and keeps its position so the album stays in order.
@@ -2175,6 +2196,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
                 disc_number: track.disc_number,
                 total_tracks: Some(detail.tracks.len() as i32),
                 isrc: track.isrc.clone(),
+                deezer_recording: DeezerRecording::new(track.deezer_id, track.isrc.as_deref()),
                 // A clean edit's track has an id of its own, apart from the explicit album's.
                 explicit_content: track.explicit_content,
                 version: explicit_status::version_of(track.explicit_content),

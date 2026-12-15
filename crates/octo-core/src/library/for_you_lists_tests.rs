@@ -294,6 +294,7 @@ fn recent_releases_are_the_last_weeks_newest_first_no_compilations_no_future_no_
 
 fn track(position: i32, rank: Option<i32>) -> AlbumTrack {
     AlbumTrack {
+        deezer_id: None,
         title: format!("Track {position}"),
         artist: "Artist".into(),
         duration: Some(200),

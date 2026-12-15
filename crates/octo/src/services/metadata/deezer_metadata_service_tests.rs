@@ -143,7 +143,7 @@ async fn get_album_detail_async_orders_by_disc_then_track_position() {
         "artist":{"name":"Test Artist"},"genres":{"data":[{"name":"Rock"}]}}"#;
     let tracks = r#"{"total":4,"data":[
         {"title":"D2T1","duration":100,"track_position":1,"disk_number":2,"artist":{"name":"Test Artist"}},
-        {"title":"D1T2","duration":200,"track_position":2,"disk_number":1,"isrc":"ABC","artist":{"name":"Test Artist"}},
+        {"id":12,"title":"D1T2","duration":200,"track_position":2,"disk_number":1,"isrc":"ABC","artist":{"name":"Test Artist"}},
         {"title":"D1T1","duration":300,"track_position":1,"disk_number":1,"artist":{"name":"Test Artist"}},
         {"title":"D2T2","duration":150,"track_position":2,"disk_number":2,"artist":{"name":"Test Artist"}}
     ]}"#;
@@ -163,6 +163,7 @@ async fn get_album_detail_async_orders_by_disc_then_track_position() {
         ["D1T1", "D1T2", "D2T1", "D2T2"]
     );
     assert_eq!(detail.tracks[1].isrc.as_deref(), Some("ABC"));
+    assert_eq!(detail.tracks[1].deezer_id, Some(12));
     assert_eq!(detail.tracks[0].duration, Some(300));
 }
 
@@ -505,14 +506,50 @@ async fn the_same_call_asked_twice_at_once_is_one_request() {
     assert_eq!(h.calls("/search"), 1);
 }
 
+#[tokio::test]
+async fn a_clip_read_keeps_the_performers_by_track_and_isrc_without_another_request() {
+    let detail = r#"{"id":19,"isrc":"USUM72214830","contributors":[
+        {"name":"A, B","role":"Main"},{"name":"C","role":"Featured"},
+        {"name":"c"},{"name":"D","role":"Composer"},{"name":" "},{"name":"E"}]}"#;
+    let h = Harness::new(vec![("/track/19", detail)]).await;
+    let by_id = DeezerRecording::new(Some(19), None).unwrap();
+    let by_code = DeezerRecording::new(None, Some("us-um7-22-14830")).unwrap();
+    assert!(h.service.cached_credits(&by_id).is_none());
+    let _ = h.service.clip_track("19").await;
+    for record in [&by_id, &by_code] {
+        assert_eq!(h.service.cached_credits(record).unwrap(), ["A, B", "C", "E"]);
+    }
+    let other = DeezerRecording::new(Some(19), Some("USUM72214829")).unwrap();
+    assert!(h.service.cached_credits(&other).is_none());
+    h.service.clear_caches();
+    assert!(h.service.cached_credits(&by_code).is_none());
+    assert_eq!(h.calls("/track/"), 1);
+}
+
+#[tokio::test]
+async fn another_tracks_answer_and_apple_ids_are_not_deezer_credits() {
+    let detail = r#"{"id":20,"contributors":[{"name":"A"},{"name":"B"}]}"#;
+    let h = Harness::new(vec![("/track/19", detail)]).await;
+    let _ = h.service.clip_track("19").await;
+    for id in [19, 20] {
+        let record = DeezerRecording::new(Some(id), None).unwrap();
+        assert!(h.service.cached_credits(&record).is_none());
+    }
+    let apple = serde_json::json!({"id": apple_as_deezer::code_apple_id(19)});
+    assert!(recording_of(&apple).is_none());
+    assert!(deezer_track_id(&apple).is_none());
+}
+
 /// Rust-only: the free-text track search answers its hits in Deezer's order and remembers each
 /// one's track; a song is explicit when any hit of it in the same version is.
 #[tokio::test]
 async fn the_track_search_remembers_each_hit_and_its_explicit_word() {
     let json = r#"{"data":[
-        {"title":"Dracula","duration":210,"explicit_lyrics":false,"explicit_content_lyrics":3,
+        {"id":11,"isrc":"USUM72214829","title":"Dracula","duration":210,
+         "explicit_lyrics":false,"explicit_content_lyrics":3,
          "artist":{"name":"Tame Impala"},"album":{"id":5,"title":"Dracula"}},
-        {"title":"Dracula","duration":210,"explicit_lyrics":true,"explicit_content_lyrics":1,
+        {"id":12,"isrc":"USUM72214830","title":"Dracula","duration":210,
+         "explicit_lyrics":true,"explicit_content_lyrics":1,
          "artist":{"name":"Tame Impala"},"album":{"id":6,"title":"Dracula"}},
         {"title":"Borderline","duration":237,"explicit_lyrics":false,"explicit_content_lyrics":0,
          "artist":{"name":"Tame Impala"},"album":{"id":7,"title":"The Slow Rush"}}]}"#;
@@ -540,6 +577,9 @@ async fn the_track_search_remembers_each_hit_and_its_explicit_word() {
         .expect("remembered");
     assert_eq!(dracula.explicit_content, Some(explicit_status::EXPLICIT));
     assert_eq!(dracula.album_id, Some(5));
+    assert_eq!(rows[0].recording, DeezerRecording::new(Some(11), Some("USUM72214829")));
+    assert_eq!(rows[1].recording, DeezerRecording::new(Some(12), Some("USUM72214830")));
+    assert_eq!(dracula.recording, rows[0].recording);
     let borderline = h
         .service
         .cached_track("Tame Impala", "Borderline")

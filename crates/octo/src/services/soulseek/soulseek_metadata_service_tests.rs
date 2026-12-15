@@ -185,7 +185,7 @@ const ALBUM_DETAIL_JSON: &str = r#"{"id":1,"title":"Test Album",
     "artist":{"name":"Test Artist"},"genres":{"data":[{"name":"Rock"}]}}"#;
 
 const ALBUM_TRACKS_JSON: &str = r#"{"total":2,"data":[
-    {"title":"Track One","duration":180,"track_position":1,"disk_number":1,"artist":{"name":"Test Artist"}},
+    {"id":19,"title":"Track One","duration":180,"track_position":1,"disk_number":1,"artist":{"name":"Test Artist"}},
     {"title":"Track Two","duration":240,"track_position":2,"disk_number":1,"artist":{"name":"Test Artist"}}]}"#;
 
 fn full_album_routes() -> Vec<(&'static str, &'static str)> {
@@ -269,6 +269,7 @@ async fn get_album_populates_songs_with_album_id_and_registry_ids() {
         assert_eq!(routing.album.as_deref(), Some("Test Album"));
     }
 
+    assert_eq!(h.lookup(&album.songs[0].id).deezer_recording, DeezerRecording::new(Some(19), None));
     assert_eq!(album.songs[0].duration, Some(180));
     assert_eq!(album.songs[0].track, Some(1));
 }
@@ -2225,6 +2226,23 @@ async fn a_slow_album_year_is_answered_without_and_filled_in_the_background() {
     let mut again = hello_row(&h).await;
     h.service.complete_song_year(&mut again).await;
     assert_eq!(again.year, Some(2015));
+}
+
+#[tokio::test]
+async fn a_search_hit_keeps_its_recording_across_a_new_mint_without_changing_the_song_id() {
+    let detail = r#"{"id":19,"contributors":[{"name":"Adele"},{"name":"Guest"}]}"#;
+    let h = build_service(vec![("/track/19", detail)]).await;
+    let first = hello_row(&h).await;
+    let record = DeezerRecording::new(Some(19), None).unwrap();
+    h.service.remember_recording(&first.id, record.clone());
+    let again = hello_row(&h).await;
+    assert_eq!(first.id, again.id);
+    assert_eq!(h.lookup(&again.id).deezer_recording, Some(record));
+    assert_eq!(h.calls("/track/"), 0);
+    let _ = h.service.inner.deezer.clip_track("19").await;
+    let song = h.service.get_song(PROVIDER, &again.id).await.unwrap();
+    assert_eq!(song.credited_artists, ["Adele", "Guest"]);
+    assert_eq!(h.calls("/track/"), 1);
 }
 
 /// The catalog's own track search gives rows that need no lookup of their own.

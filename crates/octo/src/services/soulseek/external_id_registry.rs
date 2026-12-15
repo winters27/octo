@@ -676,6 +676,9 @@ impl ExternalIdRegistry {
         if r.isrc.is_none() {
             r.isrc = prev_isrc;
         }
+        if r.deezer_recording.is_none() {
+            r.deezer_recording = prev_learned.deezer_recording.clone();
+        }
         // The artists a song's source listed apart: a mint that did not list them keeps them.
         if r.artists.is_empty() {
             r.artists = prev_artists;
@@ -796,6 +799,9 @@ impl ExternalIdRegistry {
         }
         if k.isrc.is_none() {
             k.isrc = n.isrc.clone();
+        }
+        if k.deezer_recording.is_none() {
+            k.deezer_recording.clone_from(&n.deezer_recording);
         }
         if k.artists.is_empty() {
             k.artists = n.artists.clone();
