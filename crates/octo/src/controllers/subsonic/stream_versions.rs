@@ -455,6 +455,7 @@ pub async fn choose_version(
         by: user.trim().to_string(),
         at: Utc::now(),
         auto: false,
+        artists: row.artists,
         overrides_imported: false,
         seq: 0,
     };
@@ -544,6 +545,7 @@ async fn undo(
         by: String::new(),
         at: Utc::now(),
         auto: true,
+        artists: hit.artists,
         overrides_imported: false,
         seq: 0,
     };

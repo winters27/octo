@@ -197,11 +197,18 @@ fn a_decoded_id_reads_its_own_video_without_registering() {
 }
 
 #[test]
-fn choose_play_and_go_back_carry_each_videos_own_length() {
+fn choose_play_and_go_back_carry_each_videos_own_length_and_credits() {
     let registry = ExternalIdRegistry::in_memory();
     let id = registry.register(song("Drake", "Started"));
-    registry.set_you_tube_id(&id, "octo");
-    registry.remember_stream(&id, "octo", &streamed(200, "140"));
+    let names = vec!["Drake".to_string(), "Guest".to_string()];
+    let hit = YouTubeHit {
+        video_id: "octo".into(),
+        song_row: true,
+        artists: names.clone(),
+        stream: streamed(200, "140"),
+        ..Default::default()
+    };
+    assert!(registry.remember_hit_from(&id, &hit));
     registry
         .choose_stream_video(
             &id,
@@ -215,7 +222,9 @@ fn choose_play_and_go_back_carry_each_videos_own_length() {
         )
         .expect("stored");
     // Waiting for its play: rows already say the chosen video's length.
-    assert_eq!(registry.row_facts_raw(&id).expect("a song").seconds, Some(230));
+    let facts = registry.row_facts_raw(&id).expect("a song");
+    assert_eq!(facts.seconds, Some(230));
+    assert!(facts.credited_artists.is_empty());
     let routing = registry.lookup(&id).expect("registered");
     registry.apply_choice_at_start(&routing);
     let r = routing.snapshot();
@@ -229,6 +238,7 @@ fn choose_play_and_go_back_carry_each_videos_own_length() {
             &id,
             StreamChoice {
                 video: "octo".into(),
+                artists: names.clone(),
                 seconds: Some(200),
                 at: Utc::now(),
                 ..Default::default()
@@ -245,6 +255,7 @@ fn choose_play_and_go_back_carry_each_videos_own_length() {
         (r.you_tube_id.as_deref(), r.stream_seconds),
         (Some("octo"), Some(200))
     );
+    assert_eq!(r.video_artists, names);
     assert_eq!(r.shown_duration_source, octo_core::soulseek::LengthSource::None);
 }
 
@@ -259,12 +270,20 @@ fn a_kept_id_learns_its_length_and_a_reload_keeps_it() {
         registry.set_kept("playlist:1", 1, vec![(id.clone(), seed)]);
         registry.flush();
         // Learned after the kept line was written.
-        assert!(registry.remember_hit(&id, "vid-k", &streamed(321, "140")));
+        let hit = YouTubeHit {
+            video_id: "vid-k".into(),
+            stream: streamed(321, "140"),
+            song_row: true,
+            artists: vec!["Kept".into(), "Guest".into()],
+            ..Default::default()
+        };
+        assert!(registry.remember_hit_from(&id, &hit));
         registry.flush();
         id
     };
     let reopened = ExternalIdRegistry::new(Some(&path));
     let r = reopened.lookup(&id).expect("kept").snapshot();
+    assert_eq!(r.video_artists, ["Kept", "Guest"]);
     assert_eq!(
         (r.you_tube_id.as_deref(), r.stream_seconds),
         (Some("vid-k"), Some(321))
@@ -413,6 +432,42 @@ fn the_catalog_of_a_song_is_never_a_named_videos_mint_length() {
         ..deezer
     };
     assert_eq!(ExternalIdRegistry::catalog_of(&catalog), Some(299));
+}
+
+#[test]
+fn only_the_next_videos_credits_fill_a_missing_source_list() {
+    let registry = ExternalIdRegistry::in_memory();
+    let id = registry.register(song("A", "Track"));
+    let hit = |video: &str, guest: &str| YouTubeHit {
+        video_id: video.into(),
+        song_row: true,
+        artists: vec!["A".into(), guest.into()],
+        ..Default::default()
+    };
+    let credits = || registry.row_facts_raw(&id).unwrap().credited_artists;
+    assert!(registry.remember_hit_from(&id, &hit("one", "B")));
+    assert_eq!(registry.register(song("A", "Track")), id);
+    assert!(!registry.remember_hit_from(&id, &hit("late", "C")));
+    assert_eq!(credits(), ["A", "B"]);
+
+    assert!(registry.set_pending_hit(&id, "one", &hit("two", "D")));
+    assert_eq!(credits(), ["A", "D"]);
+    let routing = registry.lookup(&id).unwrap();
+    registry.apply_pending_video(&routing);
+    let late = hit("one", "B");
+    assert!(!registry.remember_pinned_facts(&id, &late.video_id, &late.stream, &late.artists));
+    assert_eq!(credits(), ["A", "D"]);
+    registry.refuse_song_video("A", "Track", "two");
+    assert!(!registry.remember_hit_from(&id, &hit("two", "D")));
+    assert!(credits().is_empty());
+
+    assert!(registry.remember_hit_from(&id, &hit("three", "E")));
+    let original = SoulseekRouting {
+        artists: vec!["A".into(), "Source".into()],
+        ..song("A", "Track")
+    };
+    assert_eq!(registry.register(original), id);
+    assert_eq!(credits(), ["A", "Source"]);
 }
 
 #[test]

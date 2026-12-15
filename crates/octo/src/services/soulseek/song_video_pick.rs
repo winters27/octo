@@ -243,17 +243,11 @@ impl VideoPicker {
             }
             let facts = hit.stream.clone().with_listed_seconds(hit.duration);
             match pin {
-                Pin::Replace => {
-                    if self.registry.set_you_tube_id(id, &hit.video_id) {
+                Pin::Replace | Pin::Fill => {
+                    if self.registry.pin_video(id, &hit.video_id, pin == Pin::Replace) {
                         self.registry.remember_pick(id, &hit.video_id, hit.pick);
-                        self.registry.remember_stream(id, &hit.video_id, &facts);
-                    }
-                    return VideoPick::Picked(hit);
-                }
-                Pin::Fill => {
-                    if self.registry.pin_video(id, &hit.video_id, false) {
-                        self.registry.remember_pick(id, &hit.video_id, hit.pick);
-                        self.registry.remember_stream(id, &hit.video_id, &facts);
+                        self.registry
+                            .remember_pinned_facts(id, &hit.video_id, &facts, &hit.artists);
                     }
                     return VideoPick::Picked(hit);
                 }

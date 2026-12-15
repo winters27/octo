@@ -25,6 +25,26 @@ pub struct YtmRow {
     pub video_type: Option<String>,
 }
 
+impl YtmRow {
+    /// Only distinct, separate names add anything to the song's own artist.
+    pub fn credited_artists(&self) -> Vec<String> {
+        if self.artists.len() < 2 {
+            return Vec::new();
+        }
+        let mut names = Vec::new();
+        for name in &self.artists {
+            let name = name.trim();
+            if !name.is_empty() && !names.iter().any(|known| known == name) {
+                names.push(name.to_string());
+            }
+        }
+        if names.len() < 2 {
+            names.clear();
+        }
+        names
+    }
+}
+
 pub struct YouTubeMusicClient {
     /// `yt-dlp-shim-search`, the shim's 60-second client.
     http: reqwest::Client,
@@ -307,6 +327,11 @@ mod tests {
         .expect("reads");
         assert_eq!(read.len(), 2);
         assert_eq!(read[0].artists, ["A", "B"]);
+        let mut row = read[0].clone();
+        row.artists.extend([" ".to_string(), " A ".to_string()]);
+        assert_eq!(row.credited_artists(), ["A", "B"]);
+        row.artists = vec!["A".into(), "A".into()];
+        assert!(row.credited_artists().is_empty());
         assert_eq!(read[0].duration_seconds, Some(200));
         assert_eq!(read[0].album.as_deref(), Some("X"));
         assert_eq!(read[1].duration_seconds, None);

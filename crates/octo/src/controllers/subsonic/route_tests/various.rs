@@ -368,8 +368,8 @@ struct LengthUpstream {
     /// Navidrome's library songs search3 finds: each one whose title the query names.
     library_songs: Arc<Mutex<Vec<Value>>>,
     /// YouTube Music's song rows (the shim's songs search, a pick's first lookup), by
-    /// "artist title": the artist, the title and the row's length.
-    music_songs: Arc<Mutex<HashMap<String, (String, String, i32)>>>,
+    /// "artist title": the artists, the title and the row's length.
+    music_songs: Arc<Mutex<HashMap<String, (Vec<String>, String, i32)>>>,
 }
 
 /// The features header every shim answer carries.
@@ -520,12 +520,12 @@ impl LengthUpstream {
             );
         }
         if path == "/shim/ytm/search"
-            && let Some((artist, title, seconds)) = self.music_songs.lock().get(q).cloned()
+            && let Some((artists, title, seconds)) = self.music_songs.lock().get(q).cloned()
         {
             let row = json!({
                 "videoId": format!("ytm-{}", q.replace(' ', "-")),
                 "title": title,
-                "artists": [artist],
+                "artists": artists,
                 "durationSeconds": seconds,
                 "videoType": "MUSIC_VIDEO_TYPE_ATV",
             });
@@ -1210,15 +1210,93 @@ async fn get_song_an_outside_song_with_no_known_length_takes_its_videos_length()
     let ids = station_song_ids(&fixture, &[("Nobody", "Nothing")]).await;
     // Only YouTube Music's song row knows it: getSong settles the next play's pick, and the
     // length it answers with is that video's.
-    fixture
-        .upstream
-        .music_songs
-        .lock()
-        .insert("Nobody Nothing".into(), ("Nobody".into(), "Nothing".into(), 211));
+    fixture.upstream.music_songs.lock().insert(
+        "Nobody Nothing".into(),
+        (vec!["Nobody".into()], "Nothing".into(), 211),
+    );
 
     let song = song_by_id(&fixture, &ids["Nothing"]).await;
 
     assert_eq!(song["duration"], 211, "{song}");
+    assert_eq!(song["artists"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn get_song_serves_the_matched_rows_artists_from_the_one_pick() {
+    let fixture = length_fixture().await;
+    let artist = "Phonk Lord, Missigno";
+    let ids = station_song_ids(&fixture, &[(artist, "Genesis")]).await;
+    fixture.upstream.music_songs.lock().insert(
+        format!("{artist} Genesis"),
+        (
+            vec!["Phonk Lord".into(), "Missigno".into()],
+            "Genesis".into(),
+            211,
+        ),
+    );
+    let before = fixture.upstream.shim_asked.lock().len();
+    let song = song_by_id(&fixture, &ids["Genesis"]).await;
+    assert_eq!(song["id"], ids["Genesis"]);
+    assert_eq!(song["artist"], artist);
+    assert_eq!(song["displayArtist"], artist);
+    assert_eq!(song["displayAlbumArtist"], artist);
+    assert_eq!(song["albumArtists"][0]["id"], song["artistId"]);
+    let artists = song["artists"].as_array().expect("artists");
+    assert_eq!(artists.len(), 2);
+    assert_eq!(artists[0]["name"], "Phonk Lord");
+    assert_eq!(artists[1]["name"], "Missigno");
+    assert_ne!(artists[0]["id"], artists[1]["id"]);
+    for entry in artists {
+        let id = entry["id"].as_str().unwrap();
+        let route = fixture
+            .state
+            .external_id_registry
+            .lookup(id)
+            .expect("artist")
+            .snapshot();
+        assert_eq!(route.kind, RoutingKind::Artist);
+        assert_eq!(route.artist.as_deref(), entry["name"].as_str());
+    }
+    let asked = fixture.upstream.shim_asked.lock();
+    let lookups = asked[before..].iter().filter(|q| q.starts_with("ytm/search?"));
+    assert_eq!(lookups.count(), 1, "{asked:?}");
+}
+
+#[tokio::test]
+async fn a_repeat_search_reads_the_credits_learned_after_the_first_answer() {
+    let fixture = length_fixture().await;
+    fixture
+        .upstream
+        .search_tracks
+        .lock()
+        .push(("Justice".into(), "Genesis".into()));
+    let url =
+        "/rest/search3?query=genesis&songCount=50&albumCount=0&artistCount=0&u=alice&t=token&s=salt&f=json";
+    let first = get(&fixture.app, url).await.json();
+    let row = &first["subsonic-response"]["searchResult3"]["song"][0];
+    let id = row["id"].as_str().expect("outside song");
+    assert_eq!(row["artists"].as_array().unwrap().len(), 1);
+    let hit = crate::services::you_tube::YouTubeHit {
+        video_id: "release".into(),
+        song_row: true,
+        artists: vec!["Justice".into(), "Guest".into()],
+        ..Default::default()
+    };
+    assert!(fixture.state.external_id_registry.remember_hit_from(id, &hit));
+
+    let again = get(&fixture.app, url).await.json();
+    let repeated = &again["subsonic-response"]["searchResult3"]["song"][0];
+    assert_eq!(repeated["id"], id);
+    assert_eq!(repeated["artists"][1]["name"], "Guest");
+    for field in [
+        "artist",
+        "artistId",
+        "displayArtist",
+        "albumArtists",
+        "displayAlbumArtist",
+    ] {
+        assert_eq!(repeated[field], row[field]);
+    }
 }
 
 #[tokio::test]
@@ -1233,6 +1311,7 @@ async fn get_song_learns_the_length_through_the_plays_pick_and_the_play_streams_
 
     let before = song_by_id(&fixture, &ids["Nothing"]).await;
     assert_eq!(before["duration"], 199, "{before}");
+    assert_eq!(before["artists"].as_array().unwrap().len(), 1);
 
     let stream = get(
         &fixture.app,

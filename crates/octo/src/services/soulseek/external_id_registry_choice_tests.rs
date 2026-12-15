@@ -180,6 +180,7 @@ fn a_persons_choice_and_an_earlier_one_hold_the_video_and_octos_pick_does_not() 
     assert!(!registry.set_pending_video(&id, "new", "better", None));
     let routing = registry.peek(&id).expect("registered");
     routing.lock().pending = Some(octo_core::soulseek::soulseek_metadata_service::PendingVideo {
+        artists: Vec::new(),
         video: "better".into(),
         seconds: None,
     });

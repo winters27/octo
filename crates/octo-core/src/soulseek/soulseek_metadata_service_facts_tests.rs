@@ -62,6 +62,7 @@ fn pinning_another_video_forgets_its_facts_and_its_plays_keep_its_length() {
     routing.shown_duration = Some(465);
     routing.shown_duration_source = LengthSource::Video;
     routing.pending = Some(PendingVideo {
+        artists: Vec::new(),
         video: "better".into(),
         seconds: Some(470),
     });
@@ -120,6 +121,7 @@ fn unpinning_forgets_the_videos_facts_and_never_the_mint_length() {
     routing.merge_stream_facts(&played());
     routing.plays.push(binding("a", "v", None));
     routing.pending = Some(PendingVideo {
+        artists: Vec::new(),
         video: "w".into(),
         seconds: None,
     });
@@ -232,6 +234,7 @@ fn the_served_values_move_on_what_rows_serve_and_never_on_a_size_or_a_repeat() {
     routing.merge_stream_facts(&played());
     assert_eq!(routing.served_snapshot(), learned, "the same confirmation again");
     routing.pending = Some(PendingVideo {
+        artists: Vec::new(),
         video: "w".into(),
         seconds: Some(470),
     });
@@ -477,6 +480,7 @@ fn the_new_fields_are_written_only_when_set_and_read_back() {
     // What waits in memory is never written.
     let waiting = SoulseekRouting {
         pending: Some(PendingVideo {
+            artists: Vec::new(),
             video: "w".into(),
             seconds: Some(470),
         }),

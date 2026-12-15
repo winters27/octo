@@ -34,6 +34,8 @@ pub struct YouTubeHit {
     /// YouTube Music's own row of the song: it credits the artist asked for, and its length is
     /// the release track's. False for a video yt-dlp found.
     pub song_row: bool,
+    /// Separate credits from the matched song row, never inferred from a channel.
+    pub artists: Vec<String>,
 }
 
 /// An open `/stream` response. The caller owns it and reads the body from `response`
@@ -853,6 +855,7 @@ impl YouTubeResolver {
             duration: row.duration_seconds,
             channel: None,
             album: row.album.clone(),
+            artists: row.credited_artists(),
             stream: StreamFacts::default(),
             pick: SoulseekRouting::VIDEO_PICK,
             song_row: true,
@@ -895,6 +898,7 @@ impl YouTubeResolver {
                 video_id: row.video_id.clone(),
                 title: Some(row.title.clone()),
                 duration: row.duration_seconds,
+                artists: row.credited_artists(),
                 pick: SoulseekRouting::VIDEO_PICK,
                 song_row: true,
                 ..Default::default()
@@ -1763,6 +1767,7 @@ fn parse_hit(root: &Value, with_channel: bool) -> anyhow::Result<Option<YouTubeH
         stream: parse_stream(root),
         pick,
         song_row: false,
+        artists: Vec::new(),
     }))
 }
 
@@ -2076,6 +2081,7 @@ mod tests {
                 stream: StreamFacts::default(),
                 pick: 0,
                 song_row: false,
+                artists: Vec::new(),
             })
         );
         assert!(resolver.search("  ", None, false).await.is_none());
@@ -2537,6 +2543,7 @@ mod tests {
                 stream: StreamFacts::default(),
                 pick: SoulseekRouting::VIDEO_PICK,
                 song_row: true,
+                artists: Vec::new(),
             })
         );
     }

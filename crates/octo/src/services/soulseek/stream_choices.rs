@@ -56,6 +56,9 @@ pub enum StreamVersionKind {
 pub struct StreamChoice {
     /// The chosen YouTube video.
     pub video: String,
+    /// Separate credits from a matching YouTube Music song row.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artists: Vec<String>,
     pub title: Option<String>,
     pub channel: Option<String>,
     /// The video's own length.

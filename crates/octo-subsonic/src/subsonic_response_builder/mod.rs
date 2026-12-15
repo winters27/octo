@@ -1509,7 +1509,11 @@ impl SubsonicResponseBuilder {
         // Avoid empty path segments: clients that lex on '/' (Arpeggio in particular) treat a
         // double slash as malformed and quietly drop the entry.
         let path = format!("{}/{}/{}.{}", song.artist, album_name, song.title, suffix);
-        let artists = self.artist_entries(song, &artist_id);
+        let artists = if song.credited_artists.len() > 1 {
+            self.artist_entries(&song.credited_artists)
+        } else {
+            json!([{ "id": artist_id, "name": song.artist }])
+        };
         let track = song.track.unwrap_or(1);
         let genres = match song.genre.as_deref().map(str::trim) {
             Some(genre) if outside && !genre.is_empty() => json!([{ "name": genre }]),
@@ -1605,14 +1609,9 @@ impl SubsonicResponseBuilder {
         fields
     }
 
-    /// The `artists` entries of a song row: one per name when the source listed several apart,
-    /// each with the id its own artist routing mints; else the one joined artist, `joined_id`.
-    fn artist_entries(&self, song: &Song, joined_id: &str) -> Value {
-        if song.credited_artists.len() < 2 {
-            return json!([{ "id": joined_id, "name": song.artist }]);
-        }
-        let entries = song
-            .credited_artists
+    /// One entry per credited name, each with the id its own artist routing mints.
+    fn artist_entries(&self, names: &[String]) -> Value {
+        let entries = names
             .iter()
             .map(|name| {
                 let id = self.id_registry.register(SoulseekRouting {
@@ -1636,6 +1635,7 @@ impl SubsonicResponseBuilder {
     /// still to be learned for it.
     pub fn refresh_outside_row(&self, fields: &mut Fields, song_id: &str, stored: bool) {
         let RowFacts {
+            credited_artists,
             seconds,
             declared,
             size,
@@ -1648,6 +1648,16 @@ impl SubsonicResponseBuilder {
             ..
         } = self.id_registry.row_facts(song_id);
         self.id_registry.outside_listed(song_id);
+
+        // Stored rows and cached searches carry only source credits. Fill a joined entry at serve time.
+        if credited_artists.len() > 1
+            && fields
+                .get("artists")
+                .and_then(Value::as_array)
+                .is_none_or(|names| names.len() < 2)
+        {
+            fields.insert("artists".into(), self.artist_entries(&credited_artists));
+        }
 
         match seconds.or(catalog).filter(|seconds| *seconds > 0) {
             Some(seconds) => put_after(fields, "suffix", "duration", seconds.into()),

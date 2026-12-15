@@ -145,6 +145,7 @@ async fn a_chosen_version_keeps_its_video_and_length_from_a_lookup() {
         stream: Default::default(),
         pick: octo_core::soulseek::SoulseekRouting::VIDEO_PICK,
         song_row: false,
+        artists: Vec::new(),
     };
     assert_eq!(h.service.inner.keep_video(&id, &hit, false), None);
     let r = h.lookup(&id);
@@ -1835,14 +1836,22 @@ async fn the_durations_pass_takes_youtube_musics_release_track_and_plays_that_vi
 #[tokio::test]
 async fn the_durations_pass_falls_back_to_yt_dlp_when_youtube_musics_length_is_off() {
     let fixture = LengthFixture::new().await;
+    fixture.video("Adele Hello", 297);
+    let rows = serde_json::json!({"tracks": [{
+        "videoId": "long", "title": "Hello", "artists": ["Adele", "Guest"],
+        "durationSeconds": 366, "videoType": OMV,
+    }]});
     fixture
-        .video("Adele Hello", 297)
-        .ytm("Adele Hello", &[("long", "Hello", "Adele", 366, OMV)], None);
+        .tables
+        .ytm
+        .lock()
+        .insert("Adele Hello".into(), (200, rows.to_string(), None));
     let mut songs = vec![enriched_row(&fixture, "Adele", "Hello", 296).await];
 
     fixture.service.resolve_top_durations(&mut songs, false).await;
 
     assert_eq!(songs[0].duration, Some(297));
+    assert!(fixture.routing(&songs[0]).video_artists.is_empty());
     assert_eq!(
         fixture.routing(&songs[0]).you_tube_id.as_deref(),
         Some("vid-Adele Hello")
@@ -1859,6 +1868,7 @@ async fn the_durations_pass_falls_back_to_yt_dlp_when_youtube_music_is_busy() {
     fixture.service.resolve_top_durations(&mut songs, false).await;
 
     assert_eq!(songs[0].duration, Some(297));
+    assert!(fixture.routing(&songs[0]).video_artists.is_empty());
     assert_eq!(
         fixture.routing(&songs[0]).you_tube_id.as_deref(),
         Some("vid-Adele Hello")

@@ -362,10 +362,8 @@ impl PinRecheck {
         };
 
         match hit {
-            Some(YouTubeHit {
-                video_id, duration, ..
-            }) if video_id != pin && !takes.marks(&video_id) => {
-                if self.registry.set_pending_video(id, &pin, &video_id, duration) {
+            Some(hit) if hit.video_id != pin && !takes.marks(&hit.video_id) => {
+                if self.registry.set_pending_hit(id, &pin, &hit) {
                     Checks::Better
                 } else {
                     Checks::Moved
@@ -373,7 +371,11 @@ impl PinRecheck {
             }
             // The pick agrees, nothing better exists now, or the pick is a video a take marks: the
             // pin stands, and a video that waited to replace it goes.
-            _ => {
+            other => {
+                if let Some(hit) = other.filter(|hit| hit.video_id == pin) {
+                    self.registry
+                        .remember_pinned_facts(id, &pin, &Default::default(), &hit.artists);
+                }
                 self.registry.stamp_pick(id, &pin);
                 self.registry.clear_pending(id, &pin);
                 Checks::Kept
