@@ -22,6 +22,7 @@ use super::SoulseekMetadataService;
 use super::other_takes::{OtherTakes, Takes};
 use super::song_video_pick::song_video;
 use super::stream_choices::StreamChoices;
+use crate::services::metadata::DeezerMetadataService;
 use crate::services::state_file;
 use crate::services::you_tube::YouTubeHit;
 
@@ -200,6 +201,8 @@ pub struct ExternalIdRegistry {
     sources: Mutex<Vec<RoutingRecovery>>,
     /// The versions people chose for songs, and the ids each song played under.
     choices: StreamChoices,
+    /// Row reads only consult the catalog cache. They never start a lookup.
+    pub(super) credit_catalog: std::sync::OnceLock<Arc<DeezerMetadataService>>,
     /// How many bodies of each bound play are streaming now, by the play's live key.
     live_plays: Arc<Mutex<HashMap<String, usize>>>,
     /// The videos found to be another recording than a song, by [`Self::song_key`], newest last:
@@ -453,6 +456,7 @@ impl ExternalIdRegistry {
             recovery: Mutex::new(None),
             sources: Mutex::new(Vec::new()),
             choices,
+            credit_catalog: std::sync::OnceLock::new(),
             live_plays: Arc::new(Mutex::new(HashMap::new())),
             refused: Mutex::new(IndexMap::new()),
             refused_dirty: AtomicBool::new(false),
@@ -2477,6 +2481,12 @@ impl ExternalIdRegistry {
         })
     }
 
+    pub(super) fn registered_song(&self, id: &str) -> Option<(String, SoulseekRouting)> {
+        let found = self.peek_resolved(id).filter(|found| found.registered)?;
+        let r = found.routing.snapshot();
+        (r.kind == RoutingKind::Song).then_some((found.id, r))
+    }
+
     /// The pieces a song row's facts are computed from: the routing's snapshot, taken and let go,
     /// then the video the next play starts on (the choices and refusals read with no routing
     /// locked). None for an id that is no song.
@@ -2494,6 +2504,13 @@ impl ExternalIdRegistry {
         let on_pin = video.is_some() && video == pinned;
         let credited_artists = if r.artists.len() > 1 {
             r.artists.clone()
+        } else if let Some(names) = self
+            .credit_catalog
+            .get()
+            .and_then(|catalog| catalog.cached_song_credits(&found.id, &r))
+            .filter(|names| names.len() > 1)
+        {
+            names
         } else {
             next.map(|next| next.artists).unwrap_or_default()
         };

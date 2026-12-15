@@ -176,6 +176,134 @@ async fn a_chosen_version_keeps_its_video_and_length_from_a_lookup() {
 
 const PROVIDER: &str = SoulseekMetadataService::PROVIDER_NAME;
 
+const CREDIT_DETAIL: &str = r#"{"id":19,"isrc":"USUM72214830","contributors":[
+    {"name":"Lead","role":"Main"},{"name":"Guest","role":"Featured"}]}"#;
+
+impl Harness {
+    async fn warm_credits(&self, id: &str) {
+        self.service.warm_artist_credits(id);
+        // Join the lookup if it has not already finished.
+        self.service.inner.credit_lookups.run(id, async {}).await;
+    }
+}
+
+#[tokio::test]
+async fn one_detail_serves_the_play_the_song_and_later_rows() {
+    let h = build_service(vec![("/track/19", CREDIT_DETAIL)]).await;
+    let id = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Lead".into()),
+        title: Some("Together".into()),
+        deezer_recording: DeezerRecording::new(Some(19), None),
+        ..Default::default()
+    });
+    let row = || h.registry.row_facts_raw(&id).unwrap().credited_artists;
+    assert!(row().is_empty());
+    assert_eq!(h.calls("/track/"), 0);
+    h.service.warm_artist_credits(&id);
+    h.warm_credits(&id).await;
+    h.warm_credits(&id).await;
+    assert_eq!(row(), ["Lead", "Guest"]);
+    let song = h.service.get_song(PROVIDER, &id).await.unwrap();
+    assert_eq!(song.credited_artists, row());
+    assert_eq!(song.artist, "Lead");
+    assert_eq!(h.calls("/track/"), 1);
+    assert_eq!(h.calls("/search"), 0);
+    assert!(h.lookup(&id).artists.is_empty());
+}
+
+#[tokio::test]
+async fn a_cached_track_saves_a_search_and_its_detail_serves_another_song_id() {
+    let search = r#"{"data":[
+        {"id":19,"title":"Together","artist":{"name":"Lead"},"duration":201}]}"#;
+    let h = build_service(vec![("/search?", search), ("/track/19", CREDIT_DETAIL)]).await;
+    h.service.search_catalog_tracks("together", 5).await.unwrap();
+    for duration in [201, 202] {
+        let id = h.registry.register(SoulseekRouting {
+            kind: RoutingKind::Song,
+            artist: Some("Lead".into()),
+            title: Some("Together".into()),
+            duration: Some(duration),
+            ..Default::default()
+        });
+        h.warm_credits(&id).await;
+        let facts = h.registry.row_facts_raw(&id).unwrap();
+        assert_eq!(facts.credited_artists, ["Lead", "Guest"]);
+    }
+    assert_eq!(h.calls("/search?"), 1);
+    assert_eq!(h.calls("/track/"), 1);
+}
+
+#[tokio::test]
+async fn an_explicit_song_does_not_borrow_its_clean_edits_cached_id() {
+    let search = r#"{"data":[
+        {"id":18,"title":"Together","artist":{"name":"Lead"},"duration":201,"explicit_content_lyrics":3},
+        {"id":19,"title":"Together","artist":{"name":"Lead"},"duration":201,"explicit_content_lyrics":1}
+    ]}"#;
+    let h = build_service(vec![("/search?", search), ("/track/19", CREDIT_DETAIL)]).await;
+    h.service.search_catalog_tracks("together", 5).await.unwrap();
+    let id = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Lead".into()),
+        title: Some("Together".into()),
+        duration: Some(201),
+        explicit_content: Some(explicit_status::EXPLICIT),
+        ..Default::default()
+    });
+    h.warm_credits(&id).await;
+    let facts = h.registry.row_facts_raw(&id).unwrap();
+    assert_eq!(facts.credited_artists, ["Lead", "Guest"]);
+    assert_eq!(h.calls("/search?"), 2);
+    assert_eq!(h.calls("/track/18"), 0);
+    assert_eq!(h.calls("/track/19"), 1);
+}
+
+#[tokio::test]
+async fn an_old_song_uses_a_matching_edition_only_until_it_has_its_own_code() {
+    let search = r#"{"data":[
+        {"id":17,"title":"Together (Live)","artist":{"name":"Lead"},"duration":201},
+        {"id":18,"title":"Together","artist":{"name":"Lead"},"duration":301},
+        {"id":19,"title":"Together","artist":{"name":"Lead"},"duration":201}]}"#;
+    let h = build_service(vec![("/search?", search), ("/track/19", CREDIT_DETAIL)]).await;
+    let id = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Lead".into()),
+        title: Some("Together".into()),
+        duration: Some(201),
+        ..Default::default()
+    });
+    h.warm_credits(&id).await;
+    h.warm_credits(&id).await;
+    assert_eq!(h.calls("/search?"), 1);
+    assert_eq!(h.calls("/track/"), 1);
+    let row = || h.registry.row_facts_raw(&id).unwrap().credited_artists;
+    assert_eq!(row(), ["Lead", "Guest"]);
+    h.registry.peek(&id).unwrap().lock().isrc = Some("USUM72214829".into());
+    assert!(row().is_empty());
+}
+
+#[tokio::test]
+async fn a_missed_edition_is_not_looked_up_again_on_each_play() {
+    let search = r#"{"data":[
+        {"id":19,"title":"Together","artist":{"name":"Lead"},"duration":201,"explicit_content_lyrics":1}
+    ]}"#;
+    let h = build_service(vec![("/search?", search)]).await;
+    let id = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Lead".into()),
+        title: Some("Together".into()),
+        duration: Some(201),
+        version: Some("clean".into()),
+        ..Default::default()
+    });
+    h.warm_credits(&id).await;
+    h.warm_credits(&id).await;
+    assert_eq!(h.calls("/search?"), 1);
+    assert_eq!(h.calls("/track/"), 0);
+    let facts = h.registry.row_facts_raw(&id).unwrap();
+    assert!(facts.credited_artists.is_empty());
+}
+
 const ALBUM_SEARCH_JSON: &str = r#"{"data":[
     {"id":1,"title":"Test Album","record_type":"album","nb_tracks":2,
      "cover_xl":"https://cdn/a.jpg","artist":{"name":"Test Artist"}}]}"#;

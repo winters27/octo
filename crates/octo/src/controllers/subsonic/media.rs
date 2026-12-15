@@ -219,6 +219,9 @@ async fn serve_stream(
         // A stream and a heart of one song id meet on one registered routing.
         state.external_id_registry.resolve_song(&external_id, true);
         warm_up_playing(&state, &external_id);
+        if player_stream && !offline_copy(&call) {
+            state.music_metadata.warm_artist_credits(&external_id);
+        }
         play_started(&state, &call, caller.as_ref(), address, &id, player_stream, start);
         // A play of a held song is one of the shim's round events.
         if !state
@@ -328,6 +331,11 @@ async fn note_listening(state: &AppState, call: &SubsonicCall, address: Option<I
 /// How many outside songs after the one starting are measured ahead.
 const LOUDNESS_AHEAD: usize = 3;
 
+fn offline_copy(call: &SubsonicCall) -> bool {
+    call.header("X-Octo-Purpose")
+        .is_some_and(|purpose| purpose.trim().eq_ignore_ascii_case("offline"))
+}
+
 /// A play from the first byte, in the background (the stream never waits for it): the
 /// listener's player moves on to this song whatever Prefetch says, the next outside songs of
 /// what it plays from are measured ahead (a `stream` play only, never an offline copy), and with
@@ -347,10 +355,7 @@ fn play_started(
     if !call.starts_play() || id.is_empty() {
         return;
     }
-    let offline = call
-        .header("X-Octo-Purpose")
-        .is_some_and(|purpose| purpose.trim().eq_ignore_ascii_case("offline"));
-    let measure = player_stream && !offline;
+    let measure = player_stream && !offline_copy(call);
     let (state, caller, id) = (state.clone(), caller.cloned(), id.to_string());
     let (parameters, proxy) = (call.parameters.clone(), call.proxy.clone());
     let client = call.param("c").to_string();

@@ -196,6 +196,7 @@ pub async fn get_song(State(state): State<AppState>, req: Request) -> AppResult 
             .create_error(&format, 70, "Song not found")
             .into_response());
     };
+    state.music_metadata.warm_artist_credits(&song.id);
     // The next play's pick is settled now, within the wait for exact song lengths (no wait while
     // that setting is off), so the length this answers with is the length of what plays.
     let wait = state.settings.current().subsonic.effective_search_duration_wait();

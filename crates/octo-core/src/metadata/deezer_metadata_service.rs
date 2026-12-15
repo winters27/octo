@@ -33,6 +33,8 @@ impl DeezerRecording {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TrackMeta {
     pub recording: Option<DeezerRecording>,
+    /// This hit's own rating. The song can be explicit even when this hit is its clean edit.
+    pub recording_explicit_content: Option<i32>,
     /// The catalog id of the album the track was found on, when it said.
     pub album_id: Option<i64>,
     pub album_title: Option<String>,

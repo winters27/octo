@@ -95,6 +95,7 @@ enum Cached {
     Chart(Arc<Vec<octo_core::charts::top_songs::CatalogTrack>>),
     Tempo(Option<f64>),
     Credits(DeezerRecording, Vec<String>),
+    SongCredits(Vec<String>),
 }
 
 /// Result of one Deezer call. Deezer answers HTTP 200 even when it is refusing the
@@ -484,6 +485,7 @@ impl DeezerMetadataService {
                 }
                 meta = Some(TrackMeta {
                     recording: recording_of(&t),
+                    recording_explicit_content: catalog_explicit(&t)?,
                     title: str_prop(&t, "title")?.map(str::to_string),
                     album_id: (alb_id > 0).then_some(alb_id),
                     album_title: alb_title.map(str::to_string),
@@ -2256,8 +2258,10 @@ impl DeezerMetadataService {
                 let recording = recording_of(hit);
                 let key = Self::track_key(artist, title);
                 if self.get_cached(&key).is_none() {
+                    let rating = catalog_explicit(hit)?;
                     let meta = TrackMeta {
                         recording: recording.clone(),
+                        recording_explicit_content: rating,
                         album_id: (alb_id > 0).then_some(alb_id),
                         album_title: alb_title.map(str::to_string),
                         album_cover_url: cover.map(str::to_string),
@@ -2269,7 +2273,7 @@ impl DeezerMetadataService {
                         explicit_content: if song_key(hit)?.is_some_and(|key| explicit_songs.contains(&key)) {
                             Some(explicit_status::EXPLICIT)
                         } else {
-                            catalog_explicit(hit)?
+                            rating
                         },
                     };
                     self.put(generation, key, Cached::Track(Some(meta)), POSITIVE_TTL);
@@ -3064,6 +3068,8 @@ fn year_prefix(release_date: &str) -> Option<i32> {
     text.parse().ok()
 }
 
+#[path = "deezer_metadata_service_credits.rs"]
+mod credits;
 #[path = "deezer_metadata_service_explicit.rs"]
 mod explicit;
 #[path = "deezer_metadata_service_tempo.rs"]

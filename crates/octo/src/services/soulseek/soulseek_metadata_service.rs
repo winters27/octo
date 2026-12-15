@@ -129,6 +129,8 @@ struct Inner {
     // eight lookups took every permit, and a getSong right after the search waited out its two
     // seconds and showed Deezer's length instead of the video's.
     background_duration_gate: Semaphore,
+    credit_lookups: InFlight<()>,
+    credit_gate: Semaphore,
 
     /// The catalog artist each library artist's page settled on, by the page's artist
     /// and library titles. Never on the shared routing: see find_artist_releases.
@@ -436,6 +438,7 @@ impl SoulseekMetadataService {
         cover_art: Arc<CoverArtAggregator>,
         last_fm: Option<Arc<dyn LastFmTrackLengths>>,
     ) -> Self {
+        let _ = id_registry.credit_catalog.set(Arc::clone(&deezer));
         SoulseekMetadataService {
             inner: Arc::new(Inner {
                 youtube,
@@ -449,12 +452,46 @@ impl SoulseekMetadataService {
                 prewarm_gate: Semaphore::new(3),
                 cover_art_prewarm_gate: Semaphore::new(6),
                 background_duration_gate: Semaphore::new(2),
+                credit_lookups: InFlight::new(),
+                credit_gate: Semaphore::new(2),
                 library_picks: Mutex::new(HashMap::new()),
                 release_walks: InFlight::new(),
                 count_walks: InFlight::new(),
                 warmer: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// Only a play or a request for one song asks. A burst can skip a lookup, never queue a
+    /// whole playlist behind the song the listener is hearing.
+    pub(crate) fn warm_artist_credits(&self, id: &str) {
+        let Some((key, r)) = self.inner.id_registry.registered_song(id) else {
+            return;
+        };
+        if r.artists.len() > 1 {
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        drop(self.inner.credit_lookups.run(id, async move {
+            let Ok(_permit) = inner.credit_gate.try_acquire() else {
+                return;
+            };
+            let registry = &inner.id_registry;
+            let video = registry.next_video(&r);
+            if video.is_some_and(|v| v.artists.len() > 1)
+                || inner.deezer.cached_song_credits(&key, &r).is_some()
+            {
+                return;
+            }
+            inner.deezer.load_song_credits(&key, &r).await;
+            if let Some(current) = registry.peek(&key) {
+                let now = current.snapshot();
+                let names = inner.deezer.cached_song_credits(&key, &now);
+                if now.artists.len() < 2 && names.is_some_and(|names| names.len() > 1) {
+                    registry.stamp_ids(&[key]);
+                }
+            }
+        }));
     }
 
     /// Gives the service the background learner its length lookups hand songs to. Once only.
@@ -2029,8 +2066,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
 
         let mut credits = routing.artists.clone();
         if credits.len() < 2
-            && let Some(record) = routing.credit_recording()
-            && let Some(names) = self.inner.deezer.cached_credits(&record)
+            && let Some(names) = self.inner.deezer.cached_song_credits(external_id, &routing)
             && names.len() > 1
         {
             credits = names;
