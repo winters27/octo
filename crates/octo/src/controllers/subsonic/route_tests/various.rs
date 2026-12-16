@@ -1275,24 +1275,41 @@ async fn get_song_learns_one_recordings_guests_and_the_station_serves_them_on_re
     assert_eq!(requests.iter().filter(|r| track(r)).count(), 1);
 }
 
-#[tokio::test]
-async fn a_play_without_get_song_learns_the_recordings_guests() {
+async fn song_with_delayed_credits(fixture: &LengthFixture) -> String {
     use octo_core::metadata::deezer_metadata_service::DeezerRecording;
 
-    let fixture = length_fixture().await;
-    let id = pinned_station_song(&fixture, "Teardrop").await;
-    let registry = &fixture.state.external_id_registry;
-    let routing = registry.lookup(&id).unwrap();
+    let id = pinned_station_song(fixture, "Teardrop").await;
+    let routing = fixture.state.external_id_registry.lookup(&id).unwrap();
     routing.lock().deezer_recording = DeezerRecording::new(Some(19), None);
     let detail = json!({
         "id": 19,
         "contributors": [{"name": "Massive Attack"}, {"name": "Elizabeth Fraser"}]
     });
+    let delay = std::time::Duration::from_millis(50);
     Mock::given(wiremock::matchers::path("/deezer/track/19"))
-        .respond_with(json_reply(detail.to_string()))
+        .respond_with(json_reply(detail.to_string()).set_delay(delay))
         .with_priority(1)
+        .expect(1)
         .mount(&fixture.server)
         .await;
+    id
+}
+
+#[tokio::test]
+async fn get_song_joins_the_plays_credit_lookup_even_when_the_length_is_known() {
+    let fixture = length_fixture().await;
+    let id = song_with_delayed_credits(&fixture).await;
+    fixture.state.music_metadata.warm_artist_credits(&id);
+    let song = song_by_id(&fixture, &id).await;
+    assert_eq!(song["duration"], 465);
+    assert_eq!(song["artists"][1]["name"], "Elizabeth Fraser");
+}
+
+#[tokio::test]
+async fn a_play_without_get_song_learns_the_recordings_guests() {
+    let fixture = length_fixture().await;
+    let id = song_with_delayed_credits(&fixture).await;
+    let registry = &fixture.state.external_id_registry;
     let url = format!("/rest/stream?id={id}&u=alice&t=token&s=salt");
     let stream = get(&fixture.app, &url).await;
     assert_eq!(stream.status, StatusCode::OK);

@@ -462,20 +462,19 @@ impl SoulseekMetadataService {
         }
     }
 
-    /// Only a play or a request for one song asks. A burst can skip a lookup, never queue a
-    /// whole playlist behind the song the listener is hearing.
+    /// A play starts the lookup without waiting. A later getSong can join it.
     pub(crate) fn warm_artist_credits(&self, id: &str) {
-        let Some((key, r)) = self.inner.id_registry.registered_song(id) else {
-            return;
-        };
+        drop(self.artist_credit_lookup(id));
+    }
+
+    pub(crate) fn artist_credit_lookup(&self, id: &str) -> Option<Shared<BoxFuture<'static, ()>>> {
+        let (key, r) = self.inner.id_registry.registered_song(id)?;
         if r.artists.len() > 1 {
-            return;
+            return None;
         }
         let inner = Arc::clone(&self.inner);
-        drop(self.inner.credit_lookups.run(id, async move {
-            let Ok(_permit) = inner.credit_gate.try_acquire() else {
-                return;
-            };
+        let flight = key.clone();
+        Some(self.inner.credit_lookups.run(&flight, async move {
             let registry = &inner.id_registry;
             let video = registry.next_video(&r);
             if video.is_some_and(|v| v.artists.len() > 1)
@@ -483,6 +482,9 @@ impl SoulseekMetadataService {
             {
                 return;
             }
+            let Some(_permit) = bounded_wait(&inner.credit_gate).await else {
+                return;
+            };
             inner.deezer.load_song_credits(&key, &r).await;
             if let Some(current) = registry.peek(&key) {
                 let now = current.snapshot();
@@ -491,7 +493,7 @@ impl SoulseekMetadataService {
                     registry.stamp_ids(&[key]);
                 }
             }
-        }));
+        }))
     }
 
     /// Gives the service the background learner its length lookups hand songs to. Once only.
