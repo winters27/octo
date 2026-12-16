@@ -1,0 +1,13 @@
+{
+  "strings": {
+    "shared.probe.sample": "{name}: этот ответ на вашем языке."
+  },
+  "plurals": {
+    "shared.probe.songs": {
+      "one": "{count} трек готов.",
+      "few": "{count} трека готовы.",
+      "many": "{count} треков готовы.",
+      "other": "{count} трека готовы."
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "strings": {
+    "shared.probe.sample": "{name}: this answer is in your language."
+  },
+  "plurals": {
+    "shared.probe.songs": {
+      "one": "{count} song is ready.",
+      "other": "{count} songs are ready."
+    }
+  }
+}

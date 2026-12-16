@@ -2,6 +2,8 @@
 //!
 //! 0. [`path_canon`]: one spelling of the path (repeated slashes collapsed, dot segments
 //!    refused) before any gate reads it, so every gate judges the path the router matches.
+//!    Right after it, [`language`]: the language the request asks for (`X-Octo-Language`
+//!    only), so every gate and handler reads the same one.
 //! 1. [`client_address`]: who is asking, worked out once (the person behind the trusted
 //!    proxies, else the peer) and put on the request for everything that makes a call for them.
 //! 2. [`request_log`]: the hosting layer's "Request starting/finished" lines.
@@ -53,6 +55,7 @@ pub mod family_gate;
 mod family_reading_tests;
 pub mod forwarded;
 pub mod heart_marks;
+pub mod language;
 pub mod outside_off;
 pub mod path_canon;
 pub mod request_log;
