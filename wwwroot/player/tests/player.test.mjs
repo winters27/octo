@@ -703,7 +703,7 @@ test('Afterglow visual polish invariants stay enforced across mobile, Daylight, 
   assert.doesNotMatch(playerCss, /\.signal-nodes::before/);
 
   // History tab header updates and Settings rail uses local SVG icons
-  assert.match(appSrc, /showHistory \? 'Recently Played' : 'Up Next'/);
+  assert.match(appSrc, /showHistory \? `Recently Played\$\{on\}` : `Up Next\$\{on\}`/);
   assert.match(appSrc, /icon:\s*'pi-volume'/);
   assert.match(appSrc, /icon:\s*'pi-keyboard'/);
   assert.doesNotMatch(appSrc, /\u2014/);

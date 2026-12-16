@@ -1365,6 +1365,14 @@
       notify();
     }
 
+    function clearUpcoming() {
+      if (state.index < 0 || state.index >= state.queue.length - 1) return;
+      clearStagedDeck();
+      state.queue = state.queue.slice(0, state.index + 1);
+      scheduleQueueSave();
+      notify();
+    }
+
     function clearQueue() {
       clearRadioSession();
       state.queue = [];
@@ -1985,6 +1993,7 @@
       moveTrack,
       removeAt,
       clearQueue,
+      clearUpcoming,
       adoptQueue,
       setShuffle,
       setRepeat,

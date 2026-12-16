@@ -3760,8 +3760,9 @@
       }
 
       const qBadge = $('dock-queue-count');
-      qBadge.hidden = snap.queue.length === 0;
-      qBadge.textContent = String(snap.queue.length);
+      const queueCount = snap.remote ? (Number(snap.queueTotal) || snap.queue.length) : snap.queue.length;
+      qBadge.hidden = queueCount === 0;
+      qBadge.textContent = String(queueCount);
 
       // Update active row highlight & live equalizer bars only when track or playing state changes
       const rowSig = `${track?.id || ''}:${snap.playing ? 1 : 0}`;
@@ -3939,12 +3940,14 @@
       const showHistory = !forceUpNext && ui.queueTab === 'history';
       if (!forceUpNext) {
         const titleEl = $('queue-drawer-title');
-        if (titleEl) titleEl.textContent = showHistory ? 'Recently Played' : 'Up Next';
+        const on = snap.remote ? ` on ${snap.deviceName || 'the other device'}` : '';
+        if (titleEl) titleEl.textContent = showHistory ? `Recently Played${on}` : `Up Next${on}`;
         const saveBtn = $('queue-save-btn');
         if (saveBtn) saveBtn.hidden = showHistory;
+        const total = snap.remote ? (Number(snap.queueTotal) || snap.queue.length) : snap.queue.length;
         const subText = showHistory
-          ? `${(snap.history || []).length} recently played`
-          : `${snap.queue.length} ${snap.queue.length === 1 ? 'track' : 'tracks'} in queue`;
+          ? (snap.remote ? `History stays on ${snap.deviceName || 'the other device'}` : `${(snap.history || []).length} recently played`)
+          : `${total} ${total === 1 ? 'track' : 'tracks'} in queue`;
         $('queue-drawer-sub').textContent = subText;
         const autoRadioBox = $('queue-autoradio-toggle');
         if (autoRadioBox) autoRadioBox.checked = prefs?.getUser?.().autoRadio !== false;

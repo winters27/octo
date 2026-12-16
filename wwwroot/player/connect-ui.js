@@ -115,6 +115,7 @@
     let hiddenSince = 0;
     let blockedFrom = '';
     let blockedFromId = '';
+    let unlatchedFrom = null;
     let announcedId = '';
     const siblings = new Set();
     const tabs = typeof root.BroadcastChannel === 'function' ? new root.BroadcastChannel('octo-connect-tabs') : null;
@@ -273,6 +274,10 @@
       if (state.kind === 'disabled') {
         parts.push(empty('pi-device', 'Remote control is off', 'Turn it on to see and control your other Octo devices.',
           '<button type="button" class="connect-chip is-primary" data-connect-act="turnOn">Turn on</button>'));
+      } else if (state.kind === 'offline' && ['signed_out', 'revoked'].includes(connect.getStopReason?.())) {
+        parts.push(connect.getStopReason() === 'revoked'
+          ? empty('pi-device', 'This device was removed', 'It was signed out from your account. Sign in again to use it.', '')
+          : empty('pi-device', 'Signed out of this server', 'Sign in again to see your other Octo devices.', ''));
       } else if (state.kind === 'offline') {
         parts.push(state.connecting
           ? empty('pi-device', 'Connecting…', 'Looking for your other Octo devices.', '')
@@ -517,9 +522,25 @@
       if (!pausedSince) pausedSince = t;
       const awayLong = hiddenSince && t - hiddenSince >= AWAY_UNLATCH_MS;
       if (t - pausedSince >= IDLE_UNLATCH_MS || awayLong) {
+        const id = d.deviceId;
+        const name = d.name || 'the other device';
         remote.release();
-        toast(`Switched back to this ${selfWord()}`, 'info', { showArt: false });
+        unlatchedFrom = { id, name };
+        if (!doc.hidden) tellUnlatched();
       }
+    }
+
+    function tellUnlatched() {
+      if (!unlatchedFrom) return;
+      const { id, name } = unlatchedFrom;
+      unlatchedFrom = null;
+      toast(`Switched back to this ${selfWord()}. ${name} was paused.`, 'info', {
+        showArt: false,
+        actionLabel: `Control ${name}`,
+        onAction: () => {
+          if (connect.getView().devices.some(dev => dev.deviceId === id)) remote.control(id);
+        },
+      });
     }
 
     function syncUnlatch() {
@@ -667,6 +688,7 @@
       });
       doc.addEventListener('visibilitychange', () => {
         hiddenSince = doc.hidden ? now() : 0;
+        if (!doc.hidden) tellUnlatched();
       });
       if (tabs) {
         tabs.onmessage = ev => heard(ev.data);

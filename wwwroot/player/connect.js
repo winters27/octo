@@ -1021,7 +1021,7 @@
           return { ok: true };
         }
         case 'clearUpcoming':
-          for (let i = snap.queue.length - 1; i > snap.index; i -= 1) engine.removeAt(i);
+          engine.clearUpcoming();
           return { ok: true };
         case 'playRadio': {
           const station = await resolveStation?.({ stationId: action.stationId, stationUuid: action.stationUuid });
