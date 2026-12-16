@@ -332,7 +332,7 @@ const FIRST: [(&str, &str, &str); 6] = [
     ),
 ];
 
-const MOVERS: [(&str, &str); 42] = [
+const MOVERS: [(&str, &str); 43] = [
     (
         "services/common/base_download_service/placement.rs",
         "claim_and_rename_gated",
@@ -396,6 +396,7 @@ const MOVERS: [(&str, &str); 42] = [
     ("services/family/pool.rs", "stage_copy_with_pass"),
     ("services/family/store_file.rs", "load_in"),
     ("services/family/vault.rs", "write_private"),
+    ("services/imports/mod.rs", "load_or_default"),
     (
         "services/lidarr/lidarr_heart_acquisition_service.rs",
         "move_into_dir_gated",

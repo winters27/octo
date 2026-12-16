@@ -194,7 +194,14 @@ async fn the_dashboard_and_subsonic_import_actions_toggle_the_same_streaming_sna
     assert_eq!(detail["list"]["keepPlaylist"], false);
     assert_eq!(detail["list"]["getMissing"], false);
     assert!(rig.state.imports.streaming_lists("bob").is_empty());
-    assert_eq!(rig.state.imports.overview("alice").trickle.queued, 0);
+    assert_eq!(
+        rig.state
+            .imports
+            .overview("alice", octo_core::i18n::Lang::En)
+            .trickle
+            .queued,
+        0
+    );
 
     let off = get(
         &rig.app,
@@ -660,7 +667,14 @@ async fn an_app_uploads_a_file_as_a_multipart_form() {
         .json();
     assert_eq!(wrong["subsonic-response"]["error"]["code"], 40);
     // Nothing was added for a refused caller.
-    assert_eq!(rig.state.imports.overview("alice").lists.len(), 2);
+    assert_eq!(
+        rig.state
+            .imports
+            .overview("alice", octo_core::i18n::Lang::En)
+            .lists
+            .len(),
+        2
+    );
 }
 
 #[tokio::test]
@@ -742,7 +756,7 @@ impl Rig {
     fn list_names(&self, user: &str) -> Vec<String> {
         self.state
             .imports
-            .overview(user)
+            .overview(user, octo_core::i18n::Lang::En)
             .lists
             .iter()
             .map(|list| list.name.clone())
@@ -850,7 +864,7 @@ async fn for_another_user_makes_the_list_its_playlist_and_its_downloads_theirs()
     )
     .await;
     assert_eq!(playlist.status, StatusCode::OK, "{}", playlist.text());
-    let kept = rig.state.imports.overview("Bob");
+    let kept = rig.state.imports.overview("Bob", octo_core::i18n::Lang::En);
     assert_eq!(kept.lists[0].playlist_id.as_deref(), Some("pl-1"));
     assert_eq!(kept.lists[0].playlist_note, None, "the playlist is Bob's");
 
@@ -863,8 +877,22 @@ async fn for_another_user_makes_the_list_its_playlist_and_its_downloads_theirs()
     )
     .await;
     assert_eq!(fetch.status, StatusCode::OK, "{}", fetch.text());
-    assert_eq!(rig.state.imports.overview("Bob").trickle.queued, 1);
-    assert_eq!(rig.state.imports.overview("alice").trickle.queued, 0);
+    assert_eq!(
+        rig.state
+            .imports
+            .overview("Bob", octo_core::i18n::Lang::En)
+            .trickle
+            .queued,
+        1
+    );
+    assert_eq!(
+        rig.state
+            .imports
+            .overview("alice", octo_core::i18n::Lang::En)
+            .trickle
+            .queued,
+        0
+    );
     // Bob is no Family member, so his songs go to the shared library, as his own import's do.
     assert_eq!(
         rig.state.heart_acquisition_coordinator.import_target("Bob"),
@@ -915,7 +943,14 @@ async fn a_name_navidrome_does_not_know_is_refused() {
     }
     assert!(rig.list_names("alice").is_empty());
     assert!(rig.list_names("nobody").is_empty());
-    assert_eq!(rig.state.imports.overview("alice").trickle.state, "idle");
+    assert_eq!(
+        rig.state
+            .imports
+            .overview("alice", octo_core::i18n::Lang::En)
+            .trickle
+            .state,
+        "idle"
+    );
 }
 
 #[tokio::test]
@@ -1179,8 +1214,22 @@ async fn a_family_members_import_goes_to_their_own_library() {
     )
     .await;
     assert_eq!(fetch.status, StatusCode::OK, "{}", fetch.text());
-    assert_eq!(rig.state.imports.overview("alex").trickle.queued, 1);
-    assert_eq!(rig.state.imports.overview("admin").trickle.queued, 0);
+    assert_eq!(
+        rig.state
+            .imports
+            .overview("alex", octo_core::i18n::Lang::En)
+            .trickle
+            .queued,
+        1
+    );
+    assert_eq!(
+        rig.state
+            .imports
+            .overview("admin", octo_core::i18n::Lang::En)
+            .trickle
+            .queued,
+        0
+    );
     // The trickle fetches each job into its owner's import target: Alex's own library.
     assert_eq!(
         rig.state.heart_acquisition_coordinator.import_target("alex"),

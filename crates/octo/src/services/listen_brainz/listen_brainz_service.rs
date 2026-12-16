@@ -30,19 +30,46 @@ pub struct SubmissionTrouble {
     pub at_utc: String,
 }
 
-/// The token check's answer: whether the token is valid, whose it is, and what to show.
+/// The token check's answer: whether the token is valid, whose it is, what came of it as a
+/// closed kind (the Family page says it in the reader's language), the server asked, and the
+/// English to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenValidation {
     pub valid: bool,
     pub user_name: Option<String>,
+    pub kind: TokenCheck,
+    pub server: String,
     pub detail: String,
 }
 
+/// What a token check came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenCheck {
+    /// No token to check.
+    NoToken,
+    /// The server took it.
+    Valid,
+    /// The server said the token is wrong (401).
+    Rejected,
+    /// The server limited checks (429).
+    RateLimited,
+    /// The server answered with an error.
+    ServerError,
+    /// The server said the token is not valid.
+    NotValid,
+    /// The answer could not be read.
+    Unreadable,
+    /// The server could not be reached or is not a ListenBrainz server; the detail says why.
+    Unreachable,
+}
+
 impl TokenValidation {
-    fn refused(detail: impl Into<String>) -> Self {
+    fn refused(kind: TokenCheck, server: &str, detail: impl Into<String>) -> Self {
         Self {
             valid: false,
             user_name: None,
+            kind,
+            server: server.to_string(),
             detail: detail.into(),
         }
     }
@@ -1076,12 +1103,20 @@ impl ListenBrainzService {
     /// Asks the server a token belongs to whether it is valid and whose it is.
     pub async fn validate(&self, to: &ListenDestination) -> TokenValidation {
         if dotnet::is_blank(&to.token) {
-            return TokenValidation::refused("No token configured.");
+            return TokenValidation::refused(
+                TokenCheck::NoToken,
+                &listen_server::server_name(&to.url),
+                "No token configured.",
+            );
         }
         if !to.url.is_empty() {
             return match self.find(to).await {
                 Ok((_, check)) => check,
-                Err(words) => TokenValidation::refused(words),
+                Err(words) => TokenValidation::refused(
+                    TokenCheck::Unreachable,
+                    &listen_server::server_name(&to.url),
+                    words,
+                ),
             };
         }
         let sent = self
@@ -1096,7 +1131,11 @@ impl ListenBrainzService {
         };
         match answer {
             Ok(answer) => read_check(&answer, &listen_server::server_name("")),
-            Err(e) => TokenValidation::refused(listen_server::no_answer_message(&e, Self::CLIENT_TIMEOUT)),
+            Err(e) => TokenValidation::refused(
+                TokenCheck::Unreachable,
+                &listen_server::server_name(""),
+                listen_server::no_answer_message(&e, Self::CLIENT_TIMEOUT),
+            ),
         }
     }
 }
@@ -1107,15 +1146,23 @@ const MOST_NAME_CHARS: usize = 100;
 /// What the server `name`'s answer to a token check says.
 fn read_check(answer: &HttpAnswer, name: &str) -> TokenValidation {
     if !answer.is_success() {
-        return TokenValidation::refused(match answer.status {
-            reqwest::StatusCode::UNAUTHORIZED => {
-                format!("{name} rejected this token. Check or regenerate it.")
-            }
-            reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                format!("{name} rate-limited this check. Try again in a moment.")
-            }
-            _ => format!("{name} had an error. Try again in a while."),
-        });
+        return match answer.status {
+            reqwest::StatusCode::UNAUTHORIZED => TokenValidation::refused(
+                TokenCheck::Rejected,
+                name,
+                format!("{name} rejected this token. Check or regenerate it."),
+            ),
+            reqwest::StatusCode::TOO_MANY_REQUESTS => TokenValidation::refused(
+                TokenCheck::RateLimited,
+                name,
+                format!("{name} rate-limited this check. Try again in a moment."),
+            ),
+            _ => TokenValidation::refused(
+                TokenCheck::ServerError,
+                name,
+                format!("{name} had an error. Try again in a while."),
+            ),
+        };
     }
     let read = || -> anyhow::Result<TokenValidation> {
         let root = answer.json()?;
@@ -1140,13 +1187,21 @@ fn read_check(answer: &HttpAnswer, name: &str) -> TokenValidation {
         Ok(TokenValidation {
             valid,
             user_name: user,
+            kind: if valid {
+                TokenCheck::Valid
+            } else {
+                TokenCheck::NotValid
+            },
+            server: name.to_string(),
             detail,
         })
     };
     read().unwrap_or_else(|_| {
-        TokenValidation::refused(format!(
-            "{name} returned an unreadable answer. Try again in a while."
-        ))
+        TokenValidation::refused(
+            TokenCheck::Unreadable,
+            name,
+            format!("{name} returned an unreadable answer. Try again in a while."),
+        )
     })
 }
 
@@ -1758,22 +1813,26 @@ mod tests {
             TokenValidation {
                 valid: true,
                 user_name: Some("alice_lb".into()),
+                kind: TokenCheck::Valid,
+                server: "ListenBrainz".into(),
                 detail: "Valid, belongs to alice_lb.".into()
             }
         );
+        let stale = service.validate_token("stale").await;
+        assert_eq!(stale.detail, "ListenBrainz says this token is not valid.");
+        assert_eq!(stale.kind, TokenCheck::NotValid);
+        let other = service.validate_token("other").await;
         assert_eq!(
-            service.validate_token("stale").await.detail,
-            "ListenBrainz says this token is not valid."
-        );
-        assert_eq!(
-            service.validate_token("other").await.detail,
+            other.detail,
             "ListenBrainz rejected this token. Check or regenerate it."
         );
-        assert_eq!(
-            service.validate_token("broken").await.detail,
-            "ListenBrainz had an error. Try again in a while."
-        );
-        assert_eq!(service.validate_token("  ").await.detail, "No token configured.");
+        assert_eq!(other.kind, TokenCheck::Rejected);
+        let broken = service.validate_token("broken").await;
+        assert_eq!(broken.detail, "ListenBrainz had an error. Try again in a while.");
+        assert_eq!(broken.kind, TokenCheck::ServerError);
+        let blank = service.validate_token("  ").await;
+        assert_eq!(blank.detail, "No token configured.");
+        assert_eq!(blank.kind, TokenCheck::NoToken);
     }
 
     #[tokio::test]

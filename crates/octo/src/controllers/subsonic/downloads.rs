@@ -9,6 +9,7 @@ use axum::extract::{Request, State};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use octo_core::common::dotnet::{self, is_blank};
+use octo_core::i18n::Lang;
 use tokio_util::sync::CancellationToken;
 
 use super::action_helpers::int_try_parse;
@@ -386,8 +387,10 @@ pub async fn pick_found_song(State(state): State<AppState>, req: Request) -> App
 pub(crate) async fn pick_stopped_for(state: &AppState, user: &str, search: &str) -> Option<PickOutcome> {
     match state.family_write_gate.decide(Some(user)) {
         WriteDecision::Shared | WriteDecision::Member(_) => None,
-        WriteDecision::Request { full, .. } => Some(ask_instead(state, user, search, full).await),
-        WriteDecision::Refuse { message, .. } => Some(PickOutcome::skipped(message)),
+        WriteDecision::Request { full, .. } => {
+            Some(ask_instead(state, user, search, full.map(|words| words.render(Lang::En))).await)
+        }
+        WriteDecision::Refuse { message, .. } => Some(PickOutcome::skipped(message.render(Lang::En))),
     }
 }
 
@@ -417,6 +420,6 @@ async fn ask_instead(state: &AppState, user: &str, search: &str, full: Option<St
                 ),
             },
         ),
-        Err(e) => PickOutcome::skipped(e.message),
+        Err(e) => PickOutcome::skipped(e.to_string()),
     }
 }

@@ -12,6 +12,7 @@ use octo_core::common::octo_user_agent;
 use octo_core::common::song_identity::SongIdentity;
 use octo_core::family::abilities::AddToLibrary;
 use octo_core::family::request::{FamilyRequest, RequestKind, RequestOutcome, RequestState};
+use octo_core::i18n::Lang;
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
 use octo_store::Store;
 use octo_subsonic::subsonic_request_parser::Parameters;
@@ -186,7 +187,8 @@ fn family_answer(request: &FamilyRequest) -> FamilyAnswer {
     };
     let why = request
         .failure
-        .clone()
+        .as_ref()
+        .map(|failure| failure.english())
         .filter(|f| !f.trim().is_empty())
         .unwrap_or_else(|| request.note.clone());
     FamilyAnswer {
@@ -678,7 +680,7 @@ impl WantedWorld for LiveWorld {
     fn may_auto_get(&self, user: &str) -> Result<(), String> {
         let state = self.state().ok_or_else(|| STOPPING.to_string())?;
         match state.family_write_gate.decide(Some(user)) {
-            WriteDecision::Refuse { message, .. } => Err(message),
+            WriteDecision::Refuse { message, .. } => Err(message.render(Lang::En)),
             WriteDecision::Shared | WriteDecision::Member(_) | WriteDecision::Request { .. } => Ok(()),
         }
     }
@@ -699,7 +701,7 @@ impl WantedWorld for LiveWorld {
             )
             .await
             .map(|request| family_answer(&request))
-            .map_err(|refused| refused.message)
+            .map_err(|refused| refused.to_string())
     }
 
     fn family_request(&self, id: &str) -> Option<FamilyAnswer> {
@@ -714,7 +716,7 @@ impl WantedWorld for LiveWorld {
         if let Some(state) = self.state()
             && let Err(refused) = state.family_request_service.cancel(id, user)
         {
-            warn!("Wanted could not withdraw a Family request: {}", refused.message);
+            warn!("Wanted could not withdraw a Family request: {refused}");
         }
     }
 
@@ -844,7 +846,7 @@ impl WantedWorld for LiveWorld {
                 title: job.title,
                 artist: job.artist,
                 album: job.album.unwrap_or_default(),
-                why: job.detail.unwrap_or_default(),
+                why: job.detail.map(|detail| detail.english()).unwrap_or_default(),
                 at_ms: job.updated_utc.timestamp_millis(),
             })
             .collect()
@@ -884,9 +886,9 @@ impl WantedWorld for LiveWorld {
                     )
                     .await
                     .map(|_| ())
-                    .map_err(|refused| refused.message);
+                    .map_err(|refused| refused.to_string());
             }
-            WriteDecision::Refuse { message, .. } => return Err(message),
+            WriteDecision::Refuse { message, .. } => return Err(message.render(Lang::En)),
         };
         let given = |value: &str| (!value.trim().is_empty()).then(|| value.to_string());
         state.acquisition_tracker.begin(
