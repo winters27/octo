@@ -24,7 +24,7 @@ async fn navidrome() -> MockServer {
             let query = query_of(request);
             let signed_in = query.get("t").map(String::as_str) == Some("good")
                 || query.get("jwt").is_some_and(|jwt| jwt.ends_with(".good"))
-                || query.get("apiKey").is_some();
+                || query.contains_key("apiKey");
             if !signed_in {
                 return navidrome_json(NAVIDROME_WRONG_PASSWORD);
             }
