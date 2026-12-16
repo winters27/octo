@@ -318,6 +318,7 @@ type PendingKey = (String, String);
 struct Bucket {
     devices: BTreeMap<String, Device>,
     active: Option<String>,
+    active_from: Option<String>,
     active_revision: u64,
     recent: VecDeque<Recent>,
     pending: HashMap<PendingKey, Pending>,
@@ -369,6 +370,7 @@ impl Bucket {
         }
         if self.active.as_deref() == Some(id) {
             self.active = None;
+            self.active_from = None;
             self.active_revision += 1;
         }
         self.sent_queue.remove(id);
@@ -491,13 +493,15 @@ impl Bucket {
             .active
             .replace(commit.to_id.clone())
             .filter(|id| *id != commit.to_id && *id != commit.from_id);
+        let carried_from = self.active_from.replace(commit.from_id.clone());
+        let same_music = carried_from.as_deref() == Some(commit.from_id.as_str());
         self.active_revision += 1;
         let to_name = self.name_of(&commit.to_id);
         let mut paused = false;
         for id in std::iter::once(&commit.from_id).chain(playing_now.as_ref()) {
             if let Some(device) = self.devices.get_mut(id) {
                 *next_id += 1;
-                let reason = if *id == commit.from_id {
+                let reason = if *id == commit.from_id || same_music {
                     "transferred"
                 } else {
                     "playing_elsewhere"
@@ -796,6 +800,7 @@ impl ConnectHub {
                 && bucket.active.as_deref() != Some(session.device_id.as_str());
             if takes_over {
                 let previous = bucket.active.replace(session.device_id.clone());
+                bucket.active_from = None;
                 bucket.active_revision += 1;
                 if explicit
                     && let Some(previous) = previous
