@@ -4598,3 +4598,73 @@ async fn me_reports_save_only_and_the_mode_while_saves_are_off() {
         );
     }
 }
+
+/// The next Octo Connect event's name, or None when the stream ended or stayed quiet.
+async fn connect_event(body: &mut Body) -> Option<String> {
+    loop {
+        let frame = match tokio::time::timeout(std::time::Duration::from_secs(5), body.frame()).await {
+            Ok(Some(Ok(frame))) => frame,
+            _ => return None,
+        };
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&data).into_owned();
+        if let Some(name) = text.lines().find_map(|l| l.strip_prefix("event: ")) {
+            return Some(name.to_string());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_members_connect_stream_passes_the_gate_and_ends_when_the_device_is_removed() {
+    let f = fam().await;
+    let uri = format!("/rest/octoConnectEvents?u=alex&p={ALEX_APP}&v=1.16.1&c=test&f=json");
+    let mut request = Request::builder()
+        .uri(&uri)
+        .header("X-Octo-Device-Id", "alex-install")
+        .body(Body::empty())
+        .expect("a request");
+    let address: SocketAddr = format!("{HOME}:50000").parse().expect("an address");
+    request.extensions_mut().insert(ConnectInfo(address));
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), f.app.clone().oneshot(request))
+        .await
+        .expect("the gate answers at once")
+        .expect("infallible");
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("text/event-stream")
+    );
+    let mut body = response.into_body();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(1), connect_event(&mut body))
+        .await
+        .expect("the first event within a second");
+    assert_eq!(first.as_deref(), Some("snapshot"));
+
+    let install = detected_device_id(
+        "alex",
+        &Sighting {
+            octo_device_id: Some("alex-install".into()),
+            ..Default::default()
+        },
+    );
+    if f.state.family_store.device(&install).is_none() {
+        f.state.family_store.add_device(device(&install, "alex"));
+    }
+    let removed = f
+        .rest_as_owner("forgetFamilyDevice", &format!("id={install}"))
+        .await
+        .subsonic();
+    assert_eq!(removed["status"], "ok", "{removed}");
+    loop {
+        match connect_event(&mut body).await.as_deref() {
+            Some("revoked") => break,
+            Some(_) => continue,
+            None => panic!("removing the device must end its Connect stream"),
+        }
+    }
+    assert_eq!(f.state.connect.open_streams(), 0);
+}

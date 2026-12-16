@@ -17,8 +17,8 @@ use crate::app::AppState;
 use crate::http::error::AppResult;
 use crate::http::routes::RouteSet;
 use crate::services::accounts::{AccountAuthOutcome, extract_bearer_header};
-use crate::services::connect::types::{AckRequest, CommandRequest, PlaybackReport, TransferRequest};
-use crate::services::connect::{ConnectError, ConnectSession};
+use crate::services::connect::types::{AckRequest, CommandRequest, ReportRequest, TransferRequest};
+use crate::services::connect::{AckOutcome, ConnectError, ConnectSession};
 use crate::services::family::Sighting;
 use crate::services::family::device_registry::detected_device_id;
 
@@ -102,7 +102,7 @@ pub async fn report_state(State(state): State<AppState>, req: Request) -> AppRes
         Ok(found) => found,
         Err(response) => return Ok(response),
     };
-    let report: PlaybackReport = match body_of(&state, &call) {
+    let report: ReportRequest = match body_of(&state, &call) {
         Ok(report) => report,
         Err(response) => return Ok(response),
     };
@@ -138,8 +138,11 @@ pub async fn ack(State(state): State<AppState>, req: Request) -> AppResult {
         Ok(request) => request,
         Err(response) => return Ok(response),
     };
-    let relayed = state.connect.ack(&session, &request);
-    Ok(ok(&state, json!({ "ok": relayed })))
+    let outcome = state.connect.ack(&session, &request);
+    Ok(ok(
+        &state,
+        json!({ "ok": outcome == AckOutcome::Relayed, "errorCode": outcome.code() }),
+    ))
 }
 
 /// `octoConnectTransfer`: moves playback to another device, or here.
@@ -271,6 +274,10 @@ async fn octo_account(state: &AppState, call: &SubsonicCall) -> Result<(String, 
     reason = "the error is the answer itself, sent at once"
 )]
 async fn navidrome_account(state: &AppState, call: &SubsonicCall, fresh: bool) -> Result<String, Response> {
+    let given = |key: &str| call.param_opt(key).is_some_and(|value| !value.trim().is_empty());
+    if given("apiKey") && (given("u") || given("jwt")) {
+        return Err(failed(state, 43, "Multiple authentication mechanisms provided"));
+    }
     if fresh {
         if let Some(refused) = check_caller(state, call).await {
             return Err(refused);
@@ -282,7 +289,16 @@ async fn navidrome_account(state: &AppState, call: &SubsonicCall, fresh: bool) -
             Err(error) => return Err(error.into_response()),
         }
     }
-    let mut username = signed_in_user(state, call).await.unwrap_or_default();
+    let mut username = match signed_in_user(state, call).await {
+        Ok(username) => username,
+        Err(_) => {
+            return Err(failed(
+                state,
+                0,
+                "Octo can't reach Navidrome to check who is asking",
+            ));
+        }
+    };
     if username.trim().is_empty()
         && let Some(jwt) = call.param_opt("jwt").filter(|jwt| !jwt.trim().is_empty())
     {

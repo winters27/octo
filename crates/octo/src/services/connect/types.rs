@@ -112,8 +112,9 @@ pub struct QueueTrackSummary {
     pub playable_remotely: bool,
 }
 
-/// What a device reports with `octoConnectState`, and what the server keeps of it. The queue
-/// fields come only when the queue changed; a report without them keeps the last ones.
+/// What the server keeps of a device's playback, as [`ReportRequest`] brought it. The queue
+/// revision, place, length and the capabilities are read only through [`ReportRequest`], where
+/// leaving one out keeps the last one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackReport {
@@ -145,11 +146,11 @@ pub struct PlaybackReport {
     pub current: Option<NowPlayingTrack>,
     #[serde(default)]
     pub queue_index: Option<usize>,
-    #[serde(default)]
+    #[serde(default, skip_deserializing)]
     pub queue_count: usize,
-    #[serde(default)]
+    #[serde(default, skip_deserializing)]
     pub queue_revision: u64,
-    #[serde(default)]
+    #[serde(default, skip_deserializing)]
     pub queue_window_offset: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_track_ids: Option<Vec<String>>,
@@ -159,11 +160,42 @@ pub struct PlaybackReport {
     pub queue_tracks: Option<Vec<QueueTrackSummary>>,
     #[serde(default)]
     pub radio_seed_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_deserializing)]
     pub capabilities: DeviceCapabilities,
     /// The person pressed play on this device: it becomes the one that plays. Never kept.
     #[serde(default, skip_serializing)]
     pub explicit_play: bool,
+}
+
+/// `octoConnectState`'s body: the playback as the device has it now. The queue (ids, offsets,
+/// rows) comes only when it changed; the queue's revision, place and length and the device's
+/// capabilities may be left out too. Whatever is left out keeps its last value.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportRequest {
+    #[serde(flatten)]
+    pub report: PlaybackReport,
+    #[serde(default)]
+    pub queue_revision: Option<u64>,
+    #[serde(default)]
+    pub queue_window_offset: Option<usize>,
+    #[serde(default)]
+    pub queue_count: Option<usize>,
+    #[serde(default)]
+    pub capabilities: Option<DeviceCapabilities>,
+}
+
+impl From<PlaybackReport> for ReportRequest {
+    /// A report that states every field.
+    fn from(report: PlaybackReport) -> Self {
+        ReportRequest {
+            queue_revision: Some(report.queue_revision),
+            queue_window_offset: Some(report.queue_window_offset),
+            queue_count: Some(report.queue_count),
+            capabilities: Some(report.capabilities.clone()),
+            report,
+        }
+    }
 }
 
 impl Default for PlaybackReport {
@@ -418,6 +450,10 @@ pub struct CommandRequest {
 #[serde(rename_all = "camelCase")]
 pub struct AckRequest {
     pub command_id: String,
+    /// The `fromDeviceId` the command came with, so two controllers that picked the same id
+    /// never get each other's answers.
+    #[serde(default)]
+    pub from_device_id: Option<String>,
     pub ok: bool,
     #[serde(default)]
     pub error_code: Option<String>,

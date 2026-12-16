@@ -19,7 +19,7 @@ use tokio::time::Instant;
 
 use super::types::{
     AckRequest, ActionProblem, CommandReply, CommandRequest, DeviceCapabilities, DevicePlaybackState,
-    PlaybackReport, SleepTimerKind, TrackKind, TransferRequest, TransferResult, is_station_id,
+    PlaybackReport, ReportRequest, SleepTimerKind, TrackKind, TransferRequest, TransferResult, is_station_id,
     is_station_uuid,
 };
 
@@ -40,6 +40,9 @@ pub const DEVICES_PER_USER: usize = 16;
 pub const RECENT_COMMANDS: usize = 64;
 pub const PENDING_ACKS: usize = 128;
 pub const STREAM_BUFFER: usize = 64;
+/// Slots of a stream's queue a `devices` update never takes, kept for commands, their answers
+/// and the revoked notice.
+pub const HEADROOM: usize = 8;
 pub const DEFAULT_MAX_STREAMS: usize = 512;
 const NAME_MAX: usize = 64;
 const COMMAND_ID_MAX: usize = 64;
@@ -104,6 +107,28 @@ impl ConnectError {
     }
 }
 
+/// What became of a command's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AckOutcome {
+    /// It went to the device that sent the command.
+    Relayed,
+    /// It answered a move of playback that had already given up on it: the answering device
+    /// is told to stop, and the music stays where it was.
+    Expired,
+    /// Nothing waited for it from this device.
+    Unknown,
+}
+
+impl AckOutcome {
+    pub fn code(self) -> Option<&'static str> {
+        match self {
+            AckOutcome::Relayed => None,
+            AckOutcome::Expired => Some("transfer_expired"),
+            AckOutcome::Unknown => Some("unknown_command"),
+        }
+    }
+}
+
 /// What a stream carries: an event, or the last event before it closes.
 pub enum Frame {
     Event(Bytes),
@@ -136,6 +161,8 @@ struct Device {
     updated_at_ms: i64,
     live: Option<Live>,
     grace_until: Option<Instant>,
+    /// A `devices` update did not fit: the next one this device gets is the full view.
+    resync: bool,
     tokens: f64,
     tokens_at: Instant,
 }
@@ -154,6 +181,7 @@ impl Device {
             updated_at_ms: now_ms(),
             live: None,
             grace_until: None,
+            resync: false,
             tokens: BURST,
             tokens_at: now,
         }
@@ -185,6 +213,7 @@ enum Delivery {
     Gone,
 }
 
+/// Queues a command, an answer, a snapshot or a notice: anything that must get through.
 fn deliver(device: &mut Device, frame: Frame, now: Instant) -> Delivery {
     let Some(live) = device.live.as_mut() else {
         return Delivery::Gone;
@@ -202,6 +231,18 @@ fn deliver(device: &mut Device, frame: Frame, now: Instant) -> Delivery {
     }
 }
 
+/// Queues a `devices` update, leaving [`HEADROOM`] free for what must get through.
+fn deliver_update(device: &mut Device, frame: Frame, now: Instant) -> Delivery {
+    let Some(live) = device.live.as_mut() else {
+        return Delivery::Gone;
+    };
+    if live.tx.capacity() <= HEADROOM {
+        live.full_since.get_or_insert(now);
+        return Delivery::Full;
+    }
+    deliver(device, frame, now)
+}
+
 struct Recent {
     from: String,
     command_id: String,
@@ -209,12 +250,38 @@ struct Recent {
     reply: CommandReply,
 }
 
+/// What a move of playback did, for its answer.
+#[derive(Debug, Clone)]
+struct Moved {
+    skipped_local_count: usize,
+    skipped_current_title: Option<String>,
+    sleep_timer_dropped: bool,
+}
+
+/// A move of playback waiting for the receiving device. It is carried out where the answer
+/// lands, so a controller that went away mid-move still leaves the music in one place.
+struct TransferCommit {
+    from_id: String,
+    to_id: String,
+    deadline: Instant,
+    expired: bool,
+    moved: Moved,
+    waiter: Option<oneshot::Sender<TransferResult>>,
+}
+
+enum PendingKind {
+    Command,
+    Transfer(TransferCommit),
+}
+
 struct Pending {
-    from: String,
     target: String,
     expires: Instant,
-    waiter: Option<oneshot::Sender<AckRequest>>,
+    kind: PendingKind,
 }
+
+/// A pending answer, by the device that sent the command and the command's id.
+type PendingKey = (String, String);
 
 #[derive(Default)]
 struct Bucket {
@@ -222,15 +289,22 @@ struct Bucket {
     active: Option<String>,
     active_revision: u64,
     recent: VecDeque<Recent>,
-    pending: HashMap<String, Pending>,
+    pending: HashMap<PendingKey, Pending>,
     sent_queue: HashMap<String, u64>,
+    changed: bool,
     flush_scheduled_at: Option<Instant>,
 }
 
 impl Bucket {
-    /// Asks for a `devices` event soon. A flush asked for long ago and never run (its request
-    /// was refused part way) is asked for again.
+    /// Something the devices show changed: a `devices` event goes out soon.
     fn mark_dirty(&mut self, effects: &mut Effects) {
+        self.changed = true;
+        self.schedule(effects);
+    }
+
+    /// Asks for a flush soon. A flush asked for long ago and never run (its request was refused
+    /// part way) is asked for again.
+    fn schedule(&mut self, effects: &mut Effects) {
         let now = Instant::now();
         let waiting = self
             .flush_scheduled_at
@@ -267,7 +341,7 @@ impl Bucket {
             self.active_revision += 1;
         }
         self.sent_queue.remove(id);
-        self.pending.retain(|_, p| p.target != id && p.from != id);
+        self.pending.retain(|(from, _), p| p.target != id && from != id);
         self.mark_dirty(effects);
     }
 
@@ -307,7 +381,7 @@ impl Bucket {
                 name: d.name.clone(),
                 platform: d.platform.clone(),
                 app_version: d.app_version.clone(),
-                online: true,
+                online: d.live.is_some(),
                 is_active: self.active.as_deref() == Some(id.as_str()),
                 revision: d.revision,
                 updated_at_server_ms: d.updated_at_ms,
@@ -331,17 +405,82 @@ impl Bucket {
         value
     }
 
-    fn remember_pending(&mut self, command_id: String, pending: Pending) {
+    fn remember_pending(&mut self, key: PendingKey, pending: Pending) {
         if self.pending.len() >= PENDING_ACKS
             && let Some(oldest) = self
                 .pending
                 .iter()
                 .min_by_key(|(_, p)| p.expires)
-                .map(|(id, _)| id.clone())
+                .map(|(key, _)| key.clone())
         {
             self.pending.remove(&oldest);
         }
-        self.pending.insert(command_id, pending);
+        self.pending.insert(key, pending);
+    }
+
+    fn name_of(&self, id: &str) -> String {
+        self.devices.get(id).map(|d| d.name.clone()).unwrap_or_default()
+    }
+
+    /// Tells the device that sent a command how it went.
+    fn relay_ack(
+        &mut self,
+        key: &PendingKey,
+        target: &str,
+        ok: bool,
+        code: Option<&str>,
+        message: Option<&str>,
+        now: Instant,
+    ) {
+        let (from, command_id) = key;
+        let event = sse(
+            "commandAck",
+            &json!({
+                "commandId": command_id,
+                "targetDeviceId": target,
+                "ok": ok,
+                "errorCode": code,
+                "message": message,
+                "serverNowMs": now_ms(),
+            }),
+        );
+        if let Some(sender) = self.devices.get_mut(from) {
+            deliver(sender, Frame::Event(event), now);
+        }
+    }
+
+    /// The receiving device started: it becomes the one playing, and the one before pauses.
+    fn commit_transfer(
+        &mut self,
+        commit: &TransferCommit,
+        next_id: &mut u64,
+        now: Instant,
+        effects: &mut Effects,
+    ) -> TransferResult {
+        self.active = Some(commit.to_id.clone());
+        self.active_revision += 1;
+        let to_name = self.name_of(&commit.to_id);
+        let mut paused = false;
+        if let Some(from) = self.devices.get_mut(&commit.from_id) {
+            *next_id += 1;
+            let event = system_command(
+                format!("s{:x}-{:x}", now_ms(), *next_id),
+                &commit.to_id,
+                &to_name,
+                json!({ "type": "pauseSystem", "reason": "transferred", "byDeviceName": to_name }),
+            );
+            paused = matches!(deliver(from, Frame::Event(event), now), Delivery::Sent);
+        }
+        self.mark_dirty(effects);
+        TransferResult {
+            ok: true,
+            error_code: None,
+            message: None,
+            skipped_local_count: commit.moved.skipped_local_count,
+            skipped_current_title: commit.moved.skipped_current_title.clone(),
+            sleep_timer_dropped: commit.moved.sleep_timer_dropped,
+            from_device_paused: paused,
+        }
     }
 }
 
@@ -509,6 +648,7 @@ impl ConnectHub {
                 full_since: None,
             });
             device.grace_until = None;
+            device.resync = false;
             let snapshot = bucket.payload(true, Some(&session.device_id));
             if let Some(device) = bucket.devices.get_mut(&session.device_id) {
                 deliver(device, Frame::Event(sse("snapshot", &snapshot)), now);
@@ -547,9 +687,10 @@ impl ConnectHub {
         value
     }
 
-    /// `session`'s device reports its playback. Pressing play (`explicitPlay`) makes it the
-    /// device that plays and pauses the one that played before.
-    pub fn publish(&self, session: &ConnectSession, report: PlaybackReport) -> Result<u64, ConnectError> {
+    /// `session`'s device reports its playback. A report that leaves out its queue, the queue's
+    /// revision, place or length, or the device's capabilities keeps the last ones. Pressing
+    /// play (`explicitPlay`) makes it the device that plays and pauses the one before.
+    pub fn publish(&self, session: &ConnectSession, request: ReportRequest) -> Result<u64, ConnectError> {
         let now = Instant::now();
         let mut effects = Effects::default();
         let revision = {
@@ -567,10 +708,21 @@ impl ConnectHub {
                 .devices
                 .get_mut(&session.device_id)
                 .ok_or(ConnectError::NotConnected)?;
-            let explicit = report.explicit_play;
-            let mut next = report.bounded();
+            let explicit = request.report.explicit_play;
+            let mut next = request.report.bounded();
             next.explicit_play = false;
-            if !next.carries_queue() && next.queue_revision == device.report.queue_revision {
+            let carries = next.carries_queue();
+            let before = &device.report;
+            next.queue_revision = request.queue_revision.unwrap_or(before.queue_revision);
+            next.queue_count = request.queue_count.unwrap_or(before.queue_count);
+            next.queue_window_offset =
+                request
+                    .queue_window_offset
+                    .unwrap_or(if carries { 0 } else { before.queue_window_offset });
+            next.capabilities = request
+                .capabilities
+                .unwrap_or_else(|| before.capabilities.clone());
+            if !carries && next.queue_revision == device.report.queue_revision {
                 next.queue_track_ids = device.report.queue_track_ids.take();
                 next.local_track_offsets = device.report.local_track_offsets.take();
                 next.queue_tracks = device.report.queue_tracks.take();
@@ -624,7 +776,8 @@ impl ConnectHub {
     }
 
     /// Sends `request.action` from `session`'s device to another of the same person's devices.
-    /// A retry of a command already sent gets the same answer and is not sent again.
+    /// A retry of a command already delivered gets the same answer and is not sent again; one
+    /// that could not be delivered is tried again.
     pub fn command(
         &self,
         session: &ConnectSession,
@@ -688,31 +841,30 @@ impl ConnectHub {
             {
                 bucket.end_stream(&request.target_device_id, streams, now, &mut effects);
             }
-            if accepted {
-                bucket.remember_pending(
-                    command_id.to_string(),
-                    Pending {
-                        from: session.device_id.clone(),
-                        target: request.target_device_id.clone(),
-                        expires: now + COMMAND_TTL,
-                        waiter: None,
-                    },
-                );
-            }
             let reply = CommandReply {
                 accepted,
                 command_id: command_id.to_string(),
                 error_code,
             };
-            if bucket.recent.len() >= RECENT_COMMANDS {
-                bucket.recent.pop_front();
+            if accepted {
+                bucket.remember_pending(
+                    (session.device_id.clone(), command_id.to_string()),
+                    Pending {
+                        target: request.target_device_id.clone(),
+                        expires: now + COMMAND_TTL,
+                        kind: PendingKind::Command,
+                    },
+                );
+                if bucket.recent.len() >= RECENT_COMMANDS {
+                    bucket.recent.pop_front();
+                }
+                bucket.recent.push_back(Recent {
+                    from: session.device_id.clone(),
+                    command_id: command_id.to_string(),
+                    at: now,
+                    reply: reply.clone(),
+                });
             }
-            bucket.recent.push_back(Recent {
-                from: session.device_id.clone(),
-                command_id: command_id.to_string(),
-                at: now,
-                reply: reply.clone(),
-            });
             reply
         };
         self.apply(&session.username, effects);
@@ -720,57 +872,118 @@ impl ConnectHub {
     }
 
     /// The device a command went to says how it went. Only that device may answer it; the
-    /// answer goes to the device that sent the command. False when nothing waited for it.
-    pub fn ack(&self, session: &ConnectSession, ack: &AckRequest) -> bool {
+    /// answer goes to the device that sent the command. An answer to a move of playback carries
+    /// the move out here, whether or not the request that asked for it is still waiting.
+    pub fn ack(&self, session: &ConnectSession, ack: &AckRequest) -> AckOutcome {
         let now = Instant::now();
         let mut effects = Effects::default();
-        let relayed = {
+        let outcome = {
             let mut guard = self.inner.state.lock();
-            let HubState { buckets, streams, .. } = &mut *guard;
+            let HubState {
+                buckets,
+                streams,
+                next_id,
+            } = &mut *guard;
             let Some(bucket) = buckets.get_mut(&session.username) else {
-                return false;
+                return AckOutcome::Unknown;
             };
             bucket.prune(now, streams, &mut effects);
-            let matches = bucket
+            let Some(key) = bucket
                 .pending
-                .get(&ack.command_id)
-                .is_some_and(|p| p.target == session.device_id);
-            if !matches {
-                return false;
-            }
-            let Some(pending) = bucket.pending.remove(&ack.command_id) else {
-                return false;
+                .iter()
+                .find(|((from, id), p)| {
+                    *id == ack.command_id
+                        && p.target == session.device_id
+                        && ack.from_device_id.as_ref().is_none_or(|sender| sender == from)
+                })
+                .map(|(key, _)| key.clone())
+            else {
+                return AckOutcome::Unknown;
             };
-            let event = sse(
-                "commandAck",
-                &json!({
-                    "commandId": ack.command_id,
-                    "targetDeviceId": session.device_id,
-                    "ok": ack.ok,
-                    "errorCode": ack.error_code,
-                    "message": ack.message,
-                    "serverNowMs": now_ms(),
-                }),
-            );
-            if let Some(sender) = bucket.devices.get_mut(&pending.from) {
-                deliver(sender, Frame::Event(event), now);
+            let Some(pending) = bucket.pending.remove(&key) else {
+                return AckOutcome::Unknown;
+            };
+            match pending.kind {
+                PendingKind::Command => {
+                    bucket.relay_ack(
+                        &key,
+                        &session.device_id,
+                        ack.ok,
+                        ack.error_code.as_deref(),
+                        ack.message.as_deref(),
+                        now,
+                    );
+                    AckOutcome::Relayed
+                }
+                PendingKind::Transfer(commit) if commit.expired || now > commit.deadline => {
+                    bucket.relay_ack(
+                        &key,
+                        &session.device_id,
+                        false,
+                        Some("transfer_expired"),
+                        None,
+                        now,
+                    );
+                    if ack.ok {
+                        let from_name = bucket.name_of(&commit.from_id);
+                        if let Some(late) = bucket.devices.get_mut(&session.device_id) {
+                            *next_id += 1;
+                            let event = system_command(
+                                format!("s{:x}-{:x}", now_ms(), *next_id),
+                                &commit.from_id,
+                                &from_name,
+                                json!({ "type": "pauseSystem", "reason": "transfer_expired", "byDeviceName": from_name }),
+                            );
+                            deliver(late, Frame::Event(event), now);
+                        }
+                    }
+                    AckOutcome::Expired
+                }
+                PendingKind::Transfer(mut commit) => {
+                    let result = if ack.ok {
+                        bucket.commit_transfer(&commit, next_id, now, &mut effects)
+                    } else {
+                        TransferResult {
+                            ok: false,
+                            error_code: Some(
+                                ack.error_code
+                                    .clone()
+                                    .unwrap_or_else(|| "target_failed".to_string()),
+                            ),
+                            message: ack.message.clone(),
+                            skipped_local_count: commit.moved.skipped_local_count,
+                            skipped_current_title: commit.moved.skipped_current_title.clone(),
+                            sleep_timer_dropped: commit.moved.sleep_timer_dropped,
+                            from_device_paused: false,
+                        }
+                    };
+                    bucket.relay_ack(
+                        &key,
+                        &session.device_id,
+                        ack.ok,
+                        ack.error_code.as_deref(),
+                        ack.message.as_deref(),
+                        now,
+                    );
+                    if let Some(waiter) = commit.waiter.take() {
+                        let _ = waiter.send(result);
+                    }
+                    AckOutcome::Relayed
+                }
             }
-            if let Some(waiter) = pending.waiter {
-                let _ = waiter.send(ack.clone());
-            }
-            true
         };
         self.apply(&session.username, effects);
-        relayed
+        outcome
     }
 
     /// Moves playback from one device to another of the same person's. Nothing is paused until
-    /// the receiving device says it took the queue, so music never stops for a device that is
-    /// asleep, cannot play the songs, or is not there.
+    /// the receiving device says it started, and that answer carries the move out on its own,
+    /// so music never stops for a device that is asleep, cannot play the songs, or is not there,
+    /// and never plays in two places because the asking device went away.
     #[allow(
         clippy::disallowed_methods,
         clippy::disallowed_types,
-        reason = "one request's bounded wait (2.5 s) for its own target's acknowledgement; registered under the hub lock and awaited after it is let go, never under a gate root"
+        reason = "one request's bounded wait (2.5 s) for its own target's answer; registered under the hub lock and awaited after it is let go, never under a gate root"
     )]
     pub async fn transfer(
         &self,
@@ -779,7 +992,7 @@ impl ConnectHub {
     ) -> Result<TransferResult, ConnectError> {
         let now = Instant::now();
         let mut effects = Effects::default();
-        let (rx, command_id, from_id, plan) = {
+        let (mut rx, key) = {
             let mut guard = self.inner.state.lock();
             let HubState {
                 buckets,
@@ -818,7 +1031,7 @@ impl ConnectHub {
             if !to.report.capabilities.can_receive_playback {
                 return Ok(TransferResult::refused("target_cannot_play"));
             }
-            let plan = match plan_transfer(
+            let mut plan = match plan_transfer(
                 &from.report,
                 &to.report.capabilities,
                 from.updated_at_ms,
@@ -829,13 +1042,13 @@ impl ConnectHub {
                 Ok(plan) => plan,
                 Err(code) => return Ok(TransferResult::refused(code)),
             };
+            if let Some(action) = plan.action.as_object_mut() {
+                let expires_ms = now_ms() + TRANSFER_WAIT.as_millis() as i64;
+                action.insert("expiresAtServerMs".into(), json!(expires_ms));
+            }
             *next_id += 1;
             let command_id = format!("t{:x}-{:x}", now_ms(), *next_id);
-            let caller_name = bucket
-                .devices
-                .get(&session.device_id)
-                .map(|d| d.name.clone())
-                .unwrap_or_default();
+            let caller_name = bucket.name_of(&session.device_id);
             let event = system_command(
                 command_id.clone(),
                 &session.device_id,
@@ -848,76 +1061,56 @@ impl ConnectHub {
             if !matches!(deliver(target, Frame::Event(event), now), Delivery::Sent) {
                 return Ok(TransferResult::refused("target_unresponsive"));
             }
-            let (tx, rx) = oneshot::channel::<AckRequest>();
+            let (tx, rx) = oneshot::channel::<TransferResult>();
+            let key = (session.device_id.clone(), command_id);
             bucket.remember_pending(
-                command_id.clone(),
+                key.clone(),
                 Pending {
-                    from: session.device_id.clone(),
                     target: request.to_device_id.clone(),
                     expires: now + COMMAND_TTL,
-                    waiter: Some(tx),
+                    kind: PendingKind::Transfer(TransferCommit {
+                        from_id,
+                        to_id: request.to_device_id.clone(),
+                        deadline: now + TRANSFER_WAIT,
+                        expired: false,
+                        moved: Moved {
+                            skipped_local_count: plan.skipped_local_count,
+                            skipped_current_title: plan.skipped_current_title,
+                            sleep_timer_dropped: plan.sleep_timer_dropped,
+                        },
+                        waiter: Some(tx),
+                    }),
                 },
             );
-            (rx, command_id, from_id, plan)
+            (rx, key)
         };
         self.apply(&session.username, effects);
 
-        let answered = tokio::time::timeout(TRANSFER_WAIT, rx).await;
-        let mut effects = Effects::default();
-        let result = {
+        if let Ok(Ok(result)) = tokio::time::timeout(TRANSFER_WAIT, &mut rx).await {
+            return Ok(result);
+        }
+        let still_waiting = {
             let mut guard = self.inner.state.lock();
-            let HubState { buckets, next_id, .. } = &mut *guard;
-            let bucket = buckets.get_mut(&session.username);
-            match (answered, bucket) {
-                (Ok(Ok(ack)), Some(bucket)) if ack.ok => {
-                    bucket.active = Some(request.to_device_id.clone());
-                    bucket.active_revision += 1;
-                    let to_name = bucket
-                        .devices
-                        .get(&request.to_device_id)
-                        .map(|d| d.name.clone())
-                        .unwrap_or_default();
-                    let mut paused = false;
-                    if let Some(from) = bucket.devices.get_mut(&from_id) {
-                        *next_id += 1;
-                        let event = system_command(
-                            format!("s{:x}-{:x}", now_ms(), *next_id),
-                            &request.to_device_id,
-                            &to_name,
-                            json!({ "type": "pauseSystem", "reason": "transferred", "byDeviceName": to_name }),
-                        );
-                        paused = matches!(deliver(from, Frame::Event(event), Instant::now()), Delivery::Sent);
-                    }
-                    bucket.mark_dirty(&mut effects);
-                    TransferResult {
-                        ok: true,
-                        error_code: None,
-                        message: None,
-                        skipped_local_count: plan.skipped_local_count,
-                        skipped_current_title: plan.skipped_current_title,
-                        sleep_timer_dropped: plan.sleep_timer_dropped,
-                        from_device_paused: paused,
-                    }
+            match guard
+                .buckets
+                .get_mut(&session.username)
+                .and_then(|bucket| bucket.pending.get_mut(&key))
+            {
+                Some(Pending {
+                    kind: PendingKind::Transfer(commit),
+                    ..
+                }) => {
+                    commit.expired = true;
+                    commit.waiter = None;
+                    true
                 }
-                (Ok(Ok(ack)), _) => TransferResult {
-                    ok: false,
-                    error_code: Some(ack.error_code.unwrap_or_else(|| "target_failed".to_string())),
-                    message: ack.message,
-                    skipped_local_count: plan.skipped_local_count,
-                    skipped_current_title: plan.skipped_current_title,
-                    sleep_timer_dropped: plan.sleep_timer_dropped,
-                    from_device_paused: false,
-                },
-                (_, bucket) => {
-                    if let Some(bucket) = bucket {
-                        bucket.pending.remove(&command_id);
-                    }
-                    TransferResult::refused("target_unresponsive")
-                }
+                _ => false,
             }
         };
-        self.apply(&session.username, effects);
-        Ok(result)
+        if !still_waiting && let Ok(result) = rx.try_recv() {
+            return Ok(result);
+        }
+        Ok(TransferResult::refused("target_unresponsive"))
     }
 
     /// `session`'s device signs off: it leaves the list at once.
@@ -1069,7 +1262,9 @@ impl ConnectHub {
         self.apply(username, effects);
     }
 
-    /// Sends one `devices` event to every stream of `username`.
+    /// Sends a `devices` event to every stream of `username` when something changed, and the
+    /// full view to any device whose last update did not fit. A device with a full queue gets
+    /// its resync alone; the others are not sent everything again.
     fn flush(&self, username: &str) {
         let now = Instant::now();
         let mut effects = Effects::default();
@@ -1081,24 +1276,38 @@ impl ConnectHub {
             };
             bucket.flush_scheduled_at = None;
             bucket.prune(now, streams, &mut effects);
-            let payload = bucket.payload(false, None);
-            let event = sse("devices", &payload);
-            let mut dropped = false;
+            let changed = std::mem::take(&mut bucket.changed);
+            let update = changed.then(|| sse("devices", &bucket.payload(false, None)));
+            let full = bucket
+                .devices
+                .values()
+                .any(|d| d.resync)
+                .then(|| sse("devices", &bucket.payload(true, None)));
+            let mut retry = false;
             let mut stalled = Vec::new();
             for (id, device) in bucket.devices.iter_mut() {
-                if matches!(deliver(device, Frame::Event(event.clone()), now), Delivery::Full) {
-                    dropped = true;
-                    if device.stalled(now) {
-                        stalled.push(id.clone());
+                let frame = match (&full, &update) {
+                    (Some(full), _) if device.resync => full.clone(),
+                    (_, Some(update)) => update.clone(),
+                    _ => continue,
+                };
+                match deliver_update(device, Frame::Event(frame), now) {
+                    Delivery::Sent => device.resync = false,
+                    Delivery::Full => {
+                        device.resync = true;
+                        retry = true;
+                        if device.stalled(now) {
+                            stalled.push(id.clone());
+                        }
                     }
+                    Delivery::Gone => {}
                 }
             }
             for id in stalled {
                 bucket.end_stream(&id, streams, now, &mut effects);
             }
-            if dropped {
-                bucket.sent_queue.clear();
-                bucket.mark_dirty(&mut effects);
+            if retry {
+                bucket.schedule(&mut effects);
             }
         }
         self.apply(username, effects);

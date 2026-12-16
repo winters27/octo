@@ -7,4 +7,4 @@ pub mod types;
 #[cfg(test)]
 mod tests;
 
-pub use hub::{ConnectError, ConnectHub, ConnectSession, OpenRefusal, Subscription};
+pub use hub::{AckOutcome, ConnectError, ConnectHub, ConnectSession, OpenRefusal, Subscription};

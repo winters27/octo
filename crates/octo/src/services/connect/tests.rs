@@ -6,12 +6,12 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::hub::{
-    COALESCE, ConnectError, ConnectHub, ConnectSession, GRACE, OpenRefusal, STREAMS_PER_USER, Subscription,
-    TRANSFER_WAIT, plan_transfer,
+    AckOutcome, COALESCE, ConnectError, ConnectHub, ConnectSession, GRACE, OpenRefusal, STREAMS_PER_USER,
+    Subscription, TRANSFER_WAIT, plan_transfer,
 };
 use super::types::{
     AckRequest, ClientConnectAction, CommandRequest, DeviceCapabilities, NowPlayingTrack, PlaybackReport,
-    QueueTrackSummary, TrackKind, TransferRequest,
+    QueueTrackSummary, ReportRequest, TrackKind, TransferRequest,
 };
 
 fn session(user: &str, device: &str) -> ConnectSession {
@@ -97,10 +97,176 @@ fn command(target: &str, id: &str, action: ClientConnectAction) -> CommandReques
 fn ack(id: &str, ok: bool) -> AckRequest {
     AckRequest {
         command_id: id.to_string(),
+        from_device_id: None,
         ok,
         error_code: None,
         message: None,
     }
+}
+
+fn move_to(to: &str) -> TransferRequest {
+    TransferRequest {
+        from_device_id: None,
+        to_device_id: to.into(),
+        play: true,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_answer_stops_the_late_starter_and_the_music_stays_put() {
+    let hub = ConnectHub::new(512);
+    let mut pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
+    let mut phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
+    hub.publish(&session("sam", "pc"), playing(&["a"], 0).into())
+        .expect("reports");
+    hub.publish(&session("sam", "phone"), receiver().into())
+        .expect("reports");
+    let result = hub
+        .transfer(&session("sam", "pc"), &move_to("phone"))
+        .await
+        .expect("answered");
+    assert_eq!(result.error_code.as_deref(), Some("target_unresponsive"));
+    let load = next_named(&mut phone, "command", SOON)
+        .await
+        .expect("the queue came");
+    assert!(load["action"]["expiresAtServerMs"].as_i64().is_some());
+    let id = load["commandId"].as_str().expect("an id").to_string();
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &ack(&id, true)),
+        AckOutcome::Expired
+    );
+    let stop = next_named(&mut phone, "command", SOON)
+        .await
+        .expect("told to stop");
+    assert_eq!(stop["action"]["reason"], "transfer_expired");
+    assert!(next_named(&mut pc, "command", SOON).await.is_none());
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "pc");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_move_finishes_even_when_the_asking_device_went_away() {
+    let hub = ConnectHub::new(512);
+    let mut pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
+    let mut phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
+    hub.publish(&session("sam", "pc"), playing(&["a"], 0).into())
+        .expect("reports");
+    hub.publish(&session("sam", "phone"), receiver().into())
+        .expect("reports");
+    let asking = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.transfer(&session("sam", "phone"), &move_to("phone")).await })
+    };
+    let load = next_named(&mut phone, "command", SOON)
+        .await
+        .expect("the queue came");
+    asking.abort();
+    let _ = asking.await;
+    let id = load["commandId"].as_str().expect("an id").to_string();
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &ack(&id, true)),
+        AckOutcome::Relayed
+    );
+    let pause = next_named(&mut pc, "command", SOON).await.expect("the pc pauses");
+    assert_eq!(pause["action"]["reason"], "transferred");
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "phone");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_command_that_never_arrived_can_be_sent_again() {
+    let hub = ConnectHub::new(512);
+    let _phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
+    let request = command("pc", "same", ClientConnectAction::Play);
+    let first = hub.command(&session("sam", "phone"), &request).expect("answered");
+    assert_eq!(first.error_code.as_deref(), Some("target_offline"));
+    let mut pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
+    let again = hub.command(&session("sam", "phone"), &request).expect("answered");
+    assert!(again.accepted);
+    assert!(next_named(&mut pc, "command", SOON).await.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_controllers_with_the_same_id_each_get_their_own_answer() {
+    let hub = ConnectHub::new(512);
+    let mut phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
+    let mut tablet = hub.open(&session("sam", "tablet"), "Tablet").expect("opens");
+    let _pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
+    for from in ["phone", "tablet"] {
+        let reply = hub
+            .command(
+                &session("sam", from),
+                &command("pc", "1", ClientConnectAction::Next),
+            )
+            .expect("answered");
+        assert!(reply.accepted);
+    }
+    let to_tablet = AckRequest {
+        from_device_id: Some("tablet".into()),
+        ..ack("1", true)
+    };
+    assert_eq!(hub.ack(&session("sam", "pc"), &to_tablet), AckOutcome::Relayed);
+    assert!(next_named(&mut tablet, "commandAck", SOON).await.is_some());
+    assert!(next_named(&mut phone, "commandAck", SOON).await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_report_that_leaves_things_out_keeps_them() {
+    let hub = ConnectHub::new(512);
+    let _phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
+    let mut first = playing(&["a", "b", "c"], 2);
+    first.queue_window_offset = 10;
+    first.queue_index = Some(12);
+    hub.publish(&session("sam", "phone"), first.into())
+        .expect("reports");
+    let short = ReportRequest {
+        report: PlaybackReport {
+            playing: false,
+            position_ms: 5,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    hub.publish(&session("sam", "phone"), short).expect("reports");
+    let row = hub.devices("sam")["devices"][0].clone();
+    assert_eq!(row["playing"], false);
+    assert_eq!(row["capabilities"]["canReceivePlayback"], true);
+    assert_eq!(row["queueWindowOffset"], 10);
+    assert_eq!(row["queueRevision"], 1);
+    assert_eq!(row["queueTrackIds"], json!(["a", "b", "c"]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_device_reconnecting_shows_as_offline_until_it_is_back() {
+    let hub = ConnectHub::new(512);
+    let _pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
+    let phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
+    drop(phone);
+    let devices = hub.devices("sam");
+    let phone_row = devices["devices"]
+        .as_array()
+        .and_then(|d| d.iter().find(|row| row["deviceId"] == "phone").cloned())
+        .expect("still listed");
+    assert_eq!(phone_row["online"], false);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_backed_up_stream_still_takes_commands() {
+    let hub = ConnectHub::new(512);
+    let _pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
+    let _phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
+    for i in 0..60 {
+        let mut report = playing(&["a"], 0);
+        report.position_ms = i;
+        hub.publish(&session("sam", "phone"), report.into())
+            .expect("reports");
+        tokio::time::sleep(COALESCE * 2).await;
+    }
+    let reply = hub
+        .command(
+            &session("sam", "phone"),
+            &command("pc", "late", ClientConnectAction::Pause),
+        )
+        .expect("answered");
+    assert!(reply.accepted, "{reply:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -159,18 +325,23 @@ async fn a_command_reaches_only_its_target_and_its_answer_only_the_sender() {
     assert_eq!(got["fromDeviceName"], "Phone");
     assert!(next_named(&mut tablet, "command", SOON).await.is_none());
 
-    assert!(
-        !hub.ack(&session("sam", "tablet"), &ack("c1", true)),
+    assert_eq!(
+        hub.ack(&session("sam", "tablet"), &ack("c1", true)),
+        AckOutcome::Unknown,
         "only the target answers"
     );
-    assert!(hub.ack(&session("sam", "pc"), &ack("c1", true)));
+    assert_eq!(
+        hub.ack(&session("sam", "pc"), &ack("c1", true)),
+        AckOutcome::Relayed
+    );
     let answer = next_named(&mut phone, "commandAck", SOON)
         .await
         .expect("the phone hears back");
     assert_eq!(answer["commandId"], "c1");
     assert_eq!(answer["ok"], true);
-    assert!(
-        !hub.ack(&session("sam", "pc"), &ack("c1", true)),
+    assert_eq!(
+        hub.ack(&session("sam", "pc"), &ack("c1", true)),
+        AckOutcome::Unknown,
         "an answer counts once"
     );
 }
@@ -192,12 +363,12 @@ async fn a_retried_command_is_answered_again_but_sent_once() {
 async fn a_device_without_a_stream_cannot_report() {
     let hub = ConnectHub::new(512);
     assert_eq!(
-        hub.publish(&session("sam", "ghost"), receiver()),
+        hub.publish(&session("sam", "ghost"), receiver().into()),
         Err(ConnectError::NotConnected)
     );
     let _pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
     assert_eq!(
-        hub.publish(&session("sam", "ghost"), receiver()),
+        hub.publish(&session("sam", "ghost"), receiver().into()),
         Err(ConnectError::NotConnected)
     );
 }
@@ -207,11 +378,12 @@ async fn pressing_play_on_a_second_device_pauses_the_first() {
     let hub = ConnectHub::new(512);
     let mut pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
     let _phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
-    hub.publish(&session("sam", "pc"), playing(&["a", "b"], 0))
+    hub.publish(&session("sam", "pc"), playing(&["a", "b"], 0).into())
         .expect("reports");
     let mut pressed = playing(&["c"], 0);
     pressed.explicit_play = true;
-    hub.publish(&session("sam", "phone"), pressed).expect("reports");
+    hub.publish(&session("sam", "phone"), pressed.into())
+        .expect("reports");
     let pause = next_named(&mut pc, "command", SOON)
         .await
         .expect("the pc is told");
@@ -226,9 +398,9 @@ async fn earbuds_resuming_never_take_over() {
     let hub = ConnectHub::new(512);
     let mut pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
     let _phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
-    hub.publish(&session("sam", "pc"), playing(&["a"], 0))
+    hub.publish(&session("sam", "pc"), playing(&["a"], 0).into())
         .expect("reports");
-    hub.publish(&session("sam", "phone"), playing(&["c"], 0))
+    hub.publish(&session("sam", "phone"), playing(&["c"], 0).into())
         .expect("reports");
     assert!(next_named(&mut pc, "command", SOON).await.is_none());
     assert_eq!(hub.devices("sam")["activeDeviceId"], "pc");
@@ -311,9 +483,9 @@ async fn moving_playback_pauses_the_old_device_only_once_the_new_one_started() {
     let hub = ConnectHub::new(512);
     let mut pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
     let mut phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
-    hub.publish(&session("sam", "pc"), playing(&["a", "b", "c"], 1))
+    hub.publish(&session("sam", "pc"), playing(&["a", "b", "c"], 1).into())
         .expect("reports");
-    hub.publish(&session("sam", "phone"), receiver())
+    hub.publish(&session("sam", "phone"), receiver().into())
         .expect("reports");
 
     let moving = {
@@ -342,7 +514,10 @@ async fn moving_playback_pauses_the_old_device_only_once_the_new_one_started() {
             .is_none()
     );
     let id = load["commandId"].as_str().expect("an id").to_string();
-    assert!(hub.ack(&session("sam", "phone"), &ack(&id, true)));
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &ack(&id, true)),
+        AckOutcome::Relayed
+    );
     let result = moving.await.expect("ran").expect("answered");
     assert!(result.ok);
     assert!(result.from_device_paused);
@@ -358,9 +533,9 @@ async fn a_device_that_never_answers_leaves_the_music_playing_where_it_was() {
     let hub = ConnectHub::new(512);
     let mut pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
     let _phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
-    hub.publish(&session("sam", "pc"), playing(&["a"], 0))
+    hub.publish(&session("sam", "pc"), playing(&["a"], 0).into())
         .expect("reports");
-    hub.publish(&session("sam", "phone"), receiver())
+    hub.publish(&session("sam", "phone"), receiver().into())
         .expect("reports");
     let result = hub
         .transfer(
@@ -442,7 +617,7 @@ async fn a_dropped_connection_stays_listed_for_the_grace_then_leaves() {
 async fn reconnecting_within_the_grace_keeps_the_device() {
     let hub = ConnectHub::new(512);
     let phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
-    hub.publish(&session("sam", "phone"), playing(&["a"], 0))
+    hub.publish(&session("sam", "phone"), playing(&["a"], 0).into())
         .expect("reports");
     drop(phone);
     tokio::time::sleep(GRACE / 2).await;
@@ -518,7 +693,7 @@ async fn the_queue_goes_out_again_only_when_it_changed() {
     let hub = ConnectHub::new(512);
     let mut pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
     let _phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
-    hub.publish(&session("sam", "phone"), playing(&["a", "b"], 0))
+    hub.publish(&session("sam", "phone"), playing(&["a", "b"], 0).into())
         .expect("reports");
     let with_queue = next_named(&mut pc, "devices", SOON).await.expect("an update");
     let phone_row = |v: &Value| {
@@ -531,7 +706,8 @@ async fn the_queue_goes_out_again_only_when_it_changed() {
     let mut seek = playing(&["a", "b"], 0);
     seek.queue_track_ids = None;
     seek.position_ms = 90_000;
-    hub.publish(&session("sam", "phone"), seek).expect("reports");
+    hub.publish(&session("sam", "phone"), seek.into())
+        .expect("reports");
     let without = next_named(&mut pc, "devices", SOON).await.expect("an update");
     assert_eq!(phone_row(&without)["positionMs"], 90_000);
     assert!(phone_row(&without).get("queueTrackIds").is_none());

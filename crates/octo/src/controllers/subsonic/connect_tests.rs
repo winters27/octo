@@ -21,7 +21,11 @@ async fn navidrome() -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .respond_with(|request: &MockRequest| {
-            if query_of(request).get("t").map(String::as_str) != Some("good") {
+            let query = query_of(request);
+            let signed_in = query.get("t").map(String::as_str) == Some("good")
+                || query.get("jwt").is_some_and(|jwt| jwt.ends_with(".good"))
+                || query.get("apiKey").is_some();
+            if !signed_in {
                 return navidrome_json(NAVIDROME_WRONG_PASSWORD);
             }
             match request.url.path() {
@@ -177,6 +181,79 @@ async fn the_extension_is_listed() {
         .filter_map(|e| e["name"].as_str().map(str::to_string))
         .collect();
     assert!(names.iter().any(|n| n == "octoConnect"), "{names:?}");
+}
+
+/// A Navidrome token whose payload is `claims`; the stand-in Navidrome accepts it.
+fn token(claims: Value) -> String {
+    use base64::Engine;
+    let encode = |text: String| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text);
+    format!(
+        "{}.{}.good",
+        encode(r#"{"alg":"HS256","typ":"JWT"}"#.to_string()),
+        encode(claims.to_string())
+    )
+}
+
+async fn stream_for(app: &App, query: &str) -> axum::response::Response {
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "/rest/octoConnectEvents?{query}&v=1.16.1&c=octo-test&f=json"
+        ))
+        .header(DEVICE.0, DEVICE.1)
+        .body(Body::empty())
+        .expect("a request");
+    app.clone().oneshot(request).await.expect("answered")
+}
+
+#[tokio::test]
+async fn a_navidrome_token_signs_in_as_its_subject() {
+    let h = harness().await;
+    let response = stream_for(&h.app, &format!("jwt={}", token(json!({ "sub": "sam" })))).await;
+    assert_eq!(
+        response.headers()["content-type"].to_str().ok(),
+        Some("text/event-stream")
+    );
+    let listed = h.state.connect.devices("sam");
+    assert_eq!(listed["devices"].as_array().map(Vec::len), Some(1), "{listed}");
+    drop(response);
+}
+
+#[tokio::test]
+async fn a_token_without_a_subject_opens_nothing() {
+    let h = harness().await;
+    let response = stream_for(&h.app, &format!("jwt={}", token(json!({ "sub": "" })))).await;
+    let body = response.into_body().collect().await.expect("a body").to_bytes();
+    let answer: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(answer["subsonic-response"]["error"]["code"], 40);
+    assert_eq!(h.state.connect.open_streams(), 0);
+}
+
+#[tokio::test]
+async fn a_name_and_an_api_key_together_are_refused() {
+    let h = harness().await;
+    let response = stream_for(&h.app, "u=alex&apiKey=sams-key").await;
+    let body = response.into_body().collect().await.expect("a body").to_bytes();
+    let answer: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(answer["subsonic-response"]["error"]["code"], 43);
+    assert_eq!(h.state.connect.open_streams(), 0);
+}
+
+#[tokio::test]
+async fn two_people_never_see_each_others_devices() {
+    let h = harness().await;
+    let sam = stream_for(&h.app, "u=sam&t=good&s=salt").await;
+    let alex = stream_for(&h.app, "u=alex&t=good&s=salt").await;
+    for (who, other) in [("sam", "alex"), ("alex", "sam")] {
+        let listed = h.state.connect.devices(who);
+        assert_eq!(
+            listed["devices"].as_array().map(Vec::len),
+            Some(1),
+            "{who}: {listed}"
+        );
+        assert!(h.state.connect.devices(other)["devices"][0]["deviceId"] != listed["devices"][0]["deviceId"]);
+    }
+    drop((sam, alex));
 }
 
 #[test]

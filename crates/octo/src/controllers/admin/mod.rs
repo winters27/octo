@@ -283,6 +283,10 @@ mod admin_downloads_tests;
 mod accounts_tests;
 
 #[cfg(test)]
+#[path = "connect_revocation_tests.rs"]
+mod connect_revocation_tests;
+
+#[cfg(test)]
 #[path = "backup_tests.rs"]
 mod backup_tests;
 
