@@ -52,12 +52,14 @@ pub struct LocalPort(pub u16);
 
 /// Whether a path is a file both ports serve because the dashboard and the Family pages draw
 /// with it: the logo under `/Assets`, the pages' font under `/fonts`, the sign-in look and the
-/// store marks under `/brand` and the Get the apps table at `/apps.js`.
+/// store marks under `/brand`, the Get the apps table at `/apps.js`, and the words loader and
+/// catalogs under `/i18n`.
 fn is_shared_path(path: &str) -> bool {
     has_segment_prefix(path, &["assets"])
         || has_segment_prefix(path, &["fonts"])
         || has_segment_prefix(path, &["brand"])
         || is_exact_path(path, &["apps.js"])
+        || has_segment_prefix(path, &["i18n"])
 }
 
 /// The dashboard's own files the Family pages, on the main port, load: its stylesheet, the
@@ -208,7 +210,7 @@ mod tests {
 
     #[test]
     fn the_admin_port_serves_only_the_dashboard() {
-        let cases: [(u16, &str, u16); 48] = [
+        let cases: [(u16, &str, u16); 55] = [
             (5275, "/brand/signin.css", 0),
             (8080, "/brand/signin.css", 0),
             (5275, "/brand/grain.png", 0),
@@ -257,6 +259,13 @@ mod tests {
             (8080, "/admin/listening.json", 404),
             (8080, "/dashboard/admin.css", 404),
             (5275, "/family/family.css", 404),
+            (5275, "/i18n/shared/en.json", 0),
+            (8080, "/i18n/shared/en.json", 0),
+            (5275, "/i18n/admin/ru.json", 0),
+            (5275, "//I18N//i18n.js", 0),
+            (5275, "/i18nx/shared/en.json", 404),
+            (5275, "/i18n.js", 404),
+            (8080, "/i18n/i18n.js", 0),
         ];
         for (local_port, path, answered) in cases {
             let refused = refuse(&Method::GET, path, Some(local_port), 5275);

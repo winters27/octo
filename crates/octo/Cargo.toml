@@ -73,6 +73,7 @@ rustix.workspace = true
 [dev-dependencies]
 insta.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+octo-core = { workspace = true, features = ["pseudo-lang"] }
 octo-media = { workspace = true, features = ["fixtures"] }
 wiremock.workspace = true
 

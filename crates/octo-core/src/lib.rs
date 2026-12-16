@@ -5,6 +5,7 @@ pub mod common;
 pub mod config;
 pub mod family;
 pub mod fingerprint;
+pub mod i18n;
 pub mod json;
 pub mod last_fm;
 pub mod library;

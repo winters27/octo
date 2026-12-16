@@ -35,7 +35,8 @@ use crate::app::AppState;
 use crate::middleware::admin_sign_in_gate::GateState;
 use crate::middleware::{
     admin_guard, admin_headers, admin_port_split, admin_sign_in_gate, bpm_fill, client_address, cors,
-    exception, family_gate, forwarded, heart_marks, path_canon, request_log, serve_context, size_flag,
+    exception, family_gate, forwarded, heart_marks, language, path_canon, request_log, serve_context,
+    size_flag,
 };
 use crate::services::you_tube::stream_size_warmer;
 
@@ -86,6 +87,7 @@ pub fn build_with_port(state: AppState, routes: RouteSet, admin_port: u16) -> Ap
     let service = ServiceBuilder::new()
         // Outermost: every gate below and the router read the same spelling of the path.
         .layer(from_fn(path_canon::path_canon))
+        .layer(from_fn(language::language))
         // Next, so the gates and every handler find who is asking already worked out, on both
         // listeners and in every test app.
         .layer(from_fn_with_state(client_state, client_address::client_address))
