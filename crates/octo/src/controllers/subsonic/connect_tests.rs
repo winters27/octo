@@ -256,6 +256,225 @@ async fn two_people_never_see_each_others_devices() {
     drop((sam, alex));
 }
 
+#[tokio::test]
+async fn connect_extension_lists_1_and_2() {
+    let h = harness().await;
+    let reply = get(
+        &h.app,
+        &format!(
+            "/rest/getOpenSubsonicExtensions?{}&f=json",
+            auth("sam", "good", "octo-test")
+        ),
+    )
+    .await;
+    let connect = reply.envelope()["openSubsonicExtensions"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|e| e["name"] == "octoConnect")
+        .cloned()
+        .expect("listed");
+    assert_eq!(connect["versions"], json!([1, 2]), "{connect}");
+}
+
+#[test]
+fn connect_endpoints_are_in_every_list() {
+    use octo_core::family::endpoints::{EndpointClass, rest_class};
+    assert!(super::connect::ENDPOINTS.contains(&"octoconnectresume"));
+    for name in super::connect::ENDPOINTS {
+        let excluded = crate::middleware::serve_context::EXCLUDED
+            .iter()
+            .find(|(listed, _)| listed.eq_ignore_ascii_case(name))
+            .map(|(listed, _)| *listed)
+            .unwrap_or_else(|| panic!("{name} is left out of the serve context"));
+        assert_eq!(
+            rest_class(excluded),
+            Some(EndpointClass::Read),
+            "{name} is in the Family table"
+        );
+        assert!(
+            crate::middleware::heart_marks::UNMARKED
+                .iter()
+                .any(|listed| listed.eq_ignore_ascii_case(name)),
+            "{name} is left unmarked"
+        );
+    }
+}
+
+#[tokio::test]
+async fn resume_answers_inside_the_connect_envelope() {
+    let h = harness().await;
+    let stream = stream_for(&h.app, "u=sam&t=good&s=salt").await;
+    let answer = post_json(
+        &h.app,
+        "octoConnectResume",
+        json!({ "fromBaseDeviceId": "nobody", "expectTrackId": null, "capabilities": {} }),
+    )
+    .await;
+    assert_eq!(answer["status"], "ok", "{answer}");
+    assert_eq!(answer["octoConnect"]["ok"], false);
+    assert_eq!(answer["octoConnect"]["errorCode"], "no_place");
+    let devices = post_json(&h.app, "octoConnectDevices", json!({})).await;
+    assert!(
+        devices["octoConnect"]["selfBaseDeviceId"].is_string(),
+        "{devices}"
+    );
+    assert!(devices["octoConnect"]["places"].is_array(), "{devices}");
+    drop(stream);
+}
+
+/// An own-library app, signed in as its owner.
+struct OwnLibrary {
+    _dir: tempfile::TempDir,
+    state: octo_gate_ticket::Guarded<AppState>,
+    app: App,
+}
+
+const OWNER: &str = "u=owner&p=OwnerPass123!&v=1.16.1&c=octo-test";
+
+async fn own_library() -> OwnLibrary {
+    use octo_core::settings::{AppSettings, ServerMode, ServerSettings, SubsonicSettings};
+    let dir = tempfile::tempdir().expect("a folder");
+    let music = dir.path().join("music");
+    std::fs::create_dir_all(&music).expect("a music folder");
+    let settings = AppSettings {
+        server: ServerSettings {
+            mode: ServerMode::Octo,
+            ..Default::default()
+        },
+        subsonic: SubsonicSettings {
+            url: Some(String::new()),
+            auto_detect_download_path: false,
+            enable_search_discovery: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let overrides = crate::app::TestServices {
+        config_dir: Some(dir.path().join("config")),
+        deezer_base_url: Some("http://127.0.0.1:1".to_string()),
+        last_fm_base_url: Some("http://127.0.0.1:1".to_string()),
+        raw_settings: vec![(
+            "Library:DownloadPath".to_string(),
+            music.to_string_lossy().into_owned(),
+        )],
+        ..Default::default()
+    };
+    let state = AppState::for_tests_with(settings, overrides);
+    state
+        .accounts
+        .bootstrap_owner("owner", "OwnerPass123!", Some("Owner"), Some("owner@octo.local"))
+        .await
+        .expect("an owner");
+    let app = crate::http::pipeline::build_with(
+        (*state).clone(),
+        crate::http::pipeline::app_routes(&crate::http::static_files::StaticAssets::default()),
+    );
+    OwnLibrary {
+        _dir: dir,
+        state,
+        app,
+    }
+}
+
+impl OwnLibrary {
+    async fn close(self) {
+        self.state.accounts.close().await;
+        self.state.user_data.close().await;
+    }
+}
+
+#[tokio::test]
+async fn save_play_queue_records_device_name() {
+    let own = own_library().await;
+    let reply = send(
+        &own.app,
+        Method::GET,
+        &format!("/rest/savePlayQueue?{OWNER}&f=json&id=s1&id=s2&current=s2&position=42000"),
+        &[("X-Octo-Device-Name", "Sam%27s%20laptop")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(reply.envelope()["status"], "ok", "{}", reply.text());
+    let queue = own
+        .state
+        .user_data
+        .get_play_queue("owner")
+        .await
+        .expect("reads")
+        .expect("a queue");
+    assert_eq!(queue.changed_by, "Sam's laptop");
+    let plain = send(
+        &own.app,
+        Method::GET,
+        &format!("/rest/savePlayQueue?{OWNER}&f=json&id=s1&current=s1"),
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(plain.envelope()["status"], "ok");
+    let queue = own
+        .state
+        .user_data
+        .get_play_queue("owner")
+        .await
+        .expect("reads")
+        .expect("a queue");
+    assert_eq!(
+        queue.changed_by, "octo-test",
+        "without the header the client name stays"
+    );
+    own.close().await;
+}
+
+#[tokio::test]
+async fn save_play_queue_reply_carries_changed() {
+    let own = own_library().await;
+    let reply = send(
+        &own.app,
+        Method::GET,
+        &format!("/rest/savePlayQueue?{OWNER}&f=json&id=s1&current=s1&position=1000"),
+        &[],
+        Body::empty(),
+    )
+    .await;
+    let queue = own
+        .state
+        .user_data
+        .get_play_queue("owner")
+        .await
+        .expect("reads")
+        .expect("a queue");
+    assert_eq!(
+        reply.envelope()["octoChanged"],
+        queue.changed_utc.as_str(),
+        "{}",
+        reply.text()
+    );
+    let xml = send(
+        &own.app,
+        Method::GET,
+        &format!("/rest/savePlayQueue?{OWNER}&f=xml&id=s1&current=s1&position=2000"),
+        &[],
+        Body::empty(),
+    )
+    .await;
+    let queue = own
+        .state
+        .user_data
+        .get_play_queue("owner")
+        .await
+        .expect("reads")
+        .expect("a queue");
+    assert!(
+        xml.text()
+            .contains(&format!("octoChanged=\"{}\"", queue.changed_utc)),
+        "{}",
+        xml.text()
+    );
+    own.close().await;
+}
+
 #[test]
 fn two_tabs_of_one_browser_are_two_devices() {
     let one = super::connect::tab_device_id("x_base", "tab-1");

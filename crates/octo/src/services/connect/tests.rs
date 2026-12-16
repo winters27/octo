@@ -1,17 +1,21 @@
 //! Octo Connect's hub as devices live it: who sees whom, commands and their answers, pressing
-//! play on a second device, moving playback, signing off, revoked sign-ins, and the limits.
+//! play on a second device, moving playback, signing off, revoked sign-ins, the limits, and
+//! each install's place: who writes it, how places rank, listening sessions, staleness, and
+//! taking the music here.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use super::hub::{
-    ANSWER_WAIT, AckOutcome, COALESCE, ConnectError, ConnectHub, ConnectSession, GRACE, OpenRefusal,
-    STREAMS_PER_USER, Subscription, TRANSFER_WAIT, plan_transfer,
+    ANSWER_WAIT, AckOutcome, COALESCE, ConnectError, ConnectHub, ConnectSession, GRACE, HEADROOM,
+    OpenRefusal, ResumeOutcome, STREAM_BUFFER, STREAMS_PER_USER, Subscription, TRANSFER_WAIT, plan_transfer,
 };
+use super::place::{MemoryPlaceStore, PlaceOp, PlaceStore, StoredPlace};
 use super::types::{
     AckRequest, ClientConnectAction, CommandRequest, DeviceCapabilities, NowPlayingTrack, PlaybackReport,
-    QueueTrackSummary, ReportRequest, TrackKind, TransferRequest,
+    QueueTrackSummary, ReportRequest, ResumeRequest, TrackKind, TransferRequest, TransferResult,
 };
 
 fn session(user: &str, device: &str) -> ConnectSession {
@@ -461,15 +465,20 @@ async fn a_device_reconnecting_shows_as_offline_until_it_is_back() {
 #[tokio::test(start_paused = true)]
 async fn a_backed_up_stream_still_takes_commands() {
     let hub = ConnectHub::new(512);
-    let _pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
+    let pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
     let _phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
     for i in 0..70 {
         let mut report = playing(&["a"], 0);
-        report.position_ms = i;
+        report.position_ms = i * 10_000;
         hub.publish(&session("sam", "phone"), report.into())
             .expect("reports");
         tokio::time::sleep(COALESCE * 2).await;
     }
+    assert!(
+        pc.queued() >= STREAM_BUFFER - HEADROOM,
+        "the pc's stream backed up: {} queued",
+        pc.queued()
+    );
     let reply = hub
         .command(
             &session("sam", "phone"),
@@ -1006,7 +1015,7 @@ async fn the_queue_goes_out_again_only_when_it_changed() {
             .expect("the phone")
     };
     assert_eq!(phone_row(&with_queue)["queueTrackIds"], json!(["a", "b"]));
-    for position_ms in [90_000, 91_000] {
+    for position_ms in [90_000, 150_000] {
         let mut seek = playing(&["a", "b"], 0);
         seek.queue_track_ids = None;
         seek.position_ms = position_ms;
@@ -1082,4 +1091,1224 @@ fn clients_cannot_send_the_servers_own_actions_or_web_addresses() {
     let loud: ClientConnectAction =
         serde_json::from_value(json!({ "type": "setVolume", "volume": 4.0 })).expect("reads");
     assert!(loud.check().is_err());
+}
+
+const EPOCH: i64 = 1_800_000_000_000;
+
+/// Places kept in memory, and a clock that follows paused time from one start, so a second hub
+/// over the same store is the server after a restart.
+struct Rig {
+    store: Arc<MemoryPlaceStore>,
+    start: tokio::time::Instant,
+}
+
+impl Rig {
+    fn new() -> Self {
+        Rig {
+            store: MemoryPlaceStore::new(),
+            start: tokio::time::Instant::now(),
+        }
+    }
+
+    fn hub(&self) -> ConnectHub {
+        let start = self.start;
+        ConnectHub::with_places(
+            512,
+            self.store.clone(),
+            Arc::new(move || EPOCH + start.elapsed().as_millis() as i64),
+        )
+    }
+
+    fn now(&self) -> i64 {
+        EPOCH + self.start.elapsed().as_millis() as i64
+    }
+
+    fn put(&self, place: StoredPlace) {
+        self.store.apply(PlaceOp::Put {
+            username: "sam".into(),
+            place,
+        });
+    }
+}
+
+async fn join(hub: &ConnectHub, device: &str) -> Subscription {
+    hub.open_read(&session("sam", device), device)
+        .await
+        .expect("opens")
+}
+
+fn report(hub: &ConnectHub, device: &str, request: impl Into<ReportRequest>) {
+    hub.publish(&session("sam", device), request.into())
+        .expect("reports");
+}
+
+fn beat(report: PlaybackReport, heartbeat_ms: u32) -> ReportRequest {
+    ReportRequest {
+        heartbeat_ms: Some(heartbeat_ms),
+        ..report.into()
+    }
+}
+
+fn listed(report: PlaybackReport, list_serial: i64) -> ReportRequest {
+    ReportRequest {
+        list_serial: Some(list_serial),
+        ..report.into()
+    }
+}
+
+fn offline(report: PlaybackReport, at: i64) -> ReportRequest {
+    ReportRequest {
+        played_offline: true,
+        played_offline_at_server_ms: Some(at),
+        ..report.into()
+    }
+}
+
+fn paused(ids: &[&str], index: usize, position_ms: u64) -> PlaybackReport {
+    PlaybackReport {
+        playing: false,
+        position_ms,
+        ..playing(ids, index)
+    }
+}
+
+fn pressed(ids: &[&str], index: usize) -> PlaybackReport {
+    PlaybackReport {
+        explicit_play: true,
+        ..playing(ids, index)
+    }
+}
+
+fn saved_place(base: &str, ids: &[&str], index: usize, played_ms: i64) -> StoredPlace {
+    StoredPlace {
+        base_device_id: base.into(),
+        name: format!("{base} name"),
+        platform: "windows".into(),
+        session: played_ms,
+        played_ms,
+        saved_ms: played_ms,
+        position_ms: 70_000,
+        current: track(ids[index], TrackKind::Library),
+        queue_track_ids: ids.iter().map(|s| s.to_string()).collect(),
+        queue_window_offset: 0,
+        local_track_offsets: Vec::new(),
+        queue_count: ids.len(),
+        queue_tracks: Vec::new(),
+        queue_index: Some(index),
+        shuffle: false,
+        repeat: super::types::RepeatMode::Off,
+        radio_seed_id: None,
+        list_serial: None,
+    }
+}
+
+fn places_in(event: &Value) -> Vec<Value> {
+    event["places"].as_array().cloned().expect("places")
+}
+
+async fn places_of(hub: &ConnectHub) -> Vec<Value> {
+    places_in(&hub.devices_read("sam").await)
+}
+
+fn bases(places: &[Value]) -> Vec<String> {
+    places
+        .iter()
+        .filter_map(|p| p["baseDeviceId"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn place_of<'a>(places: &'a [Value], base: &str) -> &'a Value {
+    places
+        .iter()
+        .find(|p| p["baseDeviceId"] == base)
+        .unwrap_or_else(|| panic!("{base} has a place: {places:?}"))
+}
+
+async fn session_of(hub: &ConnectHub, base: &str) -> i64 {
+    place_of(&places_of(hub).await, base)["session"]
+        .as_i64()
+        .expect("a session")
+}
+
+fn device_ids(hub: &ConnectHub) -> Vec<String> {
+    hub.devices("sam")["devices"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter_map(|d| d["deviceId"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn stored(rig: &Rig, base: &str) -> Option<StoredPlace> {
+    rig.store
+        .rows("sam")
+        .into_iter()
+        .find(|p| p.base_device_id == base)
+}
+
+fn writes(ops: &[PlaceOp], base: &str) -> Vec<&'static str> {
+    ops.iter()
+        .filter_map(|op| match op {
+            PlaceOp::Put { place, .. } if place.base_device_id == base => Some("put"),
+            PlaceOp::Position { base_device_id, .. } if base_device_id == base => Some("position"),
+            PlaceOp::Delete { base_device_id, .. } if base_device_id == base => Some("delete"),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn move_music(hub: &ConnectHub, from: &str, to: &str, target: &mut Subscription) -> TransferResult {
+    let request = TransferRequest {
+        from_device_id: Some(from.into()),
+        ..move_to(to)
+    };
+    let asking = {
+        let hub = hub.clone();
+        let asker = session("sam", to);
+        tokio::spawn(async move { hub.transfer(&asker, &request).await })
+    };
+    let load = next_named(target, "command", SOON).await.expect("the queue came");
+    assert_eq!(load["action"]["type"], "loadTransfer");
+    let id = load["commandId"].as_str().expect("an id").to_string();
+    assert_eq!(hub.ack(&session("sam", to), &ack(&id, true)), AckOutcome::Relayed);
+    asking.await.expect("ran").expect("answered")
+}
+
+async fn drain(sub: &mut Subscription) {
+    while tokio::time::timeout(Duration::from_millis(300), sub.next_bytes())
+        .await
+        .is_ok_and(|frame| frame.is_some())
+    {}
+}
+
+/// How long the stream waits before its next keepalive, counted from the last frame before it.
+async fn keepalive_gap(sub: &mut Subscription) -> Duration {
+    loop {
+        let start = tokio::time::Instant::now();
+        let (bytes, _) = sub.next_bytes().await.expect("the stream is open");
+        if bytes.starts_with(b": keepalive") {
+            return start.elapsed();
+        }
+    }
+}
+
+fn resume_from(base: &str, expect: Option<&str>) -> ResumeRequest {
+    ResumeRequest {
+        from_base_device_id: base.into(),
+        expect_track_id: expect.map(str::to_string),
+        capabilities: receiver().capabilities,
+    }
+}
+
+fn local_action(outcome: ResumeOutcome) -> Value {
+    match outcome {
+        ResumeOutcome::Local(action) => action,
+        other => panic!("not a local resume: {other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn drop_writes_place_interpolated_and_capped() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let pc = join(&hub, "pc").await;
+    let phone = join(&hub, "phone").await;
+    let at = rig.now();
+    report(&hub, "pc", beat(playing(&["a", "b"], 0), 10_000));
+    report(&hub, "phone", beat(playing(&["a", "b"], 0), 10_000));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    drop(phone);
+    tokio::time::advance(Duration::from_secs(15)).await;
+    drop(pc);
+    let phone = stored(&rig, "phone").expect("the phone's place");
+    assert_eq!(phone.position_ms, 35_000, "interpolated to the close");
+    assert_eq!(phone.played_ms, at + 5_000);
+    let pc = stored(&rig, "pc").expect("the pc's place");
+    assert_eq!(
+        pc.position_ms, 42_000,
+        "capped at the heartbeat and 2 s past the report"
+    );
+    assert_eq!(pc.played_ms, at + 12_000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn writes_come_from_playing() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    report(&hub, "phone", paused(&["x"], 0, 50_000));
+    assert!(
+        rig.store.take_ops().is_empty(),
+        "opening with a restored paused queue writes nothing"
+    );
+    report(&hub, "pc", playing(&["a", "b"], 0));
+    assert_eq!(writes(&rig.store.take_ops(), "pc"), ["put"]);
+    assert!(move_music(&hub, "pc", "phone", &mut phone).await.ok);
+    assert_eq!(writes(&rig.store.take_ops(), "pc"), ["delete"]);
+    let told = next_named(&mut pc, "command", SOON)
+        .await
+        .expect("the pc is told");
+    assert_eq!(told["action"]["reason"], "transferred");
+    report(&hub, "pc", paused(&["a", "b"], 0, 31_000));
+    assert!(
+        writes(&rig.store.take_ops(), "pc").is_empty(),
+        "the move's source pausing writes nothing"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn move_back_writes_places_on_the_returned_device() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    report(&hub, "pc", playing(&["a", "b"], 0));
+    report(&hub, "phone", receiver());
+    assert!(move_music(&hub, "pc", "phone", &mut phone).await.ok);
+    let _ = next_named(&mut pc, "command", SOON).await;
+    report(&hub, "phone", playing(&["a", "b"], 0));
+    report(&hub, "pc", paused(&["a", "b"], 0, 30_000));
+    assert!(move_music(&hub, "phone", "pc", &mut pc).await.ok);
+    let _ = next_named(&mut phone, "command", SOON).await;
+    report(&hub, "pc", playing(&["a", "b"], 0));
+    tokio::time::advance(Duration::from_secs(3)).await;
+    drop(pc);
+    let place = stored(&rig, "pc").expect("the returned device's place");
+    assert_eq!(place.position_ms, 33_000);
+    assert!(
+        stored(&rig, "phone").is_none(),
+        "the device the music left has no place"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn non_active_playing_device_writes_its_place() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    let _phone = join(&hub, "phone").await;
+    report(&hub, "pc", playing(&["a"], 0));
+    report(&hub, "phone", playing(&["c"], 0));
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "pc");
+    assert_eq!(writes(&rig.store.ops(), "phone"), ["put"]);
+    assert_eq!(
+        stored(&rig, "phone")
+            .expect("the phone's place")
+            .current
+            .track_id
+            .as_deref(),
+        Some("c")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn takeover_by_play_writes_the_old_active_place() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    let _phone = join(&hub, "phone").await;
+    let at = rig.now();
+    report(&hub, "pc", playing(&["a"], 0));
+    tokio::time::advance(Duration::from_secs(4)).await;
+    report(&hub, "phone", pressed(&["c"], 0));
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "phone");
+    let place = stored(&rig, "pc").expect("the pc's place");
+    assert_eq!(place.position_ms, 34_000, "interpolated to the takeover");
+    assert_eq!(place.played_ms, at + 4_000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn seek_while_paused_then_quit_keeps_the_new_place() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    let _phone = join(&hub, "phone").await;
+    report(&hub, "pc", playing(&["a"], 0));
+    report(&hub, "pc", paused(&["a"], 0, 40_000));
+    report(&hub, "pc", paused(&["a"], 0, 100_000));
+    hub.leave(&session("sam", "pc"));
+    assert_eq!(writes(&rig.store.ops(), "pc"), ["put", "put", "position"]);
+    assert_eq!(stored(&rig, "pc").expect("the pc's place").position_ms, 100_000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_write_after_delete_is_a_put() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    report(&hub, "pc", playing(&["a", "b"], 0));
+    report(&hub, "phone", receiver());
+    assert!(move_music(&hub, "pc", "phone", &mut phone).await.ok);
+    assert!(stored(&rig, "pc").is_none());
+    rig.store.take_ops();
+    report(&hub, "pc", pressed(&["a", "b"], 0));
+    assert_eq!(writes(&rig.store.take_ops(), "pc"), ["put"]);
+    assert!(stored(&rig, "pc").is_some(), "the place is back");
+}
+
+#[tokio::test(start_paused = true)]
+async fn restored_paused_queue_is_not_a_place() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _phone = join(&hub, "phone").await;
+    let _pc = join(&hub, "pc").await;
+    report(&hub, "pc", paused(&["a", "b"], 1, 90_000));
+    assert!(places_of(&hub).await.is_empty());
+    report(&hub, "pc", playing(&["a", "b"], 1));
+    assert_eq!(bases(&places_of(&hub).await), ["pc"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn moved_away_source_reporting_paused_never_outranks_the_target() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    report(&hub, "pc", playing(&["a", "b"], 0));
+    report(&hub, "phone", paused(&["x"], 0, 5_000));
+    assert!(move_music(&hub, "pc", "phone", &mut phone).await.ok);
+    assert_eq!(
+        bases(&places_of(&hub).await),
+        ["phone"],
+        "the target ranks first from the commit"
+    );
+    report(&hub, "pc", paused(&["a", "b"], 0, 31_000));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    report(&hub, "phone", playing(&["a", "b"], 0));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    report(&hub, "pc", paused(&["a", "b"], 0, 31_000));
+    assert_eq!(bases(&places_of(&hub).await), ["phone"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_start_while_active_is_paused_takes_over_without_pausing_it() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let _phone = join(&hub, "phone").await;
+    report(&hub, "pc", playing(&["a"], 0));
+    report(&hub, "pc", paused(&["a"], 0, 31_000));
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "pc");
+    report(&hub, "phone", playing(&["c"], 0));
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "phone");
+    assert!(next_named(&mut pc, "command", SOON).await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn played_offline_report_writes_its_place_at_its_time() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _phone = join(&hub, "phone").await;
+    let at = rig.now() - 60_000;
+    report(&hub, "phone", offline(paused(&["a"], 0, 90_000), at));
+    let place = stored(&rig, "phone").expect("the phone's place");
+    assert_eq!(place.played_ms, at);
+    assert_eq!(place.position_ms, 90_000);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    report(
+        &hub,
+        "phone",
+        offline(paused(&["a"], 0, 95_000), rig.now() + 3_600_000),
+    );
+    assert_eq!(
+        stored(&rig, "phone").expect("the phone's place").played_ms,
+        rig.now(),
+        "a time ahead of the server counts as now"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cadence_and_pause_writes() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _phone = join(&hub, "phone").await;
+    report(&hub, "phone", playing(&["a"], 0));
+    for position_ms in [40_000, 50_000] {
+        tokio::time::advance(Duration::from_secs(10)).await;
+        report(
+            &hub,
+            "phone",
+            PlaybackReport {
+                position_ms,
+                ..playing(&["a"], 0)
+            },
+        );
+    }
+    tokio::time::advance(Duration::from_secs(5)).await;
+    report(&hub, "phone", paused(&["a"], 0, 55_000));
+    assert_eq!(writes(&rig.store.ops(), "phone"), ["put", "position", "put"]);
+    assert_eq!(
+        stored(&rig, "phone").expect("the phone's place").position_ms,
+        55_000
+    );
+}
+
+fn window(offset: usize, index: usize, revision: u64) -> PlaybackReport {
+    PlaybackReport {
+        playing: true,
+        position_ms: 1_000,
+        current: Some(track(&format!("tr_{index}"), TrackKind::Library)),
+        queue_index: Some(index),
+        queue_count: 1000,
+        queue_window_offset: offset,
+        queue_revision: revision,
+        queue_track_ids: Some((offset..offset + 400).map(|i| format!("tr_{i}")).collect()),
+        ..receiver()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_keeps_through_window_slides_in_a_1000_song_queue() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _phone = join(&hub, "phone").await;
+    report(&hub, "phone", window(0, 0, 1));
+    let first = session_of(&hub, "phone").await;
+    for (step, index) in [150usize, 300, 450, 600, 750, 900].into_iter().enumerate() {
+        tokio::time::advance(Duration::from_secs(60)).await;
+        report(
+            &hub,
+            "phone",
+            window(index.saturating_sub(100).min(600), index, step as u64 + 2),
+        );
+        let places = places_of(&hub).await;
+        assert_eq!(place_of(&places, "phone")["session"], first, "slide {step}");
+        assert_eq!(
+            place_of(&places, "phone")["current"]["trackId"],
+            format!("tr_{index}")
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_bumps_on_list_serial_and_long_pause() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _phone = join(&hub, "phone").await;
+    report(&hub, "phone", listed(playing(&["a"], 0), EPOCH));
+    let first = session_of(&hub, "phone").await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    report(&hub, "phone", listed(playing(&["a"], 0), EPOCH));
+    assert_eq!(session_of(&hub, "phone").await, first, "the same list");
+    tokio::time::advance(Duration::from_secs(1)).await;
+    report(&hub, "phone", listed(playing(&["b"], 0), EPOCH + 2_000));
+    let second = session_of(&hub, "phone").await;
+    assert!(second > first, "a new list: {second} after {first}");
+    tokio::time::advance(Duration::from_secs(1)).await;
+    report(&hub, "phone", paused(&["b"], 0, 40_000));
+    assert_eq!(session_of(&hub, "phone").await, second, "a pause keeps it");
+    tokio::time::advance(Duration::from_secs(11 * 60)).await;
+    report(&hub, "phone", playing(&["b"], 0));
+    let third = session_of(&hub, "phone").await;
+    assert!(third > second, "a play after 10 minutes: {third} after {second}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_never_repeats_after_move_delete_and_restart() {
+    let rig = Rig::new();
+    let second = {
+        let hub = rig.hub();
+        let _pc = join(&hub, "pc").await;
+        let mut phone = join(&hub, "phone").await;
+        report(&hub, "pc", playing(&["a"], 0));
+        let first = session_of(&hub, "pc").await;
+        report(&hub, "phone", receiver());
+        assert!(move_music(&hub, "pc", "phone", &mut phone).await.ok);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        report(&hub, "pc", pressed(&["a"], 0));
+        let second = session_of(&hub, "pc").await;
+        assert!(second > first, "after a delete: {second} after {first}");
+        let _ = next_named(&mut phone, "command", SOON).await;
+        assert!(move_music(&hub, "pc", "phone", &mut phone).await.ok);
+        second
+    };
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    report(&hub, "pc", playing(&["a"], 0));
+    let third = session_of(&hub, "pc").await;
+    assert!(third > second, "after a restart: {third} after {second}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn same_install_reclaiming_active_after_forget_keeps_session() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    report(&hub, "pc", beat(playing(&["a"], 0), 10_000));
+    let first = session_of(&hub, "pc").await;
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert!(next_named(&mut pc, "stale", SOON).await.is_some());
+    drop(pc);
+    let _pc = join(&hub, "pc").await;
+    report(&hub, "pc", beat(playing(&["a"], 0), 10_000));
+    assert_eq!(session_of(&hub, "pc").await, first);
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "pc");
+}
+
+#[tokio::test(start_paused = true)]
+async fn killed_device_turns_not_live_in_an_event_5s_after_close() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut phone = join(&hub, "phone").await;
+    let pc = join(&hub, "pc").await;
+    report(&hub, "pc", beat(playing(&["a"], 0), 10_000));
+    drain(&mut phone).await;
+    let closed_at = tokio::time::Instant::now();
+    drop(pc);
+    let first = next_named(&mut phone, "devices", SOON).await.expect("an update");
+    assert_eq!(
+        place_of(&places_in(&first), "pc")["live"],
+        true,
+        "live through the blip"
+    );
+    let later = next_named(&mut phone, "devices", Duration::from_secs(10))
+        .await
+        .expect("the blip ended");
+    let waited = closed_at.elapsed();
+    assert!(
+        waited >= super::hub::BLIP && waited < super::hub::BLIP + Duration::from_millis(500),
+        "{waited:?}"
+    );
+    let row = place_of(&places_in(&later), "pc").clone();
+    assert_eq!(row["live"], false);
+    assert_eq!(row["deviceId"], Value::Null);
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_device_silent_for_3_minutes_is_staled_without_a_write() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let _phone = join(&hub, "phone").await;
+    report(&hub, "pc", playing(&["a"], 0));
+    report(&hub, "pc", beat(paused(&["a"], 0, 40_000), 60_000));
+    rig.store.take_ops();
+    tokio::time::advance(Duration::from_secs(170)).await;
+    assert!(device_ids(&hub).contains(&"pc".to_string()));
+    tokio::time::advance(Duration::from_secs(11)).await;
+    assert!(next_named(&mut pc, "stale", SOON).await.is_some());
+    assert!(!device_ids(&hub).contains(&"pc".to_string()));
+    assert!(
+        rig.store.take_ops().is_empty(),
+        "staling a paused device writes nothing"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn heartbeat_ms_is_clamped() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    report(&hub, "pc", beat(playing(&["a"], 0), 1_000_000));
+    report(&hub, "phone", beat(playing(&["b"], 0), 1));
+    let gap = keepalive_gap(&mut phone).await;
+    assert!(
+        gap <= Duration::from_secs(5),
+        "a 1 ms heartbeat keeps alive every 5 s: {gap:?}"
+    );
+    tokio::time::advance(Duration::from_secs(19)).await;
+    assert!(
+        device_ids(&hub).contains(&"phone".to_string()),
+        "never staled before 30 s"
+    );
+    tokio::time::advance(Duration::from_secs(150)).await;
+    assert!(device_ids(&hub).contains(&"pc".to_string()));
+    tokio::time::advance(Duration::from_secs(11)).await;
+    assert!(
+        next_named(&mut pc, "stale", SOON).await.is_some(),
+        "a heartbeat over 60 s counts as 60 s"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn tier_2_order_is_stable_between_two_playing_devices() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    let _phone = join(&hub, "phone").await;
+    let _tablet = join(&hub, "tablet").await;
+    report(&hub, "pc", pressed(&["a"], 0));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    report(&hub, "phone", playing(&["b"], 0));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    report(&hub, "tablet", playing(&["c"], 0));
+    assert_eq!(bases(&places_of(&hub).await), ["pc", "tablet", "phone"]);
+    for _ in 0..3 {
+        for (device, song) in [("phone", "b"), ("tablet", "c")] {
+            tokio::time::advance(Duration::from_secs(2)).await;
+            report(&hub, device, playing(&[song], 0));
+            assert_eq!(bases(&places_of(&hub).await), ["pc", "tablet", "phone"]);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_playing_device_goes_stale_after_3_heartbeats() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let _phone = join(&hub, "phone").await;
+    report(&hub, "pc", beat(playing(&["a"], 0), 10_000));
+    tokio::time::advance(Duration::from_secs(29)).await;
+    assert!(device_ids(&hub).contains(&"pc".to_string()));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let notice = next_named(&mut pc, "stale", SOON)
+        .await
+        .expect("told it is stale");
+    assert_eq!(notice, json!({ "reason": "stale" }));
+    assert!(pc.next_bytes().await.is_none(), "the stream ends");
+    assert!(!device_ids(&hub).contains(&"pc".to_string()), "forgotten at once");
+    assert_eq!(
+        stored(&rig, "pc").expect("the pc's place").position_ms,
+        30_000,
+        "the last report's place, not extrapolated"
+    );
+}
+
+/// Guard: older builds report without a heartbeat about every 30 s.
+#[tokio::test(start_paused = true)]
+async fn report_without_heartbeat_ms_every_31s_is_never_staled() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let _phone = join(&hub, "phone").await;
+    report(&hub, "pc", playing(&["a"], 0));
+    for round in 1..=5u64 {
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert!(device_ids(&hub).contains(&"pc".to_string()), "round {round}");
+        report(
+            &hub,
+            "pc",
+            PlaybackReport {
+                position_ms: 30_000 + 31_000 * round,
+                ..playing(&["a"], 0)
+            },
+        );
+    }
+    assert!(next_named(&mut pc, "stale", SOON).await.is_none());
+}
+
+/// Guard: a device that never reports is never staled.
+#[tokio::test(start_paused = true)]
+async fn idle_device_is_not_staled() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let _phone = join(&hub, "phone").await;
+    tokio::time::advance(Duration::from_secs(600)).await;
+    assert!(device_ids(&hub).contains(&"pc".to_string()));
+    assert!(next_named(&mut pc, "stale", SOON).await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn heartbeat_only_reports_send_no_devices_event() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let _phone = join(&hub, "phone").await;
+    let start = tokio::time::Instant::now();
+    report(&hub, "phone", beat(playing(&["a"], 0), 10_000));
+    drain(&mut pc).await;
+    let heartbeat = |position_ms: u64| ReportRequest {
+        report: PlaybackReport {
+            position_ms,
+            queue_track_ids: None,
+            ..playing(&["a"], 0)
+        },
+        heartbeat_ms: Some(10_000),
+        ..Default::default()
+    };
+    for k in 1..=4u64 {
+        tokio::time::sleep_until(start + Duration::from_secs(10 * k)).await;
+        report(&hub, "phone", heartbeat(30_000 + 10_000 * k));
+    }
+    assert!(
+        next_named(&mut pc, "devices", SOON).await.is_none(),
+        "40 s of heartbeats sent no devices event"
+    );
+    report(&hub, "phone", heartbeat(150_000));
+    assert!(
+        next_named(&mut pc, "devices", SOON).await.is_some(),
+        "a seek still goes out"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_positions_are_sent_raw() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    let at = rig.now();
+    report(&hub, "pc", playing(&["a"], 0));
+    tokio::time::advance(Duration::from_secs(50)).await;
+    let places = places_of(&hub).await;
+    let row = place_of(&places, "pc");
+    assert_eq!(row["live"], true);
+    assert_eq!(row["positionMs"], 30_000);
+    assert_eq!(row["positionAtServerMs"], at);
+}
+
+#[tokio::test(start_paused = true)]
+async fn places_order_and_fields() {
+    let rig = Rig::new();
+    let old = saved_place("laptop", &["z"], 0, EPOCH - 3_600_000);
+    rig.put(old.clone());
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    let tablet = join(&hub, "tablet").await;
+    let _phone = join(&hub, "phone").await;
+    let pc_at = rig.now();
+    report(
+        &hub,
+        "pc",
+        PlaybackReport {
+            platform: Some("windows".into()),
+            ..pressed(&["a", "b"], 0)
+        },
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    report(&hub, "tablet", playing(&["c"], 0));
+    let places = places_of(&hub).await;
+    assert_eq!(bases(&places), ["pc", "tablet", "laptop"]);
+    let pc = place_of(&places, "pc");
+    assert_eq!(pc["deviceId"], "pc");
+    assert_eq!(pc["name"], "pc");
+    assert_eq!(pc["platform"], "windows");
+    assert_eq!(pc["live"], true);
+    assert_eq!(pc["playing"], true);
+    assert!(pc["session"].as_i64().is_some_and(|s| s >= pc_at));
+    assert_eq!(pc["playedAtServerMs"], rig.now());
+    assert_eq!(pc["positionMs"], 30_000);
+    assert_eq!(pc["positionAtServerMs"], pc_at);
+    assert_eq!(pc["current"]["trackId"], "a");
+    assert_eq!(pc["queueCount"], 2);
+    let laptop = place_of(&places, "laptop");
+    assert_eq!(laptop["deviceId"], Value::Null);
+    assert_eq!(laptop["name"], "laptop name");
+    assert_eq!(laptop["platform"], "windows");
+    assert_eq!(laptop["live"], false);
+    assert_eq!(laptop["playing"], false);
+    assert_eq!(laptop["session"], old.session);
+    assert_eq!(laptop["playedAtServerMs"], old.played_ms);
+    assert_eq!(laptop["positionMs"], 70_000);
+    assert_eq!(laptop["positionAtServerMs"], old.saved_ms);
+    assert_eq!(laptop["current"]["trackId"], "z");
+    assert_eq!(laptop["queueCount"], 1);
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    report(&hub, "pc", paused(&["a", "b"], 0, 32_000));
+    report(&hub, "phone", offline(paused(&["d"], 0, 10_000), rig.now() - 500));
+    assert_eq!(
+        bases(&places_of(&hub).await),
+        ["tablet", "phone", "pc", "laptop"],
+        "no tier for a paused active device"
+    );
+
+    let mut again = join(&hub, "pc").await;
+    let snapshot = next_named(&mut again, "snapshot", SOON)
+        .await
+        .expect("a snapshot");
+    assert_eq!(snapshot["selfBaseDeviceId"], "pc");
+    assert!(
+        bases(&places_in(&snapshot)).contains(&"pc".to_string()),
+        "the recipient's own place is listed"
+    );
+
+    drop(tablet);
+    assert_eq!(
+        place_of(&places_of(&hub).await, "tablet")["live"],
+        true,
+        "live through the blip window"
+    );
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let places = places_of(&hub).await;
+    let tablet = place_of(&places, "tablet");
+    assert_eq!(tablet["live"], false);
+    assert_eq!(tablet["deviceId"], Value::Null);
+}
+
+#[tokio::test(start_paused = true)]
+async fn active_revision_never_repeats_after_the_bucket_empties() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let pc = join(&hub, "pc").await;
+    report(&hub, "pc", playing(&["a"], 0));
+    let first = hub.devices("sam")["activeRevision"].as_u64().expect("a revision");
+    hub.leave(&session("sam", "pc"));
+    drop(pc);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let mut again = join(&hub, "pc").await;
+    let snapshot = next_named(&mut again, "snapshot", SOON)
+        .await
+        .expect("a snapshot");
+    let second = snapshot["activeRevision"].as_u64().expect("a revision");
+    assert!(second > first, "{second} after {first}");
+}
+
+/// Guard: a car, a headset resuming, or a phone back online mid-song beside the playing device
+/// is never told to pause by the server.
+#[tokio::test(start_paused = true)]
+async fn system_started_device_beside_the_active_player_is_not_told_to_pause() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let mut car = join(&hub, "car").await;
+    let mut earbuds = join(&hub, "earbuds").await;
+    let mut phone = join(&hub, "phone").await;
+    report(&hub, "pc", pressed(&["a"], 0));
+    report(&hub, "car", playing(&["b"], 0));
+    report(&hub, "earbuds", playing(&["c"], 0));
+    report(&hub, "phone", offline(playing(&["d"], 0), rig.now() - 1_000));
+    for sub in [&mut pc, &mut car, &mut earbuds, &mut phone] {
+        assert!(next_named(sub, "command", SOON).await.is_none());
+    }
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "pc");
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_keeps_across_restart_with_same_list_serial() {
+    let rig = Rig::new();
+    let serial = EPOCH - 5_000;
+    let first = {
+        let hub = rig.hub();
+        let _pc = join(&hub, "pc").await;
+        report(&hub, "pc", listed(playing(&["a"], 0), serial));
+        let first = session_of(&hub, "pc").await;
+        report(&hub, "pc", paused(&["a"], 0, 40_000));
+        first
+    };
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    report(&hub, "pc", listed(playing(&["a"], 0), serial));
+    assert_eq!(session_of(&hub, "pc").await, first);
+}
+
+#[tokio::test(start_paused = true)]
+async fn list_serial_from_a_clock_far_ahead_counts_as_now() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    let started = rig.now();
+    report(&hub, "pc", listed(playing(&["a"], 0), started + 86_400_000));
+    let first = session_of(&hub, "pc").await;
+    tokio::time::advance(Duration::from_secs(30)).await;
+    report(&hub, "pc", listed(playing(&["b"], 0), started + 20_000));
+    let second = session_of(&hub, "pc").await;
+    assert!(second > first, "{second} after {first}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_stream_gets_a_keepalive_within_20s() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    report(&hub, "pc", beat(playing(&["a"], 0), 10_000));
+    let playing_gap = keepalive_gap(&mut pc).await;
+    assert!(
+        playing_gap <= Duration::from_secs(10),
+        "the playing heartbeat: {playing_gap:?}"
+    );
+    report(&hub, "pc", beat(paused(&["a"], 0, 40_000), 60_000));
+    let paused_gap = keepalive_gap(&mut pc).await;
+    assert!(
+        paused_gap <= Duration::from_secs(10),
+        "never the paused 60 s: {paused_gap:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_failure_sends_places_unavailable_never_empty() {
+    let rig = Rig::new();
+    rig.put(saved_place("laptop", &["z"], 0, EPOCH - 60_000));
+    rig.store.fail_reads(true);
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let snapshot = next_named(&mut pc, "snapshot", SOON).await.expect("a snapshot");
+    assert_eq!(snapshot["placesUnavailable"], true);
+    assert!(snapshot.get("places").is_none());
+    let devices = hub.devices_read("sam").await;
+    assert_eq!(devices["placesUnavailable"], true);
+    assert!(devices.get("places").is_none());
+    rig.store.fail_reads(false);
+    let devices = hub.devices_read("sam").await;
+    assert!(devices.get("placesUnavailable").is_none());
+    assert_eq!(bases(&places_in(&devices)), ["laptop"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn newer_row_after_delete_is_not_hidden_by_its_tombstone() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _phone = join(&hub, "phone").await;
+    let pc = join(&hub, "pc").await;
+    report(&hub, "pc", playing(&["a"], 0));
+    hub.revoke_device("sam", "pc");
+    drop(pc);
+    assert!(stored(&rig, "pc").is_none());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let _pc = join(&hub, "pc").await;
+    report(&hub, "pc", playing(&["b"], 0));
+    hub.leave(&session("sam", "pc"));
+    hub.leave(&session("sam", "phone"));
+    let _tablet = join(&hub, "tablet").await;
+    let places = places_of(&hub).await;
+    let pc = place_of(&places, "pc");
+    assert_eq!(pc["current"]["trackId"], "b");
+    assert_eq!(pc["live"], false);
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_resume_restores_without_device_only_songs() {
+    let rig = Rig::new();
+    let mut laptop = saved_place("laptop", &["a", "b", "c"], 0, EPOCH - 60_000);
+    laptop.local_track_offsets = vec![1];
+    rig.put(laptop);
+    let hub = rig.hub();
+    let _phone = join(&hub, "phone").await;
+    report(&hub, "phone", receiver());
+    let action = local_action(
+        hub.resume(&session("sam", "phone"), &resume_from("laptop", Some("a")))
+            .await
+            .expect("answered"),
+    );
+    assert_eq!(action["type"], "loadTransfer");
+    assert_eq!(action["queueTrackIds"], json!(["a", "c"]));
+    assert_eq!(action["skippedLocalCount"], 1);
+    assert_eq!(action["positionMs"], 70_000);
+    assert_eq!(action["positionAtServerMs"], Value::Null);
+    assert_eq!(action["sleepTimer"], Value::Null);
+    assert!(action.get("expiresAtServerMs").is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_moves_from_live_source() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    report(&hub, "pc", playing(&["a", "b"], 0));
+    let asking = {
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            hub.resume(&session("sam", "phone"), &resume_from("pc", Some("a")))
+                .await
+        })
+    };
+    let load = next_named(&mut phone, "command", SOON)
+        .await
+        .expect("the queue came");
+    assert_eq!(load["action"]["type"], "loadTransfer");
+    assert!(load["action"]["positionAtServerMs"].as_i64().is_some());
+    let id = load["commandId"].as_str().expect("an id").to_string();
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &ack(&id, true)),
+        AckOutcome::Relayed
+    );
+    match asking.await.expect("ran").expect("answered") {
+        ResumeOutcome::Moved(result) => assert!(result.ok && result.from_device_paused, "{result:?}"),
+        other => panic!("not a move: {other:?}"),
+    }
+    let pause = next_named(&mut pc, "command", SOON).await.expect("the pc pauses");
+    assert_eq!(pause["action"]["reason"], "transferred");
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "phone");
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_plans_locally() {
+    let rig = Rig::new();
+    rig.put(saved_place("laptop", &["a", "b", "c"], 1, EPOCH - 60_000));
+    let hub = rig.hub();
+    let _phone = join(&hub, "phone").await;
+    let action = local_action(
+        hub.resume(&session("sam", "phone"), &resume_from("laptop", Some("b")))
+            .await
+            .expect("answered"),
+    );
+    assert_eq!(action["startIndex"], 1);
+    assert_eq!(action["positionMs"], 70_000);
+    assert_eq!(action["current"]["trackId"], "b");
+    assert_eq!(action["play"], true);
+    assert_eq!(action["fromDeviceName"], "laptop name");
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_resume_deletes_source_on_first_playing_report() {
+    let rig = Rig::new();
+    rig.put(saved_place("laptop", &["a", "b"], 0, EPOCH - 60_000));
+    let hub = rig.hub();
+    let _phone = join(&hub, "phone").await;
+    local_action(
+        hub.resume(&session("sam", "phone"), &resume_from("laptop", Some("a")))
+            .await
+            .expect("answered"),
+    );
+    rig.store.take_ops();
+    report(&hub, "phone", paused(&["a", "b"], 0, 70_000));
+    assert!(writes(&rig.store.take_ops(), "laptop").is_empty());
+    report(&hub, "phone", playing(&["a", "b"], 0));
+    assert_eq!(writes(&rig.store.take_ops(), "laptop"), ["delete"]);
+    assert!(!bases(&places_of(&hub).await).contains(&"laptop".to_string()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_refuses_changed_track() {
+    let rig = Rig::new();
+    rig.put(saved_place("laptop", &["x"], 0, EPOCH - 60_000));
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    let _phone = join(&hub, "phone").await;
+    report(&hub, "pc", playing(&["a"], 0));
+    for (from, expect, code) in [
+        ("pc", "b", "changed"),
+        ("laptop", "y", "changed"),
+        ("nobody", "a", "no_place"),
+    ] {
+        let outcome = hub
+            .resume(&session("sam", "phone"), &resume_from(from, Some(expect)))
+            .await
+            .expect("answered");
+        assert_eq!(outcome, ResumeOutcome::Refused(code.into()), "{from}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_before_first_report_uses_body_capabilities() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    report(&hub, "pc", playing(&["a"], 0));
+    let asking = {
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            hub.resume(&session("sam", "phone"), &resume_from("pc", Some("a")))
+                .await
+        })
+    };
+    let load = next_named(&mut phone, "command", SOON)
+        .await
+        .expect("the queue came, though the phone never reported");
+    let id = load["commandId"].as_str().expect("an id").to_string();
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &ack(&id, true)),
+        AckOutcome::Relayed
+    );
+    assert!(matches!(
+        asking.await.expect("ran").expect("answered"),
+        ResumeOutcome::Moved(TransferResult { ok: true, .. })
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_by_base_id_of_a_forgotten_tab() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let tab = ConnectSession {
+        base_device_id: "browser".into(),
+        ..session("sam", "tab-1")
+    };
+    let _tab = hub.open_read(&tab, "Browser").await.expect("opens");
+    hub.publish(&tab, playing(&["a", "b"], 0).into())
+        .expect("reports");
+    hub.leave(&tab);
+    let _phone = join(&hub, "phone").await;
+    let action = local_action(
+        hub.resume(&session("sam", "phone"), &resume_from("browser", Some("a")))
+            .await
+            .expect("answered"),
+    );
+    assert_eq!(action["queueTrackIds"], json!(["a", "b"]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_target_answer_stops_the_target() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    report(&hub, "pc", playing(&["a"], 0));
+    report(&hub, "phone", receiver());
+    let asking = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.transfer(&session("sam", "pc"), &move_to("phone")).await })
+    };
+    let load = next_named(&mut phone, "command", SOON)
+        .await
+        .expect("the queue came");
+    let id = load["commandId"].as_str().expect("an id").to_string();
+    let slow = AckRequest {
+        error_code: Some("target_slow".into()),
+        ..ack(&id, false)
+    };
+    assert_eq!(hub.ack(&session("sam", "phone"), &slow), AckOutcome::Relayed);
+    let result = asking.await.expect("ran").expect("answered");
+    assert_eq!(result.error_code.as_deref(), Some("target_slow"));
+    let stop = next_named(&mut phone, "command", SOON)
+        .await
+        .expect("the phone is told to stop");
+    assert_eq!(stop["action"]["type"], "pauseSystem");
+    assert_eq!(stop["action"]["reason"], "transfer_expired");
+    assert_eq!(stop["action"]["commandId"], id.as_str());
+    assert!(next_named(&mut pc, "command", SOON).await.is_none());
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "pc");
+}
+
+#[tokio::test(start_paused = true)]
+async fn transfer_waits_7_5s() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    report(&hub, "pc", playing(&["a"], 0));
+    report(&hub, "phone", receiver());
+    let asking = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.transfer(&session("sam", "pc"), &move_to("phone")).await })
+    };
+    let load = next_named(&mut phone, "command", SOON)
+        .await
+        .expect("the queue came");
+    tokio::time::advance(Duration::from_secs(7)).await;
+    let id = load["commandId"].as_str().expect("an id").to_string();
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &ack(&id, true)),
+        AckOutcome::Relayed
+    );
+    assert!(asking.await.expect("ran").expect("answered").ok);
+    assert_eq!(TRANSFER_WAIT, Duration::from_millis(7_500));
+}
+
+#[tokio::test(start_paused = true)]
+async fn load_transfer_position_at_server_ms_matches_its_position() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    let at = rig.now();
+    report(&hub, "pc", beat(playing(&["a"], 0), 10_000));
+    report(&hub, "phone", receiver());
+    tokio::time::advance(Duration::from_secs(20)).await;
+    for (expected_position, expected_at) in [(42_000, Some(at + 12_000)), (50_000, None)] {
+        let asking = {
+            let hub = hub.clone();
+            tokio::spawn(async move { hub.transfer(&session("sam", "pc"), &move_to("phone")).await })
+        };
+        let load = next_named(&mut phone, "command", SOON)
+            .await
+            .expect("the queue came");
+        assert_eq!(load["action"]["positionMs"], expected_position);
+        assert_eq!(load["action"]["positionAtServerMs"].as_i64(), expected_at);
+        let id = load["commandId"].as_str().expect("an id").to_string();
+        assert_eq!(
+            hub.ack(&session("sam", "phone"), &ack(&id, false)),
+            AckOutcome::Relayed
+        );
+        let _ = asking.await;
+        report(&hub, "pc", beat(paused(&["a"], 0, 50_000), 10_000));
+    }
 }

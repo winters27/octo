@@ -400,6 +400,7 @@ fn the_exclusion_list_is_the_reviewed_one() {
             "octoConnectAck",
             "octoConnectTransfer",
             "octoConnectLeave",
+            "octoConnectResume",
         ]
     );
     assert_eq!(
