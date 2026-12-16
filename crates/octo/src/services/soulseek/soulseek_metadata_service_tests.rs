@@ -187,6 +187,12 @@ impl Harness {
 }
 
 impl SoulseekMetadataService {
+    pub(crate) fn hold_credit_slots(&self) -> tokio::sync::SemaphorePermit<'_> {
+        let gate = &self.inner.credit_gate;
+        let slots = u32::try_from(gate.available_permits()).unwrap();
+        gate.try_acquire_many(slots).unwrap()
+    }
+
     pub(crate) async fn wait_for_credits(&self, id: &str) {
         // Join the lookup if it has not already finished.
         self.inner.credit_lookups.run(id, async {}).await;
@@ -274,6 +280,33 @@ async fn source_then_catalog_then_video_without_mixing_their_guests() {
     h.service.inner.deezer.clear_caches();
     h.warm_credits(&id).await;
     assert_eq!(names(), ["Lead", "Source"]);
+    assert_eq!(h.calls("/track/"), 1);
+}
+
+#[tokio::test]
+async fn a_full_credit_queue_gives_up_without_caching_a_miss() {
+    let h = build_service(vec![("/track/19", CREDIT_DETAIL)]).await;
+    let id = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Lead".into()),
+        title: Some("Together".into()),
+        deezer_recording: DeezerRecording::new(Some(19), None),
+        ..Default::default()
+    });
+    let slots = h.service.hold_credit_slots();
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    h.warm_credits(&id).await;
+    let elapsed = start.elapsed();
+    tokio::time::resume();
+    assert!(elapsed >= PREWARM_QUEUE_WAIT);
+    assert!(elapsed <= PREWARM_QUEUE_WAIT + Duration::from_millis(1));
+    assert_eq!(h.calls("/track/"), 0);
+
+    drop(slots);
+    h.warm_credits(&id).await;
+    let facts = h.registry.row_facts_raw(&id).unwrap();
+    assert_eq!(facts.credited_artists, ["Lead", "Guest"]);
     assert_eq!(h.calls("/track/"), 1);
 }
 

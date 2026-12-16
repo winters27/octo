@@ -65,14 +65,18 @@ impl DeezerMetadataService {
     pub(crate) async fn load_song_credits(&self, id: &str, r: &SoulseekRouting) {
         let generation = self.generation();
         if let Some(record) = r.credit_recording() {
+            let by = if record.id.is_some() { "track ID" } else { "ISRC" };
+            debug!(target: "artist_credits", song = %id, by, "known recording");
             self.load_credits(generation, &record).await;
             return;
         }
 
         let (Some(artist), Some(title), Some(length)) = (&r.artist, &r.title, seconds(r)) else {
+            debug!(target: "artist_credits", song = %id, "missing names or length");
             return;
         };
         if self.searches_stand_in() || is_blank(artist) || is_blank(title) || length <= 0 {
+            debug!(target: "artist_credits", song = %id, "stand-in catalog or incomplete song");
             return;
         }
         let want = SongRef::new(title, artist).with_seconds(f64::from(length));
@@ -82,6 +86,7 @@ impl DeezerMetadataService {
         if let Some(meta) = self.cached_track(artist, title)
             && let Some(record) = matching_recording(meta, &want, explicit)
         {
+            debug!(target: "artist_credits", song = %id, "matched cached track");
             self.load_matched_credits(generation, key, &record).await;
             return;
         }
@@ -94,6 +99,7 @@ impl DeezerMetadataService {
         );
         let answer = self.get_json(&url, true).await;
         if answer.transient || generation != self.generation() {
+            debug!(target: "artist_credits", song = %id, "search unavailable or catalog changed");
             return;
         }
         let hits = answer.doc.as_ref().and_then(|doc| doc.get("data"));
@@ -104,9 +110,11 @@ impl DeezerMetadataService {
             .filter_map(|hit| candidate(hit, explicit))
             .unzip();
         let Some(at) = SongIdentity::pick_best(&want, &songs, &SongMatchOptions::default()) else {
+            debug!(target: "artist_credits", song = %id, "no unambiguous search match");
             self.put(generation, key, Cached::SongCredits(Vec::new()), NEGATIVE_TTL);
             return;
         };
+        debug!(target: "artist_credits", song = %id, "matched search result");
         self.load_matched_credits(generation, key, &records[at]).await;
     }
 
@@ -137,13 +145,19 @@ impl DeezerMetadataService {
         };
         let miss = format!("credits|miss|{key}|{:?}", record.isrc);
         if self.cached_credits(record).is_some() || self.get_cached(&miss).is_some() {
+            debug!(target: "artist_credits", recording = %key, "reused detail lookup");
             return true;
         }
         let url = format!("{}/track/{key}", self.base());
         let answer = self.get_json(&url, true).await;
-        if !answer.transient && self.cached_credits(record).is_none() {
+        if answer.transient {
+            debug!(target: "artist_credits", recording = %key, "detail temporarily unavailable");
+            return false;
+        }
+        if self.cached_credits(record).is_none() {
+            debug!(target: "artist_credits", recording = %key, "no matching detail with contributors");
             self.put(generation, miss, Cached::SongCredits(Vec::new()), NEGATIVE_TTL);
         }
-        !answer.transient
+        true
     }
 }

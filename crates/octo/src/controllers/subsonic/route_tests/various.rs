@@ -1306,6 +1306,28 @@ async fn get_song_joins_the_plays_credit_lookup_even_when_the_length_is_known() 
 }
 
 #[tokio::test]
+async fn get_song_leaves_the_credit_lookup_running_when_its_wait_is_off_or_runs_out() {
+    for wait in [false, true] {
+        let fixture = length_fixture_with(|s| {
+            s.subsonic.wait_for_search_durations = wait;
+            s.subsonic.search_duration_wait_ms = 25;
+        })
+        .await;
+        let id = song_with_delayed_credits(&fixture).await;
+        let metadata = &fixture.state.music_metadata;
+        let slots = metadata.hold_credit_slots();
+        let first = song_by_id(&fixture, &id).await;
+        assert_eq!(first["artists"].as_array().unwrap().len(), 1);
+        drop(slots);
+        metadata.wait_for_credits(&id).await;
+        let facts = fixture.state.external_id_registry.row_facts_raw(&id).unwrap();
+        assert_eq!(facts.credited_artists, ["Massive Attack", "Elizabeth Fraser"]);
+        let again = song_by_id(&fixture, &id).await;
+        assert_eq!(again["artists"][1]["name"], "Elizabeth Fraser");
+    }
+}
+
+#[tokio::test]
 async fn a_play_without_get_song_learns_the_recordings_guests() {
     let fixture = length_fixture().await;
     let id = song_with_delayed_credits(&fixture).await;
