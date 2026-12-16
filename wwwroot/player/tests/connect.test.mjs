@@ -443,17 +443,24 @@ function fakeEngine(initial = {}) {
   return engine;
 }
 
-function bridgeHarness({ engine = fakeEngine(), pauseWhenElsewhere = true, online = true, stations = null, accepted = true, enabled = true, getSong = null } = {}) {
+function bridgeHarness({ engine = fakeEngine(), pauseWhenElsewhere = true, online = true, stations = null, accepted = true, enabled = true, getSong = null, progress = null } = {}) {
   const clock = fakeClock();
   const published = [];
   const notices = [];
   const infos = [];
   const sounds = [];
+  const pings = [];
+  const began = [];
+  const ended = [];
   let blockedShown = 0;
   let isOnline = online;
   const connect = {
     isOnline: () => isOnline,
     publish: report => { published.push(report); return Promise.resolve(accepted ? { ok: true } : null); },
+    progress: (commandId, fromDeviceId) => {
+      pings.push({ at: clock.now(), commandId, fromDeviceId });
+      return progress ? progress(commandId, fromDeviceId) : Promise.resolve({ ok: true });
+    },
   };
   const bridge = C.createBridge({
     connect,
@@ -465,6 +472,8 @@ function bridgeHarness({ engine = fakeEngine(), pauseWhenElsewhere = true, onlin
     onNotice: (text, info) => { notices.push([text, info.kind]); infos.push(info); },
     onBlocked: () => { blockedShown += 1; },
     onSound: snap => sounds.push(snap),
+    onStartBegan: (commandId, fromDeviceId) => began.push([commandId, fromDeviceId]),
+    onStartEnded: result => ended.push(result.ok ? 'ok' : result.errorCode),
     saveQueue: () => engine.saveQueueNow(),
     timers: clock,
     now: clock.now,
@@ -477,6 +486,9 @@ function bridgeHarness({ engine = fakeEngine(), pauseWhenElsewhere = true, onlin
     notices,
     infos,
     sounds,
+    pings,
+    began,
+    ended,
     blocked: () => blockedShown,
     setOnline(next) { isOnline = next; },
   };
@@ -1197,6 +1209,8 @@ test('a move that never sounds goes quiet and answers target_slow; one that soun
   const slow = bridgeHarness();
   let answer = null;
   slow.bridge.apply(move()).then(a => { answer = a; });
+  await flush();
+  slow.engine.set({ loading: true });
   await slow.clock.advance(C.START_WAIT_MS - 10);
   assert.equal(answer, null);
   await slow.clock.advance(20);
@@ -1304,6 +1318,192 @@ test('a radio move answers once the station has played steadily for 300 ms, thou
   assert.equal(answer, null);
   await h.clock.advance(100);
   assert.equal(answer?.ok, true);
+});
+
+const slowMove = (extra = {}) => move({ giveUpAtServerMs: 31300, ...extra });
+
+test('aSlowButProgressingStartIsNotGivenUp: twelve seconds of loading, then sound, answers ok with nothing stopped', async () => {
+  const h = bridgeHarness();
+  let answer = null;
+  h.bridge.apply(slowMove()).then(a => { answer = a; });
+  await flush();
+  h.engine.set({ loading: true });
+  await h.clock.advance(12000);
+  assert.equal(answer, null, 'a start still loading is waited on');
+  await playFor(h, 300, { from: 30 });
+  assert.equal(answer?.ok, true);
+  assert.equal(h.engine.calls.some(c => c[0] === 'dropQueue'), false);
+  assert.deepEqual(h.ended, ['ok']);
+});
+
+test('anIdlePlayerFailsIn2s: a player given the song that neither loads nor plays fails in two seconds, and a deck error fails at once', async () => {
+  const h = bridgeHarness();
+  let answer = null;
+  h.bridge.apply(slowMove()).then(a => { answer = a; });
+  await h.clock.advance(1950);
+  assert.equal(answer, null);
+  await h.clock.advance(100);
+  assert.equal(answer?.errorCode, 'not_playable');
+
+  const engine = fakeEngine();
+  engine.soundProbe = () => ({ playing: false, loading: false, radio: false, positionMs: 0, durationMs: 0, failed: true });
+  const broken = bridgeHarness({ engine });
+  let failed = null;
+  broken.bridge.apply(slowMove()).then(a => { failed = a; });
+  await flush();
+  assert.equal(failed?.errorCode, 'not_playable', 'a player error ends the start without waiting');
+});
+
+test('aStartStillLoadingIsNotGivenUpAt29_9sAndIsAt30s: a move gives up 300 ms before the hub does, a plan started here 30 s after it began', async () => {
+  const h = bridgeHarness();
+  let answer = null;
+  h.bridge.apply(slowMove()).then(a => { answer = a; });
+  await flush();
+  h.engine.set({ loading: true });
+  await h.clock.advance(29900);
+  assert.equal(answer, null);
+  await h.clock.advance(100);
+  assert.equal(answer?.errorCode, 'target_slow');
+  assert.equal(h.engine.calls.some(c => c[0] === 'dropQueue'), true);
+
+  const here = bridgeHarness();
+  let local = null;
+  here.bridge.startLocal({ type: 'loadTransfer', queueTrackIds: ['x'], queueTracks: [{ index: 0, trackId: 'x', title: 'X' }], startIndex: 0, positionMs: 0, play: true, positionAtServerMs: null }).then(a => { local = a; });
+  await flush();
+  here.engine.set({ loading: true });
+  await here.clock.advance(29900);
+  assert.equal(local, null);
+  await here.clock.advance(100);
+  assert.equal(local?.errorCode, 'target_slow');
+  assert.equal(here.pings.length, 0, 'a plan started here sends no progress');
+});
+
+test('progressAcksEvery2sWhileWaiting: a move with a give-up time says it is still starting at once and every two seconds until it sounds', async () => {
+  const h = bridgeHarness();
+  const answer = h.bridge.apply(slowMove());
+  await flush();
+  h.engine.set({ loading: true });
+  assert.deepEqual(h.pings.map(p => p.at), [0]);
+  assert.deepEqual([h.pings[0].commandId, h.pings[0].fromDeviceId], ['m1', 'pc']);
+  await h.clock.advance(6000);
+  assert.deepEqual(h.pings.map(p => p.at), [0, 2000, 4000, 6000]);
+  await playFor(h, 300, { from: 30 });
+  assert.equal((await answer).ok, true);
+  const sent = h.pings.length;
+  await h.clock.advance(10000);
+  assert.equal(h.pings.length, sent, 'no progress after sound');
+});
+
+test('aMoveWithoutGiveUpAtKeepsTheOldBound: a move from an older server gives up at its six-second bound and sends no progress', async () => {
+  const h = bridgeHarness();
+  let answer = null;
+  h.bridge.apply(move()).then(a => { answer = a; });
+  await flush();
+  h.engine.set({ loading: true });
+  await h.clock.advance(5990);
+  assert.equal(answer, null);
+  await h.clock.advance(20);
+  assert.equal(answer?.errorCode, 'target_slow');
+  assert.equal(h.pings.length, 0);
+});
+
+test('aStartFirstPlayingAfter8sIsNotAnExplicitPlay: a move that first plays after eight seconds is never reported as pressing play here; other remote starts keep eight', async () => {
+  const h = bridgeHarness();
+  h.bridge.connected();
+  h.bridge.apply(slowMove());
+  await flush();
+  h.engine.set({ loading: true });
+  await h.clock.advance(9000);
+  h.engine.set({ playing: true, loading: false, currentTime: 30 });
+  h.bridge.changed(h.engine.getSnapshot());
+  assert.equal(h.published.at(-1).playing, true);
+  assert.equal(h.published.at(-1).explicitPlay, false);
+
+  const other = bridgeHarness({ engine: fakeEngine({ queue: songs(['a']), index: 0, track: songs(['a'])[0] }) });
+  other.bridge.connected();
+  other.bridge.apply({ commandId: 'p1', action: { type: 'play' } });
+  await other.clock.advance(9000);
+  other.engine.set({ playing: true });
+  other.bridge.changed(other.engine.getSnapshot());
+  assert.equal(other.published.at(-1).explicitPlay, true);
+});
+
+test('aPersonsPlayDuringASlowLookupIsReportedExplicit: a person\'s play while a move looks up its station is pressing play here', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const h = bridgeHarness({ stations: () => gate, engine: fakeEngine({ queue: songs(['a']), index: 0, track: songs(['a'])[0] }) });
+  h.bridge.connected();
+  const answer = h.bridge.apply(slowMove({ radioStationId: 'st1', queueTrackIds: [] }));
+  await h.clock.advance(3000);
+  h.bridge.personPlayed({ newList: false });
+  h.engine.set({ playing: true });
+  h.bridge.changed(h.engine.getSnapshot());
+  assert.equal(h.published.at(-1).explicitPlay, true);
+  assert.equal((await answer).errorCode, 'superseded');
+  release({ id: 'st1', name: 'Jazz', streamUrl: 'http://x' });
+  await flush();
+  assert.equal(h.engine.calls.some(c => c[0] === 'playRadio'), false);
+});
+
+test('aProgressReplyAfterSoundStopsNothing: transfer_expired stops a start still loading, never one that sounded; unknown_command is ignored', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let first = true;
+  const sounded = bridgeHarness({ progress: () => {
+    if (!first) return Promise.resolve({ ok: true });
+    first = false;
+    return gate;
+  } });
+  const answer = sounded.bridge.apply(slowMove());
+  await flush();
+  await playFor(sounded, 300, { from: 30 });
+  assert.equal((await answer).ok, true);
+  release({ ok: false, errorCode: 'transfer_expired' });
+  await flush();
+  assert.equal(sounded.engine.calls.some(c => c[0] === 'dropQueue' || c[0] === 'pause'), false);
+
+  const loading = bridgeHarness({ progress: () => Promise.resolve({ ok: false, errorCode: 'transfer_expired' }) });
+  let stopped = null;
+  loading.bridge.apply(slowMove()).then(a => { stopped = a; });
+  await flush();
+  assert.equal(loading.engine.calls.some(c => c[0] === 'dropQueue'), true);
+  assert.equal(stopped?.ok, false);
+
+  const unknown = bridgeHarness({ progress: () => Promise.resolve({ ok: false, errorCode: 'unknown_command' }) });
+  const kept = unknown.bridge.apply(slowMove());
+  await flush();
+  unknown.engine.set({ loading: true });
+  await unknown.clock.advance(4000);
+  assert.equal(unknown.engine.calls.some(c => c[0] === 'dropQueue'), false);
+  await playFor(unknown, 300, { from: 30 });
+  assert.equal((await kept).ok, true);
+});
+
+test('Cancel stops a start in flight here, answers superseded and clears the remote-start mark at once', async () => {
+  const h = bridgeHarness();
+  h.bridge.connected();
+  const answer = h.bridge.apply(slowMove());
+  await flush();
+  h.engine.set({ loading: true });
+  assert.deepEqual(h.began, [['m1', 'pc']]);
+  h.bridge.cancelStart();
+  assert.equal((await answer).errorCode, 'superseded');
+  assert.equal(h.engine.calls.some(c => c[0] === 'dropQueue'), true);
+  assert.deepEqual(h.ended, ['superseded']);
+  h.engine.set({ queue: songs(['x']), index: 0, track: songs(['x'])[0], playing: true });
+  h.bridge.changed(h.engine.getSnapshot());
+  assert.equal(h.published.at(-1).explicitPlay, true);
+});
+
+test('a progress ack goes out as an ack with progress, and its unknown_command answer never claims the music', async () => {
+  let claims = 0;
+  const h = harness({ onUnknownTransfer: () => { claims += 1; }, answers: { octoConnectAck: { ok: false, errorCode: 'unknown_command' } } });
+  assert.equal(typeof h.connect.progress, 'function');
+  const reply = await h.connect.progress('m1', 'pc');
+  const sent = h.posts.find(p => p.endpoint === 'octoConnectAck');
+  assert.deepEqual(plain(sent.body), { commandId: 'm1', fromDeviceId: 'pc', progress: true });
+  assert.equal(reply.errorCode, 'unknown_command');
+  assert.equal(claims, 0);
 });
 
 function lostRig({ status = 'online', stopReason = '' } = {}) {

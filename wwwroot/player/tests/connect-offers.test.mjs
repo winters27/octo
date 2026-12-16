@@ -93,6 +93,9 @@ test('every word the strip shows is the apps\' English for the same key', () => 
   assert.equal(U.offerNoticeKey('target_slow'), 'connect.err_target_slow_here');
   assert.equal(U.offerNoticeKey('unreachable'), 'connect.cant_reach');
   assert.equal(U.offerNoticeKey('no_place'), 'connect.err_no_place');
+  assert.equal(U.words('connect.starting_here'), 'Still starting here...');
+  assert.equal(U.words('connect.starting_on', { device: 'Kitchen' }), 'Still starting on Kitchen...');
+  assert.equal(U.words('action.cancel'), 'Cancel');
 });
 
 test('an account\'s files are named by the FNV-1a hash of its server and user name', () => {
@@ -461,7 +464,7 @@ test('a play here drops a take-here in flight and its late reply', async () => {
   assert.equal(r.offers.offer().kind, 'last_played');
 });
 
-test('a move here that does not sound in eight seconds gives up, stops its start and says so', async () => {
+test('nothingStartedIn8sSaysCantReach: a take-here nothing answered in eight seconds says the server can\'t be reached and stops nothing', async () => {
   const r = rig();
   r.online([pc()]);
   r.offers.tap();
@@ -469,8 +472,9 @@ test('a move here that does not sound in eight seconds gives up, stops its start
   await r.clock.advance(U.OFFER_RULES.MOVING_GIVE_UP_MS - 1);
   assert.equal(r.offers.offer().kind, 'moving');
   await r.clock.advance(1);
-  assert.equal(r.abandoned(), 1);
-  assert.equal(r.offers.notice().code, 'target_slow');
+  assert.equal(r.abandoned(), 0, 'nothing had started here to stop');
+  assert.equal(r.offers.notice().code, 'cant_reach');
+  assert.equal(U.words(U.offerNoticeKey(r.offers.notice().code)), "Can't reach your server. Try again in a moment.");
   assert.notEqual(r.offers.offer().kind, 'moving');
 });
 

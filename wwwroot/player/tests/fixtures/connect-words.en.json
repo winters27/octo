@@ -1,4 +1,5 @@
 {
+  "action.cancel": "Cancel",
   "connect.added_on": "Added to the queue on {device}",
   "connect.alone": "No other devices online. Open Octo on another device signed into the same server and account.",
   "connect.cant_reach": "Can't reach your server. Try again in a moment.",
@@ -88,6 +89,8 @@
   "connect.sleep_not_moved": "Sleep timer didn't move to {device}.",
   "connect.song_at": "{song} · {place} in",
   "connect.sound_here_only": "Speed and sound settings apply on this device only.",
+  "connect.starting_here": "Still starting here...",
+  "connect.starting_on": "Still starting on {device}...",
   "connect.stop_controlling": "Stop controlling",
   "connect.this_device": "This device",
   "connect.turn_on": "Turn on",

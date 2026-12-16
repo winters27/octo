@@ -21,7 +21,11 @@
   const COMMAND_WAIT_MS = 1500;
   const START_WAIT_MS = 6000;
   const START_MARGIN_MS = 300;
-  const REMOTE_START_WINDOW_MS = 8000;
+  const START_CAP_MS = 30000;
+  const PROGRESS_EVERY_MS = 2000;
+  const IDLE_FAIL_MS = 2000;
+  const REMOTE_START_WINDOW_MS = 32000;
+  const REMOTE_COMMAND_WINDOW_MS = 8000;
   const SOUND_POLL_MS = 50;
   const SOUND_ADVANCE_MS = 100;
   const SOUND_SLACK_MS = 500;
@@ -582,6 +586,10 @@
         .finally(() => selfMoves.delete(token));
     }
 
+    function progress(commandId, fromDeviceId) {
+      return post('octoConnectAck', { commandId, fromDeviceId: fromDeviceId || undefined, progress: true }).catch(() => null);
+    }
+
     function publish(report) {
       if (status !== 'online') return Promise.resolve(null);
       return post('octoConnectState', report).catch(() => null);
@@ -639,6 +647,7 @@
       command,
       transfer,
       takeHere,
+      progress,
       publish,
       cancelSelfMoves,
       waitOnline,
@@ -755,6 +764,8 @@
     onNotice = null,
     onBlocked = null,
     onSound = null,
+    onStartBegan = null,
+    onStartEnded = null,
     saveQueue = null,
     timers = null,
     now = () => Date.now(),
@@ -978,11 +989,11 @@
       remoteStartTimer = null;
     }
 
-    function markRemoteStart() {
+    function markRemoteStart(windowMs = REMOTE_COMMAND_WINDOW_MS) {
       clearRemoteStart();
       remoteStart = true;
       blocked = false;
-      remoteStartTimer = later(clearRemoteStart, REMOTE_START_WINDOW_MS);
+      remoteStartTimer = later(clearRemoteStart, windowMs);
     }
 
     function finishStarts(snap) {
@@ -990,6 +1001,7 @@
     }
 
     const BLOCKED = Object.freeze({ ok: false, errorCode: 'autoplay_blocked', message: 'This browser needs a click before it plays.' });
+    const NOT_PLAYABLE = Object.freeze({ ok: false, errorCode: 'not_playable', message: "This browser couldn't play that." });
 
     function started() {
       return new Promise(resolve => {
@@ -1036,17 +1048,28 @@
         return;
       }
       if (mine.started) stopStart();
-      mine.finish({ ok: false, errorCode: 'target_slow' });
+      mine.finish({ ok: false, errorCode: why === 'cancelled' ? 'superseded' : 'target_slow' });
     }
 
     function abandonStart() {
       if (run) bump('abandoned');
     }
 
+    function cancelStart() {
+      clearRemoteStart();
+      if (run) bump('cancelled');
+    }
+
     function startWaitMs(action, serverNow) {
       const expires = Number(action.expiresAtServerMs) || 0;
       if (!expires || !serverNow) return START_WAIT_MS;
       return Math.max(0, Math.min(START_WAIT_MS, expires - serverNow() - START_MARGIN_MS));
+    }
+
+    function giveUpDelay(action, local, arrivedAt, serverNow) {
+      const giveUpAt = Number(action.giveUpAtServerMs) || 0;
+      if (!local && giveUpAt && serverNow) return Math.max(0, giveUpAt - START_MARGIN_MS - serverNow());
+      return Math.max(0, arrivedAt + (local ? START_CAP_MS : startWaitMs(action, serverNow)) - now());
     }
 
     function placeMs(action, serverNow) {
@@ -1064,6 +1087,7 @@
         radio: Boolean(snap.activeRadio),
         positionMs: (Number(snap.currentTime) || 0) * 1000,
         durationMs: (Number(snap.duration) || 0) * 1000,
+        failed: false,
       };
     }
 
@@ -1077,12 +1101,14 @@
       blocked = false;
       let poll = null;
       let deadline = null;
+      let ticker = null;
       let check = null;
       return new Promise(resolve => {
         mine.finish = result => {
           if (mine.done) return;
           mine.done = true;
           if (poll !== null) stopEvery(poll);
+          if (ticker !== null) stopEvery(ticker);
           if (deadline !== null) cancel(deadline);
           if (check) startWaiters.delete(check);
           if (run === mine) run = null;
@@ -1090,12 +1116,25 @@
             clearRemoteStart();
             localStart = false;
           }
+          onStartEnded?.(result);
           resolve(result);
         };
+        if (play && !local) markRemoteStart(REMOTE_START_WINDOW_MS);
+        onStartBegan?.(local ? null : mine.commandId, local ? '' : String(command.fromDeviceId || ''));
         deadline = later(() => {
           deadline = null;
           if (wanted()) bump('timeout');
-        }, Math.max(0, arrivedAt + startWaitMs(action, serverNow) - now()));
+        }, giveUpDelay(action, local, arrivedAt, serverNow));
+        if (!local && Number(action.giveUpAtServerMs) > 0 && typeof connect.progress === 'function') {
+          const from = String(command.fromDeviceId || '');
+          const tick = () => {
+            Promise.resolve(connect.progress(mine.commandId, from)).then(reply => {
+              if (reply?.errorCode === 'transfer_expired') pausedBy({ action: { reason: 'transfer_expired', commandId: mine.commandId } });
+            }).catch(() => {});
+          };
+          tick();
+          ticker = every(tick, PROGRESS_EVERY_MS);
+        }
         if (local) {
           localStart = play;
           claimPlayback();
@@ -1103,6 +1142,7 @@
         const listen = () => {
           let base = null;
           let heldSince = 0;
+          let idleSince = null;
           check = snap => {
             if (mine.done) return;
             if (blocked) {
@@ -1111,6 +1151,16 @@
             }
             const probe = probeOf(snap);
             const at = now();
+            if (probe.failed) {
+              mine.finish(NOT_PLAYABLE);
+              return;
+            }
+            if (probe.playing || probe.loading) idleSince = null;
+            else if (idleSince === null) idleSince = at;
+            else if (at - idleSince >= IDLE_FAIL_MS) {
+              mine.finish(NOT_PLAYABLE);
+              return;
+            }
             const steady = probe.playing && !probe.loading;
             if (probe.radio) {
               if (!steady) {
@@ -1158,7 +1208,6 @@
               mine.finish({ ok: false, errorCode: 'station_not_found', message: "This station isn't saved on the server." });
               return null;
             }
-            if (play && !local) markRemoteStart();
             mine.started = true;
             engine.playRadio(station);
             if (!play) {
@@ -1174,7 +1223,6 @@
             mine.finish({ ok: false, errorCode: 'nothing_to_play' });
             return null;
           }
-          if (play && !local) markRemoteStart();
           mine.started = true;
           engine.adoptQueue(tracks, Number(action.startIndex) || 0, {
             startAt: placeMs(action, serverNow) / 1000,
@@ -1430,6 +1478,7 @@
       listStarted,
       personPlayed,
       abandonStart,
+      cancelStart,
       startLocal: action => startLoad(action || {}),
       starting: () => Boolean(run),
       queueRevision: () => queueRevision,
@@ -1847,10 +1896,14 @@
     SEEK_SETTLE_MS,
     BACKOFF_MS,
     START_WAIT_MS,
+    START_CAP_MS,
+    PROGRESS_EVERY_MS,
+    IDLE_FAIL_MS,
     COMMAND_WAIT_MS,
     HEARTBEAT_MS,
     PAUSED_HEARTBEAT_MS,
     REMOTE_START_WINDOW_MS,
+    REMOTE_COMMAND_WINDOW_MS,
     SOUND_POLL_MS,
     FLOOR_SAVE_MS,
     LOST_AFTER_MS,

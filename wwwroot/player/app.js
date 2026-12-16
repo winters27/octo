@@ -3034,6 +3034,8 @@
       onNotice: (message, info) => connectUi?.notice(message, info),
       onBlocked: () => connectUi?.playBlocked(ui.connectFrom, ui.connectFromId),
       onSound: () => connectOffers?.soundStarted(),
+      onStartBegan: (commandId, fromDeviceId) => connectOffers?.startBegan(commandId, fromDeviceId),
+      onStartEnded: result => connectOffers?.startEnded(result),
       saveQueue: () => localEngine.saveQueueNow(),
       userActivated: () => window.navigator?.userActivation?.hasBeenActive !== false,
     });
@@ -3047,6 +3049,7 @@
         return result;
       },
       abandonStart: () => connectBridge.abandonStart(),
+      cancelStart: () => connectBridge.cancelStart(),
       onChange: () => connectUi?.sync(),
     });
     const connectStores = new Map();

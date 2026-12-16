@@ -369,6 +369,19 @@ test('the sound probe reads the deck\'s own clock, past the transcode offset', (
   assert.equal(probe.durationMs, 200000);
 });
 
+test('the sound probe says failed once the deck gives up on a song, and a new song starts clean', () => {
+  const deck = fakeAudio();
+  const eng = Eng.createEngine({ audio: deck, client: savingClient() });
+  eng.playTracks(tracks(['a']), 0);
+  assert.equal(eng.soundProbe().failed, false);
+  deck.emit('error');
+  assert.equal(eng.soundProbe().failed, false, 'the first error retries the song');
+  deck.emit('error');
+  assert.equal(eng.soundProbe().failed, true);
+  eng.playTracks(tracks(['b']), 0);
+  assert.equal(eng.soundProbe().failed, false);
+});
+
 test('a media key Play is a play the person started here', () => {
   const handlers = {};
   const hooks = [];
@@ -625,7 +638,7 @@ test('a strip tap that re-renders the actions keeps focus on the strip, not the 
   h.ui.sync();
   const resume = h.els.get('connect-offer-actions').querySelector('[data-offer-act]');
   h.doc.activeElement = resume;
-  h.setOffer({ kind: 'moving', name: null });
+  h.setOffer({ kind: 'moving', name: 'Kitchen' });
   h.ui.sync();
   assert.equal(h.doc.activeElement, h.els.get('connect-offer'), 'with no actions left the strip itself holds focus');
   assert.match(indexHtml, /<div class="connect-offer" id="connect-offer" tabindex="-1" hidden>/);

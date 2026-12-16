@@ -229,6 +229,7 @@
       isTranscoded: false,
       streamSpec: { format: 'raw', maxBitRate: 0, isTranscoded: false, label: 'Original' },
       decodeRetryCount: 0,
+      deckFailed: false,
       activeRadio: null,
       radioFailed: false,
       radioSession: null,
@@ -928,6 +929,7 @@
         state.decodeRetryCount = 0;
       }
       state.playNonce += 1;
+      state.deckFailed = false;
       const nonce = state.playNonce;
       const clampedStart = Math.max(0, Number(startAt) || 0);
       state.duration = Number(track.duration) || 0;
@@ -1889,6 +1891,7 @@
         radio,
         positionMs: radio ? 0 : (state.streamBaseOffset + raw) * 1000,
         durationMs: (state.duration || currentTrack()?.duration || 0) * 1000,
+        failed: radio ? Boolean(state.radioFailed) : Boolean(state.deckFailed),
       };
     }
 
@@ -2010,6 +2013,7 @@
         }
         state.loading = false;
         state.playing = false;
+        state.deckFailed = true;
         if (track) {
           reportErr(`Could not play "${track.title || 'track'}". Check your connection or try another quality.`);
         }
