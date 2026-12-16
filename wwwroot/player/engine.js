@@ -154,6 +154,7 @@
     radioDiscoveryAvailable = null,
     radioConnectMs = 20000,
     onPlayBlocked = null,
+    mediaRouter = null,
   } = {}) {
     let radioAttempt = 0;
     let radioHeard = false;
@@ -537,6 +538,7 @@
     function syncMediaSession() {
       const ms = navigatorObj?.mediaSession;
       if (!ms || getDevicePrefs().mediaSessionEnabled === false) return;
+      if (typeof mediaRouter === 'function' && mediaRouter()) return;
       const track = currentTrack();
       if (track && typeof MediaMetadata === 'function') {
         const art = client?.coverArtUrl?.(track.coverArt || track.albumId || track.id, 512);
@@ -1952,13 +1954,24 @@
       const bind = (action, fn) => {
         try { navigatorObj.mediaSession.setActionHandler(action, fn); } catch { /* unsupported */ }
       };
-      bind('play', () => play());
-      bind('pause', () => pause());
-      bind('previoustrack', () => prev());
-      bind('nexttrack', () => next(false));
-      bind('seekto', details => { if (details?.seekTime !== undefined) seek(details.seekTime); });
-      bind('seekbackward', details => seek(state.currentTime - (details?.seekOffset || 10)));
-      bind('seekforward', details => seek(state.currentTime + (details?.seekOffset || 10)));
+      const routed = () => (typeof mediaRouter === 'function' ? mediaRouter() : null);
+      const at = () => {
+        const r = routed();
+        return r ? Number(r.getSnapshot()?.currentTime) || 0 : state.currentTime;
+      };
+      const go = (name, ...args) => {
+        const r = routed();
+        if (r) return r[name](...args);
+        if (name === 'next') return next(false);
+        return ({ play, pause, prev, seek })[name](...args);
+      };
+      bind('play', () => go('play'));
+      bind('pause', () => go('pause'));
+      bind('previoustrack', () => go('prev'));
+      bind('nexttrack', () => go('next'));
+      bind('seekto', details => { if (details?.seekTime !== undefined) go('seek', details.seekTime); });
+      bind('seekbackward', details => go('seek', Math.max(0, at() - (details?.seekOffset || 10))));
+      bind('seekforward', details => go('seek', at() + (details?.seekOffset || 10)));
     }
 
     return {

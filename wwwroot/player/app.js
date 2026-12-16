@@ -2952,6 +2952,7 @@
       },
       onError: msg => toast(msg, 'error'),
       onPlayBlocked: () => connectBridge?.playBlocked() === true,
+      mediaRouter: () => (controlling() ? engine : null),
       radioDiscoveryAvailable: () => ui.supportsRadioDiscovery,
     });
 
@@ -3055,11 +3056,39 @@
       syncConnect();
     }
 
+    function syncRemoteMediaSession(snap) {
+      const ms = navigator.mediaSession;
+      if (!ms || typeof MediaMetadata !== 'function') return;
+      const track = snap.track;
+      const key = `${track?.id || snap.activeRadio?.name || ''}|${snap.deviceName || ''}`;
+      if (key !== ui.remoteMediaKey) {
+        ui.remoteMediaKey = key;
+        const art = track ? client.coverArtUrl?.(track.coverArt || track.id, 512) : '';
+        ms.metadata = new MediaMetadata({
+          title: track?.title || snap.activeRadio?.name || 'Octo',
+          artist: track?.artist || (snap.activeRadio ? 'Live Radio' : ''),
+          album: `On ${snap.deviceName || 'another device'}`,
+          artwork: art ? [{ src: art, sizes: '512x512', type: 'image/jpeg' }] : [],
+        });
+      }
+      ms.playbackState = snap.playing ? 'playing' : 'paused';
+    }
+
     function playTracksWithUndo(tracks, startIndex = 0, opts = {}) {
       if (controlling()) {
         const target = connectUi.deviceName(remote.targetId());
-        engine.playTracks(tracks, startIndex);
-        toast(`Playing on ${target}`, 'info', { track: tracks[startIndex] || tracks[0] || null });
+        const track = tracks[startIndex] || tracks[0] || null;
+        Promise.resolve(engine.playTracks(tracks, startIndex)).then(result => {
+          if (!result?.ok) return;
+          toast(`Playing on ${target}`, 'info', {
+            track,
+            actionLabel: 'Play here instead',
+            onAction: () => {
+              remote.release();
+              localEngine.playTracks(tracks, startIndex);
+            },
+          });
+        });
         return true;
       }
       const prev = engine.captureQueueState();
@@ -10482,7 +10511,10 @@
       signedIn: () => client.isSignedIn(),
       localSnapshot: () => localEngine.getSnapshot(),
       playHere: () => localEngine.play(),
-      renderChrome: snap => renderPlayerChrome(snap),
+      renderChrome: snap => {
+        renderPlayerChrome(snap);
+        if (snap?.remote) syncRemoteMediaSession(snap);
+      },
       renderTick: snap => renderPlaybackTick(snap),
       toast,
       esc,
