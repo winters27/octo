@@ -13,6 +13,7 @@ fn person(libraries: &[i64]) -> Principal {
         is_admin: false,
         roles: UserRoles::default(),
         library_ids: libraries.to_vec(),
+        api_key_id: None,
     })
 }
 

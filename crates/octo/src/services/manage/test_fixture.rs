@@ -129,6 +129,7 @@ impl Fixture {
             is_admin: summary.is_admin,
             roles: summary.roles,
             library_ids: summary.library_ids,
+            api_key_id: None,
         })
     }
 

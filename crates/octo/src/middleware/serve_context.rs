@@ -45,6 +45,13 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("setArtistImage", "takes a picture upload"),
     ("getArtistImage", "answers with a picture"),
     ("getCoverCandidate", "answers with a picture"),
+    ("octoConnectEvents", "answers with an event stream"),
+    ("octoConnectDevices", "answers with devices, no song rows"),
+    ("octoConnectState", "takes a device's playback report"),
+    ("octoConnectCommand", "takes a command for another device"),
+    ("octoConnectAck", "takes a command's answer"),
+    ("octoConnectTransfer", "moves playback, no song rows"),
+    ("octoConnectLeave", "signs a device off"),
 ];
 
 /// Paths with no song rows, or a sign-in of their own.

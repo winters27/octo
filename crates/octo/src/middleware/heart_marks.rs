@@ -47,6 +47,13 @@ const UNMARKED: &[&str] = &[
     "setartistimage",
     "getartistimage",
     "getcovercandidate",
+    "octoconnectevents",
+    "octoconnectdevices",
+    "octoconnectstate",
+    "octoconnectcommand",
+    "octoconnectack",
+    "octoconnecttransfer",
+    "octoconnectleave",
 ];
 
 /// Endpoints that list songs found online beside the library's.

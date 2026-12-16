@@ -4,6 +4,7 @@
 pub mod accounts;
 pub mod action_helpers;
 pub mod animated_art;
+pub mod connect;
 pub mod info;
 pub mod internet_radio;
 pub mod library_album_info;
@@ -51,6 +52,8 @@ mod wanted_tests;
 
 #[cfg(test)]
 mod closed_catalog_tests;
+#[cfg(test)]
+mod connect_tests;
 #[cfg(test)]
 mod cover_cache_tests;
 #[cfg(test)]
@@ -220,4 +223,5 @@ pub fn routes() -> RouteSet {
         .merge(shares::routes())
         .merge(manage::routes())
         .merge(scrobble_links::routes())
+        .merge(connect::routes())
 }

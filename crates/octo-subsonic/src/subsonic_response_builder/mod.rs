@@ -299,6 +299,29 @@ pub fn with_library_extensions(
     }
 }
 
+/// octoConnect: a person's open devices, remote control and moving playback between them
+/// (`/rest/octoConnect*`). Listed for every caller.
+pub const CONNECT_EXTENSION: &str = "octoConnect";
+pub const CONNECT_EXTENSION_VERSION: i32 = 1;
+
+/// A getOpenSubsonicExtensions answer with [`CONNECT_EXTENSION`] added. A failed or unreadable
+/// answer goes out as it came.
+pub fn with_connect_extension(reply: SubsonicReply, format: &str) -> SubsonicReply {
+    const OWN: &[(&str, &[i32])] = &[(CONNECT_EXTENSION, &[CONNECT_EXTENSION_VERSION])];
+    let merged = if format.eq_ignore_ascii_case("json") {
+        merge_extensions_json(&reply.body, OWN)
+    } else {
+        merge_extensions_xml(&reply.body, OWN)
+    };
+    let Some(text) = merged else {
+        return reply;
+    };
+    SubsonicReply {
+        body: text.into_bytes(),
+        ..reply
+    }
+}
+
 /// octoPlaybackReport: marks stream requests (`octoBeats=1`) and answers marked `reportPlayback`
 /// calls with `octoListening` so Listen first counts real playing time. Listed for every caller.
 pub const PLAYBACK_REPORT_EXTENSION: &str = "octoPlaybackReport";

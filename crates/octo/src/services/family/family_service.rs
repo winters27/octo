@@ -1217,6 +1217,7 @@ impl FamilyService {
         if existing.is_some() {
             // The account's old sign-ins on the Family page stop too.
             state.browse_sessions.revoke_user(&member.username);
+            state.connect.revoke_user(&member.username);
         }
         member.username = member.username.trim().to_string();
         state.family_store.upsert_member(member.clone());
@@ -1309,6 +1310,7 @@ impl FamilyService {
         }
         if member.suspended {
             state.browse_sessions.revoke_user(&member.username);
+            state.connect.revoke_user(&member.username);
             state.last_fm_radio_stream_sessions.revoke_user(&member.username);
             self.handover.end_user(&member.username);
         }
@@ -1434,6 +1436,7 @@ impl FamilyService {
             state.browse_sessions.revoke_family_user(&member.username);
         } else {
             state.browse_sessions.revoke_user(&member.username);
+            state.connect.revoke_user(&member.username);
             state.last_fm_radio_stream_sessions.revoke_user(&member.username);
             state.generated_playlists.forget_person(&member.username);
             state.imports.forget_likes_of(&member.username);
@@ -1683,6 +1686,7 @@ impl FamilyService {
     fn sign_out_everywhere(&self, state: &AppState, username: &str) {
         state.family_store.drop_web_sessions(username);
         state.browse_sessions.revoke_user(username);
+        state.connect.revoke_user(username);
         state.last_fm_radio_stream_sessions.revoke_user(username);
         self.handover.end_user(username);
         state.family_store.drop_invites(username);
@@ -1771,6 +1775,7 @@ impl FamilyService {
         if !state.family_store.remove_device(&device.id) {
             state.family_store.forget_detected(&device.id);
         }
+        state.connect.revoke_device(&device.username, &device.id);
         info!(
             "FAMILY device taken off the list {} {:?} by {}",
             device.username, device.name, actor.user

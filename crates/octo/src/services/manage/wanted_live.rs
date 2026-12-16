@@ -497,6 +497,7 @@ async fn visible_libs(state: &AppState, user: &str) -> Option<LibFilter> {
                     is_admin: account.is_admin,
                     roles: account.roles,
                     library_ids: account.library_ids,
+                    api_key_id: None,
                 });
                 match GrantScope::for_principal(&principal, None) {
                     GrantScope::All => None,

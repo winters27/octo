@@ -526,6 +526,7 @@ pub async fn browse_sign_out(
     match user {
         Some(user) => {
             ended = state.browse_sessions.revoke_user(&user);
+            state.connect.revoke_user(&user);
             info!("{user} signed out everywhere ({ended} sign-ins ended)");
         }
         None => state.browse_sessions.revoke(cookie.as_deref()),

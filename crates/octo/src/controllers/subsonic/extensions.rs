@@ -196,6 +196,7 @@ pub async fn get_open_subsonic_extensions(State(state): State<AppState>, req: Re
         reply.body = body;
     }
     reply = octo_subsonic::subsonic_response_builder::with_playback_report_extension(reply, &format);
+    reply = octo_subsonic::subsonic_response_builder::with_connect_extension(reply, &format);
     reply = octo_subsonic::subsonic_response_builder::with_outside_music_extension(
         reply,
         &format,

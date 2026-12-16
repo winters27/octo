@@ -513,6 +513,9 @@ async fn peek_outcome(response: Response) -> (Response, Outcome) {
     if !response.status().is_success() {
         return (response, Outcome::Failed);
     }
+    if is_event_stream(&response) {
+        return (response, Outcome::Fine);
+    }
     let content_type = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -554,6 +557,15 @@ async fn peek_outcome(response: Response) -> (Response, Outcome) {
         Response::from_parts(parts, Body::from_stream(rest)),
         Outcome::Fine,
     )
+}
+
+/// An event stream never ends while its device listens, so it is never read into memory.
+fn is_event_stream(response: &Response) -> bool {
+    response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("text/event-stream"))
 }
 
 /// What a whole Subsonic answer came to, in any format.
@@ -607,7 +619,7 @@ async fn apply_rules(
     rules: Vec<AnswerRule>,
     asked: &Asked<'_>,
 ) -> Response {
-    if rules.is_empty() {
+    if rules.is_empty() || is_event_stream(&response) {
         return response;
     }
     let endpoint = asked.endpoint;

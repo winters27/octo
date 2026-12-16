@@ -677,7 +677,10 @@ impl AccountService {
                     .touch_api_key_used(&matched.key_id, format_utc(self.clock.now()))
                     .await;
             }
-            return AccountAuthOutcome::Accepted(AuthUser::from(&matched.user));
+            return AccountAuthOutcome::Accepted(AuthUser {
+                api_key_id: Some(matched.key_id.clone()),
+                ..AuthUser::from(&matched.user)
+            });
         }
 
         // 2. JWT parameter or Authorization: Bearer token (when no `u` is provided)

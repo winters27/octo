@@ -256,6 +256,7 @@ async fn update_account(
         Ok(outcome) => {
             if outcome.revoke_sessions {
                 state.browse_sessions.revoke_user(&outcome.summary.username);
+                state.connect.revoke_user(&outcome.summary.username);
             }
             info!(
                 "{} updated Octo account {} (admin={}, disabled={})",
@@ -294,6 +295,7 @@ async fn reset_password(
     match state.accounts.reset_password_by_id(&id, &req.password).await {
         Ok(username) => {
             state.browse_sessions.revoke_user(&username);
+            state.connect.revoke_user(&username);
             info!(
                 "{} reset password for Octo account {username}",
                 AdminCaller::describe(caller.as_ref().map(|Extension(c)| c))
@@ -317,6 +319,7 @@ async fn delete_account(
     match state.accounts.delete_user_by_id(&id).await {
         Ok(username) => {
             state.browse_sessions.revoke_user(&username);
+            state.connect.revoke_user(&username);
             let _ = state.user_data.purge_user(&username).await;
             state.imports.forget_likes_of(&username);
             info!(
@@ -384,6 +387,7 @@ async fn revoke_api_key(
     }
     match state.accounts.revoke_api_key(&id, &key_id).await {
         Ok(()) => {
+            state.connect.revoke_api_key(&key_id);
             info!(
                 "{} revoked API key {key_id} for account {id}",
                 AdminCaller::describe(caller.as_ref().map(|Extension(c)| c))

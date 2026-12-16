@@ -315,6 +315,7 @@ async fn update_user(State(state): State<AppState>, req: Request) -> Response {
         Ok(outcome) => {
             if outcome.revoke_sessions {
                 state.browse_sessions.revoke_user(&outcome.summary.username);
+                state.connect.revoke_user(&outcome.summary.username);
             }
             subsonic_ok(&call, None, None)
         }
@@ -346,6 +347,7 @@ async fn delete_user(State(state): State<AppState>, req: Request) -> Response {
     match state.accounts.delete_user_by_username(username).await {
         Ok(deleted_username) => {
             state.browse_sessions.revoke_user(&deleted_username);
+            state.connect.revoke_user(&deleted_username);
             let _ = state.user_data.purge_user(&deleted_username).await;
             state.imports.forget_likes_of(&deleted_username);
             subsonic_ok(&call, None, None)
@@ -393,6 +395,7 @@ async fn change_password(State(state): State<AppState>, req: Request) -> Respons
     {
         Ok(canonical) => {
             state.browse_sessions.revoke_user(&canonical);
+            state.connect.revoke_user(&canonical);
             subsonic_ok(&call, None, None)
         }
         Err(err) => subsonic_err(&call, err.subsonic_code(), &err.to_string()),

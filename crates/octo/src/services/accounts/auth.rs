@@ -57,6 +57,9 @@ pub struct AuthUser {
     pub is_admin: bool,
     pub roles: UserRoles,
     pub library_ids: Vec<i64>,
+    /// The API key the request signed in with, when it used one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_id: Option<String>,
 }
 
 impl From<&UserRecord> for AuthUser {
@@ -69,6 +72,7 @@ impl From<&UserRecord> for AuthUser {
             is_admin: rec.is_admin,
             roles: rec.roles.clone(),
             library_ids: rec.library_ids.clone(),
+            api_key_id: None,
         }
     }
 }

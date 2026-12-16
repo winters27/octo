@@ -495,6 +495,8 @@ pub struct AppInner {
     pub converted_copies: Arc<ConvertedCopies>,
     /// The time seeks of songs found online running now, one per play.
     pub seek_runs: Arc<crate::controllers::subsonic::media_convert::SeekRuns>,
+    /// Octo Connect: each person's open devices, their playback and their event streams.
+    pub connect: Arc<crate::services::connect::ConnectHub>,
     /// `HeardSamples`: the prints of what each person heard, `<config>/heard-samples`, with
     /// scratch files under `<config>/preview-copies/scratch`; the `fpcalc` queue and the shim's
     /// rounds.
@@ -5576,6 +5578,7 @@ impl AppState {
             preview_copies: stores.preview_copies,
             converted_copies: stores.converted_copies,
             seek_runs: Default::default(),
+            connect: Default::default(),
             heard_samples: stores.heard_samples,
             own_library,
             backup,
@@ -6453,6 +6456,7 @@ impl AppState {
             preview_copies: stores.preview_copies,
             converted_copies: stores.converted_copies,
             seek_runs: Default::default(),
+            connect: Default::default(),
             heard_samples: stores.heard_samples,
             own_library,
             backup,
