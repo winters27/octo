@@ -513,7 +513,7 @@ pub fn judge(comparison: &Comparison, trusted: bool) -> Heard {
 /// says the shim could not be asked.
 fn outcome_of(failure: Failure) -> PreviewOutcome {
     match failure {
-        Failure::Busy => PreviewOutcome::Busy,
+        Failure::Busy | Failure::RateLimited { .. } => PreviewOutcome::Busy,
         Failure::Unreachable | Failure::Other => PreviewOutcome::Unreachable,
         Failure::Gone | Failure::Refused => PreviewOutcome::Unreachable,
     }

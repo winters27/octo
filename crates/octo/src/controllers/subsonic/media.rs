@@ -56,8 +56,8 @@ use crate::services::family::{FamilyCaller, audio_gate, family_caller};
 use crate::services::fingerprint::music_brainz_client::heart_song;
 use crate::services::gate::file_lock::{FileKey, file_locks, streams};
 use crate::services::gate::{GateCancel, PlayAnswer, PlayResolved, TargetSet, Unlocked};
-use crate::services::i_download_service::DirectStreamInfo;
 use crate::services::i_download_service::StreamPlay;
+use crate::services::i_download_service::{DirectStream, DirectStreamInfo};
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::library::GeneratedPlaylist;
 use crate::services::library_server::media::{guarded_range, suffix_of};
@@ -1586,7 +1586,9 @@ async fn outside_file(
 
 /// Proxy the lossy preview straight from the CDN, with what it played: a play from the first
 /// byte keeps the video as what the listener heard and takes its sample from the bytes on their
-/// way. The answer names its video (`X-Octo-Video`). `None` when no source resolved.
+/// way. The answer names its video (`X-Octo-Video`). `None` when no source resolved; while
+/// YouTube rate-limits the server the answer is [`rate_limited_answer`]'s 429, never 503, and
+/// while YouTube blocks it [`web_blocked_answer`]'s 404.
 async fn direct_stream(
     state: &AppState,
     call: &SubsonicCall,
@@ -1637,9 +1639,9 @@ async fn direct_stream(
         return Ok(Some((range_not_satisfiable(size), None)));
     }
 
-    let Some(direct) = state
+    let direct = match state
         .download_service
-        .get_direct_stream(
+        .open_direct_stream(
             provider,
             external_id,
             range_header.as_deref(),
@@ -1647,8 +1649,17 @@ async fn direct_stream(
             &CancellationToken::new(),
         )
         .await?
-    else {
-        return Ok(None);
+    {
+        DirectStream::Opened(direct) => direct,
+        DirectStream::RateLimited { retry_after } => {
+            warn!("YouTube rate-limits the server: {id} is answered 429, try again in {retry_after} s");
+            return Ok(Some((rate_limited_answer(state, call, retry_after), None)));
+        }
+        DirectStream::Blocked => {
+            warn!("YouTube blocks the server: {id} is answered 404 and skipped");
+            return Ok(Some((web_blocked_answer(state, call), None)));
+        }
+        DirectStream::Unplayable => return Ok(None),
     };
     finish_direct_stream(state, call, provider, external_id, id, direct).await
 }
@@ -1841,6 +1852,40 @@ fn range_not_satisfiable(size: u64) -> Response {
         headers.insert(header::CONTENT_RANGE, range);
     }
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+    response
+}
+
+/// 429 with `Retry-After` and the Subsonic error (code 0), for a song from the web while YouTube
+/// rate-limits the server: the player waits that long before it plays from the web again.
+fn rate_limited_answer(state: &AppState, call: &SubsonicCall, retry_after: u64) -> Response {
+    let mut response = state
+        .subsonic_response_builder
+        .create_error(
+            &call.format(),
+            0,
+            "Too many songs from the web right now. Try again in a few minutes.",
+        )
+        .into_response();
+    *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(retry_after));
+    response
+}
+
+/// 404 with the Subsonic error (code 70) saying songs from the web are blocked, for a song from
+/// the web while YouTube blocks the server: the player skips it, as any song with no playable
+/// source.
+fn web_blocked_answer(state: &AppState, call: &SubsonicCall) -> Response {
+    let mut response = state
+        .subsonic_response_builder
+        .create_error(
+            &call.format(),
+            70,
+            "Songs from the web are blocked on this server right now.",
+        )
+        .into_response();
+    *response.status_mut() = StatusCode::NOT_FOUND;
     response
 }
 
@@ -2162,7 +2207,7 @@ pub async fn get_cover_art(State(state): State<AppState>, req: Request) -> AppRe
     let plain = wants_plain_cover(&call);
     let unbadged = plain || !state.settings.current().subsonic.cover_badge;
     let badged_key = state.cover_art_service.badged_key(&id);
-    if state.external_id_registry.lookup(&id).is_none()
+    if state.external_id_registry.lookup_quiet(&id).is_none()
         && let Ok(Some(ext)) = state.user_data.get_external_track(&id).await
         && ext.bound_song_id.is_none()
     {
@@ -2180,11 +2225,10 @@ pub async fn get_cover_art(State(state): State<AppState>, req: Request) -> AppRe
             crate::services::outside_music::OUTSIDE_OFF,
         ));
     }
-    if let Some(routing) = state.external_id_registry.lookup(&id) {
+    if let Some(routing) = state.external_id_registry.lookup_quiet(&id) {
         if !unbadged && let Some(kept) = state.cover_art_service.kept_badged(&badged_key) {
             return Ok(file(kept, "image/jpeg"));
         }
-        let routing = routing.snapshot();
         let raw = state.cover_art_aggregator.get_cover(&routing, false).await;
         let Some(raw) = raw else {
             debug!(
@@ -2321,7 +2365,7 @@ fn without_navidrome_kind(state: &AppState, id: &str) -> String {
         .iter()
         .find_map(|kind| id.strip_prefix(kind))
         .filter(|bare| {
-            state.external_id_registry.lookup(bare).is_some()
+            state.external_id_registry.knows(bare)
                 || playlist_id_helper::is_external_playlist(Some(bare))
                 || dotnet::starts_with_ignore_case(bare, "ext-")
         })

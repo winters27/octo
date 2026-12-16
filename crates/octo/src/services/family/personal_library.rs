@@ -154,6 +154,20 @@ impl PersonalLibrary {
             .unwrap_or_default()
     }
 
+    /// The average size of a song in `user`'s own library, read in one pass of the index without
+    /// copying it; None while it holds none.
+    pub fn average_song_bytes(&self, user: &str) -> Option<u64> {
+        let library = self.library_id(user)?;
+        let (mut songs, mut bytes) = (0u64, 0u64);
+        self.index.each_song(|song| {
+            if song.library_id == Some(library) {
+                songs += 1;
+                bytes += song.size;
+            }
+        });
+        bytes.checked_div(songs)
+    }
+
     /// How many bytes `user`'s own library holds: every song at full size, linked or not (the
     /// index's sizes plus files placed since it was last read). 0 for anyone who is not a
     /// member.

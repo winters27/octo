@@ -15,11 +15,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
-use super::{Web, body_as, family_error, no_content, ok, refusal, require_on};
+use super::{Web, body_as, family_error, no_content, ok, refusal, require_on, still_working};
 use crate::app::AppState;
 use crate::services::admin::{SessionKind, SignInThrottle};
 use crate::services::family::FamilyService;
-use crate::services::family::family_service::{NewRequest, quality_json};
+use crate::services::family::family_service::{NewRequest, Removal, quality_json};
 use crate::services::last_fm::LastFmConnectError;
 use crate::services::listen_brainz::listen_server;
 use crate::services::notifications::notification_service::is_member_topic;
@@ -684,6 +684,43 @@ pub async fn change_password(State(state): State<AppState>, web: Web, body: Byte
                     .browse_sessions
                     .create_family(signed.user(), SessionKind::Member);
                 res.headers_mut().append(header::SET_COOKIE, web.cookie(&token));
+            }
+            res
+        }
+        Err(e) => family_error(&e),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct LeaveBody {
+    pub confirm: String,
+}
+
+/// `POST /api/family/me/leave`: a member leaves the family, with their username typed as
+/// `confirm`. Their account is deleted, so the Family page's own sign-in cookie goes with it
+/// (an app's signed call gets no cookie). 202 `{"working": true}` when it is still finishing.
+pub async fn leave_family(State(state): State<AppState>, web: Web, body: Bytes) -> Response {
+    let (signed, _) = match web.member(&state).await {
+        Ok(found) => found,
+        Err(res) => return res,
+    };
+    let request: LeaveBody = match body_as(&body) {
+        Ok(request) => request,
+        Err(res) => return res,
+    };
+    match state
+        .family
+        .leave_family(&state, &signed.actor, &request.confirm)
+        .await
+    {
+        Ok(removal) => {
+            let mut res = match removal {
+                Removal::Done => no_content(),
+                Removal::Working => still_working(),
+            };
+            if web.signed_call.is_none() {
+                res.headers_mut().append(header::SET_COOKIE, Web::cookie_gone());
             }
             res
         }

@@ -69,6 +69,7 @@ pub async fn summary(State(state): State<AppState>, caller: Caller) -> Response 
         "manageFromAway": settings.family.manage_from_away,
         "notifyRequests": settings.notifications.notify_family_requests,
         "notifyDevices": settings.notifications.notify_family_devices,
+        "notifyLeft": settings.notifications.notify_family_left,
         "familyPage": "/family/",
         "loadWarning": state.family_store.load_warning(),
         "publicUrl": crate::services::family::public_address::public_url(&state),
@@ -130,10 +131,11 @@ pub async fn enable(State(state): State<AppState>, caller: Caller, body: Bytes) 
 pub struct NotificationsBody {
     pub requests: Option<bool>,
     pub devices: Option<bool>,
+    pub left: Option<bool>,
 }
 
-/// `PUT /api/admin/family/notifications`: whether the owner's channels hear of new requests
-/// and new devices.
+/// `PUT /api/admin/family/notifications`: whether the owner's channels hear of new requests,
+/// new devices and members who leave.
 pub async fn notifications(State(state): State<AppState>, caller: Caller, body: Bytes) -> Response {
     if !caller_of(&caller).is_some_and(|c| c.is_admin()) {
         return refusal(StatusCode::FORBIDDEN, "This page is for the server owner.");
@@ -149,8 +151,14 @@ pub async fn notifications(State(state): State<AppState>, caller: Caller, body: 
     if let Some(on) = request.devices {
         section.insert("NotifyFamilyDevices".to_string(), Node::Bool(on));
     }
+    if let Some(on) = request.left {
+        section.insert("NotifyFamilyLeft".to_string(), Node::Bool(on));
+    }
     if section.is_empty() {
-        return refusal(StatusCode::BAD_REQUEST, "Say requests or devices, true or false.");
+        return refusal(
+            StatusCode::BAD_REQUEST,
+            "Say requests, devices or left, true or false.",
+        );
     }
     if state.settings.settings_path().is_some() {
         let mut patch = IndexMap::new();
@@ -170,11 +178,15 @@ pub async fn notifications(State(state): State<AppState>, caller: Caller, body: 
         if let Some(on) = request.devices {
             settings.notifications.notify_family_devices = on;
         }
+        if let Some(on) = request.left {
+            settings.notifications.notify_family_left = on;
+        }
         state.settings.set(settings);
     }
     ok(&json!({
         "notifyRequests": state.settings.current().notifications.notify_family_requests,
         "notifyDevices": state.settings.current().notifications.notify_family_devices,
+        "notifyLeft": state.settings.current().notifications.notify_family_left,
     }))
 }
 

@@ -24,6 +24,8 @@ pub enum NotificationEventType {
     FamilyRequestFailed,
     /// A device was seen for the first time: a member's new device, or a new app of the owner.
     FamilyDeviceNew,
+    /// A member left the family on their own, from an app or the Family page.
+    FamilyMemberLeft,
     /// Mornye could not pass its check for a gateway: once per stretch of it failing. `detail`
     /// carries the words.
     MornyeCheck,

@@ -353,10 +353,14 @@ impl PinRecheck {
                     // Only a fresh lookup answers gone or refused; here they fail the check as
                     // any other answer it cannot use does.
                     Lookup::Failed(Failure::Gone | Failure::Refused) => return Checks::Failed,
-                    Lookup::Failed(Failure::Busy | Failure::Unreachable) => return Checks::Stop,
+                    Lookup::Failed(Failure::Busy | Failure::Unreachable | Failure::RateLimited { .. }) => {
+                        return Checks::Stop;
+                    }
                 }
             }
-            Lookup::Failed(Failure::Busy | Failure::Unreachable) => return Checks::Stop,
+            Lookup::Failed(Failure::Busy | Failure::Unreachable | Failure::RateLimited { .. }) => {
+                return Checks::Stop;
+            }
             Lookup::Failed(Failure::Other) => return Checks::Failed,
             Lookup::Failed(Failure::Gone | Failure::Refused) => return Checks::Failed,
         };

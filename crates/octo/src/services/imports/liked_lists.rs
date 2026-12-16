@@ -3,8 +3,9 @@
 
 use octo_core::common::song_identity::SongIdentity;
 
-/// What Spotify, YouTube Music, Deezer, Last.fm and SoundCloud, and the tools that export them,
-/// call a person's likes, as [`SongIdentity::key`] reads it.
+/// What Spotify, YouTube Music, Deezer, Last.fm, SoundCloud and Yandex Music, and the tools that
+/// export them, call a person's likes, in English and in Russian, as [`SongIdentity::key`] reads
+/// it.
 const LIKES: &[&str] = &[
     "liked",
     "likedsongs",
@@ -16,6 +17,9 @@ const LIKES: &[&str] = &[
     "lovedtracks",
     "mylikes",
     "likes",
+    "мненравится",
+    "любимыетреки",
+    "избранное",
 ];
 
 /// Whether a list of this name is someone's likes. A browser's "(1)" after a file saved twice is
@@ -32,7 +36,35 @@ pub fn is_likes_list(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_likes_list;
+    use super::{LIKES, SongIdentity, is_likes_list};
+
+    #[test]
+    fn yandex_music_likes_in_russian_are_likes() {
+        for name in [
+            "Мне нравится",
+            "МНЕ НРАВИТСЯ",
+            "Любимые треки",
+            "Избранное (2)",
+            " избранное ",
+        ] {
+            assert!(is_likes_list(name), "{name}");
+        }
+        for name in [
+            "Мне нравится рок",
+            "Любимые треки из Spotify",
+            "Избранное 2024",
+            "Нравится",
+        ] {
+            assert!(!is_likes_list(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_likes_name_is_written_as_its_key() {
+        for name in LIKES {
+            assert_eq!(SongIdentity::key(name), *name);
+        }
+    }
 
     #[test]
     fn only_a_services_own_likes_are_likes() {

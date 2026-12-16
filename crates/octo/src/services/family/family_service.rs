@@ -9,6 +9,7 @@
 //! once it is built, and tests replace any of them with [`FamilyService::wire`].
 
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -586,10 +587,37 @@ pub struct FamilyService {
     seen_home: RwLock<Option<String>>,
     /// Dashboard-to-Family-page sign-in handoffs: token hash to (user, expiry).
     handoffs: Mutex<HashMap<String, (String, DateTime<Utc>)>>,
+    removals: Mutex<HashMap<String, RemovalState>>,
+    removal_wait: RwLock<std::time::Duration>,
 }
 
 /// How long a dashboard-to-Family-page handoff token works.
 pub const HANDOFF_TTL: TimeDelta = TimeDelta::seconds(60);
+
+/// How long a removal or a leave is waited for before the answer says it goes on.
+pub const REMOVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+const REMOVAL_STOPPED: &str = "Octo stopped before it finished. Nothing is lost; try again.";
+
+/// Where a removal or a leave stands when its answer is due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// It finished.
+    Done,
+    /// It goes on in the background; the members list says `removing` until it ends.
+    Working,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RemovalState {
+    Running,
+    Stopped(String),
+}
+
+enum Departure {
+    RemovedBy(String),
+    Left,
+}
 
 /// What a handoff token is kept as.
 fn handoff_hash(token: &str) -> String {
@@ -651,6 +679,42 @@ impl FamilyService {
             seen_public: RwLock::new(None),
             seen_home: RwLock::new(None),
             handoffs: Mutex::new(HashMap::new()),
+            removals: Mutex::new(HashMap::new()),
+            removal_wait: RwLock::new(REMOVAL_WAIT),
+        }
+    }
+
+    /// How long removals and leaves are waited for before answering that they go on (tests).
+    #[cfg(test)]
+    pub(crate) fn set_removal_wait(&self, wait: std::time::Duration) {
+        *self.removal_wait.write() = wait;
+    }
+
+    /// An account was deleted outside the family: the words a removal of that name stopped with
+    /// go with it, so nobody given that name later is shown them. A removal still running keeps
+    /// its place.
+    pub fn forget_stopped_removal(&self, username: &str) {
+        let key = username.to_lowercase();
+        let mut removals = self.removals.lock();
+        if matches!(removals.get(&key), Some(RemovalState::Stopped(_))) {
+            removals.remove(&key);
+        }
+    }
+
+    /// Records that the last removal of `username` stopped with `words` (tests).
+    #[cfg(test)]
+    pub(crate) fn set_removal_stopped(&self, username: &str, words: &str) {
+        self.removals
+            .lock()
+            .insert(username.to_lowercase(), RemovalState::Stopped(words.to_string()));
+    }
+
+    /// The words the last removal of `username` stopped with, while they are kept (tests).
+    #[cfg(test)]
+    pub(crate) fn removal_problem(&self, username: &str) -> Option<String> {
+        match self.removals.lock().get(&username.to_lowercase()) {
+            Some(RemovalState::Stopped(words)) => Some(words.clone()),
+            _ => None,
         }
     }
 
@@ -812,7 +876,11 @@ impl FamilyService {
         if !outside_music.saves_outside() {
             shown["addToLibrary"] = json!(AddToLibrary::SaveOnly);
         }
-        json!({
+        let may_leave = member
+            .as_ref()
+            .is_some_and(|m| !m.suspended && m.preset != Preset::Owner && !m.abilities().clean_only);
+        let owner = state.family_store.owner();
+        let mut me = json!({
             "username": member.as_ref().map_or(user.to_string(), |m| m.username.clone()),
             "displayName": member.as_ref().map_or(user.to_string(), |m| m.shown_name().to_string()),
             "role": role,
@@ -824,7 +892,14 @@ impl FamilyService {
             "deviceId": if member.is_some() { device_id } else { None },
             "quality": quality_json(&preference, &abilities),
             "outsideMusic": outside_music,
-        })
+            "mayLeave": may_leave,
+            "listsImported": state.imports.list_count(user),
+            "songsWaiting": state.imports.songs_waiting(user),
+        });
+        if !owner.is_empty() {
+            me["ownerName"] = json!(owner);
+        }
+        me
     }
 
     /// The `family.manager` object, or None when `user` does not manage the family.
@@ -855,7 +930,8 @@ impl FamilyService {
         pending: &[FamilyRequest],
     ) -> Value {
         let abilities = m.abilities();
-        json!({
+        let removal = self.removals.lock().get(&m.username.to_lowercase()).cloned();
+        let mut summary = json!({
             "username": m.username,
             "displayName": m.shown_name(),
             "role": Role::from(m.preset),
@@ -867,7 +943,12 @@ impl FamilyService {
             // 0, no limit, while their music goes to the shared library.
             "storageLimitGb": abilities.storage_limit_bytes().map_or(0, |_| abilities.storage_limit_gb),
             "musicGoesTo": abilities.music_goes_to,
-        })
+            "removing": removal == Some(RemovalState::Running),
+        });
+        if let Some(RemovalState::Stopped(words)) = removal {
+            summary["removeProblem"] = json!(words);
+        }
+        summary
     }
 
     /// A member as the manager's list shows them: the summary plus abilities, edits and shared
@@ -1335,7 +1416,7 @@ impl FamilyService {
         confirm: &str,
         files: FilesChoice,
         keep_account: bool,
-    ) -> FamilyResult<()> {
+    ) -> FamilyResult<Removal> {
         let member = state
             .family_store
             .member(name)
@@ -1355,6 +1436,70 @@ impl FamilyService {
             return Err(FamilyError::Refused(
                 "Ask the owner to remove your account.".into(),
             ));
+        }
+        self.release_in_background(
+            state,
+            member,
+            files,
+            keep_account,
+            Departure::RemovedBy(actor.user.clone()),
+        )
+        .await
+    }
+
+    /// A member leaves the family on their own, as a manager removing them without keeping their
+    /// account would: the files only they had are kept aside for the owner, and their account,
+    /// own library, devices, sign-ins, lists and likes go. `confirm` must be their username. A
+    /// kid (a member set to clean songs only) asks the owner instead. The owner's channels hear
+    /// of it once it is done.
+    pub async fn leave_family(
+        &self,
+        state: &AppState,
+        actor: &Actor,
+        confirm: &str,
+    ) -> FamilyResult<Removal> {
+        let member = state
+            .family_store
+            .member(&actor.user)
+            .filter(|_| !actor.is_owner())
+            .ok_or_else(|| {
+                FamilyError::Refused(
+                    "Only family members can leave. The owner can turn Family off on the server dashboard."
+                        .into(),
+                )
+            })?;
+        if member.abilities().clean_only {
+            let owner = state.family_store.owner();
+            return Err(FamilyError::Refused(format!(
+                "Ask {} to remove your account.",
+                if owner.is_empty() {
+                    "the owner"
+                } else {
+                    owner.as_str()
+                }
+            )));
+        }
+        if !eq_ignore_case(confirm.trim(), &member.username) {
+            return Err(FamilyError::Invalid(format!(
+                "Type {} to leave.",
+                member.username
+            )));
+        }
+        self.release_in_background(state, member, FilesChoice::Keep, false, Departure::Left)
+            .await
+    }
+
+    async fn release_in_background(
+        &self,
+        state: &AppState,
+        member: Member,
+        files: FilesChoice,
+        keep_account: bool,
+        departure: Departure,
+    ) -> FamilyResult<Removal> {
+        let key = member.username.to_lowercase();
+        if state.family.removals.lock().get(&key) == Some(&RemovalState::Running) {
+            return Ok(Removal::Working);
         }
         let hooks = self.hooks(state);
         // Navidrome must be reachable as an admin before anything is changed.
@@ -1385,6 +1530,82 @@ impl FamilyService {
         } else {
             None
         };
+        {
+            let mut removals = state.family.removals.lock();
+            if removals.get(&key) == Some(&RemovalState::Running) {
+                return Ok(Removal::Working);
+            }
+            removals.insert(key.clone(), RemovalState::Running);
+        }
+        let task_state = state.clone();
+        let task = tokio::spawn(async move {
+            let family = &task_state.family;
+            let released = futures::FutureExt::catch_unwind(AssertUnwindSafe(family.release_member(
+                &task_state,
+                &member,
+                files,
+                kept,
+            )))
+            .await
+            .unwrap_or_else(|_| Err(FamilyError::Unavailable(REMOVAL_STOPPED.to_string())));
+            match &released {
+                Ok(()) => family.departed(&task_state, &member, files, keep_account, departure),
+                Err(e) => {
+                    family
+                        .removals
+                        .lock()
+                        .insert(key, RemovalState::Stopped(e.message().to_string()));
+                }
+            }
+            released
+        });
+        let wait = *self.removal_wait.read();
+        match tokio::time::timeout(wait, task).await {
+            Ok(Ok(released)) => released.map(|()| Removal::Done),
+            Ok(Err(_)) => Err(FamilyError::Unavailable(REMOVAL_STOPPED.to_string())),
+            Err(_) => Ok(Removal::Working),
+        }
+    }
+
+    fn departed(
+        &self,
+        state: &AppState,
+        member: &Member,
+        files: FilesChoice,
+        keep_account: bool,
+        departure: Departure,
+    ) {
+        self.removals.lock().remove(&member.username.to_lowercase());
+        match departure {
+            Departure::RemovedBy(by) => info!(
+                "FAMILY member {} removed by {by} (files {files:?}, account {})",
+                member.username,
+                if keep_account { "kept" } else { "deleted" }
+            ),
+            Departure::Left => {
+                state.notifications.notify(NotificationEvent {
+                    family_member: Some(member.shown_name().to_string()),
+                    ..NotificationEvent::new(NotificationEventType::FamilyMemberLeft)
+                });
+                info!(
+                    "FAMILY member {} left the family (files kept aside, account deleted)",
+                    member.username
+                );
+            }
+        }
+    }
+
+    async fn release_member(
+        &self,
+        state: &AppState,
+        member: &Member,
+        files: FilesChoice,
+        kept: Option<(String, Vec<i64>)>,
+    ) -> FamilyResult<()> {
+        let hooks = self.hooks(state);
+        if kept.is_none() {
+            state.imports.stop_fetching_for(&member.username);
+        }
         hooks.files.release(&member.username, files).await?;
         // A kept account sees the shared libraries before their own library goes.
         if let Some((_, ids)) = &kept {
@@ -1439,7 +1660,7 @@ impl FamilyService {
             state.connect.revoke_user(&member.username);
             state.last_fm_radio_stream_sessions.revoke_user(&member.username);
             state.generated_playlists.forget_person(&member.username);
-            state.imports.forget_likes_of(&member.username);
+            state.imports.forget_person(&member.username).await;
             state.listen_brainz.clear_trouble(&member.username);
             if let Err(err) = crate::controllers::family::account::save_member_listen_brainz_token(
                 state,
@@ -1457,12 +1678,6 @@ impl FamilyService {
         self.applied_libraries
             .lock()
             .remove(&member.username.to_lowercase());
-        info!(
-            "FAMILY member {} removed by {} (files {files:?}, account {})",
-            member.username,
-            actor.user,
-            if kept.is_some() { "kept" } else { "deleted" }
-        );
         Ok(())
     }
 

@@ -309,6 +309,25 @@
   .fam-next-ico { width: 40px; height: 40px; }
   .fam-next-act { grid-column: 1 / -1; }
 }
+.fam-start { display: grid; gap: var(--s-l); margin-bottom: var(--s-xl); }
+.fam-start-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s-m); }
+.fam-start-head .callout-title { margin: 0; }
+.fam-start-list { display: grid; gap: var(--s-s); margin: 0; padding: 0; list-style: none; }
+.fam-start-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--s-l); padding: var(--s-m) var(--s-l); border-radius: var(--r-control); }
+.fam-start-item.current { background: var(--accent-tonal); box-shadow: inset 0 0 0 1px var(--accent-line); }
+.fam-start-mark { display: grid; place-items: center; width: 24px; height: 24px; border-radius: var(--r-pill); box-shadow: inset 0 0 0 1.5px var(--ink-3); color: var(--accent-ink); }
+.fam-start-item.done .fam-start-mark { background: var(--accent); box-shadow: none; }
+.fam-start-mark .icon { width: 14px; height: 14px; }
+.fam-start-title { font-weight: 600; color: var(--ink); }
+.fam-start-item.done .fam-start-title { color: var(--ink-2); }
+.fam-start-text p { margin: 2px 0 0; color: var(--ink-1); font-size: var(--t-meta); }
+.fam-start-line { display: flex; align-items: center; justify-content: space-between; gap: var(--s-m); margin-bottom: var(--s-xl); }
+.fam-start-link { display: inline-flex; align-items: center; gap: var(--s-m); color: var(--ink); font-weight: 600; text-decoration: none; }
+.fam-start-link:hover { text-decoration: underline; }
+@media (max-width: 600px) {
+  .fam-start-item { grid-template-columns: auto minmax(0, 1fr); }
+  .fam-start-item > .btn { grid-column: 2; justify-self: start; }
+}
 
 /* ── Members ───────────────────────────────────────────────────────────────────────────── */
 .fam-avatar {
@@ -638,12 +657,10 @@
   .fam-pair { gap: 10px; }
   .fam-pair-info { gap: 10px; }
   .fam-qr-panel { gap: 4px; padding: 0; background: none; box-shadow: none; border-radius: 0; }
-  .fam-qr-panel > .fam-way-title { display: none; }
   .fam-qr-tile { padding: 10px; border-radius: 16px; }
   .fam-qr-panel figcaption { max-width: none; font-size: 12.5px; }
   .fam-way { gap: 6px; }
   .fam-way-title { font-size: 12.5px; }
-  .fam-way-n { width: 20px; height: 20px; font-size: 11px; }
   .fam-linkrow { min-height: 40px; padding: 2px 2px 2px 12px; }
   .fam-pop-top { gap: 6px; }
   .fam-pop-top .seg button { position: relative; min-height: 0; height: 30px; padding: 0 12px; }
@@ -652,25 +669,11 @@
   .fam-home-note.warn { background: none; box-shadow: none; }
 }
 
-/* A numbered way to use the link. */
+/* A way to use the link, under its title. */
 .fam-way { display: grid; gap: var(--s-m); min-width: 0; }
 .fam-way > *, .fam-pop-body > *, .fam-pair-info > *, .fam-swap-slot { min-width: 0; }
 .fam-way-title { display: flex; align-items: center; gap: var(--s-m); margin: 0; font-size: var(--t-meta); font-weight: 600; color: var(--text-secondary); }
 .fam-way-title strong { color: var(--ink); font-weight: 650; }
-.fam-way-n {
-  flex: 0 0 auto;
-  width: 22px;
-  height: 22px;
-  display: grid;
-  place-items: center;
-  border-radius: 50%;
-  background: var(--accent-wash);
-  box-shadow: inset 0 0 0 1px var(--accent-line);
-  color: var(--accent-hover);
-  font-size: 12px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-}
 .fam-pop-line { margin: 0; color: var(--ink-1); font-size: var(--t-table); line-height: 1.5; }
 .fam-pop-stack { display: grid; gap: var(--s-xl); min-width: 0; }
 .fam-pop-stack > .fam-help { margin-top: calc(-1 * var(--s-m)); }
@@ -865,6 +868,17 @@
 .fam-strength.weak { color: var(--bad); }
 .fam-strength.fair { color: var(--text-secondary); }
 .fam-strength.good, .fam-strength.strong { color: var(--good); }
+
+.fam .imp-svc-mark { width: 36px; height: 36px; color: var(--ink); }
+.fam .imp-svc.selected,
+.fam .imp-svc.selected:hover { background: var(--nest); box-shadow: var(--nest-rim), inset 0 0 0 1.5px var(--accent); color: var(--ink); }
+.fam .imp-svc-check { background: var(--accent); }
+.fam .imp-svc-check .icon { color: var(--accent-ink); }
+.fam-pop-title .imp-guide-mark { width: 28px; height: 28px; margin-right: var(--s-m); vertical-align: -6px; color: var(--ink); }
+.imp-keep-slot:empty { display: none; }
+.imp-keep { min-height: 176px; }
+.imp-keep-line { margin: 0; color: var(--ink-1); line-height: 1.5; }
+.imp-list-switches { display: flex; flex-wrap: wrap; gap: var(--s-m) var(--s-l); }
 
 @media (prefers-reduced-motion: reduce) {
   .fam-skel, .fam-arriving, .fam-qr-tile .fam-leaving, .fam-sheet[open], .fam-sheet[open]::backdrop { animation: none; }

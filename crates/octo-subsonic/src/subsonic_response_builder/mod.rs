@@ -110,7 +110,7 @@ pub const OWN_EXTENSIONS: &[(&str, &[i32])] = &[
     ("songLyrics", &[1, 2]),
     // Listed after songLyrics.
     (TOP_SONGS_EXTENSION, &[1, 2, TOP_SONGS_EXTENSION_VERSION]),
-    (IMPORTS_EXTENSION, &[1, IMPORTS_EXTENSION_VERSION]),
+    (IMPORTS_EXTENSION, &[1, 2, IMPORTS_EXTENSION_VERSION]),
     (RADIO_SOURCES_EXTENSION, &[RADIO_SOURCES_EXTENSION_VERSION]),
     (RADIO_DISCOVERY_EXTENSION, &[RADIO_DISCOVERY_EXTENSION_VERSION]),
     (RADIO_FOLLOW_UP_EXTENSION, &[RADIO_FOLLOW_UP_EXTENSION_VERSION]),
@@ -122,9 +122,11 @@ pub const OWN_EXTENSIONS: &[(&str, &[i32])] = &[
 ];
 
 /// The OpenSubsonic extension a client checks for before it offers imports (getImports,
-/// getImport, importAction). Version 2: getImportServices, importFile and importText.
+/// getImport, importAction). Version 2: getImportServices, importFile and importText. Version 3:
+/// importAction streamAll and fetchAll, getImports `totals`, getImport `songId`, and the
+/// answers' `listIds` and `etaHours`.
 pub const IMPORTS_EXTENSION: &str = "octoImports";
-pub const IMPORTS_EXTENSION_VERSION: i32 = 2;
+pub const IMPORTS_EXTENSION_VERSION: i32 = 3;
 
 /// Octo's radio answers name the source of each song (`octoSuggestedBy`): Last.fm, YouTube
 /// Music, ListenBrainz, Sounds alike or Your library.

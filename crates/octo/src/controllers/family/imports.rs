@@ -3,7 +3,7 @@
 //! the owner imports from the dashboard.
 
 use axum::body::Bytes;
-use axum::extract::{FromRequest, Request, State};
+use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::Response;
 use serde::Deserialize;
@@ -40,7 +40,7 @@ fn result(result: &ImportActionResult) -> Response {
 }
 
 /// `GET /api/family/me/imports`: the export services, whether downloads wait for approval,
-/// and the member's lists.
+/// the member's lists, their trickle and their totals.
 pub async fn my_imports(State(state): State<AppState>, web: Web) -> Response {
     let (actor, _) = match importer(&state, &web).await {
         Ok(found) => found,
@@ -53,6 +53,8 @@ pub async fn my_imports(State(state): State<AppState>, web: Web) -> Response {
         "approval": overview.approval,
         "lists": overview.lists,
         "libraryProblem": overview.library_problem,
+        "trickle": overview.trickle,
+        "totals": overview.totals,
     }))
 }
 
@@ -159,4 +161,103 @@ pub async fn import_file(State(state): State<AppState>, web: Web, request: Reque
             "Octo could not read that file.",
         ),
     }
+}
+
+/// What a switch sends: `on`, true when left out.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct OnBody {
+    pub on: bool,
+}
+
+impl Default for OnBody {
+    fn default() -> Self {
+        OnBody { on: true }
+    }
+}
+
+/// What Pause and Resume send: `paused`, true when left out.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct PausedBody {
+    pub paused: bool,
+}
+
+impl Default for PausedBody {
+    fn default() -> Self {
+        PausedBody { paused: true }
+    }
+}
+
+/// `POST /api/family/me/imports/get-missing {on}`: keep copies of the songs not on this server
+/// in every list of theirs (one ask when an approver says yes first), or stop keeping any.
+pub async fn keep_all(State(state): State<AppState>, web: Web, body: Bytes) -> Response {
+    let (actor, _) = match importer(&state, &web).await {
+        Ok(found) => found,
+        Err(res) => return res,
+    };
+    let request: OnBody = match body_as(&body) {
+        Ok(request) => request,
+        Err(res) => return res,
+    };
+    result(&state.imports.set_get_missing_all(&actor.user, request.on))
+}
+
+/// `POST /api/family/me/imports/pause {paused}`: pause or resume keeping their copies.
+pub async fn pause(State(state): State<AppState>, web: Web, body: Bytes) -> Response {
+    let (actor, _) = match importer(&state, &web).await {
+        Ok(found) => found,
+        Err(res) => return res,
+    };
+    let request: PausedBody = match body_as(&body) {
+        Ok(request) => request,
+        Err(res) => return res,
+    };
+    result(&state.imports.pause(&actor.user, request.paused))
+}
+
+/// `POST /api/family/me/imports/stream`: every list of theirs plays its songs not on this
+/// server from the web.
+pub async fn stream_all(State(state): State<AppState>, web: Web) -> Response {
+    match importer(&state, &web).await {
+        Ok((actor, _)) => result(&state.imports.stream_all(&actor.user)),
+        Err(res) => res,
+    }
+}
+
+/// `POST /api/family/me/imports/{id}/stream {on}`: one list plays from the web, or stops.
+pub async fn stream_list(
+    State(state): State<AppState>,
+    web: Web,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let (actor, _) = match importer(&state, &web).await {
+        Ok(found) => found,
+        Err(res) => return res,
+    };
+    let request: OnBody = match body_as(&body) {
+        Ok(request) => request,
+        Err(res) => return res,
+    };
+    result(&state.imports.set_streaming(&actor.user, &id, request.on))
+}
+
+/// `POST /api/family/me/imports/{id}/get-missing {on}`: keep copies of one list's songs not on
+/// this server (an approver says yes first when they must), or stop.
+pub async fn keep_list(
+    State(state): State<AppState>,
+    web: Web,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let (actor, _) = match importer(&state, &web).await {
+        Ok(found) => found,
+        Err(res) => return res,
+    };
+    let request: OnBody = match body_as(&body) {
+        Ok(request) => request,
+        Err(res) => return res,
+    };
+    result(&state.imports.set_get_missing(&actor.user, &id, request.on))
 }

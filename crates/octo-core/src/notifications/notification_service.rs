@@ -20,6 +20,7 @@ pub fn is_enabled(s: &NotificationSettings, r#type: NotificationEventType) -> bo
         | NotificationEventType::FamilyRequestAdded
         | NotificationEventType::FamilyRequestFailed => s.notify_family_requests,
         NotificationEventType::FamilyDeviceNew => s.notify_family_devices,
+        NotificationEventType::FamilyMemberLeft => s.notify_family_left,
         NotificationEventType::MornyeCheck => s.notify_mornye_check,
     }
 }
@@ -145,6 +146,7 @@ fn render_family(evt: &NotificationEvent) -> NotificationMessage {
                 .unwrap_or("a new app");
             message(format!("New device for {who}: {app}"), String::new())
         }
+        NotificationEventType::FamilyMemberLeft => message(format!("{who} left the family"), String::new()),
         _ => message(String::new(), String::new()),
     }
 }
@@ -276,7 +278,8 @@ pub fn render(evt: &NotificationEvent) -> NotificationMessage {
         | NotificationEventType::FamilyRequestDeclined
         | NotificationEventType::FamilyRequestAdded
         | NotificationEventType::FamilyRequestFailed
-        | NotificationEventType::FamilyDeviceNew => render_family(evt),
+        | NotificationEventType::FamilyDeviceNew
+        | NotificationEventType::FamilyMemberLeft => render_family(evt),
 
         NotificationEventType::MornyeCheck => NotificationMessage::new(
             evt.r#type,
@@ -663,5 +666,37 @@ mod tests {
         assert!(is_enabled(&s, NotificationEventType::FamilyDeviceNew));
         s.notify_family_devices = false;
         assert!(!is_enabled(&s, NotificationEventType::FamilyDeviceNew));
+    }
+
+    /// Fails without the change: there is no `FamilyMemberLeft` event, words, switch or sink
+    /// look for it.
+    #[test]
+    fn a_member_leaving_is_told_to_the_owner_with_its_own_switch() {
+        let left = render(&family_event(NotificationEventType::FamilyMemberLeft));
+        assert_eq!(left.title, "Alex left the family");
+        assert_eq!(left.body, "");
+        let nobody = render(&NotificationEvent::new(NotificationEventType::FamilyMemberLeft));
+        assert_eq!(nobody.title, "Someone left the family");
+
+        let mut s = NotificationSettings::default();
+        assert!(s.notify_family_left, "on unless switched off");
+        assert!(is_enabled(&s, NotificationEventType::FamilyMemberLeft));
+        s.notify_family_requests = false;
+        s.notify_family_devices = false;
+        assert!(
+            is_enabled(&s, NotificationEventType::FamilyMemberLeft),
+            "the other family switches leave it alone"
+        );
+        s.notify_family_left = false;
+        assert!(!is_enabled(&s, NotificationEventType::FamilyMemberLeft));
+
+        assert_eq!(
+            crate::notifications::discord_sink::color_for(NotificationEventType::FamilyMemberLeft),
+            0x64748B
+        );
+        assert_eq!(
+            crate::notifications::ntfy_sink::tag_for(NotificationEventType::FamilyMemberLeft),
+            "wave"
+        );
     }
 }

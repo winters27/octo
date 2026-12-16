@@ -614,6 +614,135 @@ async fn octo_subsonic_auth_forms_user_endpoints_roles_and_forged_header() {
     f.state.accounts.close().await;
 }
 
+/// Fails without the change: both delete paths only forgot the account's likes, so its lists,
+/// queued songs, pause and the import caches stayed for the next account of that name.
+#[tokio::test]
+async fn deleting_an_account_forgets_everything_it_imported() {
+    let f = OctoFactory::new();
+    let boot = post_admin(
+        &f.app,
+        "/api/admin/accounts/bootstrap",
+        &json!({ "username": "owner", "password": "OwnerPassword1" }),
+        None,
+    )
+    .await;
+    assert_eq!(boot.status, StatusCode::OK, "{}", boot.text());
+    let owner_cookie = cookie_of(&boot);
+    let made = post_admin(
+        &f.app,
+        "/api/admin/accounts",
+        &json!({ "username": "alice", "password": "AlicePassword!", "isAdmin": false }),
+        Some(&owner_cookie),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text());
+    let alice_id = made.json()["user"]["id"].as_str().expect("id").to_string();
+    let made = post_admin(
+        &f.app,
+        "/api/admin/accounts",
+        &json!({ "username": "bob", "password": "BobbyPassword!", "isAdmin": false }),
+        Some(&owner_cookie),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text());
+    f.state.imports.hold_everything_of("alice");
+    f.state.imports.hold_everything_of("bob");
+
+    let deleted = delete_admin(
+        &f.app,
+        &format!("/api/admin/accounts/{alice_id}"),
+        Some(&owner_cookie),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.text());
+    assert_eq!(f.state.imports.held_of("alice"), Vec::<&str>::new());
+    assert!(!f.state.imports.held_of("bob").is_empty(), "Bob keeps his");
+
+    let salt = "abcdef123456";
+    let tok = subsonic_token("OwnerPassword1", salt);
+    let deleted = get(
+        &f.app,
+        &format!("/rest/deleteUser?u=owner&t={tok}&s={salt}&username=bob&f=json"),
+    )
+    .await;
+    assert_eq!(
+        deleted.json()["subsonic-response"]["status"],
+        "ok",
+        "{}",
+        deleted.text()
+    );
+    assert_eq!(f.state.imports.held_of("bob"), Vec::<&str>::new());
+
+    f.state.accounts.close().await;
+}
+
+/// Fails without the change: the words a stopped family removal left outlived the account, so a
+/// new account of that name was shown them.
+#[tokio::test]
+async fn deleting_an_account_forgets_a_family_removal_that_stopped() {
+    let f = OctoFactory::new();
+    let boot = post_admin(
+        &f.app,
+        "/api/admin/accounts/bootstrap",
+        &json!({ "username": "owner", "password": "OwnerPassword1" }),
+        None,
+    )
+    .await;
+    assert_eq!(boot.status, StatusCode::OK, "{}", boot.text());
+    let owner_cookie = cookie_of(&boot);
+    let made = post_admin(
+        &f.app,
+        "/api/admin/accounts",
+        &json!({ "username": "alice", "password": "AlicePassword!", "isAdmin": false }),
+        Some(&owner_cookie),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text());
+    let alice_id = made.json()["user"]["id"].as_str().expect("id").to_string();
+    let made = post_admin(
+        &f.app,
+        "/api/admin/accounts",
+        &json!({ "username": "bob", "password": "BobbyPassword!", "isAdmin": false }),
+        Some(&owner_cookie),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text());
+    let stopped = "Octo could not move their files: the disk is full";
+    f.state.family.set_removal_stopped("alice", stopped);
+    f.state.family.set_removal_stopped("bob", stopped);
+
+    let deleted = delete_admin(
+        &f.app,
+        &format!("/api/admin/accounts/{alice_id}"),
+        Some(&owner_cookie),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.text());
+    assert_eq!(f.state.family.removal_problem("alice"), None);
+    assert_eq!(
+        f.state.family.removal_problem("bob").as_deref(),
+        Some(stopped),
+        "Bob's account is still there"
+    );
+
+    let salt = "abcdef123456";
+    let tok = subsonic_token("OwnerPassword1", salt);
+    let deleted = get(
+        &f.app,
+        &format!("/rest/deleteUser?u=owner&t={tok}&s={salt}&username=bob&f=json"),
+    )
+    .await;
+    assert_eq!(
+        deleted.json()["subsonic-response"]["status"],
+        "ok",
+        "{}",
+        deleted.text()
+    );
+    assert_eq!(f.state.family.removal_problem("bob"), None);
+
+    f.state.accounts.close().await;
+}
+
 #[tokio::test]
 async fn navidrome_mode_relays_user_endpoints_and_creates_no_account_files() {
     let nav = MockServer::builder().start().await;

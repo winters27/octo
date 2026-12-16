@@ -821,12 +821,12 @@ async fn an_imported_liked_songs_file_gives_its_likes_once_and_a_playlist_gives_
         .await;
     assert_eq!(
         added.message,
-        "Added Liked_Songs, 3 songs. The 2 in your library go into your favorites now, and the rest join them once they arrive."
+        "Added Liked_Songs, 3 songs. 2 on this server · 1 plays from the web. The 2 in your library go into your favorites now, and the rest join them once they arrive."
     );
     let added = imports
         .add_file("anna", "Songs Mum liked.csv", playlist.as_bytes())
         .await;
-    assert_eq!(added.message, "Added Songs Mum liked, 1 songs.");
+    assert_eq!(added.message, "Added Songs Mum liked, 1 song.");
     let pass = async || {
         imports.loop_once().await.expect("a pass");
         imports.drain_liker().await;

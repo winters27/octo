@@ -228,9 +228,9 @@ test('the import wait names the mode and the way back, and offers no retry while
     const el = trickle(mode);
     assert.equal(el('imp-trickle-title').textContent, 'Waiting for Stream and save', mode);
     const line = el('imp-trickle-line');
-    assert.equal(line.textContent, `${SAYS[mode]}, so this server doesn't save songs found online. The waiting songs are fetched once it is Stream and save. Change it under Search 3 waiting, 2 not found.`);
+    assert.equal(line.textContent, `${SAYS[mode]}, so this server doesn't save songs found online. The waiting songs are fetched once it is Stream and save. Change it under Search 3 waiting, 2 no copy found.`);
     assert.equal(line.querySelector('button').getAttribute('data-open-tab'), 'search/outside-music');
-    assert.equal(el('imp-retry').hidden, true, `${mode}: Try not found again would be refused`);
+    assert.equal(el('imp-retry').hidden, true, `${mode}: Look for copies again would be refused`);
   }
   const running = trickle('StreamAndSave', { state: 'running', label: 'Waiting for the next turn' });
   assert.equal(running('imp-trickle-title').textContent, 'Waiting for the next turn');

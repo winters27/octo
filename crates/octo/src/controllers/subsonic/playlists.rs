@@ -27,7 +27,7 @@ use octo_subsonic::SubsonicReply;
 use octo_subsonic::subsonic_request_parser::Parameters;
 use octo_subsonic::subsonic_response_builder::chart_playlist_comment;
 use octo_subsonic::subsonic_response_builder::{RowKind, row_writer};
-use octo_subsonic::xml::XElement;
+use octo_subsonic::xml::{XElement, XNode};
 use serde_json::{Value, json};
 use tracing::warn;
 
@@ -156,6 +156,14 @@ pub async fn get_playlists(State(state): State<AppState>, req: Request) -> Respo
     // unfinished are attached, in the background.
     super::held::after_listing(&state, &import_owner, listed);
     let imports = state.imports.streaming_lists(&import_owner);
+    let kept_in_navidrome: Vec<&str> = imports
+        .iter()
+        .filter(|list| list.keep_playlist)
+        .filter_map(|list| list.playlist_id.as_deref())
+        .collect();
+    if let Some(body) = drop_playlist_rows(&relay.body, &format, &kept_in_navidrome) {
+        relay.body = body.into();
+    }
     if stations.is_empty()
         && family.is_empty()
         && charts.is_empty()
@@ -385,7 +393,8 @@ fn import_row(
     list: &crate::services::imports::ImportList,
 ) -> serde_json::Map<String, Value> {
     let mut fields = import_row_fields(list);
-    let shows_outside = state.settings.current().subsonic.outside_music.shows_outside();
+    let shows_outside =
+        state.settings.current().subsonic.outside_music.shows_outside() && !state.imports.clean_only(owner);
     let mut ids = Vec::new();
     let mut seconds = 0i64;
     let mut count = 0usize;
@@ -1112,6 +1121,42 @@ pub(super) fn merge_xml(
     Some(root.to_xml_string().into_bytes())
 }
 
+/// The listing without the playlist rows whose ids are `ids`; None when there are none to drop
+/// or the body is not the answer it should be.
+fn drop_playlist_rows(body: &[u8], format: &str, ids: &[&str]) -> Option<Vec<u8>> {
+    if ids.is_empty() {
+        return None;
+    }
+    if format.eq_ignore_ascii_case("json") {
+        let mut root = Node::parse(std::str::from_utf8(body).ok()?).ok()?;
+        let holder = root
+            .as_object_mut()?
+            .get_mut("subsonic-response")?
+            .as_object_mut()?
+            .get_mut("playlists")?
+            .as_object_mut()?;
+        let Some(Node::Array(rows)) = holder.get_mut("playlist") else {
+            return None;
+        };
+        rows.retain(|row| {
+            !row.get("id")
+                .and_then(Node::as_str)
+                .is_some_and(|id| ids.contains(&id))
+        });
+        return Some(root.to_json_string(false).into_bytes());
+    }
+    if !format.eq_ignore_ascii_case("xml") {
+        return None;
+    }
+    let mut root = XElement::parse(&String::from_utf8_lossy(body)).ok()?;
+    let holder = root.elements_mut().find(|element| element.name == "playlists")?;
+    holder.content.retain(|node| {
+        !matches!(node, XNode::Element(row)
+            if row.name == "playlist" && row.attribute("id").is_some_and(|id| ids.contains(&id)))
+    });
+    Some(root.to_xml_string().into_bytes())
+}
+
 /// A serialized value as a node: doubles in their shortest form.
 pub(super) fn to_node(value: &Value) -> Node {
     match value {
@@ -1162,7 +1207,14 @@ async fn get_playlist_inner(state: &AppState, req: Request, aborted: &RequestAbo
         };
         let call = &call;
         let owner = &owner;
-        let entries: Vec<Node> = futures::stream::iter(list.tracks.clone())
+        let clean_only = state.imports.clean_only(owner);
+        let shown: Vec<crate::services::imports::ImportTrack> = list
+            .tracks
+            .iter()
+            .filter(|track| !clean_only || track.library_id.is_some())
+            .cloned()
+            .collect();
+        let entries: Vec<Node> = futures::stream::iter(shown)
             .map(|track| async move {
                 if let Some(library_id) = &track.library_id {
                     if let Some(song) = state.imports.cached_song(owner, library_id) {
@@ -1173,10 +1225,7 @@ async fn get_playlist_inner(state: &AppState, req: Request, aborted: &RequestAbo
                         return Node::from_value(&song);
                     }
                 }
-                let mut song = crate::services::imports::import_streaming::preview_song(
-                    &state.external_id_registry,
-                    &track,
-                );
+                let mut song = crate::services::imports::import_streaming::preview_song(&track);
                 // The import's source row names the track's length: the catalog's, as the import
                 // trickle keeps it.
                 state.external_id_registry.remember_catalog(

@@ -14,9 +14,10 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use super::test_app::*;
 use crate::app::{AppState, TestServices};
 use crate::http::pipeline::App;
-use crate::services::imports::ImportTrack;
-use crate::services::imports::import_streaming::preview_song;
+use crate::services::imports::import_models::import_sources;
+use crate::services::imports::import_streaming::{self, preview_id};
 use crate::services::imports::test_support::row;
+use crate::services::imports::{ImportList, ImportTrack};
 use crate::services::library::quality_upgrade_worker::LibrarySongRow;
 use crate::services::soulseek::ExternalIdRegistry;
 
@@ -72,16 +73,12 @@ async fn rig_with_duration(known: bool) -> Rig {
         }
     }).mount(&server).await;
     let registry = Arc::new(ExternalIdRegistry::in_memory());
-    let preview = preview_song(
-        &registry,
-        &ImportTrack {
-            title: "Angel".into(),
-            artist: "Massive Attack".into(),
-            seconds: known.then_some(379),
-            ..Default::default()
-        },
-    )
-    .id;
+    let preview = preview_id(&ImportTrack {
+        title: "Angel".into(),
+        artist: "Massive Attack".into(),
+        seconds: known.then_some(379),
+        ..Default::default()
+    });
     let streams = Arc::new(FakeStreams::streaming(
         "soulseek",
         &preview,
@@ -668,4 +665,224 @@ async fn import_streaming_another_songs_download_never_rereads_the_library_on_op
         "a song no streaming list misses leaves the library index alone"
     );
     assert_eq!(entries[1]["id"], r.preview);
+}
+
+fn long_list(name: &str) -> ImportList {
+    ImportList {
+        id: format!("file-long-{name}"),
+        owner: "alice".into(),
+        name: format!("Long {name}"),
+        source: import_sources::FILE.into(),
+        stream_without_downloading: true,
+        tracks: (0..6_000)
+            .map(|i| ImportTrack {
+                key: format!("{name}-{i}"),
+                title: format!("Song {name} {i}"),
+                artist: format!("Artist {i}"),
+                seconds: Some(200),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn import_streaming_opening_two_long_lists_registers_no_previews_and_keeps_played_songs() {
+    let r = rig().await;
+    let registry = &r.state.external_id_registry;
+    let search = registry.register(octo_core::soulseek::SoulseekRouting {
+        kind: octo_core::soulseek::RoutingKind::Song,
+        artist: Some("Portishead".into()),
+        title: Some("Roads".into()),
+        duration: Some(305),
+        ..Default::default()
+    });
+    assert!(registry.pin_video(&search, "searchVid01", false));
+    let (a, b) = (long_list("a"), long_list("b"));
+    r.state.imports.store().save(a.clone());
+    r.state.imports.store().save(b.clone());
+    let played = preview_id(&a.tracks[1]);
+    assert!(
+        registry.lookup(&played).is_some(),
+        "a play resolves the row through the import"
+    );
+    assert!(registry.pin_video(&played, "tmmPlayVid1", false));
+    assert!(
+        registry.peek(&r.preview).is_none(),
+        "nothing registered the rig's row"
+    );
+    let before = registry.count();
+    for list in [&a, &b] {
+        let id = import_streaming::playlist_id(list);
+        let reply = get(&r.app, &format!("/rest/getPlaylist?{AUTH}&f=json&id={id}"))
+            .await
+            .envelope();
+        let entries = reply["playlist"]["entry"]
+            .as_array()
+            .expect("the list's rows")
+            .clone();
+        assert_eq!(entries.len(), 6_000);
+        assert_eq!(entries[17]["id"], preview_id(&list.tracks[17]));
+    }
+    assert_eq!(
+        registry.count(),
+        before,
+        "opening a list registers none of its rows"
+    );
+    let video = |id: &str| {
+        registry
+            .lookup(id)
+            .and_then(|routing| routing.snapshot().you_tube_id)
+    };
+    assert_eq!(video(&search).as_deref(), Some("searchVid01"));
+    assert_eq!(video(&played).as_deref(), Some("tmmPlayVid1"));
+    let unplayed = preview_id(&b.tracks[4_321]);
+    assert!(registry.peek(&unplayed).is_none());
+    assert!(registry.knows(&unplayed));
+    assert!(!registry.knows("nd-teardrop"));
+    assert_eq!(
+        registry.count(),
+        before,
+        "asking whether an id is known registers nothing"
+    );
+    let stream = get(&r.app, &format!("/rest/stream?{AUTH}&id={}", r.preview)).await;
+    assert_eq!(stream.body.as_ref(), b"preview audio");
+    let played_now = registry
+        .peek(&r.preview)
+        .expect("the play registered the row")
+        .snapshot();
+    assert_eq!(ExternalIdRegistry::catalog_of(&played_now), Some(379));
+}
+
+#[tokio::test]
+async fn import_streaming_listing_every_playlist_registers_no_rows_of_long_lists() {
+    let r = rig().await;
+    let registry = &r.state.external_id_registry;
+    let (a, b) = (long_list("a"), long_list("b"));
+    r.state.imports.store().save(a.clone());
+    r.state.imports.store().save(b.clone());
+    let before = registry.count();
+    let reply = get(&r.app, &format!("/rest/getPlaylists?{AUTH}&f=json"))
+        .await
+        .envelope();
+    let ids: Vec<&str> = reply["playlists"]["playlist"]
+        .as_array()
+        .expect("the lists")
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    assert!(ids.contains(&import_streaming::playlist_id(&a).as_str()));
+    assert!(ids.contains(&import_streaming::playlist_id(&b).as_str()));
+    assert_eq!(
+        registry.count(),
+        before,
+        "listing the playlists registers none of their rows"
+    );
+}
+
+#[tokio::test]
+async fn import_streaming_the_keep_ready_panel_and_its_queue_register_no_unplayed_rows() {
+    let r = rig().await;
+    let registry = &r.state.external_id_registry;
+    let search = registry.register(octo_core::soulseek::SoulseekRouting {
+        kind: octo_core::soulseek::RoutingKind::Song,
+        artist: Some("Portishead".into()),
+        title: Some("Roads".into()),
+        duration: Some(305),
+        ..Default::default()
+    });
+    assert!(registry.pin_video(&search, "searchVid01", false));
+    let (a, b) = (long_list("a"), long_list("b"));
+    r.state.imports.store().save(a.clone());
+    r.state.imports.store().save(b.clone());
+    let played = preview_id(&a.tracks[1]);
+    assert!(registry.lookup(&played).is_some());
+    assert!(registry.pin_video(&played, "tmmPlayVid1", false));
+    let before = registry.count();
+    let view = r.state.keep_ready.view("alice").await;
+    assert_eq!(
+        registry.count(),
+        before,
+        "opening the panel registers none of the rows"
+    );
+    let long: Vec<_> = view.lists.iter().filter(|list| list.outside == 6_000).collect();
+    assert_eq!(long.len(), 2, "{view:?}");
+    let queued: Vec<String> = b.tracks.iter().take(500).map(preview_id).collect();
+    r.state
+        .prefetch
+        .keep_ready(vec![("alice".to_string(), queued)])
+        .await;
+    assert_eq!(
+        registry.count(),
+        before,
+        "queueing songs to keep ready registers none of them"
+    );
+    let video = |id: &str| {
+        registry
+            .lookup(id)
+            .and_then(|routing| routing.snapshot().you_tube_id)
+    };
+    assert_eq!(video(&search).as_deref(), Some("searchVid01"));
+    assert_eq!(video(&played).as_deref(), Some("tmmPlayVid1"));
+}
+
+/// Fails without the change: a list's rows named no song, so an app could not start the list's
+/// playlist at the row someone pressed.
+#[tokio::test]
+async fn import_streaming_each_row_names_the_entry_it_plays_as() {
+    let r = rig().await;
+    let detail = get(
+        &r.app,
+        &format!("/rest/getImport.view?{AUTH}&f=json&id={}", r.import_id),
+    )
+    .await
+    .envelope();
+    let rows: Vec<String> = detail["import"]["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["songId"].as_str().unwrap().to_string())
+        .collect();
+    let playlist = get(
+        &r.app,
+        &format!("/rest/getPlaylist.view?{AUTH}&f=json&id={}", r.playlist_id),
+    )
+    .await
+    .envelope();
+    let entries: Vec<String> = playlist["playlist"]["entry"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|song| song["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(rows, entries);
+    assert_eq!(rows, ["nd-teardrop", r.preview.as_str(), "nd-teardrop"]);
+}
+
+/// Fails without the change: a list that plays from the web and is also kept as a Navidrome
+/// playlist was listed twice, once as its `oi` list and once as Navidrome's copy.
+#[tokio::test]
+async fn import_streaming_a_list_kept_in_navidrome_too_is_listed_once() {
+    let r = rig().await;
+    r.state.imports.store().update("alice", &r.import_id, |list| {
+        list.keep_playlist = true;
+        list.playlist_id = Some("nd-list".into());
+    });
+    let listing = get(&r.app, &format!("/rest/getPlaylists.view?{AUTH}&f=json"))
+        .await
+        .envelope();
+    let ids: Vec<&str> = listing["playlists"]["playlist"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&r.playlist_id.as_str()), "{ids:?}");
+    assert!(!ids.contains(&"nd-list"), "{ids:?}");
+    let xml = get(&r.app, &format!("/rest/getPlaylists.view?{AUTH}"))
+        .await
+        .text();
+    assert!(xml.contains(&r.playlist_id), "{xml}");
+    assert!(!xml.contains(r#"id="nd-list""#), "{xml}");
 }

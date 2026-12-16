@@ -47,8 +47,17 @@ mod login_props_tests;
 #[path = "listening_tests.rs"]
 mod listening_tests;
 
+#[path = "imports_tests.rs"]
+mod imports_tests;
+
 #[path = "keep_ready_tests.rs"]
 mod keep_ready_tests;
+
+#[path = "family_flow_tests.rs"]
+mod family_flow_tests;
+
+#[path = "brand_marks_tests.rs"]
+mod brand_marks_tests;
 
 const HOME: &str = "192.168.1.20";
 const AWAY: &str = "203.0.113.9";
@@ -3106,6 +3115,7 @@ async fn admin_family_entry_summarizes_and_turns_family_on() {
     assert_eq!(summary["members"].as_array().map(Vec::len), Some(2));
     assert_eq!(summary["pendingRequests"], 1);
     assert_eq!(summary["notifyRequests"], true);
+    assert_eq!(summary["notifyLeft"], true);
 
     let on = f
         .post(
@@ -3144,9 +3154,19 @@ async fn admin_family_notifications_switch() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(
         r.json(),
-        json!({ "notifyRequests": true, "notifyDevices": false })
+        json!({ "notifyRequests": true, "notifyDevices": false, "notifyLeft": true })
     );
     assert!(!f.state.settings.current().notifications.notify_family_devices);
+    let r = f
+        .put(
+            "/api/admin/family/notifications",
+            Some(&admin),
+            json!({ "left": false }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["notifyLeft"], false);
+    assert!(!f.state.settings.current().notifications.notify_family_left);
     let member = format!(
         "octo_browse={}",
         f.state.browse_sessions.create_family("alex", SessionKind::Member)
@@ -4297,7 +4317,7 @@ async fn a_member_imports_a_file_and_a_pasted_list_from_the_family_page() {
     let page = f.get("/api/family/me/imports", Some(&alex)).await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
     let page = page.json();
-    assert_eq!(page["services"].as_array().map(Vec::len), Some(10));
+    assert_eq!(page["services"].as_array().map(Vec::len), Some(11));
     assert_eq!(
         page["services"][0]["exportUrl"],
         "https://www.tunemymusic.com/transfer/spotify-to-file"
@@ -4667,4 +4687,733 @@ async fn a_members_connect_stream_passes_the_gate_and_ends_when_the_device_is_re
         }
     }
     assert_eq!(f.state.connect.open_streams(), 0);
+}
+
+/// Fails without the change: there is no `POST /api/family/me/leave` (the family API answers
+/// 404), so Alex stays in the family with every list, queued song and sign-in of theirs.
+#[tokio::test]
+async fn a_member_leaves_the_family_keeping_their_files_aside() {
+    use crate::services::imports::trickle_worker::TrickleSeams;
+
+    let f = fam().await;
+    let cookie = f.alex();
+    let other_page = f.state.browse_sessions.create_family("alex", SessionKind::Member);
+    let radio = f.state.last_fm_radio_stream_sessions.issue(
+        "alex",
+        "station-1",
+        [("u", "alex"), ("t", "tok"), ("s", "salt")],
+        None,
+    );
+    f.state.imports.hold_everything_of("alex");
+    f.state.imports.hold_everything_of("sam");
+    assert!(
+        f.state.imports.pause("alex", false).ok,
+        "Alex's waiting song could start"
+    );
+    let trickle = f.state.imports.trickle();
+    trickle.configure(|seams| *seams = TrickleSeams::default());
+
+    let left = f
+        .post(
+            "/api/family/me/leave",
+            Some(&cookie),
+            json!({ "confirm": " ALEX " }),
+        )
+        .await;
+
+    assert_eq!(left.status, StatusCode::NO_CONTENT, "{}", left.body);
+    let cleared = left
+        .headers
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|v| v.starts_with("octo_family="))
+        .expect("the Family page's sign-in is cleared")
+        .to_string();
+    assert!(cleared.contains("expires=Thu, 01 Jan 1970"), "{cleared}");
+    assert!(f.state.family_store.member("alex").is_none());
+    assert!(f.state.family_store.device("d_app").is_none());
+    assert_eq!(
+        f.files.released.lock().clone(),
+        [("alex".to_string(), FilesChoice::Keep)]
+    );
+    assert_eq!(f.accounts.calls(), ["delete_library 3", "delete_user u-alex"]);
+    assert!(
+        f.state
+            .browse_sessions
+            .family_session_of(Some(&other_page))
+            .is_none()
+    );
+    assert!(f.state.last_fm_radio_stream_sessions.get(&radio, None).is_none());
+    assert_eq!(f.state.imports.held_of("alex"), Vec::<&str>::new());
+    assert!(!f.state.imports.held_of("sam").is_empty(), "Sam keeps theirs");
+    assert!(!trickle.tick().await, "nothing of Alex's is left to fetch");
+    assert_eq!(
+        f.get("/api/family/me", Some(&cookie)).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+/// Fails without the change: the route is missing (404), and a refusal for someone outside the
+/// family carries no `not_member` code for the apps to read.
+#[tokio::test]
+async fn only_a_family_member_may_leave_and_others_are_told_by_code() {
+    use crate::services::family::family_service::Actor;
+    use octo_core::family::abilities::Role;
+
+    let f = fam().await;
+    let owner = f
+        .post(
+            "/api/family/me/leave",
+            Some(&f.owner_cookie()),
+            json!({ "confirm": "winters" }),
+        )
+        .await;
+    assert_eq!(owner.status, StatusCode::FORBIDDEN, "{}", owner.body);
+    assert_eq!(owner.error(), "This is for family members.");
+    assert_eq!(owner.json()["code"], "not_member");
+    let nobody = f
+        .post("/api/family/me/leave", None, json!({ "confirm": "alex" }))
+        .await;
+    assert_eq!(nobody.status, StatusCode::UNAUTHORIZED);
+    let direct = f
+        .state
+        .family
+        .leave_family(
+            &f.state,
+            &Actor {
+                user: "winters".into(),
+                role: Role::Owner,
+            },
+            "winters",
+        )
+        .await;
+    assert_eq!(
+        direct,
+        Err(FamilyError::Refused(
+            "Only family members can leave. The owner can turn Family off on the server dashboard.".into()
+        ))
+    );
+    assert!(f.files.released.lock().is_empty());
+    assert!(f.accounts.calls().is_empty());
+}
+
+/// Fails without the change: the route is missing (404); without the Kid check a child could
+/// delete their own account.
+#[tokio::test]
+async fn a_kid_is_told_to_ask_the_owner_instead_of_leaving() {
+    let f = fam().await;
+    f.state.family_store.upsert_member(member(
+        &f.state,
+        "kim",
+        Preset::Kid,
+        Some("kim-password"),
+        Some(5),
+    ));
+    let refused = f
+        .post(
+            "/api/family/me/leave",
+            Some(&f.member_cookie("kim")),
+            json!({ "confirm": "kim" }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(refused.error(), "Ask winters to remove your account.");
+    assert_eq!(refused.json()["code"], Value::Null);
+    assert!(f.state.family_store.member("kim").is_some());
+    assert!(f.files.released.lock().is_empty());
+    assert!(f.accounts.calls().is_empty());
+}
+
+/// Fails without the change: the route is missing (404); without the typed-name check one slip
+/// would delete the account.
+#[tokio::test]
+async fn leaving_needs_the_username_typed() {
+    let f = fam().await;
+    for body in [json!({ "confirm": "alx" }), json!({})] {
+        let wrong = f.post("/api/family/me/leave", Some(&f.alex()), body).await;
+        assert_eq!(wrong.status, StatusCode::BAD_REQUEST, "{}", wrong.body);
+        assert_eq!(wrong.error(), "Type alex to leave.");
+    }
+    assert!(f.state.family_store.member("alex").is_some());
+    assert!(f.files.released.lock().is_empty());
+    assert!(f.accounts.calls().is_empty());
+}
+
+/// Fails without the change: the route is missing (404). A paused member is answered PAUSED
+/// with no `not_member` code, so an app never mistakes it for having left.
+#[tokio::test]
+async fn a_paused_member_is_refused_as_paused_not_as_gone() {
+    let f = fam().await;
+    let mut alex = f.state.family_store.member("alex").expect("alex");
+    alex.suspended = true;
+    f.state.family_store.upsert_member(alex);
+    let refused = f
+        .post(
+            "/api/family/me/leave",
+            Some(&f.alex()),
+            json!({ "confirm": "alex" }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(refused.error(), "This account is paused by the family owner.");
+    assert_eq!(refused.json()["code"], Value::Null);
+    assert!(f.state.family_store.member("alex").is_some());
+}
+
+/// Fails without the change: the route is missing (404). An app's signed call gets no cookie
+/// header, and once gone the same call is answered `not_member`.
+#[tokio::test]
+async fn an_app_leaves_with_a_signed_call() {
+    let f = fam().await;
+    let token = octo_core::family::codes::subsonic_token(ALEX_SECRET, "c19b2d");
+    let uri = format!("/api/family/me/leave?u=alex&t={token}&s=c19b2d&v=1.16.1&c=Octo");
+    let headers = [("content-type", "application/json".to_string())];
+    let body = json!({ "confirm": "alex" }).to_string();
+    let left = raw(&f.app, Method::POST, &uri, &headers, body.clone(), HOME).await;
+    assert_eq!(left.status, StatusCode::NO_CONTENT, "{}", left.body);
+    assert!(left.headers.get("set-cookie").is_none());
+    assert!(f.state.family_store.member("alex").is_none());
+    let again = raw(&f.app, Method::POST, &uri, &headers, body, HOME).await;
+    assert_eq!(again.status, StatusCode::FORBIDDEN, "{}", again.body);
+    assert_eq!(again.json()["code"], "not_member");
+}
+
+/// Fails without the change: the route is missing, and nothing tells the owner's channels that
+/// a member left.
+#[tokio::test]
+async fn the_owner_hears_that_a_member_left() {
+    let ntfy = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "x" })))
+        .mount(&ntfy)
+        .await;
+    let topic = format!("{}/owner-topic", ntfy.uri());
+    let f = fam_with(|s| s.notifications.ntfy_url = topic, None).await;
+    let left = f
+        .post(
+            "/api/family/me/leave",
+            Some(&f.alex()),
+            json!({ "confirm": "alex" }),
+        )
+        .await;
+    assert_eq!(left.status, StatusCode::NO_CONTENT, "{}", left.body);
+    let mut told: Vec<String> = Vec::new();
+    for _ in 0..100 {
+        told = ntfy
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| serde_json::from_slice::<Value>(&r.body).ok())
+            .filter_map(|push| push["title"].as_str().map(str::to_string))
+            .collect();
+        if told.iter().any(|title| title == "Alex left the family") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        told.iter().any(|title| title == "Alex left the family"),
+        "{told:?}"
+    );
+}
+
+/// Fails without the change: `me` has no `ownerName`, `mayLeave`, `listsImported` or
+/// `songsWaiting`, so the apps cannot name the owner, offer Leave or keep the checklist honest.
+#[tokio::test]
+async fn me_names_the_owner_and_says_who_may_leave() {
+    let f = fam().await;
+    let me = f.get("/api/family/me", Some(&f.alex())).await.json();
+    assert_eq!(me["username"], "alex");
+    assert_eq!(me["role"], "Listener");
+    assert_eq!(me["managed"], true);
+    assert_eq!(me["abilities"]["addToLibrary"], "Request");
+    assert_eq!(me["requestsThisWeek"], 1);
+    assert_eq!(me["outsideMusic"], "StreamAndSave");
+    assert_eq!(me["ntfyTopic"], "");
+    assert_eq!(me["ownerName"], "winters");
+    assert_eq!(me["mayLeave"], true);
+    assert_eq!(me["listsImported"], 0);
+    assert_eq!(me["songsWaiting"], 0);
+
+    let me_of = |user: &str| f.state.family.me_json(&f.state, user, None, NetworkPlace::Home);
+    assert_eq!(me_of("sam")["mayLeave"], true, "a co-admin may leave");
+    assert_eq!(me_of("winters")["mayLeave"], false, "the owner");
+    assert_eq!(me_of("winters")["ownerName"], "winters");
+    assert_eq!(me_of("bob")["mayLeave"], false, "outside the family");
+    f.state
+        .family_store
+        .upsert_member(member(&f.state, "kim", Preset::Kid, None, Some(5)));
+    assert_eq!(me_of("kim")["mayLeave"], false, "a kid");
+    let mut alex = f.state.family_store.member("alex").expect("alex");
+    alex.suspended = true;
+    f.state.family_store.upsert_member(alex);
+    assert_eq!(me_of("alex")["mayLeave"], false, "paused");
+    f.state.family_store.set_owner("");
+    assert!(me_of("alex").get("ownerName").is_none());
+}
+
+/// Fails without the change: `me` has no `listsImported` or `songsWaiting`; and a song queued
+/// for an account that only saves would count as on its way.
+#[tokio::test]
+async fn me_counts_the_lists_and_the_songs_that_cannot_play_yet() {
+    use crate::services::imports::import_models::import_sources;
+    use crate::services::imports::{ImportList, ImportTrack};
+    use octo_core::settings::OutsideMusic;
+
+    let f = fam().await;
+    let missing = |key: &str| ImportTrack {
+        key: key.into(),
+        title: format!("Song {key}"),
+        artist: "Artist".into(),
+        ..Default::default()
+    };
+    let store = f.state.imports.store();
+    store.save(ImportList {
+        id: "file-a".into(),
+        owner: "alex".into(),
+        name: "A".into(),
+        source: import_sources::FILE.into(),
+        tracks: vec![missing("k1"), missing("k2")],
+        ..Default::default()
+    });
+    store.save(ImportList {
+        id: "file-b".into(),
+        owner: "alex".into(),
+        name: "B".into(),
+        source: import_sources::FILE.into(),
+        tracks: vec![missing("k2"), missing("k3")],
+        stream_without_downloading: true,
+        ..Default::default()
+    });
+    let me = f.get("/api/family/me", Some(&f.alex())).await.json();
+    assert_eq!(
+        (me["listsImported"].as_u64(), me["songsWaiting"].as_u64()),
+        (Some(2), Some(1)),
+        "k1 waits; k2 and k3 play from the web"
+    );
+
+    let waiting =
+        || f.state.family.me_json(&f.state, "alex", None, NetworkPlace::Home)["songsWaiting"].as_u64();
+    assert!(
+        f.state
+            .imports
+            .enqueue_migration_tracks("alex", &[missing("k1")])
+            .is_ok_and(|queued| queued == 1)
+    );
+    assert_eq!(waiting(), Some(0), "k1 is being kept");
+    let mut alex = f.state.family_store.member("alex").expect("alex");
+    alex.edits.insert("AddToLibrary".into(), json!("SaveOnly"));
+    f.state.family_store.upsert_member(alex);
+    assert_eq!(
+        waiting(),
+        Some(1),
+        "nothing is kept for an account that only saves"
+    );
+    let mut settings = (*f.state.settings.current()).clone();
+    settings.subsonic.outside_music = OutsideMusic::Off;
+    f.state.settings.set(settings);
+    assert_eq!(
+        waiting(),
+        Some(0),
+        "nothing can be done while outside music is off"
+    );
+}
+
+/// Files that wait until the test opens them, and fail with the words it sets.
+struct HeldFiles {
+    open: tokio::sync::Semaphore,
+    released: Mutex<Vec<(String, FilesChoice)>>,
+    failure: Mutex<Option<String>>,
+}
+
+impl HeldFiles {
+    fn new(open: bool) -> Arc<Self> {
+        Arc::new(HeldFiles {
+            open: tokio::sync::Semaphore::new(usize::from(open)),
+            released: Mutex::new(Vec::new()),
+            failure: Mutex::new(None),
+        })
+    }
+}
+
+#[async_trait]
+impl MemberFiles for HeldFiles {
+    async fn release(&self, username: &str, choice: FilesChoice) -> Result<(), FamilyError> {
+        self.released.lock().push((username.to_string(), choice));
+        let _turn = self
+            .open
+            .acquire()
+            .await
+            .map_err(|_| FamilyError::Unavailable("closed".into()))?;
+        match self.failure.lock().clone() {
+            Some(words) => Err(FamilyError::Unavailable(words)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The member `name` as the owner's members list shows them, if listed.
+async fn listed(f: &Fam, name: &str) -> Option<Value> {
+    f.get("/api/family/members", Some(&f.owner_cookie()))
+        .await
+        .json()
+        .as_array()
+        .and_then(|members| members.iter().find(|m| m["username"] == name).cloned())
+}
+
+/// Fails without the change: the removal ran inside the request, so a slow release held the
+/// answer past the apps' timeouts, and a second tap started a second removal.
+#[tokio::test]
+async fn a_slow_removal_answers_working_and_finishes_in_the_background() {
+    use crate::services::family::test_support::eventually;
+
+    let f = fam().await;
+    let files = HeldFiles::new(false);
+    f.state.family.wire(&f.state, |hooks| hooks.files = files.clone());
+    f.state
+        .family
+        .set_removal_wait(std::time::Duration::from_millis(50));
+    let body = json!({ "confirm": "alex", "files": "promote" });
+
+    let first = f
+        .delete(
+            "/api/family/members/alex",
+            Some(&f.owner_cookie()),
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::ACCEPTED, "{}", first.body);
+    assert_eq!(first.json(), json!({ "working": true }));
+    let alex = listed(&f, "alex").await.expect("still listed while it runs");
+    assert_eq!(alex["removing"], true);
+    assert_eq!(alex["removeProblem"], Value::Null);
+
+    let second = f
+        .delete("/api/family/members/alex", Some(&f.owner_cookie()), Some(body))
+        .await;
+    assert_eq!(second.status, StatusCode::ACCEPTED, "{}", second.body);
+    let leaving = f
+        .post(
+            "/api/family/me/leave",
+            Some(&f.alex()),
+            json!({ "confirm": "alex" }),
+        )
+        .await;
+    assert_eq!(leaving.status, StatusCode::ACCEPTED, "{}", leaving.body);
+    assert_eq!(leaving.json(), json!({ "working": true }));
+    assert!(
+        leaving
+            .headers
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.starts_with("octo_family=") && v.contains("expires=Thu, 01 Jan 1970"))
+    );
+    assert_eq!(files.released.lock().len(), 1, "no second removal starts");
+
+    files.open.add_permits(1);
+    assert!(eventually(|| f.state.family_store.member("alex").is_none()).await);
+    assert_eq!(
+        files.released.lock().clone(),
+        [("alex".to_string(), FilesChoice::Promote)]
+    );
+    assert_eq!(f.accounts.calls(), ["delete_library 3", "delete_user u-alex"]);
+    assert!(listed(&f, "alex").await.is_none());
+}
+
+/// Fails without the change: a removal that stopped left nothing on the members list to say
+/// why, so the manager could not tell it stopped or that trying again is safe.
+#[tokio::test]
+async fn a_removal_that_stops_keeps_the_member_says_why_and_can_be_tried_again() {
+    let f = fam().await;
+    let files = HeldFiles::new(true);
+    *files.failure.lock() = Some("Octo could not move their files: the disk is full".into());
+    f.state.family.wire(&f.state, |hooks| hooks.files = files.clone());
+    let body = json!({ "confirm": "alex", "files": "keep" });
+
+    let stopped = f
+        .delete(
+            "/api/family/members/alex",
+            Some(&f.owner_cookie()),
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(
+        stopped.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        stopped.body
+    );
+    assert_eq!(
+        stopped.error(),
+        "Octo could not move their files: the disk is full"
+    );
+    assert!(f.state.family_store.member("alex").is_some());
+    let alex = listed(&f, "alex").await.expect("still in the family");
+    assert_eq!(alex["removing"], false);
+    assert_eq!(
+        alex["removeProblem"],
+        "Octo could not move their files: the disk is full"
+    );
+
+    *files.failure.lock() = None;
+    let retried = f
+        .delete("/api/family/members/alex", Some(&f.owner_cookie()), Some(body))
+        .await;
+    assert_eq!(retried.status, StatusCode::NO_CONTENT, "{}", retried.body);
+    assert!(f.state.family_store.member("alex").is_none());
+    assert_eq!(files.released.lock().len(), 2);
+    assert_eq!(f.accounts.calls(), ["delete_library 3", "delete_user u-alex"]);
+    let sam = listed(&f, "sam").await.expect("sam");
+    assert_eq!(sam["removing"], false);
+    assert_eq!(sam["removeProblem"], Value::Null);
+}
+
+/// Fails without the change: a keep-account refusal happened inside the background removal, so
+/// the members list said the removal stopped though nothing had started.
+#[tokio::test]
+async fn a_refused_removal_leaves_no_removal_problem() {
+    let f = fam().await;
+    let mut alex = f.state.family_store.member("alex").expect("alex");
+    alex.shared_libraries = SharedLibraries::Ids(Vec::new());
+    f.state.family_store.upsert_member(alex);
+
+    let refused = f
+        .delete(
+            "/api/family/members/alex",
+            Some(&f.owner_cookie()),
+            Some(json!({ "confirm": "alex", "files": "keep", "keepAccount": true })),
+        )
+        .await;
+
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    let alex = listed(&f, "alex").await.expect("still in the family");
+    assert_eq!(alex["removing"], false);
+    assert_eq!(alex["removeProblem"], Value::Null);
+    assert!(f.files.released.lock().is_empty());
+}
+
+/// Fails without the change: a removal either waited on a song of theirs being fetched or left
+/// it fetching for them, their waiting songs could still start, and the song that finished
+/// afterwards stayed on the queue, and in their recent songs, under the forgotten name.
+#[tokio::test]
+async fn a_removal_takes_back_their_waiting_songs_and_abandons_the_one_being_fetched() {
+    use crate::services::common::acquisition_tracker::{AcquisitionSnapshot, AcquisitionState};
+    use crate::services::family::test_support::eventually;
+    use crate::services::imports::import_models::import_track_states;
+    use crate::services::imports::trickle_worker::TrickleSeams;
+    use crate::services::imports::{ImportTrack, TrickleJob};
+
+    let f = fam().await;
+    let fetching = Arc::new(tokio::sync::Semaphore::new(0));
+    let opened = fetching.clone();
+    let queue = f.state.imports.queue().clone();
+    let marks = queue.clone();
+    let trickle = f.state.imports.trickle();
+    trickle.configure(|seams| {
+        *seams = TrickleSeams::default();
+        seams.start = Arc::new(move |job| {
+            let opened = opened.clone();
+            let download = format!("soulseek:{}", job.key);
+            marks.update(&job.owner, &job.key, |j| {
+                j.acquisition_key = Some(download.clone())
+            });
+            Box::pin(async move {
+                let _turn = opened.acquire().await;
+                Ok(download)
+            })
+        });
+        seams.row = Arc::new(|_: &str, key: &str| {
+            Some(AcquisitionSnapshot {
+                key: key.to_string(),
+                state: AcquisitionState::Done,
+                library_id: Some("nd-song".into()),
+                ..Default::default()
+            })
+        });
+    });
+    let song = |key: &str| ImportTrack {
+        key: key.into(),
+        title: format!("Song {key}"),
+        artist: "Artist".into(),
+        ..Default::default()
+    };
+    assert!(
+        f.state
+            .imports
+            .enqueue_migration_tracks("alex", &[song("one"), song("two")])
+            .is_ok_and(|queued| queued == 2)
+    );
+    let let_go: Arc<Mutex<Vec<TrickleJob>>> = Arc::default();
+    let told = let_go.clone();
+    trickle.on_abandoned(Arc::new(move |job: TrickleJob| {
+        told.lock().push(job);
+        Box::pin(async {})
+    }));
+    assert!(trickle.tick().await, "one of Alex's songs starts");
+    assert!(
+        eventually(|| { queue.snapshot(Some("alex")).iter().any(|job| job.attempts == 1) }).await,
+        "its download began"
+    );
+
+    let removed = f
+        .delete(
+            "/api/family/members/alex",
+            Some(&f.owner_cookie()),
+            Some(json!({ "confirm": "alex", "files": "delete" })),
+        )
+        .await;
+
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
+    assert!(f.state.family_store.member("alex").is_none());
+    assert_eq!(
+        f.files.released.lock().clone(),
+        [("alex".to_string(), FilesChoice::Delete)]
+    );
+    let jobs = queue.snapshot(Some("alex"));
+    assert_eq!(jobs.len(), 1, "the song still waiting is taken back");
+    assert_eq!(jobs[0].state, import_track_states::DOWNLOADING);
+    assert!(jobs[0].abandoned, "the song being fetched is abandoned");
+    let running = jobs[0].key.clone();
+    assert!(let_go.lock().is_empty(), "nothing is let go of before it ends");
+
+    fetching.add_permits(1);
+    trickle.drain().await;
+    assert!(
+        queue.snapshot(Some("alex")).is_empty(),
+        "no done row, so nothing in their recent songs either"
+    );
+    assert_eq!(f.state.imports.held_of("alex"), Vec::<&str>::new());
+    let told = let_go.lock().clone();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].key, running);
+    assert_eq!(
+        told[0].acquisition_key.as_deref(),
+        Some(format!("soulseek:{running}").as_str()),
+        "what it wrote is let go of by its download"
+    );
+}
+
+/// Files whose release panics.
+struct PanickingFiles;
+
+#[async_trait]
+impl MemberFiles for PanickingFiles {
+    async fn release(&self, username: &str, _choice: FilesChoice) -> Result<(), FamilyError> {
+        panic!("releasing {username}'s files panicked");
+    }
+}
+
+/// Fails without the change: a panic in a removal was not caught, so the members list said
+/// `removing` forever; and a finished removal left its entry for the next member of that name.
+#[tokio::test]
+async fn a_removal_that_panics_answers_the_stopped_words_and_a_later_one_clears_them() {
+    let f = fam().await;
+    f.state
+        .family
+        .wire(&f.state, |hooks| hooks.files = Arc::new(PanickingFiles));
+    let body = json!({ "confirm": "alex", "files": "keep" });
+
+    let stopped = f
+        .delete(
+            "/api/family/members/alex",
+            Some(&f.owner_cookie()),
+            Some(body.clone()),
+        )
+        .await;
+
+    assert_eq!(
+        stopped.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        stopped.body
+    );
+    assert_eq!(
+        stopped.error(),
+        "Octo stopped before it finished. Nothing is lost; try again."
+    );
+    assert!(f.state.family_store.member("alex").is_some());
+    let alex = listed(&f, "alex").await.expect("still in the family");
+    assert_eq!(alex["removing"], false);
+    assert_eq!(
+        alex["removeProblem"],
+        "Octo stopped before it finished. Nothing is lost; try again."
+    );
+
+    f.state
+        .family
+        .wire(&f.state, |hooks| hooks.files = f.files.clone());
+    let retried = f
+        .delete("/api/family/members/alex", Some(&f.owner_cookie()), Some(body))
+        .await;
+    assert_eq!(retried.status, StatusCode::NO_CONTENT, "{}", retried.body);
+    f.state
+        .family_store
+        .upsert_member(member(&f.state, "alex", Preset::Listener, None, Some(3)));
+    let alex = listed(&f, "alex").await.expect("a new alex");
+    assert_eq!(alex["removing"], false);
+    assert_eq!(alex["removeProblem"], Value::Null);
+}
+
+/// Fails without the change: the leave waited inside the request while an import of theirs was
+/// being saved, instead of answering that it goes on.
+#[tokio::test]
+async fn a_leave_answers_working_while_an_import_of_theirs_is_saved() {
+    use crate::services::family::test_support::eventually;
+
+    let f = fam().await;
+    f.state
+        .family
+        .set_removal_wait(std::time::Duration::from_millis(50));
+    f.state.imports.hold_everything_of("alex");
+    let gate = f.state.imports.import_gate("alex");
+    let saving = gate.lock().await;
+
+    let left = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        f.post(
+            "/api/family/me/leave",
+            Some(&f.alex()),
+            json!({ "confirm": "alex" }),
+        ),
+    )
+    .await
+    .expect("the leave answers while an import of theirs is saved");
+
+    assert_eq!(left.status, StatusCode::ACCEPTED, "{}", left.body);
+    assert_eq!(left.json(), json!({ "working": true }));
+    assert!(
+        !f.state.imports.held_of("alex").is_empty(),
+        "nothing of theirs is forgotten while the import is saved"
+    );
+    drop(saving);
+    assert!(eventually(|| f.state.imports.held_of("alex").is_empty()).await);
+}
+
+/// Fails without the change: kids were told apart by preset, so a member set to clean songs only
+/// was offered Leave and could delete their own account.
+#[tokio::test]
+async fn a_member_set_to_clean_songs_only_asks_the_owner_instead_of_leaving() {
+    let f = fam().await;
+    let mut alex = f.state.family_store.member("alex").expect("alex");
+    alex.edits.insert("CleanOnly".into(), json!(true));
+    f.state.family_store.upsert_member(alex);
+
+    let me = f.get("/api/family/me", Some(&f.alex())).await.json();
+    assert_eq!(me["abilities"]["cleanOnly"], true);
+    assert_eq!(me["mayLeave"], false);
+    let refused = f
+        .post(
+            "/api/family/me/leave",
+            Some(&f.alex()),
+            json!({ "confirm": "alex" }),
+        )
+        .await;
+
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(refused.error(), "Ask winters to remove your account.");
+    assert!(f.state.family_store.member("alex").is_some());
+    assert!(f.files.released.lock().is_empty());
 }

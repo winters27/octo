@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::future::{BoxFuture, Shared};
 use octo_core::settings::SettingsStore;
@@ -309,11 +309,48 @@ impl<T> Default for Lookup<T> {
     }
 }
 
-/// Whether a refusal's body is the shim's `{"error":"busy"}`.
-fn is_busy_body(body: &str) -> bool {
-    serde_json::from_str::<Value>(body)
-        .ok()
-        .is_some_and(|root| root.get("error").and_then(Value::as_str) == Some("busy"))
+/// The wait Octo takes on a rate-limited answer that names none: the shim's first cooldown.
+pub const RATE_LIMIT_FALLBACK_SECS: u64 = 60;
+
+/// The wait a shim's 503 body names: `{"error":"busy"}` is [`Failure::Busy`], and
+/// `{"error":"rate_limited","retry_after":N}` is [`Failure::RateLimited`] (N at least 1, else
+/// [`RATE_LIMIT_FALLBACK_SECS`]). None for any other body.
+fn shim_wait(root: Option<&Value>) -> Option<Failure> {
+    let root = root?;
+    match root.get("error").and_then(Value::as_str)? {
+        "busy" => Some(Failure::Busy),
+        "rate_limited" => Some(Failure::RateLimited {
+            retry_after: root
+                .get("retry_after")
+                .and_then(Value::as_u64)
+                .filter(|seconds| *seconds > 0)
+                .unwrap_or(RATE_LIMIT_FALLBACK_SECS),
+        }),
+        _ => None,
+    }
+}
+
+/// [`shim_wait`] of a body's text.
+fn shim_wait_of(body: &str) -> Option<Failure> {
+    shim_wait(serde_json::from_str::<Value>(body).ok().as_ref())
+}
+
+/// The whole seconds an answer's `Retry-After` names, when above 0: the shim sends one with every
+/// rate-limited answer.
+fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+}
+
+/// Whether an answer says YouTube blocks the shim (`X-Octo-Blocked: 1`): its rate limits went on
+/// through two whole longest cooldowns with no run succeeding.
+fn blocked_header(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get("x-octo-blocked")
+        .is_some_and(|v| v.as_bytes() == b"1")
 }
 
 /// The header every answer to a fresh request carries. An older shim ignores `fresh=1` and never
@@ -321,16 +358,18 @@ fn is_busy_body(body: &str) -> bool {
 pub(crate) const FRESH_HEADER: &str = "x-octo-fresh";
 
 /// What a fresh `/facts` or `/stream` the shim did not fulfil came to, by its status, whether the
-/// answer said it is fresh, and the error its body names. Without the echo it proves nothing,
-/// whatever the status: an older shim, or something that is not the shim, answered.
-fn fresh_failure(status: u16, fresh: bool, error: Option<&str>) -> Failure {
+/// answer said it is fresh, and its body. Without the echo it proves nothing, whatever the
+/// status: an older shim, or something that is not the shim, answered. A 503 is the wait its body
+/// names (busy, or rate limited with its seconds) and a 502 a run that failed for no reason it
+/// could name: both are asked again later, never gone.
+fn fresh_failure(status: u16, fresh: bool, root: Option<&Value>) -> Failure {
     if !fresh {
         return Failure::Other;
     }
+    let error = root.and_then(|root| root.get("error")).and_then(Value::as_str);
     match (status, error) {
-        // A full gate or a busy run (503), or a run that failed for no reason it could name
-        // (502): asked again later, never gone.
-        (502 | 503, _) => Failure::Busy,
+        (503, _) => shim_wait(root).unwrap_or(Failure::Busy),
+        (502, _) => Failure::Busy,
         (410, Some("video_unavailable")) | (404, Some("itag_unavailable")) => Failure::Gone,
         (403, Some("video_refused")) => Failure::Refused,
         _ => Failure::Other,
@@ -340,7 +379,9 @@ fn fresh_failure(status: u16, fresh: bool, error: Option<&str>) -> Failure {
 /// A `/stream` the shim did not open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShimRefused {
-    /// The shim said its lane is full (HTTP 503 with `{"error":"busy"}`).
+    /// The shim said to wait: its lane is full, or YouTube rate-limits it (HTTP 503 with
+    /// `{"error":"busy"}` or `{"error":"rate_limited"}`; a rate limit's wait is kept as
+    /// [`YouTubeResolver::rate_limited_for`]).
     pub busy: bool,
 }
 
@@ -436,6 +477,10 @@ pub struct YouTubeResolver {
     /// The shim's last fresh `/facts` answer was a 200 that did not say it is fresh: it is older
     /// than Octo. Taken back by a fresh answer and when the shim's or yt-dlp's version changes.
     shim_older: AtomicBool,
+    /// When the wait the shim's last rate-limited answer named ends (its `Retry-After`).
+    rate_limited_until: parking_lot::Mutex<Option<Instant>>,
+    /// The shim's last rate-limited answer said YouTube blocks it (`X-Octo-Blocked: 1`).
+    rate_limit_blocked: AtomicBool,
     /// Told on every answer the shim gives, but the loudness feed's and asks'.
     #[allow(
         clippy::disallowed_types,
@@ -462,6 +507,9 @@ pub enum Failure {
     /// A fresh resolve was refused for good for this video (403 `video_refused`): an age gate, a
     /// region block, a members-only video.
     Refused,
+    /// YouTube rate-limits the shim, which answered 503
+    /// `{"error":"rate_limited","retry_after":N}` and starts no yt-dlp for `retry_after` seconds.
+    RateLimited { retry_after: u64 },
 }
 
 /// How busy the shim is, from its `/health`.
@@ -557,6 +605,8 @@ impl YouTubeResolver {
             features: parking_lot::Mutex::new(ShimFeatures::Unknown),
             features_epoch: AtomicU64::new(0),
             shim_older: AtomicBool::new(false),
+            rate_limited_until: parking_lot::Mutex::new(None),
+            rate_limit_blocked: AtomicBool::new(false),
             #[allow(
                 clippy::disallowed_types,
                 clippy::disallowed_methods,
@@ -611,9 +661,32 @@ impl YouTubeResolver {
         self.answered.notified().await;
     }
 
-    /// Reads the features an answer's headers name (none named: an older shim) and tells the
+    /// The seconds left of the wait the shim's last rate-limited answer named (its `Retry-After`),
+    /// which every play shares; None when no such wait runs.
+    pub fn rate_limited_for(&self) -> Option<u64> {
+        let until = (*self.rate_limited_until.lock())?;
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        Some(left.as_secs() + u64::from(left.subsec_nanos() > 0))
+    }
+
+    /// Whether YouTube blocks the shim: its last rate-limited answer said so, and that answer's
+    /// wait still runs. A song from the web is then skipped, not waited for.
+    pub fn web_blocked(&self) -> bool {
+        self.rate_limited_for().is_some() && self.rate_limit_blocked.load(Ordering::SeqCst)
+    }
+
+    /// Reads the features an answer's headers name (none named: an older shim), keeps the wait a
+    /// rate-limited answer names and whether it says YouTube blocks the shim, and tells the
     /// waiters an answer came.
     fn note_answer(&self, headers: &reqwest::header::HeaderMap) {
+        if let Some(seconds) = retry_after_header(headers) {
+            *self.rate_limited_until.lock() = Some(Instant::now() + Duration::from_secs(seconds));
+            self.rate_limit_blocked
+                .store(blocked_header(headers), Ordering::SeqCst);
+        }
         let named = headers
             .get(FEATURES_HEADER)
             .and_then(|v| v.to_str().ok())
@@ -940,9 +1013,9 @@ impl YouTubeResolver {
         let body = resp.text().await.unwrap_or_default();
         let root: Option<Value> = serde_json::from_str(&body).ok();
         if status.as_u16() == 503
-            && root.as_ref().and_then(|r| r.get("error")).and_then(Value::as_str) == Some("busy")
+            && let Some(wait) = shim_wait(root.as_ref())
         {
-            return Lookup::Failed(Failure::Busy);
+            return Lookup::Failed(wait);
         }
         if !status.is_success() {
             debug!("shim ranked /search HTTP {} for '{query}'", status.as_u16());
@@ -1041,6 +1114,11 @@ impl YouTubeResolver {
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
         let root: Option<Value> = serde_json::from_str(&body).ok();
+        if status == 503
+            && let Some(wait) = shim_wait(root.as_ref())
+        {
+            return Lookup::Failed(wait);
+        }
         let error = root
             .as_ref()
             .and_then(|root| root.get("error"))
@@ -1048,7 +1126,6 @@ impl YouTubeResolver {
         match (status, error) {
             (200, _) => {}
             (404, Some("no_hit")) => return Lookup::None,
-            (503, Some("busy")) => return Lookup::Failed(Failure::Busy),
             _ => {
                 debug!("shim /candidates HTTP {status} for '{query}'");
                 return Lookup::Failed(Failure::Other);
@@ -1441,7 +1518,7 @@ impl YouTubeResolver {
         let status = resp.status().as_u16();
         if !matches!(status, 200 | 206 | 416) {
             warn!("shim /stream HTTP {status} for {video_id}");
-            let busy = status == 503 && is_busy_body(&resp.text().await.unwrap_or_default());
+            let busy = status == 503 && shim_wait_of(&resp.text().await.unwrap_or_default()).is_some();
             return Err(ShimRefused { busy });
         }
         Ok(ShimStream::from_response(resp, status))
@@ -1484,11 +1561,7 @@ impl YouTubeResolver {
         }
         if status != 200 {
             debug!("shim fresh /facts HTTP {status} for {video_id}");
-            let error = root
-                .as_ref()
-                .and_then(|root| root.get("error"))
-                .and_then(Value::as_str);
-            return Lookup::Failed(fresh_failure(status, fresh, error));
+            return Lookup::Failed(fresh_failure(status, fresh, root.as_ref()));
         }
         let Some(root) = root.as_ref().filter(|_| fresh) else {
             debug!("shim /facts for {video_id} did not say it is fresh: the shim is older than Octo");
@@ -1554,11 +1627,7 @@ impl YouTubeResolver {
         if !matches!(status, 200 | 206 | 416) {
             warn!("shim fresh /stream HTTP {status} for {video_id}");
             let root: Option<Value> = serde_json::from_str(&resp.text().await.unwrap_or_default()).ok();
-            let error = root
-                .as_ref()
-                .and_then(|root| root.get("error"))
-                .and_then(Value::as_str);
-            return Err(fresh_failure(status, fresh, error));
+            return Err(fresh_failure(status, fresh, root.as_ref()));
         }
         if !fresh {
             debug!("shim /stream for {video_id} did not say it is fresh: the shim is older than Octo");
@@ -1823,9 +1892,15 @@ fn parse_stream(root: &Value) -> StreamFacts {
 
 /// What a `/facts` answer comes to by its status and body: the facts; an answered miss for a
 /// video the shim cannot find or has no audio address for (404, 410, `502 {"error":"no_audio_url"}`)
-/// or an answer naming no fact; busy for a full gate; any other status could not answer.
+/// or an answer naming no fact; the wait a 503 names (busy for a full gate, rate limited while
+/// YouTube rate-limits the shim); any other status could not answer.
 pub(crate) fn classify_facts(status: u16, body: &str) -> Lookup<StreamFacts> {
     let root: Option<Value> = serde_json::from_str(body).ok();
+    if status == 503
+        && let Some(wait) = shim_wait(root.as_ref())
+    {
+        return Lookup::Failed(wait);
+    }
     let error = root
         .as_ref()
         .and_then(|root| root.get("error"))
@@ -1833,7 +1908,6 @@ pub(crate) fn classify_facts(status: u16, body: &str) -> Lookup<StreamFacts> {
     match (status, error) {
         (200, _) => {}
         (404 | 410, _) | (502, Some("no_audio_url")) => return Lookup::None,
-        (503, Some("busy")) => return Lookup::Failed(Failure::Busy),
         _ => return Lookup::Failed(Failure::Other),
     }
     match root {
@@ -1870,7 +1944,8 @@ pub(crate) fn done_failure(status: u16) -> Failure {
 }
 
 /// What a `/search` answer comes to by its status and body: the hit; none for no candidate (404)
-/// or an answer without a video; busy for a full gate; anything else could not answer.
+/// or an answer without a video; the wait a 503 names (busy, or rate limited); anything else
+/// could not answer.
 pub(crate) fn classify_search(status: u16, body: &str) -> Lookup<YouTubeHit> {
     match status {
         200 => match serde_json::from_str::<Value>(body)
@@ -1882,7 +1957,7 @@ pub(crate) fn classify_search(status: u16, body: &str) -> Lookup<YouTubeHit> {
             Err(_) => Lookup::Failed(Failure::Other),
         },
         404 => Lookup::None,
-        503 if is_busy_body(body) => Lookup::Failed(Failure::Busy),
+        503 => Lookup::Failed(shim_wait_of(body).unwrap_or(Failure::Other)),
         _ => Lookup::Failed(Failure::Other),
     }
 }
@@ -2719,6 +2794,58 @@ mod tests {
         );
     }
 
+    /// A rate-limited answer is its own failure, apart from busy, with the wait it names (a
+    /// minute when it names none), and every answer's `Retry-After` is kept as the wait all plays
+    /// share; a busy answer keeps none.
+    #[tokio::test]
+    async fn a_rate_limited_answer_is_its_own_failure_and_its_wait_is_kept() {
+        let limited = r#"{"error":"rate_limited","retry_after":120}"#;
+        let busy = r#"{"error":"busy"}"#;
+        let two_minutes = Failure::RateLimited { retry_after: 120 };
+        let a_minute = Failure::RateLimited {
+            retry_after: RATE_LIMIT_FALLBACK_SECS,
+        };
+        assert_eq!(classify_search(503, limited), Lookup::Failed(two_minutes));
+        assert_eq!(classify_search(503, busy), Lookup::Failed(Failure::Busy));
+        assert_eq!(classify_search(502, limited), Lookup::Failed(Failure::Other));
+        assert_eq!(classify_facts(503, limited), Lookup::Failed(two_minutes));
+        assert_eq!(classify_facts(503, busy), Lookup::Failed(Failure::Busy));
+        assert_eq!(shim_wait_of(r#"{"error":"rate_limited"}"#), Some(a_minute));
+        assert_eq!(
+            shim_wait_of(r#"{"error":"rate_limited","retry_after":0}"#),
+            Some(a_minute)
+        );
+        assert_eq!(shim_wait_of(r#"{"error":"no_audio_url"}"#), None);
+
+        let shim = MockServer::start().await;
+        Mock::given(path("/stream"))
+            .and(query_param("id", "busyvideo01"))
+            .respond_with(ResponseTemplate::new(503).set_body_string(busy))
+            .mount(&shim)
+            .await;
+        Mock::given(path("/stream"))
+            .and(query_param("id", "limitedvid1"))
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .insert_header("retry-after", "120")
+                    .set_body_string(limited),
+            )
+            .mount(&shim)
+            .await;
+        let resolver = YouTubeResolver::with_base_url(Some(&shim.uri()));
+        assert_eq!(
+            resolver.try_open_stream("busyvideo01").await.err(),
+            Some(ShimRefused { busy: true })
+        );
+        assert_eq!(resolver.rate_limited_for(), None);
+        assert_eq!(
+            resolver.try_open_stream("limitedvid1").await.err(),
+            Some(ShimRefused { busy: true })
+        );
+        let left = resolver.rate_limited_for();
+        assert!(matches!(left, Some(119..=120)), "{left:?}");
+    }
+
     // ---- The fresh path ------------------------------------------------------------------
 
     /// A fresh `/facts` asks the shim's background lane past its cache, and reads the stream's
@@ -2894,8 +3021,16 @@ mod tests {
     #[tokio::test]
     async fn each_fresh_refusal_reads_as_its_failure() {
         // (status, the body's error, whether the answer says it is fresh, the failure)
-        let cases: [(u16, &str, bool, Failure); 9] = [
+        let cases: [(u16, &str, bool, Failure); 10] = [
             (503, "busy", true, Failure::Busy),
+            (
+                503,
+                "rate_limited",
+                true,
+                Failure::RateLimited {
+                    retry_after: RATE_LIMIT_FALLBACK_SECS,
+                },
+            ),
             (502, "no_audio_url", true, Failure::Busy),
             (410, "video_unavailable", true, Failure::Gone),
             (404, "itag_unavailable", true, Failure::Gone),
@@ -3531,7 +3666,7 @@ mod tests {
             let root: Value = serde_json::from_str(&body).expect("json");
             let echoed = root["fresh"] == Value::Bool(true)
                 || headers.get(FRESH_HEADER).and_then(|v| v.to_str().ok()) == Some("1");
-            fresh_failure(status, echoed, root["error"].as_str())
+            fresh_failure(status, echoed, Some(&root))
         };
         assert_eq!(refusal("facts_fresh_removed"), Failure::Gone);
         assert_eq!(refusal("facts_fresh_refused"), Failure::Refused);
@@ -3575,6 +3710,10 @@ mod tests {
         assert_eq!(hit.stream.loudness, LoudnessState::None);
         assert_eq!(search("search_no_hit"), Lookup::None);
         assert_eq!(search("search_busy"), Lookup::Failed(Failure::Busy));
+        assert_eq!(
+            search("search_rate_limited"),
+            Lookup::Failed(Failure::RateLimited { retry_after: 120 })
+        );
         assert_eq!(search("search_failed"), Lookup::Failed(Failure::Other));
 
         // Health.
@@ -3692,13 +3831,34 @@ mod tests {
             length("stream_listed_length"),
             (Some(282), Some(SecondsFrom::Listed), Some("140".into()))
         );
-        for name in ["stream_no_url", "stream_busy", "stream_upstream_failed"] {
+        for name in [
+            "stream_no_url",
+            "stream_busy",
+            "stream_upstream_failed",
+            "stream_rate_limited",
+        ] {
             assert_eq!(length(name), (None, None, None), "{name}");
         }
         let (status, _, body) = case(&fixture, "stream_busy");
-        assert!(status == 503 && is_busy_body(&body));
+        assert!(status == 503 && shim_wait_of(&body) == Some(Failure::Busy));
         let (status, _, body) = case(&fixture, "stream_upstream_failed");
-        assert!(status == 502 && !is_busy_body(&body));
+        assert!(status == 502 && shim_wait_of(&body).is_none());
+        let (status, headers, body) = case(&fixture, "stream_rate_limited");
+        assert_eq!(status, 503);
+        assert_eq!(
+            shim_wait_of(&body),
+            Some(Failure::RateLimited { retry_after: 120 })
+        );
+        assert_eq!(retry_after_header(&headers), Some(120));
+        assert!(!blocked_header(&headers));
+        let (status, headers, body) = case(&fixture, "stream_blocked");
+        assert_eq!(status, 503);
+        assert_eq!(
+            shim_wait_of(&body),
+            Some(Failure::RateLimited { retry_after: 900 })
+        );
+        assert_eq!(retry_after_header(&headers), Some(900));
+        assert!(blocked_header(&headers));
         let (_, headers, _) = case(&fixture, "stream_plain");
         assert_eq!(
             headers
@@ -3707,6 +3867,6 @@ mod tests {
             Some("bytes 0-1/7518813")
         );
         // Every case is read above.
-        assert_eq!(fixture["answers"].as_object().expect("answers").len(), 34);
+        assert_eq!(fixture["answers"].as_object().expect("answers").len(), 37);
     }
 }

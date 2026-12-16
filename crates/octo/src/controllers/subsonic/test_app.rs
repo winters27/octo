@@ -22,7 +22,7 @@ use wiremock::{MockServer, Request as MockRequest, ResponseTemplate};
 
 use crate::app::{AppInner, AppState};
 use crate::http::pipeline::{App, build_with};
-use crate::services::i_download_service::{AudioStream, DirectStreamInfo, IDownloadService};
+use crate::services::i_download_service::{AudioStream, DirectStream, DirectStreamInfo, IDownloadService};
 use crate::services::library::ReplacementHandoff;
 use crate::services::local::i_local_library_service::{ParsedExternalId, ParsedSongId};
 use crate::services::local::{ILocalLibraryService, LocalSongMapping};
@@ -197,6 +197,10 @@ pub(crate) struct FakeStreams {
     /// The play each `get_direct_stream` call was handed, in order.
     pub stream_plays: Mutex<Vec<Option<crate::services::i_download_service::StreamPlay>>>,
     pub download_and_stream_calls: Mutex<usize>,
+    /// `(provider, external id)` → the wait it answers as rate limited with.
+    rate_limited: Mutex<HashMap<(String, String), u64>>,
+    /// `(provider, external id)` it answers as blocked.
+    blocked: Mutex<Vec<(String, String)>>,
 }
 
 impl FakeStreams {
@@ -233,6 +237,20 @@ impl FakeStreams {
         self.answers
             .lock()
             .insert((provider.to_string(), external_id.to_string()), Arc::new(answer));
+    }
+
+    /// Answers this provider and id as blocked from now on.
+    pub fn block(&self, provider: &str, external_id: &str) {
+        self.blocked
+            .lock()
+            .push((provider.to_string(), external_id.to_string()));
+    }
+
+    /// Answers this provider and id as rate limited for `retry_after` seconds from now on.
+    pub fn rate_limit(&self, provider: &str, external_id: &str, retry_after: u64) {
+        self.rate_limited
+            .lock()
+            .insert((provider.to_string(), external_id.to_string()), retry_after);
     }
 
     pub fn stream_calls(&self) -> Vec<(String, String, Option<String>)> {
@@ -322,6 +340,28 @@ impl IDownloadService for FakeStreams {
             .get(&(provider.to_string(), external_id.to_string()))
             .cloned();
         Ok(answer.and_then(|answer| answer()))
+    }
+
+    async fn open_direct_stream(
+        &self,
+        provider: &str,
+        external_id: &str,
+        range_header: Option<&str>,
+        play: Option<&crate::services::i_download_service::StreamPlay>,
+        cancellation_token: &CancellationToken,
+    ) -> anyhow::Result<DirectStream> {
+        let opened = self
+            .get_direct_stream(provider, external_id, range_header, play, cancellation_token)
+            .await?;
+        let key = (provider.to_string(), external_id.to_string());
+        if self.blocked.lock().contains(&key) {
+            return Ok(DirectStream::Blocked);
+        }
+        let limited = self.rate_limited.lock().get(&key).copied();
+        Ok(match limited {
+            Some(retry_after) => DirectStream::RateLimited { retry_after },
+            None => opened.into(),
+        })
     }
 }
 

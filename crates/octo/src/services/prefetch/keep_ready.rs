@@ -603,8 +603,8 @@ impl KeepReadyService {
 /// one is known; picks none.
 pub(crate) fn known_video_in(registry: &ExternalIdRegistry, id: &str) -> Option<String> {
     registry
-        .lookup(id)
-        .and_then(|routing| registry.song_video(&routing.snapshot()))
+        .lookup_quiet(id)
+        .and_then(|routing| registry.song_video(&routing))
         .filter(|video| !video.is_empty())
 }
 
@@ -639,7 +639,7 @@ impl KeepReadySources for AppKeepReadySources {
                 .iter()
                 .map(|track| match &track.library_id {
                     Some(id) => id.clone(),
-                    None => import_streaming::preview_song(&self.registry, track).id,
+                    None => import_streaming::preview_id(track),
                 })
                 .collect();
             lists.push(ListSongs {
@@ -750,7 +750,7 @@ impl KeepReadySources for AppKeepReadySources {
     }
 
     fn is_outside(&self, id: &str) -> bool {
-        self.library.parse_song_id(id).0
+        self.registry.knows(id) || self.library.parse_song_id(id).0
     }
 
     async fn find_video(&self, id: &str) -> Option<String> {

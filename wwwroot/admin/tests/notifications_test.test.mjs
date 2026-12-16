@@ -177,7 +177,7 @@ test('the events are in order, and the rarer ones sit in the More events fold', 
   const page = pane('notifications');
   const events = page.slice(page.indexOf('<form data-section="notifications-events"'));
   const ids = [...events.matchAll(/id="(f-notify-[a-z-]+)"/g)].map(match => match[1]);
-  assert.deepEqual(ids, ['f-notify-failed', 'f-notify-completed', 'f-notify-album', 'f-notify-family-requests', 'f-notify-family-devices', 'f-notify-started', 'f-notify-fallback', 'f-notify-mornye-check']);
+  assert.deepEqual(ids, ['f-notify-failed', 'f-notify-completed', 'f-notify-album', 'f-notify-family-requests', 'f-notify-family-devices', 'f-notify-family-left', 'f-notify-started', 'f-notify-fallback', 'f-notify-mornye-check']);
   const foldAt = events.indexOf('<details class="set-more" id="notify-more-events">');
   assert.match(events.slice(foldAt), /<summary>More events<\/summary>/);
   const inFold = [...events.slice(foldAt).matchAll(/id="(f-notify-[a-z-]+)"/g)].map(match => match[1]);
@@ -192,6 +192,8 @@ test('the events are in order, and the rarer ones sit in the More events fold', 
   assert.match(events, /<div class="set-group" data-spot="family-alerts" data-family-alert hidden>\s*<div class="set-group-label">Family<\/div>/);
   assert.match(events, /name="Notifications\.NotifyFamilyRequests"/);
   assert.match(events, /name="Notifications\.NotifyFamilyDevices"/);
+  assert.match(events, /name="Notifications\.NotifyFamilyLeft"/);
+  assert.match(events, /When a member leaves the family from their app or the Family page\./);
   assert.match(events, /Members get their own messages on topics they choose\./);
   assert.doesNotMatch(events.slice(events.indexOf('data-family-alert')), /id="f-notify-family-[a-z]+"[^>]*disabled/);
 });

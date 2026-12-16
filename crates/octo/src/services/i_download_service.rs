@@ -259,6 +259,29 @@ pub trait IDownloadService: Send + Sync {
         play: Option<&StreamPlay>,
         cancellation_token: &CancellationToken,
     ) -> anyhow::Result<Option<DirectStreamInfo>>;
+
+    /// [`Self::get_direct_stream`] that tells a web source YouTube rate-limits
+    /// ([`DirectStream::RateLimited`], with its wait) from nothing playable. The default knows no
+    /// rate limit.
+    async fn open_direct_stream(
+        &self,
+        external_provider: &str,
+        external_id: &str,
+        range_header: Option<&str>,
+        play: Option<&StreamPlay>,
+        cancellation_token: &CancellationToken,
+    ) -> anyhow::Result<DirectStream> {
+        Ok(self
+            .get_direct_stream(
+                external_provider,
+                external_id,
+                range_header,
+                play,
+                cancellation_token,
+            )
+            .await?
+            .into())
+    }
 }
 
 /// One player request for an outside song's stream, as far as its play is concerned.
@@ -315,4 +338,33 @@ pub struct DirectStreamInfo {
     /// `X-Octo-Seconds-From: stream`), for the play's binding and heard record; None for a listed
     /// one.
     pub seconds: Option<i32>,
+}
+
+/// What a direct stream request came to.
+pub enum DirectStream {
+    /// The stream, open.
+    Opened(DirectStreamInfo),
+    /// No source had the song, or none could be opened.
+    Unplayable,
+    /// YouTube rate-limits the server: no song from the web opens for `retry_after` seconds.
+    RateLimited { retry_after: u64 },
+    /// YouTube blocks the server (its rate limits went on through two whole fifteen-minute
+    /// waits): a song from the web is skipped until a try gets through.
+    Blocked,
+}
+
+impl DirectStream {
+    /// The open stream; None for any other answer.
+    pub fn opened(self) -> Option<DirectStreamInfo> {
+        match self {
+            DirectStream::Opened(info) => Some(info),
+            DirectStream::Unplayable | DirectStream::RateLimited { .. } | DirectStream::Blocked => None,
+        }
+    }
+}
+
+impl From<Option<DirectStreamInfo>> for DirectStream {
+    fn from(opened: Option<DirectStreamInfo>) -> Self {
+        opened.map_or(DirectStream::Unplayable, DirectStream::Opened)
+    }
 }

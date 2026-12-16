@@ -5,6 +5,8 @@ The fake records every start as a JSON line in the file named by FAKE_YTDLP_LOG 
 from a zip, where from, and its arguments), prints its version for --version, and on -U rewrites
 its own zip to the version named by FAKE_YTDLP_NEXT. Run from an unpacked folder, -U refuses as
 yt-dlp's updater does for a manual build. FAKE_YTDLP_BREAK_UNPACKED makes an unpacked copy exit 3.
+FAKE_YTDLP_FAIL makes every other run print it to stderr and exit 1, as yt-dlp ends a run YouTube
+refused.
 """
 import os
 import sys
@@ -77,6 +79,10 @@ def main():
             sys.exit(1)
         _update(here, os.environ["FAKE_YTDLP_NEXT"])
         return
+    fail = os.environ.get("FAKE_YTDLP_FAIL")
+    if fail:
+        print(fail, file=sys.stderr)
+        sys.exit(1)
     stream_lines = os.environ.get("FAKE_YTDLP_STREAM_LINES")
     if stream_lines:
         import time

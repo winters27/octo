@@ -1832,3 +1832,79 @@ async fn multi_song_playlist_enters_fallback_after_three_consecutive_rounds_not_
     );
     assert_eq!(done_jobs[0].music_db_waits, 0);
 }
+
+/// Fails without the change: a song whose person was removed while it was fetched ended as a
+/// row of theirs (done, or queued to start again), and the finished listeners heard of it.
+#[tokio::test]
+async fn an_abandoned_song_leaves_the_queue_however_it_ends_and_is_handed_on() {
+    for outcome in [Some(AcquisitionState::Done), None] {
+        let rig = rig_with(
+            Arc::new(|_: &TrickleJob| None),
+            Arc::new(move |_: &TrickleJob| outcome),
+        );
+        let told: Arc<Mutex<Vec<String>>> = Arc::default();
+        let heard = told.clone();
+        rig.worker.on_abandoned(Arc::new(move |job: TrickleJob| {
+            heard.lock().push(job.key);
+            Box::pin(async {})
+        }));
+        rig.add(&["a"]);
+        assert!(rig.worker.tick().await);
+        assert_eq!(rig.queue.abandon_running("alice"), 1, "{outcome:?}");
+        rig.worker.drain().await;
+
+        assert!(rig.queue.snapshot(None).is_empty(), "{outcome:?}: no row is left");
+        assert!(
+            rig.finished.lock().is_empty(),
+            "{outcome:?}: nobody hears it finished"
+        );
+        assert_eq!(*told.lock(), ["a"], "{outcome:?}");
+    }
+}
+
+/// Fails without the change: a song that landed for someone removed while it was fetched stayed
+/// in the pool, with the album and artist folders made for it.
+#[tokio::test]
+async fn an_abandoned_song_that_landed_is_let_go_of_with_the_folders_made_for_it() {
+    use crate::services::family::FamilyPlacement;
+    use crate::services::family::test_support::World;
+    use octo_core::models::domain::Song;
+    use std::path::Path;
+
+    let world = World::new(None);
+    let pooled = world.pool_file("Gone Artist/Gone Album/01 Song.mp3", 10);
+    let kept = world.pool_file("Kept Artist/Kept Album/01 Other.mp3", 5);
+    world.pool.link(&kept, "sam").await.expect("linked");
+    world.family.remove_member("alex");
+    let song = Song {
+        title: "Song".into(),
+        artist: "Gone Artist".into(),
+        album: "Gone Album".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        world
+            .pool
+            .placed(&pooled, &song, "test", "1", &["alex".to_string()], false)
+            .await,
+        None,
+        "nobody is linked: Alex was removed"
+    );
+    let let_go = let_go_in(world.pool.clone());
+
+    let_go(TrickleJob {
+        owner: "alex".into(),
+        key: "k1".into(),
+        acquisition_key: Some(key_of("test", "1")),
+        ..Default::default()
+    })
+    .await;
+
+    assert!(!Path::new(&pooled).exists(), "the song is in Octo's trash");
+    assert!(
+        !Path::new(&format!("{}/Gone Artist", world.pool.pool_root_path())).exists(),
+        "its album and artist folders went with it"
+    );
+    assert!(Path::new(&kept).is_file(), "Sam's song stays");
+    assert_eq!(world.pool.store().list().len(), 1);
+}

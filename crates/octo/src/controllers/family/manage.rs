@@ -11,9 +11,9 @@ use octo_core::family::request::RequestState;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::{Web, body_as, family_error, no_content, ok, refusal, require_on};
+use super::{Web, body_as, family_error, no_content, ok, refusal, require_on, still_working};
 use crate::app::AppState;
-use crate::services::family::family_service::{AddMember, EditMember, FilesChoice, ShimLoad};
+use crate::services::family::family_service::{AddMember, EditMember, FilesChoice, Removal, ShimLoad};
 use crate::services::family::public_address;
 use crate::services::family::{FamilyService, SharedLibraries};
 
@@ -247,7 +247,8 @@ pub async fn remove_member(
         )
         .await
     {
-        Ok(()) => no_content(),
+        Ok(Removal::Done) => no_content(),
+        Ok(Removal::Working) => still_working(),
         Err(e) => family_error(&e),
     }
 }

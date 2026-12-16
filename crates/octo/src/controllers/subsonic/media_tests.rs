@@ -1484,6 +1484,65 @@ async fn a_cover_the_badge_failed_on_is_not_kept() {
     );
 }
 
+#[tokio::test]
+async fn the_covers_of_an_imported_lists_rows_register_nothing() {
+    let navidrome = MockServer::start().await;
+    let state = state_with(settings(&navidrome.uri()), |inner| {
+        inner.cover_art_aggregator = Arc::new(crate::services::cover_art::CoverArtAggregator::new(vec![
+            Arc::new(OnePicture),
+        ]));
+    });
+    let tracks: Vec<crate::services::imports::ImportTrack> = (0..12)
+        .map(|i| crate::services::imports::ImportTrack {
+            key: format!("cover-{i}"),
+            title: format!("Song {i}"),
+            artist: format!("Artist {}", i % 3),
+            album: (i % 2 == 0).then(|| format!("Album {i}")),
+            seconds: Some(200),
+            ..Default::default()
+        })
+        .collect();
+    state.imports.store().save(crate::services::imports::ImportList {
+        id: "file-covers".into(),
+        owner: "alice".into(),
+        name: "Covers".into(),
+        source: crate::services::imports::import_models::import_sources::FILE.into(),
+        stream_without_downloading: true,
+        tracks: tracks.clone(),
+        ..Default::default()
+    });
+    let rows: Vec<octo_core::models::domain::Song> = tracks
+        .iter()
+        .map(crate::services::imports::import_streaming::preview_song)
+        .collect();
+    let ids: Vec<String> = rows
+        .iter()
+        .flat_map(|row| [Some(row.id.clone()), row.album_id.clone(), row.artist_id.clone()])
+        .flatten()
+        .collect();
+    let registry = &state.external_id_registry;
+    let before = registry.count();
+    let app = app(&state);
+    for id in &ids {
+        for asked in [id.clone(), format!("al-{id}")] {
+            let cover = get(&app, &format!("/rest/getCoverArt?id={asked}&size=300&c=Octo")).await;
+            assert_eq!(cover.status, StatusCode::OK, "{asked}");
+        }
+    }
+    assert_eq!(
+        registry.count(),
+        before,
+        "drawing covers registers none of the rows"
+    );
+    assert!(
+        registry
+            .lookup(rows[0].album_id.as_deref().expect("an album id"))
+            .is_some(),
+        "opening a row's album still finds it through the import"
+    );
+    assert_eq!(registry.count(), before + 1);
+}
+
 /// The badged-cover state: the shipped logo and one picture for every outside cover.
 fn badging_state(settings: AppSettings) -> octo_gate_ticket::Guarded<crate::app::AppState> {
     state_with(settings, |inner| {
@@ -1655,6 +1714,70 @@ async fn an_unplayable_outside_stream_is_a_404_with_the_subsonic_error() {
     let body: serde_json::Value = serde_json::from_slice(&response.body).expect("JSON");
     assert_eq!(body["subsonic-response"]["status"], "failed");
     assert_eq!(body["subsonic-response"]["error"]["code"], 70);
+}
+
+#[tokio::test]
+async fn a_rate_limited_outside_stream_is_a_429_that_names_when_to_try_again() {
+    let navidrome = ping_ok().await;
+    let downloads = Arc::new(FakeStreams::default());
+    downloads.rate_limit("soulseek", "track-id", 120);
+    let library = Arc::new(FakeLibrary::with_external(
+        "external-track",
+        "soulseek",
+        "track-id",
+    ));
+    let state = state_with(playback_settings(&navidrome.uri(), false, false), |inner| {
+        inner.download_service = downloads.clone();
+        inner.local_library = library.clone();
+    });
+    let app = app(&state);
+
+    let response = get(
+        &app,
+        "/rest/stream?id=external-track&f=json&u=alice&t=good&s=salt&v=1.16.1&c=test",
+    )
+    .await;
+
+    assert_eq!(response.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.header("retry-after"), Some("120"));
+    let body: serde_json::Value = serde_json::from_slice(&response.body).expect("JSON");
+    assert_eq!(body["subsonic-response"]["status"], "failed");
+    assert_eq!(body["subsonic-response"]["error"]["code"], 0);
+    assert_eq!(downloads.stream_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn a_blocked_outside_stream_is_a_404_that_says_songs_from_the_web_are_blocked() {
+    let navidrome = ping_ok().await;
+    let downloads = Arc::new(FakeStreams::default());
+    downloads.block("soulseek", "track-id");
+    let library = Arc::new(FakeLibrary::with_external(
+        "external-track",
+        "soulseek",
+        "track-id",
+    ));
+    let state = state_with(playback_settings(&navidrome.uri(), false, false), |inner| {
+        inner.download_service = downloads.clone();
+        inner.local_library = library.clone();
+    });
+    let app = app(&state);
+
+    let response = get(
+        &app,
+        "/rest/stream?id=external-track&f=json&u=alice&t=good&s=salt&v=1.16.1&c=test",
+    )
+    .await;
+
+    assert_eq!(response.status, StatusCode::NOT_FOUND);
+    assert_eq!(response.header("retry-after"), None);
+    let body: serde_json::Value = serde_json::from_slice(&response.body).expect("JSON");
+    assert_eq!(body["subsonic-response"]["status"], "failed");
+    assert_eq!(body["subsonic-response"]["error"]["code"], 70);
+    assert_eq!(
+        body["subsonic-response"]["error"]["message"],
+        "Songs from the web are blocked on this server right now."
+    );
+    assert_eq!(downloads.stream_calls().len(), 1);
 }
 
 #[tokio::test]

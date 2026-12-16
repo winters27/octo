@@ -636,7 +636,7 @@ async fn pasted_text_is_a_list_of_its_own_name_and_says_what_it_needs() {
     let rig = rig().await;
     let pasted = rig.service.add_text("bob", None, "1. Beyonce - Halo\n").await;
     assert!(pasted.ok, "{}", pasted.message);
-    assert_eq!(pasted.message, "Added Pasted list, 1 songs.");
+    assert_eq!(pasted.message, "Added Pasted list, 1 song.");
     assert_eq!(Rig::list(&rig.service.overview("bob"), "Pasted list").have, 1);
     // The same name again replaces it.
     let again = rig
@@ -1316,7 +1316,12 @@ async fn youtube_playlist_link_imports_pins_videos_and_refreshes_on_schedule() {
     let topic_routing = crate::services::imports::import_streaming::preview_routing(&saved.tracks[1]);
     assert_eq!(topic_routing.duration, Some(125));
     let short_id = crate::services::soulseek::ExternalIdRegistry::make_short_id(&fan_routing);
-    assert_eq!(rig.service.preview_routing(&short_id), Some(fan_routing));
+    assert_eq!(
+        rig.service.preview_routing(&short_id),
+        Some(crate::services::imports::import_streaming::listed_routing(
+            &saved.tracks[0]
+        ))
+    );
 
     let read_before = saved.read_utc;
     *rig.now.lock() += TimeDelta::days(7);
@@ -1551,7 +1556,7 @@ async fn liked_songs_become_favorites_as_the_library_gets_them() {
         .await;
     assert_eq!(
         added.message,
-        "Added Liked Songs (1), 2 songs. The 1 in your library goes into your favorites now, and the rest join them once they arrive."
+        "Added Liked Songs (1), 2 songs. 1 on this server · 1 plays from the web. The 1 in your library goes into your favorites now, and the rest join them once they arrive."
     );
     pass().await;
     assert_eq!(keeper.ids_given(), ["nd-teardrop"]);
@@ -1605,4 +1610,960 @@ async fn likes_that_wait_for_a_sign_in_say_so() {
     rig.service.drain_liker().await;
     assert!(rig.service.likes().wants_sign_in("bob"));
     assert!(keeper.ids_given().is_empty());
+}
+
+/// Fails without the change: a deleted account only lost its likes, so its lists, queued
+/// songs, pause and the import caches stayed, and the trickle went on fetching for it.
+#[tokio::test]
+async fn forgetting_a_person_leaves_nothing_of_theirs_and_fetches_nothing_more() {
+    let rig = rig().await;
+    rig.service.hold_everything_of("alice");
+    rig.service.hold_everything_of("bob");
+    assert_eq!(
+        rig.service.held_of("alice"),
+        [
+            "lists",
+            "queue",
+            "paused",
+            "likes",
+            "songs",
+            "rematch",
+            "learning",
+            "dirty_playlists",
+            "playlist_retries"
+        ]
+    );
+    rig.queue.add(
+        "carol",
+        [song("carol-1", "Teardrop", "Massive Attack", 330)].iter(),
+    );
+
+    rig.service.forget_person("ALICE").await;
+    rig.service.forget_person("carol").await;
+
+    assert_eq!(rig.service.held_of("alice"), Vec::<&str>::new());
+    assert_eq!(rig.service.held_of("bob").len(), 9, "Bob keeps all of his");
+    assert!(rig.queue.snapshot(Some("carol")).is_empty());
+    assert!(
+        !rig.trickle.tick().await,
+        "Bob is paused and nothing of Alice's or Carol's is left to start"
+    );
+}
+
+/// Fails without the change: nothing counted the songs of a person's lists that cannot play
+/// yet, each once, by what the server lets them do.
+#[tokio::test]
+async fn songs_waiting_counts_each_song_that_cannot_play_yet_once() {
+    use octo_core::settings::OutsideMusic;
+
+    let rig = rig().await;
+    let missing = |key: &str| ImportTrack {
+        key: key.into(),
+        title: format!("Song {key}"),
+        artist: "Artist".into(),
+        ..Default::default()
+    };
+    let have = |key: &str| ImportTrack {
+        library_id: Some(format!("nd-{key}")),
+        ..missing(key)
+    };
+    let list = |owner: &str, id: &str, tracks: Vec<ImportTrack>, streaming: bool| ImportList {
+        id: id.into(),
+        owner: owner.into(),
+        name: id.into(),
+        source: import_sources::FILE.into(),
+        tracks,
+        stream_without_downloading: streaming,
+        ..Default::default()
+    };
+    rig.store.save(list(
+        "alice",
+        "file-a",
+        vec![missing("k1"), missing("k2"), have("k3")],
+        false,
+    ));
+    rig.store
+        .save(list("alice", "file-b", vec![missing("k1"), missing("k4")], false));
+    rig.store
+        .save(list("alice", "file-c", vec![missing("k4"), missing("k5")], true));
+    rig.store.save(list("bob", "file-d", vec![missing("k6")], false));
+
+    assert_eq!(rig.service.list_count("ALICE"), 3);
+    assert_eq!(
+        rig.service.songs_waiting("alice"),
+        2,
+        "k1 once and k2; k3 is here, k4 and k5 play from the web"
+    );
+    rig.queue.add("alice", [missing("k2")].iter());
+    assert_eq!(rig.service.songs_waiting("alice"), 1, "k2 is being kept");
+
+    let mut settings = (*rig.service.settings.current()).clone();
+    settings.imports.songs_per_hour = 0;
+    rig.service.settings.set(settings.clone());
+    assert_eq!(
+        rig.service.songs_waiting("alice"),
+        2,
+        "nothing is kept at 0 an hour"
+    );
+    settings.imports.songs_per_hour = 20;
+    settings.subsonic.outside_music = OutsideMusic::StreamOnly;
+    rig.service.settings.set(settings.clone());
+    assert_eq!(
+        rig.service.songs_waiting("alice"),
+        2,
+        "no copies are kept while the server only streams"
+    );
+    settings.subsonic.outside_music = OutsideMusic::Off;
+    rig.service.settings.set(settings);
+    assert_eq!(
+        rig.service.songs_waiting("alice"),
+        0,
+        "nothing can be done while outside music is off"
+    );
+    assert_eq!(rig.service.songs_waiting("nobody"), 0);
+}
+
+/// Fails without the change: a song queued for an account that only saves counted as on its
+/// way, though the trickle never keeps it for them.
+#[tokio::test]
+async fn songs_queued_for_an_account_that_only_saves_still_wait() {
+    use crate::services::family::test_support::{World, member};
+    use crate::services::imports::ImportFamily;
+    use octo_core::family::abilities::Preset;
+
+    let rig = rig().await;
+    let angel = song("k1", "Angel", "Massive Attack", 379);
+    rig.store.save(ImportList {
+        id: "file-a".into(),
+        owner: "alice".into(),
+        name: "A".into(),
+        source: import_sources::FILE.into(),
+        tracks: vec![angel.clone()],
+        ..Default::default()
+    });
+    rig.queue.add("alice", [angel].iter());
+    assert_eq!(rig.service.songs_waiting("alice"), 0);
+
+    let world = World::new(None);
+    let mut alice = member("alice", Preset::Listener, 6);
+    alice
+        .edits
+        .insert("AddToLibrary".into(), serde_json::json!("SaveOnly"));
+    world.family.upsert_member(alice);
+    let (requests, _fetcher) = world.list_requests();
+    rig.service.use_family(ImportFamily {
+        gate: world.gate(),
+        requests: Arc::downgrade(&requests),
+    });
+    assert_eq!(rig.service.songs_waiting("alice"), 1);
+}
+
+/// A list of `owner`'s that Octo has matched: `have` on this server (as `nd-<key>`), `missing`
+/// not.
+fn matched_list(owner: &str, id: &str, have: &[&str], missing: &[&str], streaming: bool) -> ImportList {
+    let track = |key: &&str, here: bool| ImportTrack {
+        key: (*key).to_string(),
+        title: format!("Song {key}"),
+        artist: "Artist".to_string(),
+        library_id: here.then(|| format!("nd-{key}")),
+        ..Default::default()
+    };
+    ImportList {
+        id: id.to_string(),
+        owner: owner.to_string(),
+        name: id.to_string(),
+        source: import_sources::FILE.to_string(),
+        tracks: have
+            .iter()
+            .map(|key| track(key, true))
+            .chain(missing.iter().map(|key| track(key, false)))
+            .collect(),
+        stream_without_downloading: streaming,
+        matched_utc: Some(Utc::now()),
+        ..Default::default()
+    }
+}
+
+/// Family over the rig, with `alice` a member of `preset` with `edits`, and requests that only
+/// record the lists they would fetch.
+fn alice_in_family(
+    rig: &Rig,
+    preset: octo_core::family::abilities::Preset,
+    edits: &[(&str, serde_json::Value)],
+) -> (
+    crate::services::family::test_support::World,
+    Arc<RequestService>,
+    Arc<crate::services::family::test_support::ListFetcher>,
+) {
+    let world = crate::services::family::test_support::World::new(None);
+    let mut alice = crate::services::family::test_support::member("alice", preset, 6);
+    for (key, value) in edits {
+        alice.edits.insert((*key).to_string(), value.clone());
+    }
+    world.family.upsert_member(alice);
+    let (requests, fetcher) = world.list_requests();
+    rig.service.use_family(crate::services::imports::ImportFamily {
+        gate: world.gate(),
+        requests: Arc::downgrade(&requests),
+    });
+    (world, requests, fetcher)
+}
+
+/// Fails without the change: a new list started with streaming off, so its songs not on this
+/// server could not be heard until someone found the switch.
+#[tokio::test]
+async fn new_lists_play_from_the_web_unless_outside_music_is_off() {
+    use crate::services::outside_music::set_outside_music;
+    use octo_core::settings::OutsideMusic;
+
+    let rig = rig().await;
+    let added = rig
+        .service
+        .add_text(
+            "bob",
+            Some("Gym"),
+            "Massive Attack - Teardrop\nNobody - Nothing\n",
+        )
+        .await;
+    let id = added.list_id.clone().expect("an id");
+    assert_eq!(added.list_ids, std::slice::from_ref(&id));
+    let streams = |id: &str| {
+        rig.store
+            .get("bob", id)
+            .expect("the list")
+            .stream_without_downloading
+    };
+    assert!(streams(&id));
+    assert!(rig.service.set_streaming("bob", &id, false).ok);
+    rig.service
+        .add_text("bob", Some("Gym"), "Massive Attack - Teardrop\n")
+        .await;
+    assert!(!streams(&id), "a list read again keeps its own choice");
+    let link = rig
+        .service
+        .add_link("bob", &format!("https://open.spotify.com/playlist/{THEIRS}"))
+        .await
+        .expect("answered");
+    let link_id = link.list_id.clone().expect("an id");
+    assert_eq!(link.list_ids, std::slice::from_ref(&link_id));
+    assert!(streams(&link_id), "a list from a link plays from the web too");
+
+    set_outside_music(&rig.service.settings, OutsideMusic::Off);
+    let quiet = rig
+        .service
+        .add_text("bob", Some("Quiet"), "Nobody - Nothing\n")
+        .await;
+    assert!(!streams(quiet.list_id.as_deref().expect("an id")));
+}
+
+/// Fails without the change: the answer after a file came in named only how many rows it had,
+/// not how many songs are here and how many play from the web, each once.
+#[tokio::test]
+async fn the_sent_answer_counts_each_song_once_by_where_it_plays() {
+    use crate::services::outside_music::set_outside_music;
+    use octo_core::settings::OutsideMusic;
+
+    let rig = rig().await;
+    let csv = "Track Name,Artist Name(s)\nTeardrop,Massive Attack\nNothing,Nobody\nTeardrop,Massive Attack\n";
+    let added = rig.service.add_file("bob", "Road trip.csv", csv.as_bytes()).await;
+    assert_eq!(
+        added.message,
+        "Added Road trip, 3 songs. 1 on this server · 1 plays from the web."
+    );
+    let here = rig
+        .service
+        .add_text("bob", Some("Home"), "Massive Attack - Teardrop\n")
+        .await;
+    assert_eq!(
+        here.message, "Added Home, 1 song.",
+        "nothing more to say when every song is here"
+    );
+
+    set_outside_music(&rig.service.settings, OutsideMusic::Off);
+    let quiet = rig
+        .service
+        .add_text(
+            "bob",
+            Some("Quiet"),
+            "Massive Attack - Teardrop\nNobody - Nothing\nSomebody - Something\n",
+        )
+        .await;
+    assert_eq!(
+        quiet.message,
+        "Added Quiet, 3 songs. 1 on this server · 2 not on this server. Songs found online are off on this server."
+    );
+}
+
+/// Fails without the change: a kid's lists played songs from the web, whose explicit mark
+/// nobody can check, and their rows named those songs.
+#[tokio::test]
+async fn a_kid_never_gets_songs_from_the_web_through_imports() {
+    use octo_core::family::abilities::Preset;
+
+    let rig = rig().await;
+    let (_world, _requests, _fetcher) = alice_in_family(&rig, Preset::Kid, &[]);
+    let added = rig
+        .service
+        .add_text(
+            "alice",
+            Some("Gym"),
+            "Massive Attack - Teardrop\nNobody - Nothing\n",
+        )
+        .await;
+    let id = added.list_id.clone().expect("an id");
+    assert_eq!(
+        added.message,
+        "Added Gym, 2 songs. 1 on this server · 1 not on this server yet."
+    );
+    let streams = || {
+        rig.store
+            .get("alice", &id)
+            .expect("the list")
+            .stream_without_downloading
+    };
+    assert!(!streams());
+    for refused in [
+        rig.service.set_streaming("alice", &id, true),
+        rig.service.stream_all("alice"),
+    ] {
+        assert!(!refused.ok);
+        assert_eq!(refused.message, KID_WEB);
+    }
+    assert!(!streams());
+    assert!(
+        rig.service.set_streaming("alice", &id, false).ok,
+        "turning it off is fine"
+    );
+    assert!(!rig.service.plays_from_web_for("alice"));
+    assert!(rig.service.plays_from_web_for("bob"));
+
+    rig.store
+        .update("alice", &id, |list| list.stream_without_downloading = true);
+    let rows: Vec<Option<String>> = rig
+        .service
+        .detail("alice", &id)
+        .expect("the list")
+        .tracks
+        .into_iter()
+        .map(|row| row.song_id)
+        .collect();
+    assert_eq!(rows, [Some("nd-teardrop".to_string()), None]);
+}
+
+/// Fails without the change: a row of a streaming list named no song, so an app could not start
+/// the list's playlist at the row someone pressed.
+#[tokio::test]
+async fn a_streaming_lists_rows_name_the_song_each_plays_as() {
+    let rig = rig().await;
+    rig.store
+        .save(matched_list("bob", "file-a", &["k1"], &["k2"], true));
+    rig.store
+        .save(matched_list("bob", "file-b", &["k1"], &["k2"], false));
+    let missing = rig.store.get("bob", "file-a").expect("the list").tracks[1].clone();
+    let preview =
+        ExternalIdRegistry::make_short_id(&super::super::import_streaming::preview_routing(&missing));
+    let ids: Vec<Option<String>> = rig
+        .service
+        .detail("bob", "file-a")
+        .expect("the list")
+        .tracks
+        .into_iter()
+        .map(|row| row.song_id)
+        .collect();
+    assert_eq!(ids, [Some("nd-k1".to_string()), Some(preview)]);
+    let other = rig.service.detail("bob", "file-b").expect("the list");
+    assert!(other.tracks.iter().all(|row| row.song_id.is_none()));
+    let json = serde_json::to_value(&other.tracks[0]).expect("json");
+    assert!(json.get("songId").is_none(), "{json}");
+}
+
+/// Fails without the change: lists could be turned to play from the web only one at a time,
+/// and the answers spoke of snapshots and YouTube.
+#[tokio::test]
+async fn streaming_every_list_turns_on_each_matched_list_once() {
+    use crate::services::outside_music::set_outside_music;
+    use octo_core::settings::OutsideMusic;
+
+    let rig = rig().await;
+    rig.store.save(matched_list("bob", "file-a", &[], &["k1"], false));
+    rig.store
+        .save(matched_list("bob", "file-b", &["k0"], &["k2"], false));
+    rig.store.save(matched_list("bob", "file-c", &[], &["k3"], true));
+    rig.store.save(ImportList {
+        matched_utc: None,
+        ..matched_list("bob", "file-d", &[], &["k4"], false)
+    });
+    let streamed = rig.service.stream_all("bob");
+    assert!(streamed.ok, "{}", streamed.message);
+    assert_eq!(
+        streamed.message,
+        "Songs from 2 lists that aren't on this server now play from the web. 1 list waits until Octo has checked it against your library."
+    );
+    assert_eq!(streamed.count, 2);
+    assert_eq!(streamed.list_ids, ["file-a", "file-b"]);
+    assert!(
+        !rig.store
+            .get("bob", "file-d")
+            .expect("the list")
+            .stream_without_downloading,
+        "a list nobody has matched yet waits"
+    );
+    let waits = rig.service.stream_all("bob");
+    assert!(!waits.ok, "only a list nobody has matched yet is left");
+    assert_eq!(
+        waits.message,
+        rig.service
+            .matcher()
+            .problem()
+            .unwrap_or_else(|| LISTS_NOT_CHECKED.to_string())
+    );
+    rig.store
+        .update("bob", "file-d", |list| list.matched_utc = Some(Utc::now()));
+    let last = rig.service.stream_all("bob");
+    assert_eq!((last.count, last.list_ids), (1, vec!["file-d".to_string()]));
+    assert_eq!(
+        rig.service.stream_all("bob").message,
+        "Every list already plays from the web."
+    );
+    assert_eq!(
+        rig.service.set_streaming("bob", "file-a", false).message,
+        "Songs not on this server no longer play from this list."
+    );
+    assert_eq!(
+        rig.service.set_streaming("bob", "file-a", true).message,
+        "Songs from this list that aren't on this server now play from the web."
+    );
+
+    set_outside_music(&rig.service.settings, OutsideMusic::Off);
+    let refused = rig.service.stream_all("bob");
+    assert!(!refused.ok);
+    assert_eq!(refused.message, OUTSIDE_OFF);
+}
+
+/// Fails without the change: keeping every list's songs took one call per list, each queueing
+/// and answering on its own, and nothing took them all back at once.
+#[tokio::test]
+async fn keeping_every_list_queues_once_and_stopping_takes_it_all_back() {
+    let rig = rig().await;
+    rig.store
+        .save(matched_list("bob", "file-a", &["k0"], &["k1", "k2"], true));
+    rig.store
+        .save(matched_list("bob", "file-b", &[], &["k2", "k3"], false));
+    rig.store.save(ImportList {
+        matched_utc: None,
+        ..matched_list("bob", "file-c", &[], &["k4"], false)
+    });
+    rig.store.save(ImportList {
+        gone: true,
+        ..matched_list("bob", "file-d", &[], &["k5"], false)
+    });
+    rig.store.save(matched_list("bob", "file-e", &["k0"], &[], false));
+
+    let kept = rig.service.set_get_missing_all("bob", true);
+    assert!(kept.ok, "{}", kept.message);
+    assert_eq!(
+        kept.message,
+        "Octo will keep 3 songs here, up to 20 an hour. 1 list waits until Octo has checked it against your library."
+    );
+    assert_eq!(kept.count, 3);
+    assert_eq!(kept.list_ids, ["file-a", "file-b"]);
+    assert_eq!(kept.eta_hours, Some(1));
+    let keeping = |id: &str| rig.store.get("bob", id).expect("the list").get_missing;
+    assert!(keeping("file-a") && keeping("file-b"));
+    assert!(!keeping("file-c") && !keeping("file-d") && !keeping("file-e"));
+    assert_eq!(queued_count(&rig, "bob"), 3);
+
+    let stopped = rig.service.set_get_missing_all("bob", false);
+    assert_eq!(stopped.message, "Stopped. 3 waiting songs were taken back.");
+    assert_eq!(stopped.count, 3);
+    assert!(!keeping("file-a") && !keeping("file-b"));
+    assert_eq!(queued_count(&rig, "bob"), 0);
+
+    let fresh = self::rig().await;
+    fresh.store.save(ImportList {
+        matched_utc: None,
+        ..matched_list("bob", "file-x", &[], &["k1"], false)
+    });
+    assert!(
+        !fresh.service.set_get_missing_all("bob", true).ok,
+        "nothing is kept on a guess"
+    );
+    assert_eq!(queued_count(&fresh, "bob"), 0);
+}
+
+/// Fails without the change: each list asked on its own, so a member with one request left
+/// this week was refused from the second list on, and nothing said when they asked.
+#[tokio::test]
+async fn one_ask_keeps_every_list_whatever_is_left_of_the_week() {
+    use octo_core::family::abilities::Preset;
+    use octo_core::family::request::{RequestKind, RequestState};
+
+    let rig = rig().await;
+    let (_world, requests, _fetcher) = alice_in_family(
+        &rig,
+        Preset::Listener,
+        &[("WeeklyRequestLimit", serde_json::json!(1))],
+    );
+    rig.store
+        .save(matched_list("alice", "file-a", &[], &["k1", "k2"], true));
+    rig.store
+        .save(matched_list("alice", "file-b", &[], &["k2", "k3"], true));
+    rig.store
+        .save(matched_list("alice", "file-c", &[], &["k4"], false));
+    assert_eq!(
+        rig.service
+            .overview("alice")
+            .approval
+            .and_then(|approval| approval.asked_utc),
+        None
+    );
+
+    let asked = rig.service.set_get_missing_all("alice", true);
+    assert!(asked.ok, "{}", asked.message);
+    assert!(asked.message.starts_with("Asked for copies"), "{}", asked.message);
+    assert_eq!(asked.list_ids, ["file-a", "file-b", "file-c"]);
+    assert_eq!(queued_count(&rig, "alice"), 0, "nothing is kept before a yes");
+    let again = rig.service.set_get_missing_all("alice", true);
+    assert!(again.ok, "{}", again.message);
+
+    let made = requests.requests_of("alice");
+    assert_eq!(made.len(), 1);
+    assert_eq!(
+        (
+            made[0].kind,
+            made[0].state,
+            made[0].target.as_str(),
+            made[0].title.as_str()
+        ),
+        (
+            RequestKind::Import,
+            RequestState::Pending,
+            ALL_LISTS,
+            "4 songs from 3 lists"
+        )
+    );
+    assert_eq!(requests.quota_used("alice"), 1);
+    let view = rig.service.overview("alice");
+    assert_eq!(
+        view.approval.and_then(|approval| approval.asked_utc),
+        Some(made[0].created)
+    );
+    assert_eq!(view.totals.eta_hours_if_all, None, "an approver says yes first");
+}
+
+/// Fails without the change: a yes to every list had no meaning, and a list brought in after
+/// the yes would have been kept without asking.
+#[tokio::test]
+async fn approving_every_list_keeps_what_each_misses_and_a_later_list_asks_again() {
+    use crate::services::family::test_support::eventually;
+    use octo_core::family::abilities::Preset;
+    use octo_core::family::request::RequestState;
+
+    let rig = rig().await;
+    let (_world, requests, fetcher) = alice_in_family(&rig, Preset::Listener, &[]);
+    rig.store
+        .save(matched_list("alice", "file-a", &["k0"], &["k1"], true));
+    rig.store
+        .save(matched_list("alice", "file-b", &[], &["k1", "k2"], false));
+    rig.store.save(ImportList {
+        matched_utc: None,
+        ..matched_list("alice", "file-c", &[], &["k3"], false)
+    });
+    assert!(rig.service.set_get_missing_all("alice", true).ok);
+    let ask = requests.requests_of("alice").remove(0);
+    requests.approve(&ask.id, "winters", None).expect("approved");
+    assert!(
+        eventually(|| requests
+            .get(&ask.id)
+            .is_some_and(|request| request.state == RequestState::Done))
+        .await
+    );
+    assert_eq!(
+        fetcher.imports.lock().as_slice(),
+        [("alice".to_string(), ALL_LISTS.to_string())]
+    );
+
+    let approved = rig.service.approve_family_list("alice", ALL_LISTS);
+    assert!(approved.ok, "{}", approved.message);
+    assert_eq!(queued_count(&rig, "alice"), 2, "k1 and k2, each once");
+    let yes = |id: &str| rig.store.get("alice", id).expect("the list").family_approved;
+    assert!(yes("file-a") && yes("file-b"));
+    assert!(
+        !yes("file-c"),
+        "a list nobody has matched yet is not part of the yes"
+    );
+
+    rig.store
+        .save(matched_list("alice", "file-d", &[], &["k4"], false));
+    let later = rig.service.set_get_missing_all("alice", true);
+    assert!(later.ok, "{}", later.message);
+    assert!(later.message.contains("Asked for copies"), "{}", later.message);
+    assert!(!yes("file-d"));
+    assert_eq!(requests.requests_of("alice").len(), 2);
+}
+
+/// Fails without the change: nothing told how long keeping takes, and songs over songs an hour
+/// would ignore that people take turns.
+#[tokio::test]
+async fn the_wait_counts_other_peoples_turns_and_none_while_keeping_cannot_move() {
+    let rig = rig().await;
+    let keys: Vec<String> = (0..10).map(|i| format!("a{i}")).collect();
+    let missing: Vec<&str> = keys.iter().map(String::as_str).collect();
+    rig.store
+        .save(matched_list("alice", "file-a", &[], &missing, false));
+    let queued = |owner: &str, songs: usize| -> Vec<ImportTrack> {
+        (0..songs)
+            .map(|i| song(&format!("{owner}-{i}"), "Song", "Artist", 200))
+            .collect()
+    };
+    rig.queue.add("bob", queued("bob", 30).iter());
+    rig.queue.add("carol", queued("carol", 2).iter());
+    let totals = || rig.service.overview("alice").totals;
+    assert_eq!(
+        totals().eta_hours_if_all,
+        Some(2),
+        "Alice's 10, ten turns of Bob's and Carol's 2, at 20 an hour"
+    );
+    rig.queue.set_paused("bob", true);
+    assert_eq!(totals().eta_hours_if_all, Some(1), "Bob paused his");
+
+    let kept = rig.service.set_get_missing_all("alice", true);
+    assert_eq!(kept.eta_hours, Some(1));
+    let after = totals();
+    assert_eq!(
+        (
+            after.saving,
+            after.waiting,
+            after.eta_hours_left,
+            after.eta_hours_if_all
+        ),
+        (10, 0, Some(1), Some(1))
+    );
+
+    rig.queue.set_paused("alice", true);
+    assert_eq!(totals().eta_hours_left, None, "Alice paused hers");
+    rig.queue.set_paused("alice", false);
+    let mut settings = (*rig.service.settings.current()).clone();
+    settings.imports.songs_per_hour = 0;
+    rig.service.settings.set(settings);
+    let off = totals();
+    assert_eq!((off.eta_hours_if_all, off.eta_hours_left), (None, None));
+}
+
+/// Fails without the change: there were no totals, and adding up each list's counts counts a
+/// song two lists share twice.
+#[tokio::test]
+async fn totals_count_each_song_once_across_every_list() {
+    let rig = rig().await;
+    rig.store
+        .save(matched_list("bob", "file-a", &["k1"], &["k2", "k3"], true));
+    rig.store
+        .save(matched_list("bob", "file-b", &["k1"], &["k2", "k4", "k5"], false));
+    rig.queue
+        .add("bob", [song("k4", "Song k4", "Artist", 200)].iter());
+    let totals = rig.service.overview("bob").totals;
+    assert_eq!(
+        (
+            totals.on_server,
+            totals.plays_from_web,
+            totals.waiting,
+            totals.saving
+        ),
+        (1, 2, 1, 1),
+        "k1 here; k2 and k3 play from the web; k5 waits; k4 is being kept"
+    );
+    assert_eq!(
+        (
+            totals.destination.as_str(),
+            totals.space_limit_bytes,
+            totals.room_for
+        ),
+        ("shared", 0, None)
+    );
+    assert_eq!(totals.eta_hours_left, Some(1));
+}
+
+/// Fails without the change: nothing said where kept copies go or how many more fit there.
+#[tokio::test]
+async fn the_overview_says_where_copies_go_and_how_many_more_fit() {
+    use octo_core::family::abilities::Preset;
+
+    let rig = rig().await;
+    let (world, _requests, _fetcher) = alice_in_family(&rig, Preset::Member, &[]);
+    rig.store
+        .save(matched_list("alice", "file-a", &[], &["k1"], false));
+    let alice = rig.service.overview("alice").totals;
+    assert_eq!(alice.destination, "own");
+    assert_eq!(
+        (alice.space_used_bytes, alice.space_limit_bytes),
+        (0, 50_000_000_000)
+    );
+    assert_eq!(
+        alice.room_for,
+        Some(5_000),
+        "50 GB at 10 MB a song while the space holds none"
+    );
+    assert_eq!(alice.eta_hours_if_all, Some(1));
+
+    let mut shared = crate::services::family::test_support::member("bob", Preset::Member, 7);
+    shared
+        .edits
+        .insert("MusicGoesTo".into(), serde_json::json!("Shared"));
+    world.family.upsert_member(shared);
+    let bob = rig.service.overview("bob").totals;
+    assert_eq!(
+        (bob.destination.as_str(), bob.space_limit_bytes, bob.room_for),
+        ("shared", 0, None)
+    );
+}
+
+/// Fails if the new answer fields were always written: `listIds: []` and `etaHours: null`
+/// would join every answer the apps already read.
+#[test]
+fn answers_keep_their_old_shape_and_add_only_what_they_carry() {
+    let plain = serde_json::to_value(ImportActionResult::ok("Done.")).expect("json");
+    assert_eq!(
+        plain,
+        serde_json::json!({"ok": true, "message": "Done.", "url": null, "listId": null, "count": 0})
+    );
+    let more = serde_json::to_value(
+        ImportActionResult::ok("Done.")
+            .with_lists(vec!["file-a".to_string()])
+            .with_eta(Some(3)),
+    )
+    .expect("json");
+    assert_eq!(more["listIds"], serde_json::json!(["file-a"]));
+    assert_eq!(more["etaHours"], 3);
+}
+
+/// Fails without the change: a song no source had counted as one more to keep, so Keep all
+/// never ran out and the card never reached Done, and nothing counted the songs with no copy.
+#[tokio::test]
+async fn keepable_counts_exactly_what_keeping_every_list_queues() {
+    let rig = rig().await;
+    let (now, clock) = moving_clock();
+    rig.queue.set_clock(clock);
+    let tracks = |keys: &[&str]| -> Vec<ImportTrack> {
+        keys.iter()
+            .map(|key| song(key, &format!("Song {key}"), "Artist", 200))
+            .collect()
+    };
+    let not_found = |key: &str| {
+        rig.queue.update("bob", key, |job| {
+            job.state = import_track_states::NOT_FOUND.to_string();
+        });
+    };
+    rig.queue.add("bob", tracks(&["k5"]).iter());
+    not_found("k5");
+    *now.lock() += super::super::trickle_queue::RETRY_NOT_FOUND_AFTER + TimeDelta::days(1);
+
+    rig.store
+        .save(matched_list("bob", "file-a", &["k0"], &["k1"], true));
+    rig.queue.add("bob", tracks(&["k1"]).iter());
+    not_found("k1");
+    let one = rig.service.overview("bob").totals;
+    assert_eq!(
+        (
+            one.keepable,
+            one.plays_from_web,
+            one.no_copy,
+            one.eta_hours_if_all
+        ),
+        (0, 1, 1, None),
+        "a song no source had lately still plays from the web, and Keep all has nothing to take"
+    );
+
+    rig.store.save(matched_list(
+        "bob",
+        "file-b",
+        &[],
+        &["k2", "k3", "k4", "k5", "k6"],
+        true,
+    ));
+    rig.queue.add("bob", tracks(&["k2", "k3", "k6"]).iter());
+    assert_eq!(rig.queue.skip("bob", &["k2"]), 1);
+    rig.queue.update("bob", "k3", |job| {
+        job.state = import_track_states::DONE.to_string();
+    });
+    rig.store.save(ImportList {
+        matched_utc: None,
+        ..matched_list("bob", "file-c", &[], &["k7"], false)
+    });
+    let all = rig.service.overview("bob").totals;
+    assert_eq!(
+        (
+            all.on_server,
+            all.plays_from_web,
+            all.saving,
+            all.keepable,
+            all.no_copy
+        ),
+        (2, 4, 1, 2, 1),
+        "k0 and k3 (done, not matched again yet) here; k1, k2 (skipped), k4 and k5 play from the web; k6 is being kept; only k4 and k5 (not found long ago) would be queued, not k7 of a list nobody has matched; k1 has no copy"
+    );
+    let kept = rig.service.set_get_missing_all("bob", true);
+    assert_eq!(kept.count, 2, "{}", kept.message);
+    let after = rig.service.overview("bob").totals;
+    assert_eq!((after.keepable, after.saving, after.no_copy), (0, 3, 1));
+}
+
+/// Fails without the change: a member set to clean songs only had the songs of their streaming
+/// lists counted as playing from the web, though none of them plays for them, so nothing said
+/// those songs wait.
+#[tokio::test]
+async fn songs_of_streaming_lists_wait_for_someone_set_to_clean_songs_only() {
+    use octo_core::family::abilities::Preset;
+
+    let rig = rig().await;
+    let (world, _requests, _fetcher) =
+        alice_in_family(&rig, Preset::Listener, &[("CleanOnly", serde_json::json!(true))]);
+    rig.store
+        .save(matched_list("alice", "file-a", &["k0"], &["k1"], true));
+    rig.store
+        .save(matched_list("alice", "file-b", &[], &["k2"], false));
+    let counts = || {
+        let totals = rig.service.overview("alice").totals;
+        (
+            totals.plays_from_web,
+            totals.waiting,
+            rig.service.songs_waiting("alice"),
+        )
+    };
+    assert_eq!(
+        counts(),
+        (0, 2, 2),
+        "k1 and k2 wait; nothing plays from the web for her"
+    );
+    world
+        .family
+        .upsert_member(crate::services::family::test_support::member(
+            "alice",
+            Preset::Listener,
+            6,
+        ));
+    assert_eq!(
+        counts(),
+        (1, 1, 1),
+        "with clean songs only off, k1 plays from the web"
+    );
+}
+
+/// Fails without the change: stopping every list took back every song waiting for the person,
+/// the songs a move brought and the ones they picked one by one too, and left their ask for
+/// every list waiting for an approver.
+#[tokio::test]
+async fn stopping_every_list_takes_back_only_what_the_lists_held_and_the_waiting_ask() {
+    use octo_core::family::abilities::Preset;
+    use octo_core::family::request::RequestState;
+
+    let rig = rig().await;
+    let (_world, requests, _fetcher) = alice_in_family(&rig, Preset::Listener, &[]);
+    rig.store
+        .save(matched_list("bob", "file-a", &[], &["k1", "k2"], false));
+    assert_eq!(rig.service.set_get_missing_all("bob", true).count, 2);
+    rig.store
+        .save(matched_list("bob", "file-b", &[], &["k3", "k4"], false));
+    assert_eq!(
+        rig.service.get_songs("bob", "file-b", &["k3".to_string()]).count,
+        1
+    );
+    assert_eq!(
+        rig.service
+            .enqueue_migration_tracks("bob", &[song("m1", "Moved", "Artist", 200)])
+            .expect("copies are saved"),
+        1
+    );
+
+    let stopped = rig.service.set_get_missing_all("bob", false);
+    assert_eq!(stopped.message, "Stopped. 2 waiting songs were taken back.");
+    let left: HashSet<String> = rig
+        .queue
+        .snapshot(Some("bob"))
+        .into_iter()
+        .map(|job| job.key)
+        .collect();
+    assert_eq!(left, HashSet::from(["k3".to_string(), "m1".to_string()]));
+
+    rig.store
+        .save(matched_list("alice", "file-c", &[], &["k5"], false));
+    assert!(rig.service.set_get_missing_all("alice", true).ok);
+    let withdrawn = rig.service.set_get_missing_all("alice", false);
+    assert_eq!(
+        withdrawn.message,
+        "Stopped keeping copies. Your ask for copies was taken back."
+    );
+    assert_eq!(requests.requests_of("alice")[0].state, RequestState::Cancelled);
+    assert_eq!(
+        rig.service
+            .overview("alice")
+            .approval
+            .and_then(|approval| approval.asked_utc),
+        None
+    );
+}
+
+/// Fails without the change: at no songs an hour keeping every list queued songs that never
+/// come and said Octo would keep them.
+#[tokio::test]
+async fn keeping_every_list_at_no_songs_an_hour_says_so_and_queues_nothing() {
+    use octo_core::family::abilities::Preset;
+
+    let rig = rig().await;
+    let (_world, requests, _fetcher) = alice_in_family(&rig, Preset::Listener, &[]);
+    rig.store.save(matched_list("bob", "file-a", &[], &["k1"], true));
+    rig.store
+        .save(matched_list("alice", "file-b", &[], &["k2"], true));
+    let mut settings = (*rig.service.settings.current()).clone();
+    settings.imports.songs_per_hour = 0;
+    rig.service.settings.set(settings);
+
+    let bob = rig.service.set_get_missing_all("bob", true);
+    assert!(!bob.ok);
+    assert_eq!(
+        bob.message,
+        "Keeping copies is off on this server, so songs play from the web only."
+    );
+    let alice = rig.service.set_get_missing_all("alice", true);
+    assert!(!alice.ok);
+    assert_eq!(
+        alice.message,
+        "Keeping copies is off on this server, so songs play from the web only. Ask winters to turn it on."
+    );
+    assert_eq!(queued_count(&rig, "bob") + queued_count(&rig, "alice"), 0);
+    assert!(!rig.store.get("bob", "file-a").expect("the list").get_missing);
+    assert!(requests.requests_of("alice").is_empty(), "nothing to ask for");
+}
+
+/// Fails without the change: at no songs an hour keeping one list queued songs that never come
+/// and asked an approver for them, while keeping every list said keeping is off.
+#[tokio::test]
+async fn keeping_one_list_at_no_songs_an_hour_answers_like_keeping_every_list() {
+    use octo_core::family::abilities::Preset;
+
+    let rig = rig().await;
+    let (_world, requests, _fetcher) = alice_in_family(&rig, Preset::Listener, &[]);
+    rig.store.save(matched_list("bob", "file-a", &[], &["k1"], true));
+    rig.store
+        .save(matched_list("alice", "file-b", &[], &["k2"], true));
+    let mut settings = (*rig.service.settings.current()).clone();
+    settings.imports.songs_per_hour = 0;
+    rig.service.settings.set(settings);
+
+    for (user, id) in [("bob", "file-a"), ("alice", "file-b")] {
+        let one = rig.service.set_get_missing(user, id, true);
+        let all = rig.service.set_get_missing_all(user, true);
+        assert!(!one.ok, "{user}: {}", one.message);
+        assert_eq!(one.message, all.message, "{user}");
+        assert_eq!(queued_count(&rig, user), 0, "{user}");
+        assert!(!rig.store.get(user, id).expect("the list").get_missing, "{user}");
+    }
+    assert_eq!(
+        rig.service.set_get_missing("bob", "file-a", true).message,
+        "Keeping copies is off on this server, so songs play from the web only."
+    );
+    assert_eq!(
+        rig.service.set_get_missing("alice", "file-b", true).message,
+        "Keeping copies is off on this server, so songs play from the web only. Ask winters to turn it on."
+    );
+    assert!(requests.requests_of("alice").is_empty(), "nothing to ask for");
 }

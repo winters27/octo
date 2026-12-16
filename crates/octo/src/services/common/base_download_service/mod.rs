@@ -142,7 +142,7 @@ use crate::services::gate::{
     is_gate_cancelled,
 };
 use crate::services::i_download_service::{
-    Ahead, AudioStream, DirectStreamInfo, IDownloadService, StreamPlay,
+    Ahead, AudioStream, DirectStream, DirectStreamInfo, IDownloadService, StreamPlay,
 };
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::last_fm::LastFmService;
@@ -392,8 +392,8 @@ pub trait DownloadBackend: Send + Sync + 'static {
     /// Checks if the service is properly configured and functional.
     async fn is_available(&self, base: &BaseDownloadService) -> bool;
 
-    /// A direct stream from the provider CDN (true streaming, no disk). The default is not
-    /// supported.
+    /// What a direct stream from the provider CDN came to (true streaming, no disk). The default
+    /// plays nothing.
     async fn get_direct_stream(
         &self,
         _base: &BaseDownloadService,
@@ -402,8 +402,8 @@ pub trait DownloadBackend: Send + Sync + 'static {
         _range_header: Option<&str>,
         _play: Option<&StreamPlay>,
         _cancellation_token: &CancellationToken,
-    ) -> anyhow::Result<Option<DirectStreamInfo>> {
-        Ok(None)
+    ) -> anyhow::Result<DirectStream> {
+        Ok(DirectStream::Unplayable)
     }
 
     /// Downloads a track and saves it to disk. Backends implement provider-specific logic
@@ -6125,6 +6125,26 @@ impl IDownloadService for BaseDownloadService {
         play: Option<&StreamPlay>,
         cancellation_token: &CancellationToken,
     ) -> anyhow::Result<Option<DirectStreamInfo>> {
+        Ok(self
+            .open_direct_stream(
+                external_provider,
+                external_id,
+                range_header,
+                play,
+                cancellation_token,
+            )
+            .await?
+            .opened())
+    }
+
+    async fn open_direct_stream(
+        &self,
+        external_provider: &str,
+        external_id: &str,
+        range_header: Option<&str>,
+        play: Option<&StreamPlay>,
+        cancellation_token: &CancellationToken,
+    ) -> anyhow::Result<DirectStream> {
         self.backend
             .get_direct_stream(
                 self,

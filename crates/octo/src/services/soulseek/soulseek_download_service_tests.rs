@@ -23,7 +23,7 @@ use super::*;
 use crate::services::common::test_fakes::FakeMetadata;
 use crate::services::common::{DownloadConcurrency, DownloadCore, DownloadServices};
 use crate::services::fingerprint::{AcoustIdClient, AcoustIdRateLimitHandler, AcoustIdRateLimiter};
-use crate::services::i_download_service::IDownloadService;
+use crate::services::i_download_service::{DirectStream, IDownloadService};
 use crate::services::local::DownloadHistoryService;
 use crate::services::local::test_support::FakeLocalLibrary;
 use crate::services::notifications::NotificationService;
@@ -720,6 +720,10 @@ struct SlskdState {
     /// What a fresh /stream sends at each format (`itag=`): the bytes and their content type.
     /// None of them answers as a shim older than fresh streams does.
     fresh_streams: HashMap<u32, (Vec<u8>, &'static str)>,
+    /// YouTube rate-limits the shim: /search and /stream answer 503 rate_limited, two minutes.
+    rate_limited: bool,
+    /// With `rate_limited`, the answer also says YouTube blocks the shim (`X-Octo-Blocked: 1`).
+    blocked: bool,
 }
 
 /// slskd as far as one walk needs: logged in, searches answered from a script, and every batch
@@ -845,6 +849,14 @@ impl Respond for FakeSlskd {
                 Some(tracks) => json_answer(&json!({"tracks": tracks}), 200),
                 None => ResponseTemplate::new(404),
             };
+        }
+        if (path == "/search" || path == "/stream") && self.state.lock().rate_limited {
+            let answer = json_answer(&json!({"error": "rate_limited", "retry_after": 120}), 503)
+                .insert_header("retry-after", "120");
+            if self.state.lock().blocked {
+                return answer.insert_header("x-octo-blocked", "1");
+            }
+            return answer;
         }
         if path == "/search" {
             let skipped: Vec<String> = request
@@ -3057,6 +3069,59 @@ async fn a_play_falls_back_to_the_yt_dlp_search_when_youtube_music_has_no_such_s
 
     let routing = walk.registry.lookup(&id).expect("known").snapshot();
     assert_eq!(routing.you_tube_id.as_deref(), Some("vid123"));
+}
+
+/// What a play that finds no stream comes to: nothing playable for a gone video; while YouTube
+/// rate-limits the shim, rate limited with the shim's wait, whether the song still needs its pick
+/// or has a video; and once the shim says YouTube blocks it, blocked, so the player skips it.
+#[tokio::test]
+async fn a_play_while_youtube_rate_limits_the_shim_is_rate_limited_with_its_wait() {
+    let root = Root::new("octo-stream-");
+    let walk = build(&root, false, |_| Arc::new(|_: &str| Vec::new())).await;
+    let gone = walk.songs[2].external_id.clone().expect("an id");
+    let unpicked = walk.songs[1].external_id.clone().expect("an id");
+    let pinned = walk.songs[0].external_id.clone().expect("an id");
+    walk.registry.set_you_tube_id(&gone, "gonevideo01");
+    walk.slskd
+        .state
+        .lock()
+        .dead_videos
+        .insert("gonevideo01".to_string());
+    walk.registry.set_you_tube_id(&pinned, "limitedvid1");
+    let open = |id: String| {
+        let service = walk.service.clone();
+        async move {
+            service
+                .open_direct_stream(
+                    "soulseek",
+                    &id,
+                    Some("bytes=0-1"),
+                    None,
+                    &CancellationToken::new(),
+                )
+                .await
+                .expect("no error")
+        }
+    };
+
+    assert!(matches!(open(gone).await, DirectStream::Unplayable));
+
+    walk.slskd.state.lock().rate_limited = true;
+    assert!(matches!(
+        open(unpicked).await,
+        DirectStream::RateLimited {
+            retry_after: 119..=120
+        }
+    ));
+    assert!(matches!(
+        open(pinned.clone()).await,
+        DirectStream::RateLimited {
+            retry_after: 119..=120
+        }
+    ));
+
+    walk.slskd.state.lock().blocked = true;
+    assert!(matches!(open(pinned).await, DirectStream::Blocked));
 }
 
 #[tokio::test]

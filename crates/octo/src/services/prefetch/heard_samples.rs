@@ -450,7 +450,7 @@ impl ProbeFailure {
     /// answer, never "not answering".
     fn of(failure: Failure) -> Option<ProbeFailure> {
         match failure {
-            Failure::Busy => Some(ProbeFailure::Busy),
+            Failure::Busy | Failure::RateLimited { .. } => Some(ProbeFailure::Busy),
             Failure::Unreachable => Some(ProbeFailure::Unreachable),
             Failure::Other => Some(ProbeFailure::Other),
             Failure::Gone | Failure::Refused => None,
@@ -2135,7 +2135,7 @@ impl HeardSamples {
                     info!("The shim answered for {video}; {} resumes", wait.hold_key);
                     self.resume(&wait.hold_key);
                 }
-                Lookup::Failed(Failure::Busy) => {
+                Lookup::Failed(Failure::Busy | Failure::RateLimited { .. }) => {
                     let busy = self.count_round(&wait);
                     {
                         let mut rounds = self.rounds.lock();

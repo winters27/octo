@@ -221,7 +221,10 @@ async fn the_dashboard_shows_the_signed_in_persons_lists_and_adds_a_file() {
         .await;
     assert_eq!(upload.status, StatusCode::OK, "{}", upload.text());
     let added = upload.json();
-    assert_eq!(added["message"], "Added Gym, 2 songs.");
+    assert_eq!(
+        added["message"],
+        "Added Gym, 2 songs. 1 on this server · 1 plays from the web."
+    );
     let list_id = added["listId"].as_str().expect("an id").to_string();
 
     let auth = [("X-Octo-Browse-Token", token.as_str()), ("X-Octo-Admin", "1")];
@@ -508,8 +511,13 @@ async fn the_apps_get_the_export_services() {
     let services = envelope["importServices"]["services"]
         .as_array()
         .expect("services");
-    assert_eq!(services.len(), 10);
+    assert_eq!(services.len(), 11);
     assert_eq!(services[0]["id"], "spotify");
+    assert_eq!(services[10]["id"], "yandex-music");
+    assert_eq!(
+        services[10]["exportUrl"],
+        "https://www.tunemymusic.com/transfer/yandex-music-to-file"
+    );
     assert_eq!(
         services[4]["exportUrl"],
         "https://www.tunemymusic.com/transfer/tidal-to-file"
@@ -542,7 +550,10 @@ async fn an_app_pastes_a_list_and_reads_it_back() {
     .json();
     let answer = &pasted["subsonic-response"]["importAction"];
     assert_eq!(answer["ok"], true, "{pasted}");
-    assert_eq!(answer["message"], "Added Gym, 2 songs.");
+    assert_eq!(
+        answer["message"],
+        "Added Gym, 2 songs. 1 on this server · 1 plays from the web."
+    );
     let lists = get(&rig.app, &format!("/rest/getImports?{AUTH}")).await.json();
     let list = &lists["subsonic-response"]["imports"]["lists"][0];
     assert_eq!(list["name"], "Gym");
@@ -561,7 +572,7 @@ async fn an_app_pastes_a_list_and_reads_it_back() {
         .json();
     assert_eq!(
         unnamed["subsonic-response"]["importAction"]["message"],
-        "Added Pasted list, 1 songs."
+        "Added Pasted list, 1 song."
     );
 
     let empty = get(&rig.app, &format!("/rest/importText?{AUTH}&text=%23%20nothing"))
@@ -595,7 +606,10 @@ async fn an_app_uploads_a_file_as_a_multipart_form() {
     let reply = csv.json();
     let answer = &reply["subsonic-response"]["importAction"];
     assert_eq!(answer["ok"], true, "{answer}");
-    assert_eq!(answer["message"], "Added Gym, 2 songs.");
+    assert_eq!(
+        answer["message"],
+        "Added Gym, 2 songs. 1 on this server · 1 plays from the web."
+    );
     assert_eq!(answer["count"], 2);
 
     // A part with no file name takes the name parameter.
@@ -611,7 +625,7 @@ async fn an_app_uploads_a_file_as_a_multipart_form() {
         .json();
     assert_eq!(
         txt["subsonic-response"]["importAction"]["message"],
-        "Added Mine, 1 songs."
+        "Added Mine, 1 song."
     );
 
     let unreadable = rig
@@ -663,7 +677,10 @@ async fn the_dashboard_pastes_a_list_and_lists_the_export_services() {
     )
     .await;
     assert_eq!(pasted.status, StatusCode::OK, "{}", pasted.text());
-    assert_eq!(pasted.json()["message"], "Added Road trip, 2 songs.");
+    assert_eq!(
+        pasted.json()["message"],
+        "Added Road trip, 2 songs. 1 on this server · 1 plays from the web."
+    );
 
     let empty = send(
         &rig.app,
@@ -679,7 +696,7 @@ async fn the_dashboard_pastes_a_list_and_lists_the_export_services() {
     let services = send(&rig.app, Method::GET, "/api/admin/imports/services", &auth, None).await;
     assert_eq!(services.status, StatusCode::OK);
     let services = services.json();
-    assert_eq!(services["services"].as_array().expect("services").len(), 10);
+    assert_eq!(services["services"].as_array().expect("services").len(), 11);
     assert!(services.get("spotifyConnect").is_none(), "{services}");
 
     for (verb, uri) in [
@@ -693,7 +710,7 @@ async fn the_dashboard_pastes_a_list_and_lists_the_export_services() {
 }
 
 #[tokio::test]
-async fn the_apps_are_told_imports_are_at_versions_one_and_two() {
+async fn the_apps_are_told_imports_are_at_versions_one_to_three() {
     let rig = rig().await;
     let doc = get(
         &rig.app,
@@ -708,7 +725,7 @@ async fn the_apps_are_told_imports_are_at_versions_one_and_two() {
         .find(|e| e["name"] == "octoImports")
         .cloned()
         .expect("octoImports");
-    assert_eq!(imports["versions"], serde_json::json!([1, 2]));
+    assert_eq!(imports["versions"], serde_json::json!([1, 2, 3]));
 }
 
 // ---- Importing for someone else (for=<Navidrome username>) ------------------------------------
@@ -1346,5 +1363,75 @@ async fn auto_refresh_toggles_only_for_public_link_lists() {
             .get("alice", "link-playlist-sp1")
             .unwrap()
             .auto_refresh
+    );
+}
+
+/// Fails without the change: the apps had no `streamAll` or `fetchAll`, `getImports` had no
+/// totals, and answers named no lists and no wait.
+#[tokio::test]
+async fn the_apps_stream_and_keep_every_list_in_one_call() {
+    let rig = rig().await;
+    let action = |rest: &str| format!("/rest/importAction?{AUTH}&{rest}");
+    let pasted = get(
+        &rig.app,
+        &format!(
+            "/rest/importText?{AUTH}&name=Gym&text=Massive%20Attack%20-%20Teardrop%0ANobody%20-%20Nothing"
+        ),
+    )
+    .await
+    .json();
+    let answer = &pasted["subsonic-response"]["importAction"];
+    let id = answer["listId"].as_str().expect("an id").to_string();
+    assert_eq!(answer["listIds"], serde_json::json!([id]));
+    let off = get(&rig.app, &action(&format!("action=stream&id={id}&on=false")))
+        .await
+        .json();
+    assert_eq!(
+        off["subsonic-response"]["importAction"]["message"],
+        "Songs not on this server no longer play from this list."
+    );
+
+    let streamed = get(&rig.app, &action("action=streamAll")).await.json();
+    let streamed = &streamed["subsonic-response"]["importAction"];
+    assert_eq!(streamed["ok"], true, "{streamed}");
+    assert_eq!(streamed["count"], 1);
+    assert_eq!(streamed["listIds"], serde_json::json!([id]));
+    let again = get(&rig.app, &action("action=streamAll")).await.json();
+    assert_eq!(
+        again["subsonic-response"]["importAction"]["message"],
+        "Every list already plays from the web."
+    );
+
+    let kept = get(&rig.app, &action("action=fetchAll")).await.json();
+    let kept = &kept["subsonic-response"]["importAction"];
+    assert_eq!(kept["ok"], true, "{kept}");
+    assert_eq!(kept["message"], "Octo will keep 1 song here, up to 20 an hour.");
+    assert_eq!(kept["count"], 1);
+    assert_eq!(kept["etaHours"], 1);
+    let page = get(&rig.app, &format!("/rest/getImports?{AUTH}")).await.json();
+    let totals = &page["subsonic-response"]["imports"]["totals"];
+    assert_eq!(
+        (
+            totals["onServer"].as_u64(),
+            totals["saving"].as_u64(),
+            totals["playsFromWeb"].as_u64(),
+            totals["waiting"].as_u64()
+        ),
+        (Some(1), Some(1), Some(0), Some(0)),
+        "{totals}"
+    );
+    assert_eq!(totals["etaHoursLeft"], 1);
+    assert_eq!(
+        (totals["keepable"].as_u64(), totals["noCopy"].as_u64()),
+        (Some(0), Some(0)),
+        "{totals}"
+    );
+    assert_eq!(totals["destination"], "shared");
+    assert!(totals["roomFor"].is_null(), "{totals}");
+
+    let stopped = get(&rig.app, &action("action=fetchAll&on=false")).await.json();
+    assert_eq!(
+        stopped["subsonic-response"]["importAction"]["message"],
+        "Stopped. 1 waiting song was taken back."
     );
 }

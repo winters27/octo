@@ -129,6 +129,14 @@ def gate_full(*args, **kwargs):
     raise app.GateFull()
 
 
+def rate_limited(*args, **kwargs):
+    raise app.RateLimited(120)
+
+
+def blocked(*args, **kwargs):
+    raise app.RateLimited(900, blocked=True)
+
+
 def fresh_failing(message):
     """Every fresh run ends with `message` from yt-dlp, or times out when it is None."""
 
@@ -160,7 +168,10 @@ TROUBLES = {
     "search_failed": lambda mp, q: mp.setattr(app, "_run", lambda *a, **k: None),
     "search_no_hit": lambda mp, q: mp.setattr(app, "_run", lambda *a, **k: ""),
     "search_busy": lambda mp, q: mp.setattr(app, "_run", gate_full),
+    "search_rate_limited": lambda mp, q: mp.setattr(app, "_run", rate_limited),
     "stream_busy": lambda mp, q: mp.setattr(app, "_resolve_url", gate_full),
+    "stream_rate_limited": lambda mp, q: mp.setattr(app, "_resolve_url", rate_limited),
+    "stream_blocked": lambda mp, q: mp.setattr(app, "_resolve_url", blocked),
     "stream_upstream_failed": lambda mp, q: mp.setattr(
         app, "_open_upstream", lambda address, headers, video_id: Piece(500, {}, 0)),
     "loudness_done_stopping": lambda mp, q: q.close(),

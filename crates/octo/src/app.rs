@@ -3306,6 +3306,9 @@ impl Imports {
                 spotiflac: Some(acquisition.spotiflac.clone()),
             },
         );
+        trickle.on_abandoned(crate::services::imports::trickle_worker::let_go_in(
+            navidrome.family_pool_service.clone(),
+        ));
         let held_slot: HeldSlot = Arc::default();
         let service = ImportService::new(ImportParts {
             store: Arc::new(ImportStore::new(file("imports.json"))),
