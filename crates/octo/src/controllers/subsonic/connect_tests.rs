@@ -323,6 +323,25 @@ async fn resume_answers_inside_the_connect_envelope() {
     drop(stream);
 }
 
+#[tokio::test]
+async fn an_ack_needs_ok_or_progress() {
+    let h = harness().await;
+    let stream = stream_for(&h.app, "u=sam&t=good&s=salt").await;
+    let neither = post_json(&h.app, "octoConnectAck", json!({ "commandId": "c1" })).await;
+    assert_eq!(neither["status"], "failed", "{neither}");
+    assert_eq!(neither["error"]["code"], 10);
+    let progress = post_json(
+        &h.app,
+        "octoConnectAck",
+        json!({ "commandId": "c1", "progress": true }),
+    )
+    .await;
+    assert_eq!(progress["status"], "ok", "{progress}");
+    assert_eq!(progress["octoConnect"]["ok"], false);
+    assert_eq!(progress["octoConnect"]["errorCode"], "unknown_command");
+    drop(stream);
+}
+
 /// An own-library app, signed in as its owner.
 struct OwnLibrary {
     _dir: tempfile::TempDir,

@@ -22,8 +22,8 @@ use tokio::time::Instant;
 use super::place::{PLACE_MAX_AGE_MS, PLACES_MAX, PlaceOp, PlaceStore, StoredPlace};
 use super::types::{
     AckRequest, ActionProblem, CommandReply, CommandRequest, DeviceCapabilities, DevicePlaybackState,
-    PlaybackReport, ReportRequest, ResumeRequest, SleepTimerKind, TrackKind, TransferRequest, TransferResult,
-    is_station_id, is_station_uuid,
+    NowPlayingTrack, PlaybackReport, ReportRequest, ResumeRequest, SleepTimerKind, TrackKind,
+    TransferRequest, TransferResult, is_station_id, is_station_uuid,
 };
 
 /// How long a device whose stream dropped stays listed.
@@ -36,8 +36,17 @@ pub const KEEPALIVE_MIN: Duration = Duration::from_secs(5);
 pub const COALESCE: Duration = Duration::from_millis(100);
 /// A stream that takes nothing for this long is closed.
 pub const STALL_EVICT: Duration = Duration::from_secs(15);
-/// How long a transfer waits for the receiving device to say it started sounding.
+/// How long a transfer waits for the receiving device to say it started sounding, or that it
+/// is still starting.
 pub const TRANSFER_WAIT: Duration = Duration::from_millis(7500);
+/// How long the receiving device may keep starting a move before it gives up itself
+/// (`giveUpAtServerMs`).
+pub const TRANSFER_CAP: Duration = Duration::from_secs(30);
+/// The longest a transfer waits, past [`TRANSFER_CAP`], so the receiving device's own give-up
+/// lands first.
+pub const TRANSFER_HUB_CAP: Duration = Duration::from_secs(32);
+/// How long a transfer waits after the receiving device last said it is still starting.
+pub const PROGRESS_WINDOW: Duration = Duration::from_secs(6);
 /// How long a command is remembered, for retries and for its acknowledgement.
 pub const COMMAND_TTL: Duration = Duration::from_secs(60);
 /// How long a sent command's first try waits for its answer before a retry of it is sent
@@ -157,14 +166,19 @@ pub enum AckOutcome {
     Expired,
     /// Nothing waited for it from this device.
     Unknown,
+    /// The move it said is still starting waits longer.
+    Progressed,
+    /// It said a move is still starting, but that move went to another device.
+    NotTarget,
 }
 
 impl AckOutcome {
     pub fn code(self) -> Option<&'static str> {
         match self {
-            AckOutcome::Relayed => None,
+            AckOutcome::Relayed | AckOutcome::Progressed => None,
             AckOutcome::Expired => Some("transfer_expired"),
             AckOutcome::Unknown => Some("unknown_command"),
+            AckOutcome::NotTarget => Some("not_target"),
         }
     }
 }
@@ -291,6 +305,8 @@ struct Device {
     /// A resume here planned from a stored place: that place goes once this device plays the
     /// planned song before the deadline.
     pending_source_delete: Option<(String, Option<String>, Instant)>,
+    /// The last `listSerial` its reports carried.
+    list_serial: Option<i64>,
 }
 
 impl Device {
@@ -321,6 +337,7 @@ impl Device {
             put_key: None,
             sent: None,
             pending_source_delete: None,
+            list_serial: None,
         }
     }
 
@@ -499,10 +516,74 @@ struct Moved {
 struct TransferCommit {
     from_id: String,
     to_id: String,
+    started: Instant,
+    /// When the wait gives up: [`TRANSFER_WAIT`] at first, moved by each progress answer.
     deadline: Instant,
+    /// The receiving device said at least once that it is still starting.
+    progressed: bool,
     expired: bool,
     moved: Moved,
+    planned: Planned,
     waiter: Option<oneshot::Sender<TransferResult>>,
+}
+
+/// What the source played when a move was planned, for telling whether the person chose other
+/// music there while the move waits.
+struct Planned {
+    list_serial: Option<i64>,
+    music: PlannedMusic,
+}
+
+enum PlannedMusic {
+    /// The songs the move carries, with the source's own songs it left out and its current one.
+    Queue(HashSet<String>),
+    /// The station the move carries, by its id and its Radio Browser id.
+    Station(Option<String>, Option<String>),
+}
+
+fn station_of(track: &NowPlayingTrack) -> (Option<String>, Option<String>) {
+    (
+        track.station_id.clone().filter(|s| is_station_id(s)),
+        track.station_uuid.clone().filter(|s| is_station_uuid(s)),
+    )
+}
+
+impl Planned {
+    fn of(source: &Device, action: &Value) -> Self {
+        let text = |value: &Value| value.as_str().map(str::to_string);
+        let radio = source
+            .report
+            .current
+            .as_ref()
+            .is_some_and(|c| c.kind == TrackKind::Radio);
+        let music = if radio {
+            PlannedMusic::Station(text(&action["radioStationId"]), text(&action["radioStationUuid"]))
+        } else {
+            let carried = action["queueTrackIds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(text);
+            let own = source.report.queue_track_ids.iter().flatten().cloned();
+            let current = source.report.current.as_ref().and_then(|c| c.track_id.clone());
+            PlannedMusic::Queue(carried.chain(own).chain(current).collect())
+        };
+        Planned {
+            list_serial: source.list_serial,
+            music,
+        }
+    }
+
+    /// Whether a report from the source shows other music chosen there: a newer list, a song
+    /// outside the planned queue, or another station.
+    fn changed_by(&self, list_serial: Option<i64>, current: Option<&NowPlayingTrack>) -> bool {
+        let newer_list = matches!((self.list_serial, list_serial), (Some(old), Some(new)) if new > old);
+        let other_music = current.is_some_and(|track| match &self.music {
+            PlannedMusic::Queue(ids) => track.track_id.as_ref().is_some_and(|id| !ids.contains(id)),
+            PlannedMusic::Station(id, uuid) => station_of(track) != (id.clone(), uuid.clone()),
+        });
+        newer_list || other_music
+    }
 }
 
 enum PendingKind {
@@ -524,7 +605,17 @@ type PendingKey = (String, String);
     clippy::disallowed_types,
     reason = "one request's own answer from its target, registered under the hub lock and awaited after it is let go; never under a gate root"
 )]
-type Started = (oneshot::Receiver<TransferResult>, PendingKey);
+type Started = (oneshot::Receiver<TransferResult>, PendingKey, Instant);
+
+/// What a move's waiter finds once its deadline passed.
+enum Waited {
+    /// The receiving device said it is still starting: wait until then.
+    Until(Instant),
+    /// The move gave up, with this answer.
+    GaveUp(&'static str),
+    /// The move no longer waits here.
+    Gone,
+}
 
 /// An install's listening session: when it began, and the newest list the person started.
 #[derive(Debug, Clone, Copy)]
@@ -1151,6 +1242,9 @@ impl Bucket {
         device.updated_at_ms = t.ms;
         device.reported_at = t.at;
         device.heartbeat_ms = heartbeat;
+        if request.list_serial.is_some() {
+            device.list_serial = request.list_serial;
+        }
         let playing = device.report.playing;
         if playing {
             device
@@ -1267,11 +1361,69 @@ impl Bucket {
             self.position_place(id, position, None, t, effects);
         }
 
+        self.end_moves_changed_by(id, request.list_serial, next_id, t);
         self.ensure_prune_timer(next_id, effects);
         if changed {
             self.mark_dirty(effects);
         }
         Ok(revision)
+    }
+
+    /// Ends every move from `id` still waiting as `changed` when its report shows the person
+    /// chose other music there; the receiving device is told to stop that move's start.
+    fn end_moves_changed_by(&mut self, id: &str, list_serial: Option<i64>, next_id: &mut u64, t: Moment) {
+        let current = self.devices.get(id).and_then(|d| d.report.current.clone());
+        let ended: Vec<(String, String)> = self
+            .pending
+            .iter_mut()
+            .filter_map(|((_, command_id), pending)| match &mut pending.kind {
+                PendingKind::Transfer(commit)
+                    if commit.from_id == id
+                        && !commit.expired
+                        && t.at <= commit.deadline
+                        && commit.planned.changed_by(list_serial, current.as_ref()) =>
+                {
+                    commit.expired = true;
+                    if let Some(waiter) = commit.waiter.take() {
+                        let _ = waiter.send(TransferResult::refused("changed"));
+                    }
+                    Some((commit.to_id.clone(), command_id.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (to_id, command_id) in ended {
+            stop_move(self, &to_id, id, &command_id, next_id, t);
+        }
+    }
+
+    /// The receiving device of a move says its start is still under way: the move waits up to
+    /// [`PROGRESS_WINDOW`] more, never past [`TRANSFER_HUB_CAP`]. Nothing is carried out,
+    /// relayed or sent.
+    fn progress(&mut self, caller: &str, ack: &AckRequest, t: Moment) -> AckOutcome {
+        let Some(pending) = self
+            .pending
+            .iter_mut()
+            .filter(|((from, id), _)| {
+                *id == ack.command_id && ack.from_device_id.as_ref().is_none_or(|sender| sender == from)
+            })
+            .map(|(_, pending)| pending)
+            .max_by_key(|pending| pending.target == caller)
+        else {
+            return AckOutcome::Unknown;
+        };
+        if pending.target != caller {
+            return AckOutcome::NotTarget;
+        }
+        let PendingKind::Transfer(commit) = &mut pending.kind else {
+            return AckOutcome::Unknown;
+        };
+        if commit.expired || t.at > commit.deadline {
+            return AckOutcome::Expired;
+        }
+        commit.progressed = true;
+        commit.deadline = (t.at + PROGRESS_WINDOW).min(commit.started + TRANSFER_HUB_CAP);
+        AckOutcome::Progressed
     }
 
     fn remember_pending(&mut self, key: PendingKey, pending: Pending) {
@@ -1442,9 +1594,14 @@ impl Bucket {
             Ok(plan) => plan,
             Err(code) => return refused(code),
         };
+        let planned = Planned::of(from, &plan.action);
         if let Some(action) = plan.action.as_object_mut() {
             let expires_ms = t.ms + TRANSFER_WAIT.as_millis() as i64;
             action.insert("expiresAtServerMs".into(), json!(expires_ms));
+            action.insert(
+                "giveUpAtServerMs".into(),
+                json!(t.ms + TRANSFER_CAP.as_millis() as i64),
+            );
             action.insert(
                 "positionAtServerMs".into(),
                 if plan.position_running {
@@ -1476,6 +1633,7 @@ impl Bucket {
         )]
         let (tx, rx) = oneshot::channel::<TransferResult>();
         let key = (session.device_id.clone(), command_id);
+        let deadline = t.at + TRANSFER_WAIT;
         self.remember_pending(
             key.clone(),
             Pending {
@@ -1484,18 +1642,21 @@ impl Bucket {
                 kind: PendingKind::Transfer(TransferCommit {
                     from_id,
                     to_id: request.to_device_id.clone(),
-                    deadline: t.at + TRANSFER_WAIT,
+                    started: t.at,
+                    deadline,
+                    progressed: false,
                     expired: false,
                     moved: Moved {
                         skipped_local_count: plan.skipped_local_count,
                         skipped_current_title: plan.skipped_current_title,
                         sleep_timer_dropped: plan.sleep_timer_dropped,
                     },
+                    planned,
                     waiter: Some(tx),
                 }),
             },
         );
-        Ok(Ok((rx, key)))
+        Ok(Ok((rx, key, deadline)))
     }
 }
 
@@ -1960,7 +2121,7 @@ impl ConnectHub {
     /// answer goes to the device that sent the command. An answer to a move of playback carries
     /// the move out here, whether or not the request that asked for it is still waiting. A move
     /// whose target says it gave up waiting for sound (`target_slow`) also tells the target to
-    /// stop what that move started.
+    /// stop what that move started. A progress answer only lets a move wait longer.
     pub fn ack(&self, session: &ConnectSession, ack: &AckRequest) -> AckOutcome {
         let t = self.moment();
         self.locked(&session.username, |state, effects| {
@@ -1974,6 +2135,12 @@ impl ConnectHub {
                 return AckOutcome::Unknown;
             };
             bucket.prune(t, streams, effects);
+            if ack.progress {
+                return bucket.progress(&session.device_id, ack, t);
+            }
+            let Some(ok) = ack.ok else {
+                return AckOutcome::Unknown;
+            };
             let Some(key) = bucket
                 .pending
                 .iter()
@@ -1994,7 +2161,7 @@ impl ConnectHub {
                     let answer = bucket.relay_ack(
                         &key,
                         &session.device_id,
-                        ack.ok,
+                        ok,
                         ack.error_code.as_deref(),
                         ack.message.as_deref(),
                         t,
@@ -2023,13 +2190,13 @@ impl ConnectHub {
                             p.target == session.device_id
                                 && matches!(&p.kind, PendingKind::Transfer(c) if !c.expired && t.at <= c.deadline)
                         });
-                    if ack.ok && !wanted_there {
+                    if ok && !wanted_there {
                         stop_move(bucket, &session.device_id, &commit.from_id, &key.1, next_id, t);
                     }
                     AckOutcome::Expired
                 }
                 PendingKind::Transfer(mut commit) => {
-                    let result = if ack.ok {
+                    let result = if ok {
                         bucket.commit_transfer(&commit, next_id, t, effects)
                     } else {
                         TransferResult {
@@ -2049,12 +2216,12 @@ impl ConnectHub {
                     bucket.relay_ack(
                         &key,
                         &session.device_id,
-                        ack.ok,
+                        ok,
                         ack.error_code.as_deref(),
                         ack.message.as_deref(),
                         t,
                     );
-                    if !ack.ok && ack.error_code.as_deref() == Some("target_slow") {
+                    if !ok && ack.error_code.as_deref() == Some("target_slow") {
                         stop_move(bucket, &session.device_id, &commit.from_id, &key.1, next_id, t);
                     }
                     if let Some(waiter) = commit.waiter.take() {
@@ -2095,39 +2262,72 @@ impl ConnectHub {
         }
     }
 
-    /// Waits up to [`TRANSFER_WAIT`] for a move's answer; a move still waiting then gives up.
+    /// Waits for a move's answer: [`TRANSFER_WAIT`] at first, then for as long as the receiving
+    /// device keeps saying it is still starting, never past [`TRANSFER_HUB_CAP`]. A move still
+    /// waiting then gives up; one whose waiter was dropped gives up at once.
     #[allow(
         clippy::disallowed_methods,
         clippy::disallowed_types,
-        reason = "one request's bounded wait (7.5 s) for its own target's answer; registered under the hub lock and awaited after it is let go, never under a gate root"
+        reason = "one request's bounded wait (at most 32 s) for its own target's answer; registered under the hub lock and awaited after it is let go, never under a gate root"
     )]
     async fn await_transfer(&self, username: &str, started: Started) -> TransferResult {
-        let (mut rx, key) = started;
-        if let Ok(Ok(result)) = tokio::time::timeout(TRANSFER_WAIT, &mut rx).await {
-            return result;
-        }
-        let still_waiting = {
-            let mut guard = self.inner.state.lock();
-            match guard
-                .buckets
-                .get_mut(username)
-                .and_then(|bucket| bucket.pending.get_mut(&key))
-            {
-                Some(Pending {
-                    kind: PendingKind::Transfer(commit),
-                    ..
-                }) => {
-                    commit.expired = true;
-                    commit.waiter = None;
-                    true
-                }
-                _ => false,
+        let (mut rx, key, mut deadline) = started;
+        loop {
+            match tokio::time::timeout_at(deadline, &mut rx).await {
+                Ok(Ok(result)) => return result,
+                Ok(Err(_)) => return TransferResult::refused("target_unresponsive"),
+                Err(_) => {}
             }
-        };
-        if !still_waiting && let Ok(result) = rx.try_recv() {
-            return result;
+            match self.waited(username, &key) {
+                Waited::Until(next) => deadline = next,
+                Waited::GaveUp(code) => return TransferResult::refused(code),
+                Waited::Gone => {
+                    return rx
+                        .try_recv()
+                        .unwrap_or_else(|_| TransferResult::refused("target_unresponsive"));
+                }
+            }
         }
-        TransferResult::refused("target_unresponsive")
+    }
+
+    /// A move's waiter reached its deadline: it waits on when progress moved the deadline, and
+    /// otherwise gives up. A move that made progress tells its target to stop that start, and
+    /// answers `target_slow` when it reached the cap.
+    fn waited(&self, username: &str, key: &PendingKey) -> Waited {
+        let t = self.moment();
+        self.locked(username, |state, _| {
+            let HubState { buckets, next_id, .. } = state;
+            let Some(bucket) = buckets.get_mut(username) else {
+                return Waited::Gone;
+            };
+            let Some(Pending {
+                target,
+                kind: PendingKind::Transfer(commit),
+                ..
+            }) = bucket.pending.get_mut(key)
+            else {
+                return Waited::Gone;
+            };
+            if commit.expired {
+                return Waited::Gone;
+            }
+            if t.at < commit.deadline {
+                return Waited::Until(commit.deadline);
+            }
+            commit.expired = true;
+            commit.waiter = None;
+            if !commit.progressed {
+                return Waited::GaveUp("target_unresponsive");
+            }
+            let capped = commit.deadline >= commit.started + TRANSFER_HUB_CAP;
+            let (target, from_id) = (target.clone(), commit.from_id.clone());
+            stop_move(bucket, &target, &from_id, &key.1, next_id, t);
+            Waited::GaveUp(if capped {
+                "target_slow"
+            } else {
+                "target_unresponsive"
+            })
+        })
     }
 
     /// Takes the music of the install `request.from_base_device_id` to `session`'s device: from

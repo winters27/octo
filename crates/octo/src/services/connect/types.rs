@@ -480,7 +480,13 @@ pub struct AckRequest {
     /// never get each other's answers.
     #[serde(default)]
     pub from_device_id: Option<String>,
-    pub ok: bool,
+    /// How the command went; left out only on a progress answer.
+    #[serde(default)]
+    pub ok: Option<bool>,
+    /// The move this answers is still starting on the device: it is not done yet, and nothing
+    /// is relayed. It wins over `ok`.
+    #[serde(default)]
+    pub progress: bool,
     #[serde(default)]
     pub error_code: Option<String>,
     #[serde(default)]

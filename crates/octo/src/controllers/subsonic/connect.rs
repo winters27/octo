@@ -165,7 +165,8 @@ pub async fn command(State(state): State<AppState>, req: Request) -> AppResult {
     })
 }
 
-/// `octoConnectAck`: the device a command went to says how it went.
+/// `octoConnectAck`: the device a command went to says how it went, or that a move it was
+/// sent is still starting.
 pub async fn ack(State(state): State<AppState>, req: Request) -> AppResult {
     let (call, session) = match signed_in(&state, req).await {
         Ok(found) => found,
@@ -175,10 +176,20 @@ pub async fn ack(State(state): State<AppState>, req: Request) -> AppResult {
         Ok(request) => request,
         Err(response) => return Ok(response),
     };
+    if !request.progress && request.ok.is_none() {
+        return Ok(failed(
+            &state,
+            10,
+            "An answer says ok, or progress while a move is still starting.",
+        ));
+    }
     let outcome = state.connect.ack(&session, &request);
     Ok(ok(
         &state,
-        json!({ "ok": outcome == AckOutcome::Relayed, "errorCode": outcome.code() }),
+        json!({
+            "ok": matches!(outcome, AckOutcome::Relayed | AckOutcome::Progressed),
+            "errorCode": outcome.code(),
+        }),
     ))
 }
 
