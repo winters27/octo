@@ -183,7 +183,9 @@ async fn a_third_device_playing_its_own_music_is_told_another_plays_not_that_its
     pressed.explicit_play = true;
     hub.publish(&session("sam", "tablet"), pressed.into())
         .expect("reports");
-    let _ = next_named(&mut pc, "command", SOON).await.expect("the pc hears of the tablet");
+    let _ = next_named(&mut pc, "command", SOON)
+        .await
+        .expect("the pc hears of the tablet");
     hub.publish(&session("sam", "pc"), playing(&["a", "b"], 0).into())
         .expect("reports");
     hub.publish(&session("sam", "phone"), receiver().into())

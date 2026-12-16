@@ -497,7 +497,11 @@ impl Bucket {
         for id in std::iter::once(&commit.from_id).chain(playing_now.as_ref()) {
             if let Some(device) = self.devices.get_mut(id) {
                 *next_id += 1;
-                let reason = if *id == commit.from_id { "transferred" } else { "playing_elsewhere" };
+                let reason = if *id == commit.from_id {
+                    "transferred"
+                } else {
+                    "playing_elsewhere"
+                };
                 let event = system_command(
                     format!("s{:x}-{:x}", now_ms(), *next_id),
                     &commit.to_id,
