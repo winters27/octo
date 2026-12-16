@@ -3405,11 +3405,13 @@ html[data-theme="daylight"] .queue-badge { box-shadow: 0 0 0 2px #ffffff; }
 .vol-readout {
   position: absolute;
   right: 0;
-  bottom: calc(100% + 10px);
+  bottom: calc(100% + 23px);
   padding: 4px 10px;
   border-radius: 999px;
   background: var(--sheet-bg);
-  box-shadow: var(--float-depth);
+  backdrop-filter: blur(36px) saturate(170%);
+  -webkit-backdrop-filter: blur(36px) saturate(170%);
+  box-shadow: var(--float-depth), inset 0 0 0 1px var(--hairline);
   color: var(--ink);
   font-size: 12px;
   font-weight: 560;

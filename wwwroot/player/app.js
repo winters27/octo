@@ -3070,8 +3070,6 @@
         if (!slider) continue;
         slider.setAttribute('aria-label', words.label);
         slider.setAttribute('aria-valuetext', words.value);
-        if (words.readout) slider.title = words.readout;
-        else slider.removeAttribute('title');
       }
       const readout = $('dock-vol-readout');
       if (readout) {
