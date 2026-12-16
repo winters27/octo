@@ -13506,8 +13506,8 @@ document.getElementById('share-rescan')?.addEventListener('click', async event =
 const imp = { view: null, user: null, open: null, detail: null, picked: new Set(), timer: null, services: null, choice: null, busy: false, people: null, forUser: null };
 const impEl = id => document.getElementById(id);
 const impStateWords = {
-  have: 'In your library', missing: 'Missing', queued: 'Waiting', downloading: 'Fetching',
-  done: 'Fetched', notFound: 'Not found', skipped: 'Skipped',
+  have: 'In your library', missing: 'Not on this server yet', queued: 'Waiting', downloading: 'Fetching',
+  done: 'Kept', notFound: 'No copy found', skipped: 'Skipped',
 };
 const impStateTone = { have: 'good', done: 'good', missing: 'state', queued: 'state', downloading: 'state', notFound: 'warn', skipped: 'warn' };
 const impSourceWords = { spotifyLiked: 'Spotify', spotifyPlaylist: 'Spotify', link: 'Spotify link', file: 'File' };
@@ -13957,7 +13957,7 @@ function impShowResult({ error = null, list = null, message = '', from = '' }) {
       <p>${esc(impCount(total, 'song'))}${from ? ` from ${esc(from)}` : ''}</p></div></div>
     <div class="imp-result-stats">
       <div class="imp-stat"><span class="imp-stat-n">${list.have.toLocaleString()}</span><span class="imp-stat-l">${imp.forUser ? 'already in their library' : 'already in your library'}</span></div>
-      <div class="imp-stat"><span class="imp-stat-n">${missing.toLocaleString()}</span><span class="imp-stat-l">${missing ? 'missing' : 'missing, so nothing to fetch'}</span></div>
+      <div class="imp-stat"><span class="imp-stat-n">${missing.toLocaleString()}</span><span class="imp-stat-l">${missing ? 'not on this server yet' : 'not on this server, so nothing to keep'}</span></div>
     </div>
     <span class="lossy-meter imp-result-meter" aria-hidden="true"><span style="width:${pct}%"></span></span>
     ${list.partial ? `<p class="imp-result-partial">${icon('i-warning')}<span>${esc(list.partial)}</span></p>` : ''}
@@ -14082,8 +14082,8 @@ function renderImportLists() {
           list.gone ? 'no longer on your Spotify' : null,
           `read ${impWhen(list.readUtc)}`,
         ].filter(Boolean).join(' · ');
-        const counts = [`${list.have} of ${total}`, list.missing ? `${list.missing} missing` : null,
-          coming ? `${coming} coming` : null, list.notFound ? `${list.notFound} not found` : null].filter(Boolean).join(' · ');
+        const counts = [`${list.have} of ${total}`, list.missing ? `${list.missing} not on this server yet` : null,
+          coming ? `${coming} coming` : null, list.notFound ? `${list.notFound} no copy found` : null].filter(Boolean).join(' · ');
         return `
           <div class="config-row imp-row${imp.open === list.id ? ' picked' : ''}" data-imp-row="${esc(list.id)}">
             <span class="key imp-list-name">${impLogo(fromYouTube ? 'youtube' : list.source === 'file' ? 'file' : 'spotify', 'imp-logo-s')}<span class="imp-list-words">
@@ -14219,7 +14219,7 @@ function renderTrickle() {
   else if (t.state === 'savesOff') parts.push(impSavesOffLine());
   else parts.push(`Up to ${t.perHour}\u00a0${t.perHour === 1 ? 'song' : 'songs'} an hour.`);
   if (t.state === 'running' && t.nextUtc && !t.downloading) parts.push(`Next song at ${impWhen(t.nextUtc)}.`);
-  const tally = [[t.queued, 'waiting'], [t.downloading, 'fetching'], [t.done, 'fetched'], [t.notFound, 'not found'], [t.skipped, 'skipped']]
+  const tally = [[t.queued, 'waiting'], [t.downloading, 'fetching'], [t.done, 'kept'], [t.notFound, 'no copy found'], [t.skipped, 'skipped']]
     .filter(([count]) => count > 0).map(([count, label]) => `${count}\u00a0${label}`);
   if (tally.length) parts.push(`${tally.join(', ')}.`);
   impEl('imp-trickle-line').replaceChildren(...parts.flatMap((part, i) => (i ? [' ', part] : [part])));

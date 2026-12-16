@@ -1,0 +1,65 @@
+{
+  "about": "What Bring your music says about the songs of imported lists. states: each song's server state, by whether its list plays from the web (streaming) or not. counts: one line per list, its parts joined by separator; onServer = have + done, web = missing + notFound, notHere = missing, keeping = queued + downloading. A list whose onServer equals its total (above 0) says all; a streaming list says streaming, then web and keeping when above 0; any other list says notStreaming, then notHere, keeping and noCopy when above 0. card: the Keep copies here card; keepAll counts totals.keepable (the songs a keep would queue now); done and doneAll read totals.onServer and totals.noCopy and show once every song a keep could take is on this server or found no copy; sent and sentNoWeb show only while keeping waits for the approver, sentNoWeb when the account is set to clean songs only, outside music is Off or no list plays from the web; keepingOffNoWeb replaces keepingOff for an account set to clean songs only. result: the apps' result card after an import, {n} songs in it, {a} on this server, {b} the rest; a match alone never promises that a song plays. notes.kid: shown once on Bring your music for an account set to clean songs only, whose lists never play from the web. time: an ETA in hours, as hours under 48, else whole days rounded up. switches: each list's two switches. Numbers show grouped (5,661). The web page, the Android app, the desktop app and the iPhone app show exactly these words. Pinned by import-words.json.sha256.",
+  "states": {
+    "have": { "streaming": "On this server", "notStreaming": "On this server" },
+    "missing": { "streaming": "Plays from the web", "notStreaming": "Not on this server yet" },
+    "queued": { "streaming": "Keeping a copy", "notStreaming": "Keeping a copy" },
+    "downloading": { "streaming": "Keeping a copy", "notStreaming": "Keeping a copy" },
+    "done": { "streaming": "Kept on this server", "notStreaming": "Kept on this server" },
+    "notFound": { "streaming": "Plays from the web", "notStreaming": "No copy found to keep" },
+    "skipped": { "streaming": "Skipped", "notStreaming": "Skipped" }
+  },
+  "counts": {
+    "separator": " · ",
+    "all": "All {total} on this server",
+    "streaming": "{onServer} on this server",
+    "web": "{web} play from the web",
+    "notStreaming": "{onServer} of {total} on this server",
+    "notHere": "{notHere} not here yet",
+    "keeping": "{keeping} being kept",
+    "noCopy": "{notFound} no copy found"
+  },
+  "card": {
+    "title": "Keep copies here",
+    "keepAll": "Keep all {n}",
+    "pickLists": "Pick lists instead",
+    "ask": "Ask {approver}",
+    "stop": "Stop keeping",
+    "pause": "Pause",
+    "resume": "Resume",
+    "own": "They go into your space ({used} of {limit} used), which has room for about {roomFor} more. Octo stops when it’s full.",
+    "ownNoLimit": "They go into your space.",
+    "shared": "They go into the family library, so everyone in the family can play them.",
+    "full": "Your space is full ({used} of {limit}). Ask {owner} for more room.",
+    "eta": "Octo keeps up to {perHour} an hour, so this takes at least {eta}. You can listen meanwhile.",
+    "approval": "{approver} approves keeping copies first. Ask, and Octo starts as soon as they say yes.",
+    "asked": "Asked {approver} on {date}. Octo starts once they say yes.",
+    "progress": "{saving} still to keep",
+    "progressEta": "at least {eta} left",
+    "done": "Done: {onServer} on this server, {noCopy} with no copy found.",
+    "doneAll": "Done: {onServer} on this server.",
+    "streamOnly": "This server plays songs from the web and doesn’t keep copies.",
+    "keepingOff": "Keeping copies is off on this server, so songs play from the web only.",
+    "keepingOffAsk": "Ask {owner} to turn it on.",
+    "keepingOffNoWeb": "Keeping copies is off on this server.",
+    "sent": "Your lists are in and play from the web now. {approver} approves keeping copies.",
+    "sentNoWeb": "Your lists are in. {approver} approves keeping copies."
+  },
+  "time": {
+    "hour": "1 hour",
+    "hours": "{n} hours",
+    "day": "1 day",
+    "days": "{n} days"
+  },
+  "switches": {
+    "stream": "Play from the web",
+    "keep": "Keep copies of songs not on this server"
+  },
+  "result": {
+    "title": "Your {n} songs are in",
+    "line": "{a} are on this server. The other {b} play from the web when you press play, at lower quality, until a copy is kept."
+  },
+  "notes": {
+    "kid": "Songs from the web can’t be checked for clean words, so they don’t play on accounts set to clean songs only."
+  }
+}

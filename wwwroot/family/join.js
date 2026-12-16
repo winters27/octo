@@ -126,7 +126,19 @@
   }
 
   // ── Step 3: done ─────────────────────────────────────────────────────────────────────
-  function renderDone(name) {
+  async function renderDone(name) {
+    var replies = await Promise.all([F.api('GET', '/session'), F.api('GET', '/me')]);
+    var session = replies[0].ok ? replies[0].data : {};
+    var me = replies[1].ok ? replies[1].data : {};
+    if (session.importPlaylists === true && !(me.listsImported > 0)) {
+      show([
+        progress(3),
+        heading('You’re all set', 'Welcome, ' + name + '. Next, bring your music over from Apple Music, Spotify and more.'),
+        go('Bring my music', '/family/#/import'),
+        el('p', { class: 'hz-help' }, el('a', { href: '/family/' }, 'Open my Family page'))
+      ]);
+      return;
+    }
     show([
       progress(3),
       heading('You’re all set', 'Welcome, ' + name + '. Your music is ready on every app you sign in to.'),

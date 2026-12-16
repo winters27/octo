@@ -91,7 +91,7 @@
         options: [['Best', 'Best there is'], ['Flac', 'FLAC'], ['Mp3', 'MP3']] },
       { key: 'autoApprove', title: 'Approve their requests at once', help: 'Off means each request waits for you.', kind: 'switch' },
       { key: 'instantFromFamily', title: 'Add songs the family already has at once', help: 'No download and no extra space on disk.', kind: 'switch' },
-      { key: 'importPlaylists', title: 'Import playlists', help: 'From Spotify and other services.', kind: 'switch' }
+      { key: 'importPlaylists', title: 'Can bring their music', help: 'Playlists and liked songs from Apple Music, Spotify and more.', kind: 'switch' }
     ] },
     { title: 'Sharing', fields: [
       { key: 'share', title: 'Make share links', help: 'Links people outside the family can open.', kind: 'switch' },
@@ -129,6 +129,96 @@
     Done: ['In the library', 'good'],
     Failed: ['Failed', 'bad']
   };
+
+  var IMPORT_GUIDE = {
+    title: 'Bring your {name}',
+    line: 'This opens tunemymusic.com, which turns your lists into a file Octo reads.',
+    steps: [
+      'Tap Let’s Start, then pick {tile}.',
+      'Sign in to {name}, then choose the playlists and liked songs to bring.',
+      'Pick Export to file, choose CSV, then tap Export.',
+      'Save the file, then come back to Octo.'
+    ],
+    back: 'Then upload the file below.',
+    open: 'Open TuneMyMusic',
+    notNow: 'Not now'
+  };
+
+  var IMPORT_WORDS = {
+    counts: {
+      separator: ' · ',
+      all: 'All {total} on this server',
+      streaming: '{onServer} on this server',
+      web: '{web} play from the web',
+      notStreaming: '{onServer} of {total} on this server',
+      notHere: '{notHere} not here yet',
+      keeping: '{keeping} being kept',
+      noCopy: '{notFound} no copy found'
+    },
+    card: {
+      title: 'Keep copies here',
+      keepAll: 'Keep all {n}',
+      pickLists: 'Pick lists instead',
+      ask: 'Ask {approver}',
+      stop: 'Stop keeping',
+      pause: 'Pause',
+      resume: 'Resume',
+      own: 'They go into your space ({used} of {limit} used), which has room for about {roomFor} more. Octo stops when it’s full.',
+      ownNoLimit: 'They go into your space.',
+      shared: 'They go into the family library, so everyone in the family can play them.',
+      full: 'Your space is full ({used} of {limit}). Ask {owner} for more room.',
+      eta: 'Octo keeps up to {perHour} an hour, so this takes at least {eta}. You can listen meanwhile.',
+      approval: '{approver} approves keeping copies first. Ask, and Octo starts as soon as they say yes.',
+      asked: 'Asked {approver} on {date}. Octo starts once they say yes.',
+      progress: '{saving} still to keep',
+      progressEta: 'at least {eta} left',
+      done: 'Done: {onServer} on this server, {noCopy} with no copy found.',
+      doneAll: 'Done: {onServer} on this server.',
+      streamOnly: 'This server plays songs from the web and doesn’t keep copies.',
+      keepingOff: 'Keeping copies is off on this server, so songs play from the web only.',
+      keepingOffAsk: 'Ask {owner} to turn it on.',
+      keepingOffNoWeb: 'Keeping copies is off on this server.',
+      sent: 'Your lists are in and play from the web now. {approver} approves keeping copies.',
+      sentNoWeb: 'Your lists are in. {approver} approves keeping copies.'
+    },
+    time: {
+      hour: '1 hour',
+      hours: '{n} hours',
+      day: '1 day',
+      days: '{n} days'
+    },
+    switches: {
+      stream: 'Play from the web',
+      keep: 'Keep copies of songs not on this server'
+    },
+    notes: {
+      kid: 'Songs from the web can’t be checked for clean words, so they don’t play on accounts set to clean songs only.'
+    }
+  };
+
+  function fill(text, values) {
+    return text.replace(/\{(\w+)\}/g, function (whole, key) {
+      return Object.prototype.hasOwnProperty.call(values, key) ? String(values[key]) : whole;
+    });
+  }
+
+  function grouped(n) {
+    return (Number(n) || 0).toLocaleString('en-US');
+  }
+
+  function etaWords(hours) {
+    var h = Math.max(1, Math.ceil(Number(hours) || 0));
+    if (h < 48) return h === 1 ? IMPORT_WORDS.time.hour : fill(IMPORT_WORDS.time.hours, { n: h });
+    return fill(IMPORT_WORDS.time.days, { n: grouped(Math.ceil(h / 24)) });
+  }
+
+  function cleanOnly(me) {
+    return !!(me && me.abilities && me.abilities.cleanOnly);
+  }
+
+  function stillOpen(sheet, body) {
+    return !!sheet && !!sheet.open && sheet.contains(body);
+  }
 
   function qualityWord(q) {
     return q === 'Flac' ? 'FLAC' : q === 'Mp3' ? 'MP3' : 'Best quality';
@@ -305,7 +395,7 @@
     requests: ['Requests', 'tray'],
     saved: ['Saved', 'heart'],
     library: ['My library', 'folder'],
-    import: ['Import', 'playlist'],
+    import: ['Bring your music', 'playlist'],
     ready: ['Ready to play', 'stack'],
     quality: ['Audio quality', 'sliders'],
     account: ['Account', 'key'],
@@ -462,6 +552,65 @@
       el('div', { class: 'fam-next-act' }, action));
   }
 
+  var START_HIDDEN = 'octo.family.startHidden.';
+
+  function startHidden(username) {
+    try {
+      return window.localStorage.getItem(START_HIDDEN + username) === '1';
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function hideStart(username) {
+    try {
+      window.localStorage.setItem(START_HIDDEN + username, '1');
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function gettingStarted(me, devices, hidden) {
+    if (!me.managed || me.role === 'Owner' || hidden) return null;
+    var owner = String(me.ownerName || '').trim();
+    var items = [{ id: 'joined', done: true, title: owner ? 'You’re in ' + owner + '’s family' : 'You’re in the family' }];
+    if (session.familyEnabled && me.abilities && me.abilities.importPlaylists) {
+      var left = me.listsImported > 0 ? Number(me.songsWaiting) || 0 : 0;
+      items.push(left > 0
+        ? { id: 'music', done: false, title: grouped(left) + (left === 1 ? ' song can’t play yet' : ' songs can’t play yet'), desc: cleanOnly(me) ? 'Keep copies, or ask ' + (owner || 'the owner') + '.' : 'Turn on Play from the web, or keep copies.', action: 'Bring my music', href: '#/import' }
+        : { id: 'music', done: me.listsImported > 0, title: 'Bring your music', desc: 'Playlists and liked songs from Apple Music, Spotify and more.', action: 'Bring my music', href: '#/import' });
+    }
+    items.push({ id: 'devices', done: devices.length >= 1, title: 'Get the Octo app', desc: 'Sign in with your username and password.', action: 'Get Octo', href: '#/account?get' });
+    var current = items.filter(function (item) { return !item.done; })[0];
+    return current ? { items: items, current: current, collapsed: current.id === 'devices' } : null;
+  }
+
+  function startCard(start, username) {
+    var hide = function () {
+      hideStart(username);
+      route();
+    };
+    if (start.collapsed) {
+      return el('section', { class: 'callout fam-start-line' },
+        el('a', { class: 'fam-start-link', href: start.current.href }, F.icon('phone'), el('span', null, start.current.title)),
+        el('button', { class: 'btn btn-ghost btn-icon', type: 'button', 'aria-label': 'Hide these steps', onclick: hide }, F.icon('x')));
+    }
+    return el('section', { class: 'callout fam-start', 'aria-labelledby': 'fam-start-title' },
+      el('div', { class: 'fam-start-head' },
+        el('h2', { class: 'callout-title', id: 'fam-start-title' }, 'Getting started'),
+        el('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: hide }, 'Hide these steps')),
+      el('ol', { class: 'fam-start-list' }, start.items.map(function (item) {
+        var on = item === start.current;
+        return el('li', { class: 'fam-start-item' + (item.done ? ' done' : '') + (on ? ' current' : ''), 'aria-current': on ? 'step' : null },
+          el('span', { class: 'fam-start-mark', 'aria-hidden': 'true' }, item.done ? F.icon('check') : null),
+          el('div', { class: 'fam-start-text' },
+            el('div', { class: 'fam-start-title' }, item.done ? el('span', { class: 'visually-hidden' }, 'Done: ') : null, item.title),
+            on ? el('p', null, item.desc) : null),
+          on ? el('a', { class: 'btn btn-sm btn-primary', href: item.href }, item.action) : null);
+      })));
+  }
+
   async function viewOverview(main) {
     if (!session.managed) return session.manager ? viewFamilyOverview(main) : viewGuestOverview(main);
     var replies = await Promise.all([api('GET', '/me'), api('GET', '/me/devices'), api('GET', '/me/requests'), api('GET', '/me/login')]);
@@ -478,9 +627,10 @@
     // One next step, the most useful first.
     var ready = requests.filter(function (r) { return r.state === 'Done'; })[0];
     var waiting = requests.filter(function (r) { return r.state === 'Pending'; });
+    var start = gettingStarted(me, devices, startHidden(session.username));
     var next;
     if (!devices.length) {
-      next = nextStep('phone', 'Sign in on your first app', 'Use your login below in Octo or any Subsonic app. Each device shows up here once it signs in.',
+      next = start ? startCard(start, session.username) : nextStep('phone', 'Sign in on your first app', 'Use your login below in Octo or any Subsonic app. Each device shows up here once it signs in.',
         el('a', { class: 'btn', href: '#/account' }, F.icon('key'), 'Your login'));
     } else if (ready) {
       next = nextStep('checkCircle', 'Your request for ' + (ready.title || 'a song') + ' is ready', 'It is in your library now, on every device.',
@@ -492,7 +642,7 @@
       next = nextStep('warning', 'Your library is full', 'New songs become requests until there is room. Remove songs you no longer play.',
         el('a', { class: 'btn', href: '#/library' }, 'Open my library'));
     } else {
-      next = nextStep('heart', 'You are all set', 'Heart songs in your app, and they show up here.',
+      next = start ? startCard(start, session.username) : nextStep('heart', 'You are all set', 'Heart songs in your app, and they show up here.',
         el('a', { class: 'btn', href: '#/saved' }, 'Open saved songs'));
     }
 
@@ -568,7 +718,7 @@
     var next;
     if (!members.length) {
       next = nextStep('users', 'Add your first member', 'They get a link to set their password, then add their own devices.',
-        el('button', { class: 'btn btn-primary', type: 'button', onclick: addMemberSheet }, F.icon('plus'), 'Add member'));
+        el('button', { class: 'btn btn-primary', type: 'button', onclick: addMemberSheet }, F.icon('plus'), 'Add someone'));
     } else if (needsPassword.length) {
       next = nextStep('key', needsPassword[0].displayName + ' needs a new password', 'Their password no longer works, so their apps cannot sign in. Reset it to send them a link to choose a new one.',
         el('button', { class: 'btn btn-primary', type: 'button', onclick: function () { resetPassword(needsPassword[0]); } }, F.icon('key'), 'Reset password'));
@@ -583,7 +733,7 @@
         el('button', { class: 'btn', type: 'button', onclick: function () { inviteDialog(notJoined[0], null); } }, 'Send their link'));
     } else {
       next = nextStep('heart', 'Everything is running', 'Everyone has joined and nothing is waiting for you.',
-        el('button', { class: 'btn', type: 'button', onclick: addMemberSheet }, F.icon('plus'), 'Add member'));
+        el('button', { class: 'btn', type: 'button', onclick: addMemberSheet }, F.icon('plus'), 'Add someone'));
     }
 
     var playing = streams.length
@@ -634,7 +784,7 @@
     F.clear(main);
     F.append(main, [
       pageHeader('pulse', 'Overview', 'Your family at a glance: who is playing, what is waiting for you, and what is new.',
-        el('button', { class: 'btn btn-primary', type: 'button', onclick: addMemberSheet }, F.icon('plus'), 'Add member')),
+        el('button', { class: 'btn btn-primary', type: 'button', onclick: addMemberSheet }, F.icon('plus'), 'Add someone')),
       next,
       el('div', { class: 'fam-grid two' },
         card('Playing now', streams.length ? streams.length + (streams.length === 1 ? ' stream' : ' streams') + ' right now.' : 'By member, with their device.', null, playing),
@@ -840,21 +990,121 @@
     }
   }
 
-  function approvalLine(approval) {
-    return 'Your lists are in. ' + ((approval && approval.by) || 'The owner') + ' approves downloads before Octo fetches the missing songs.';
+  function approvalLine(approval, web) {
+    return fill(web ? IMPORT_WORDS.card.sent : IMPORT_WORDS.card.sentNoWeb, { approver: (approval && approval.by) || 'The owner' });
+  }
+
+  function importGuide(service) {
+    var words = { name: service.name, tile: String(service.tile || '').trim() || service.name };
+    return {
+      title: fill(IMPORT_GUIDE.title, words),
+      line: IMPORT_GUIDE.line,
+      steps: IMPORT_GUIDE.steps.map(function (step) { return fill(step, words); }),
+      back: IMPORT_GUIDE.back,
+      open: IMPORT_GUIDE.open,
+      notNow: IMPORT_GUIDE.notNow
+    };
+  }
+
+  function headsUp(service, onOpen) {
+    var guide = importGuide(service);
+    var open = el('a', { class: 'btn btn-primary', href: exportUrl(service.exportUrl), target: '_blank', rel: 'noopener noreferrer', onclick: function () {
+      F.closeSheet();
+      onOpen(service);
+    } }, F.icon('out'), el('span', null, guide.open));
+    F.openSheet([F.sprite('b-svc-' + service.id, 'imp-guide-mark'), guide.title], el('div', { class: 'fam-form' },
+      el('ol', { class: 'fam-steps' }, guide.steps.map(function (step) { return el('li', null, step); })),
+      el('p', { class: 'fam-help' }, guide.back)),
+    { sub: guide.line, foot: [el('button', { class: 'btn btn-ghost', type: 'button', onclick: F.closeSheet }, guide.notNow), open] });
+    open.focus();
+  }
+
+  function countsLine(list) {
+    var c = IMPORT_WORDS.counts;
+    var onServer = (list.have || 0) + (list.done || 0);
+    var web = (list.missing || 0) + (list.notFound || 0);
+    var keeping = (list.queued || 0) + (list.downloading || 0);
+    if (list.total > 0 && onServer >= list.total) return fill(c.all, { total: grouped(list.total) });
+    var parts = list.streamWithoutDownloading
+      ? [fill(c.streaming, { onServer: grouped(onServer) }), web > 0 ? fill(c.web, { web: grouped(web) }) : null]
+      : [fill(c.notStreaming, { onServer: grouped(onServer), total: grouped(list.total) }), list.missing > 0 ? fill(c.notHere, { notHere: grouped(list.missing) }) : null];
+    parts.push(keeping > 0 ? fill(c.keeping, { keeping: grouped(keeping) }) : null);
+    parts.push(!list.streamWithoutDownloading && list.notFound > 0 ? fill(c.noCopy, { notFound: grouped(list.notFound) }) : null);
+    return parts.filter(Boolean).join(c.separator);
+  }
+
+  function keepState(data, me) {
+    var t = data.totals;
+    if (!t) return null;
+    var w = IMPORT_WORDS.card;
+    var trickle = data.trickle || {};
+    var toKeep = t.keepable || 0;
+    var saving = t.saving || 0;
+    var kept = trickle.done || 0;
+    var owner = String(me.ownerName || '').trim() || 'the owner';
+    var by = data.approval && data.approval.by;
+    if (!toKeep && !saving) {
+      var keeping = (data.lists || []).some(function (list) { return list.getMissing; });
+      if (!keeping) return null;
+      var onServer = grouped(t.onServer);
+      return { kind: 'done', line: t.noCopy > 0 ? fill(w.done, { onServer: onServer, noCopy: grouped(t.noCopy) }) : fill(w.doneAll, { onServer: onServer }) };
+    }
+    if (me.outsideMusic === 'Off') return { kind: 'off', line: OUTSIDE_WORDS.Off.plan };
+    if (me.outsideMusic === 'StreamOnly') return cleanOnly(me) ? null : { kind: 'off', line: w.streamOnly };
+    if (me.abilities && me.abilities.addToLibrary === 'SaveOnly') return null;
+    if (!(trickle.perHour > 0)) return { kind: 'off', line: (cleanOnly(me) ? w.keepingOffNoWeb : w.keepingOff) + ' ' + fill(w.keepingOffAsk, { owner: owner }) };
+    if (saving) {
+      var paused = trickle.state === 'paused';
+      var left = t.etaHoursLeft != null && !paused ? IMPORT_WORDS.counts.separator + fill(w.progressEta, { eta: etaWords(t.etaHoursLeft) }) : '';
+      var quiet = !trickle.state || trickle.state === 'running' || trickle.state === 'idle';
+      return { kind: 'progress', line: fill(w.progress, { saving: grouped(saving) }) + left, status: quiet ? '' : trickle.label || '', done: kept, of: kept + saving, paused: paused };
+    }
+    if (t.destination === 'own' && t.spaceLimitBytes > 0 && t.spaceUsedBytes >= t.spaceLimitBytes) {
+      return { kind: 'full', line: fill(w.full, { used: F.bytes(t.spaceUsedBytes), limit: F.bytes(t.spaceLimitBytes), owner: owner }) };
+    }
+    if (data.approval && data.approval.needed) {
+      if (data.approval.askedUtc) {
+        var day = new Date(data.approval.askedUtc).toLocaleDateString('en-US', { month: 'long', day: 'numeric' });
+        return { kind: 'asked', line: fill(w.asked, { approver: by || 'the owner', date: day }) };
+      }
+      return { kind: 'approval', line: fill(w.approval, { approver: by || 'The owner' }), ask: fill(w.ask, { approver: by || 'the owner' }) };
+    }
+    var where = t.destination === 'shared' ? w.shared
+      : t.spaceLimitBytes > 0 ? fill(w.own, { used: F.bytes(t.spaceUsedBytes), limit: F.bytes(t.spaceLimitBytes), roomFor: grouped(t.roomFor) })
+        : w.ownNoLimit;
+    var eta = t.etaHoursIfAll != null ? fill(w.eta, { perHour: grouped(trickle.perHour), eta: etaWords(t.etaHoursIfAll) }) : '';
+    return { kind: 'ready', line: [where, eta].filter(Boolean).join(' '), keepAll: fill(w.keepAll, { n: grouped(toKeep) }) };
+  }
+
+  function keepCard(state, act) {
+    var w = IMPORT_WORDS.card;
+    var button = function (kind, words, look) {
+      return el('button', { class: 'btn' + (look ? ' ' + look : ''), type: 'button', onclick: function () { act(kind, this); } }, words);
+    };
+    var buttons = state.kind === 'ready' ? [button('keep', state.keepAll, 'btn-primary'), button('pick', w.pickLists, 'btn-ghost')]
+      : state.kind === 'approval' ? [button('keep', state.ask, 'btn-primary')]
+        : state.kind === 'progress' ? [button(state.paused ? 'resume' : 'pause', state.paused ? w.resume : w.pause, ''), button('stop', w.stop, 'btn-ghost')]
+          : [];
+    var pct = state.of > 0 ? Math.round((state.done / state.of) * 100) : 0;
+    var node = card(w.title, null, null,
+      el('p', { class: 'imp-keep-line', role: 'status' }, state.line),
+      state.status ? el('div', { class: 'fam-badges' }, badge(state.status, 'warn')) : null,
+      state.kind === 'progress' ? el('div', { class: 'fam-bar', role: 'progressbar', 'aria-label': w.title, 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': pct }, el('span', { style: 'width:' + pct + '%' })) : null,
+      buttons.length ? el('div', { class: 'fam-actions' }, buttons) : null);
+    node.classList.add('imp-keep');
+    return node;
   }
 
   async function viewImport(main) {
-    var reply = await api('GET', '/me/imports');
-    if (!reply.ok) return failed(main, reply);
-    var data = reply.data;
+    var replies = await Promise.all([api('GET', '/me/imports'), api('GET', '/me')]);
+    if (!replies[0].ok) return failed(main, replies[0]);
+    var data = replies[0].data;
+    var me = replies[1].ok ? replies[1].data : {};
+    if (me.outsideMusic) session.outsideMusic = me.outsideMusic;
     var services = (data.services || []).filter(function (s) { return exportUrl(s.exportUrl); });
     var picked = null;
 
-    var grid = el('div', { class: 'imp-svc-grid', role: 'group', 'aria-label': 'Your music service' });
-    var steps = el('ol', { class: 'lfm-steps' });
-    var open = el('a', { class: 'btn btn-primary fam-big', target: '_blank', rel: 'noopener noreferrer', href: 'https://www.tunemymusic.com/' }, F.icon('out'), el('span', null, 'Open TuneMyMusic'));
-    var guide = el('div', { class: 'imp-guide', hidden: true }, steps, open);
+    var grid = el('div', { class: 'imp-svc-grid', role: 'group', 'aria-label': 'Where is your music now?' });
     function drawServices() {
       F.clear(grid);
       services.forEach(function (service) {
@@ -862,36 +1112,36 @@
         grid.appendChild(el('button', {
           type: 'button',
           class: 'imp-svc' + (on ? ' selected' : ''),
-          'aria-pressed': on ? 'true' : 'false',
-          onclick: function () { picked = on ? null : service.id; drawServices(); }
-        }, el('span', { class: 'imp-svc-check', 'aria-hidden': 'true' }, F.icon('check')), el('span', { class: 'imp-svc-name' }, service.name)));
+          'aria-haspopup': 'dialog',
+          'aria-current': on ? 'true' : null,
+          onclick: function () { headsUp(service, opened); }
+        },
+        el('span', { class: 'imp-svc-check', 'aria-hidden': 'true' }, F.icon('check')),
+        F.sprite('b-svc-' + service.id, 'imp-svc-mark'),
+        el('span', { class: 'imp-svc-name' }, service.name)));
       });
-      var service = services.filter(function (s) { return s.id === picked; })[0];
-      guide.hidden = !service;
-      if (!service) return;
-      F.clear(steps);
-      [
-        'Tap Open TuneMyMusic below.',
-        'Tap the ' + service.tile + ' tile and sign in to ' + service.name + '.',
-        'Pick your playlists or Liked songs.',
-        'Export to file, as CSV.',
-        'Come back here and upload the file.'
-      ].forEach(function (step) { steps.appendChild(el('li', null, step)); });
-      open.href = exportUrl(service.exportUrl);
-      open.querySelector('span').textContent = 'Open TuneMyMusic for ' + service.name;
+    }
+    function opened(service) {
+      picked = service.id;
+      drawServices();
+      file.focus();
     }
     drawServices();
 
-    var notice = el('p', { class: 'notice', role: 'status', hidden: !(data.approval && data.lists && data.lists.length) }, approvalLine(data.approval));
+    var notice = el('p', { class: 'notice', role: 'status', hidden: true });
+    var keepSlot = el('div', { class: 'imp-keep-slot' });
+
+    async function reload() {
+      var again = await api('GET', '/me/imports');
+      if (!again.ok) return;
+      data = again.data;
+      drawKeep();
+      drawLists(data.lists || []);
+    }
 
     async function added(answer) {
-      F.toast(answer.message || 'Imported');
-      if (data.approval) {
-        notice.hidden = false;
-        notice.textContent = approvalLine(data.approval);
-      }
-      var again = await api('GET', '/me/imports');
-      if (again.ok) drawLists(again.data.lists || []);
+      F.toast(answer.message || 'Your list is in');
+      await reload();
     }
 
     var file = el('input', { class: 'set-input', type: 'file', id: 'fam-imp-file', accept: '.csv,.txt,.json,.zip,text/csv,text/plain,application/json,application/zip' });
@@ -928,32 +1178,93 @@
       text.value = '';
       name.value = '';
       added(r.data);
-    } }, 'Import the list');
+    } }, 'Add the list');
 
     var lists = el('ul', { class: 'fam-list' });
     var listsCard = card('Your lists', 'What Octo has of each list you brought in.', null, lists);
+
+    function mayKeep() {
+      return me.outsideMusic !== 'Off' && me.outsideMusic !== 'StreamOnly' && !(me.abilities && me.abilities.addToLibrary === 'SaveOnly') && !!(data.trickle && data.trickle.perHour > 0);
+    }
+
+    function listSwitch(list, action, words, on) {
+      var sw = switchControl(!!on, words + ', ' + list.name, async function () {
+        sw.input.disabled = true;
+        var r = await api('POST', '/me/imports/' + encodeURIComponent(list.id) + '/' + action, { on: sw.input.checked });
+        sw.input.disabled = false;
+        if (!r.ok) {
+          sw.input.checked = !sw.input.checked;
+          return F.toast((r.data && r.data.message) || F.errorOf(r), true);
+        }
+        if (r.data && r.data.message) F.toast(r.data.message);
+        await reload();
+      });
+      return el('span', { class: 'fam-inline-switch' }, el('span', { class: 'fam-row-meta' }, words), sw.node);
+    }
+
+    function listSwitches(list) {
+      if (!data.totals || list.gone || !list.matchedUtc) return null;
+      var side = el('div', { class: 'fam-row-side imp-list-switches' });
+      if (me.outsideMusic !== 'Off' && !cleanOnly(me)) side.appendChild(listSwitch(list, 'stream', IMPORT_WORDS.switches.stream, list.streamWithoutDownloading));
+      if (mayKeep()) side.appendChild(listSwitch(list, 'get-missing', IMPORT_WORDS.switches.keep, list.getMissing));
+      return side.childNodes.length ? side : null;
+    }
+
     function drawLists(rows) {
       F.clear(lists);
       if (!rows.length) {
-        lists.appendChild(el('li', { class: 'fam-quiet' }, 'Nothing imported yet.'));
+        lists.appendChild(el('li', { class: 'fam-quiet' }, 'No lists yet.'));
         return;
       }
       rows.forEach(function (list) {
-        lists.appendChild(el('li', { class: 'fam-row' },
+        lists.appendChild(el('li', { class: 'fam-row stack' },
           el('span', { class: 'fam-row-ico', 'aria-hidden': 'true' }, F.icon('playlist')),
           el('div', { class: 'fam-row-main' },
             el('div', { class: 'fam-row-title' }, list.name),
-            el('div', { class: 'fam-row-meta' }, list.have + ' in the library · ' + list.missing + ' missing'))));
+            el('div', { class: 'fam-row-meta' }, countsLine(cleanOnly(me) ? Object.assign({}, list, { streamWithoutDownloading: false }) : list))),
+          listSwitches(list)));
       });
     }
+
+    async function keepAct(kind, button) {
+      if (kind === 'pick') {
+        var first = lists.querySelector('.imp-list-switches input[aria-label^="Keep copies"]');
+        if (first) first.focus();
+        else listsCard.scrollIntoView({ block: 'start' });
+        return;
+      }
+      button.disabled = true;
+      var r = kind === 'pause' || kind === 'resume'
+        ? await api('POST', '/me/imports/pause', { paused: kind === 'pause' })
+        : await api('POST', '/me/imports/get-missing', { on: kind === 'keep' });
+      button.disabled = false;
+      var words = (r.data && r.data.message) || (r.ok ? '' : F.errorOf(r));
+      if (words) F.toast(words, !r.ok);
+      await reload();
+    }
+
+    function drawKeep() {
+      var state = keepState(data, me);
+      F.clear(keepSlot);
+      if (state) keepSlot.appendChild(keepCard(state, keepAct));
+      var rows = data.lists || [];
+      var waits = !!state && (state.kind === 'approval' || state.kind === 'asked') && rows.length > 0;
+      var web = !cleanOnly(me) && me.outsideMusic !== 'Off' && rows.some(function (list) { return list.streamWithoutDownloading; });
+      notice.hidden = !waits;
+      notice.textContent = waits ? approvalLine(data.approval, web) : '';
+    }
+
+    drawKeep();
     drawLists(data.lists || []);
 
     F.clear(main);
     F.append(main, [
-      pageHeader('playlist', 'Import', 'Bring your playlists and liked songs from any music service.'),
+      pageHeader('playlist', 'Bring your music', 'Bring your playlists and liked songs from any music service.'),
       data.libraryProblem ? el('p', { class: 'notice notice-warn' }, data.libraryProblem) : null,
       notice,
-      card('Get my music', 'TuneMyMusic exports your music from any service to a file for free. Pick your service for the steps.', null, grid, guide),
+      cleanOnly(me) && me.outsideMusic !== 'Off' ? el('p', { class: 'notice', role: 'status' }, IMPORT_WORDS.notes.kid) : null,
+      keepSlot,
+      card('Where is your music now?', 'Pick the service your playlists and liked songs are in. Octo shows the steps before anything opens.', null, grid),
       card('Upload the file', 'The CSV or TXT file TuneMyMusic made. On a phone it is in your Downloads.', null,
         el('div', { class: 'fam-form' }, el('label', { class: 'fam-label', for: 'fam-imp-file' }, 'File', file), upload)),
       card('Paste a list', 'One song a line, written Artist - Title.', null,
@@ -1159,17 +1470,21 @@
     var replies = await Promise.all([api('GET', '/me'), api('GET', '/me/login')]);
     if (!replies[0].ok) return failed(main, replies[0]);
     var password = passwordCard();
+    var getOcto = getOctoCard();
     F.clear(main);
     F.append(main, [
       pageHeader('key', 'Account', 'Your login for every app, your password, your Last.fm and ListenBrainz scrobbles, and where your notifications go.'),
       replies[1].ok ? loginCard(replies[1].data, function () { focusPassword(password); }) : null,
       password,
       handOverCard(),
+      getOcto,
       lastFmCard(),
       listenBrainzCard(),
-      ntfyCard(replies[0].data)
+      ntfyCard(replies[0].data),
+      replies[0].data.mayLeave === true ? leaveCard(replies[0].data) : null
     ]);
     if (/[?&]password/.test(location.hash)) focusPassword(password);
+    if (/[?&]get(?:&|$)/.test(location.hash)) getOcto.scrollIntoView({ block: 'start' });
   }
 
   function focusPassword(card) {
@@ -1191,6 +1506,58 @@
       el('p', { class: 'fam-where-uses' }, F.icon('qr'),
         el('span', null, 'Open the Octo app on a device that is already signed in and choose ', el('strong', null, 'Sign in on another device'), '. It shows a QR code: scan it on the new device and allow it, and the new device is signed in without typing.')),
       el('p', { class: 'fam-help' }, 'This page cannot show that code: it never holds your password.'));
+  }
+
+  function getOctoCard() {
+    return card('Get the Octo app', 'Sign in with your username and password.', null,
+      window.OctoApps ? el('div', { class: 'fam-gap' }, F.getOcto()) : null);
+  }
+
+  function leaveCard(me) {
+    return card('Leave the family', 'Your login stops working on every app and device.', null,
+      el('div', { class: 'fam-actions' },
+        el('button', { class: 'btn btn-ghost btn-danger', type: 'button', onclick: function () { leaveSheet(me); } }, 'Leave the family')));
+  }
+
+  function leaveSheet(me) {
+    var owner = String(me.ownerName || '').trim() || 'the owner';
+    var confirmInput = el('input', { class: 'set-input', id: 'confirm-leave', autocapitalize: 'none', spellcheck: 'false', autocomplete: 'off' });
+    var error = el('p', { class: 'field-error', role: 'alert' });
+    var cancel = el('button', { class: 'btn btn-ghost', type: 'button', onclick: F.closeSheet }, 'Cancel');
+    var button = el('button', { class: 'btn btn-primary btn-destructive', type: 'submit', form: 'leave-family', disabled: true }, 'Leave the family');
+    var matches = function () { return confirmInput.value.trim().toLowerCase() === String(me.username).toLowerCase(); };
+    confirmInput.addEventListener('input', function () { button.disabled = !matches(); });
+    var form = el('form', { class: 'fam-form', id: 'leave-family', onsubmit: async function (e) {
+      e.preventDefault();
+      if (!matches()) return;
+      error.textContent = '';
+      button.disabled = true;
+      cancel.disabled = true;
+      var r = await api('POST', '/me/leave', { confirm: confirmInput.value.trim() });
+      cancel.disabled = false;
+      if (r.status === 204 || r.status === 202 || r.status === 401 || (r.data && r.data.code === 'not_member')) {
+        F.closeSheet();
+        session = null;
+        location.hash = '';
+        renderSignIn('You left the family on ' + location.host + '.');
+        return;
+      }
+      button.disabled = false;
+      var refused = r.status === 503 ? 'Octo couldn’t finish that. Nothing is lost; try again.' : F.errorOf(r);
+      if (!stillOpen(sheet, form)) return F.toast(refused, true);
+      error.textContent = refused;
+      if (r.status === 503) button.textContent = 'Try again';
+    } },
+    el('ul', { class: 'fam-lines' },
+      el('li', null, 'Your login stops working on every app and device.'),
+      el('li', null, 'Your playlists, likes and imported lists are deleted. Requests still waiting are canceled.'),
+      el('li', null, 'Octo stops keeping copies for you.'),
+      el('li', null, 'Songs only you added stay with ' + owner + '.'),
+      el('li', null, 'The owner can invite you again, but what is deleted does not come back.')),
+    el('label', { class: 'fam-label', for: 'confirm-leave' }, 'Type ' + me.username + ' to confirm', confirmInput),
+    error);
+    var sheet = F.openSheet('Leave the family?', form, { foot: [cancel, button] });
+    confirmInput.focus();
   }
 
   function randomTopic() {
@@ -1456,7 +1823,7 @@
     var addButton = function (words) {
       return el('button', { class: 'btn btn-primary', type: 'button', onclick: addMemberSheet }, F.icon('plus'), words);
     };
-    var parts = [pageHeader('users', 'Members', 'Everyone you share your music with. Add someone, send them their link, and choose what they can do.', addButton('Add member'))];
+    var parts = [pageHeader('users', 'Members', 'Everyone you share your music with. Add someone, send them their link, and choose what they can do.', addButton('Add someone'))];
     if (!session.publicUrl) parts.push(addressNotice(function () { route(); }));
     if (session.links === 'Copy' && session.linksMessage) {
       parts.push(el('div', { class: 'notice notice-warn', role: 'status' }, session.linksMessage));
@@ -1478,16 +1845,62 @@
           'Kid profiles cannot tell whether those are clean. Octo can look them up and mark them.'),
         mark));
     }
+    var grid = null;
     if (!members.length) {
       parts.push(card(null, null, null, empty('users', 'No one yet. Add the first member of your family: they get a link to choose a password, then sign in on any app.',
-        addButton('Add the first member'))));
+        addButton('Add someone'))));
     } else {
-      parts.push(el('div', { class: 'fam-grid two' }, members.map(function (m) {
-        return memberCard(m, devices.filter(function (d) { return d.username.toLowerCase() === m.username.toLowerCase(); }));
-      })));
+      grid = el('div', { class: 'fam-grid two' }, memberCards(members, devices));
+      parts.push(grid);
     }
     F.clear(main);
     F.append(main, parts);
+    watchRemovals(main, grid, !!grid && anyRemoving(members));
+  }
+
+  var membersPoll = null;
+
+  function anyRemoving(members) {
+    return members.some(function (m) { return m.removing; });
+  }
+
+  function memberCards(members, devices) {
+    return members.map(function (m) {
+      var node = memberCard(m, devices.filter(function (d) { return d.username.toLowerCase() === m.username.toLowerCase(); }));
+      node.setAttribute('data-member', m.username.toLowerCase());
+      return node;
+    });
+  }
+
+  function watchRemovals(main, grid, again) {
+    clearTimeout(membersPoll);
+    membersPoll = again ? setTimeout(function () { refreshMembers(main, grid); }, 5000) : null;
+  }
+
+  async function refreshMembers(main, grid) {
+    membersPoll = null;
+    var shown = function () { return currentView() === 'members' && main.isConnected && main.contains(grid); };
+    if (!shown()) return;
+    var replies = await Promise.all([api('GET', '/members'), api('GET', '/devices')]);
+    if (!shown()) return;
+    if (!replies[0].ok) return watchRemovals(main, grid, true);
+    var members = replies[0].data;
+    if (!members.length) return viewMembers(main);
+    var devices = replies[1].ok ? replies[1].data : [];
+    var old = {};
+    Array.prototype.slice.call(grid.children).forEach(function (node) { old[node.getAttribute('data-member')] = node; });
+    memberCards(members, devices).forEach(function (fresh) {
+      var key = fresh.getAttribute('data-member');
+      var was = old[key];
+      delete old[key];
+      if (!was) grid.appendChild(fresh);
+      else if (!was.querySelector('details[open]') && !was.contains(document.activeElement)) {
+        grid.insertBefore(fresh, was);
+        was.remove();
+      }
+    });
+    Object.keys(old).forEach(function (key) { old[key].remove(); });
+    watchRemovals(main, grid, anyRemoving(members));
   }
 
   async function viewFamilyOff(main) {
@@ -1515,6 +1928,10 @@
     F.append(main, parts);
   }
 
+  function mayRemove(m) {
+    return String(m.username).toLowerCase() !== String(session.username).toLowerCase() && (session.role === 'Owner' || m.role !== 'CoAdmin');
+  }
+
   function memberCard(m, devices) {
     var limit = m.storageLimitGb > 0 ? m.storageLimitGb * 1e9 : 0;
     var badges = [badge(ROLE_WORDS[m.role] || m.role, 'accent')];
@@ -1524,12 +1941,13 @@
     if (m.needsPassword) badges.push(badge('Needs a new password', 'warn'));
     if (m.playingNow) badges.push(badge('Playing now', 'good'));
     if (m.pendingRequests) badges.push(badge(m.pendingRequests + (m.pendingRequests === 1 ? ' request waiting' : ' requests waiting'), 'warn'));
+    if (m.removing) badges.push(badge('Being removed', 'warn'));
     var more = el('details', { class: 'fam-more' },
       el('summary', { class: 'btn btn-sm btn-ghost', 'aria-label': 'More for ' + m.displayName }, 'More', F.icon('caretDown')),
       el('div', { class: 'fam-more-menu' },
         el('button', { type: 'button', onclick: function () { suspend(m); } }, m.suspended ? 'Resume listening' : 'Pause listening'),
         el('button', { type: 'button', onclick: function () { repair(m); } }, 'Repair their account'),
-        el('button', { type: 'button', class: 'fam-danger', onclick: function () { removeSheet(m); } }, 'Remove from the family')));
+        mayRemove(m) ? el('button', { type: 'button', class: 'fam-danger', onclick: function () { removeSheet(m); } }, 'Remove from the family') : null));
     return el('section', { class: 'info-card fam-card fam-member' },
       el('div', { class: 'fam-member-head' },
         F.avatar(m.displayName, 'fam-avatar-lg'),
@@ -1538,7 +1956,10 @@
           el('div', { class: 'fam-row-meta' }, m.username + ' · ' + m.devices + (m.devices === 1 ? ' device' : ' devices')),
           el('div', { class: 'fam-badges' }, badges))),
       meter(m.storageUsedBytes, limit, 'Their library'),
-      el('div', { class: 'fam-actions' },
+      m.removeProblem && !m.removing ? el('div', { class: 'fam-actions' },
+        el('span', { class: 'fam-row-meta fam-bad-text' }, 'Removing stopped: ' + m.removeProblem),
+        el('button', { class: 'btn btn-sm', type: 'button', onclick: function () { removeSheet(m); } }, 'Try again')) : null,
+      m.removing ? null : el('div', { class: 'fam-actions' },
         el('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: function () { editMemberSheet(m); } }, 'Edit'),
         el('button', { class: 'btn btn-sm', type: 'button', onclick: function () { memberDevicesSheet(m, devices); } }, 'Devices'),
         m.joined
@@ -1702,7 +2123,7 @@
     rowsCard([setRow('Allow listening away from home', 'On by default. Off keeps their links and apps to your home network.', away.node)]),
     el('div', { class: 'fam-label' }, 'Shared music they see', libraries),
     error);
-    F.openSheet('Add member', form, { side: true, sub: 'They get a link to choose a password, then sign in on any app.', foot: [el('button', { class: 'btn btn-ghost', type: 'button', onclick: F.closeSheet }, 'Cancel'), submit] });
+    F.openSheet('Add someone', form, { side: true, sub: 'They get a link to choose a password, then sign in on any app.', foot: [el('button', { class: 'btn btn-ghost', type: 'button', onclick: F.closeSheet }, 'Cancel'), submit] });
     displayName.focus();
   }
 
@@ -1803,14 +2224,23 @@
       ['delete', 'Delete them', 'Songs only they had go to Octo’s trash.']
     ];
     var help = el('p', { class: 'fam-help' }, choices[0][2]);
+    var cancel = el('button', { class: 'btn btn-ghost', type: 'button', onclick: F.closeSheet }, 'Cancel');
     var form = el('form', { class: 'fam-form', id: 'remove-member', onsubmit: async function (e) {
       e.preventDefault();
       button.disabled = true;
+      cancel.disabled = true;
       var r = await api('DELETE', '/members/' + encodeURIComponent(m.username), { confirm: confirmInput.value.trim(), files: files, keepAccount: keepAccount.input.checked });
       button.disabled = false;
-      if (!r.ok) { error.textContent = F.errorOf(r); return; }
-      F.closeSheet();
-      F.toast(m.displayName + ' was removed');
+      cancel.disabled = false;
+      var refused = r.status === 503 ? 'Octo couldn’t finish that. Nothing is lost; try again.' : !r.ok && r.status !== 404 ? F.errorOf(r) : '';
+      if (refused && !stillOpen(sheet, form)) return F.toast(refused, true);
+      if (refused) {
+        error.textContent = refused;
+        if (r.status === 503) button.textContent = 'Try again';
+        return;
+      }
+      if (stillOpen(sheet, form)) F.closeSheet();
+      F.toast(r.status === 202 ? 'Still moving ' + m.displayName + '’s songs. They’ll be off the list when it’s done.' : m.displayName + ' is no longer in the family.');
       refreshFamily();
     } },
     el('div', { class: 'fam-label' }, 'Their songs', segmented(choices.map(function (c) { return [c[0], c[1]]; }), files, function (v) {
@@ -1820,7 +2250,7 @@
     rowsCard([setRow('Keep their account and password', 'Their apps keep signing in with the password they chose, outside the family. Off deletes their account.', keepAccount.node)]),
     el('label', { class: 'fam-label', for: 'confirm-name' }, 'Type ' + m.username + ' to confirm', confirmInput),
     error);
-    F.openSheet('Remove ' + m.displayName + '?', form, { sub: 'Their devices, family settings and own library are removed. Shared music is not touched.', foot: [el('button', { class: 'btn btn-ghost', type: 'button', onclick: F.closeSheet }, 'Cancel'), button] });
+    var sheet = F.openSheet('Remove ' + m.displayName + '?', form, { sub: 'Their devices, family settings and own library are removed. Shared music is not touched.', foot: [cancel, button] });
     confirmInput.focus();
   }
 
@@ -1978,9 +2408,9 @@
   }
 
   // ── The invite popup ─────────────────────────────────────────────────────────────────
-  // Who it is for and how long the link works at the top; where they will use it (anywhere or
-  // at home); the QR code on a raised panel on the left, and the link and what happens next,
-  // numbered, on the right (stacked on narrow screens); and a footer with Done.
+  // Who it is for and how long the link works at the top; whether they listen away from home;
+  // the two ways side by side (stacked on narrow screens), the QR code for someone here and the
+  // link for someone somewhere else; what happens next; and a footer with Done.
 
   function doneButton() {
     return el('button', { class: 'btn btn-primary fam-done', type: 'button', onclick: F.closeSheet }, 'Done');
@@ -1997,19 +2427,24 @@
     F.append(pop.sub, [el('span', { class: 'fam-sub-ico', 'aria-hidden': 'true' }, F.icon(icon || 'clock'))].concat(parts));
   }
 
-  // A numbered way to use the link.
-  function way(n, title, content) {
-    return el('section', { class: 'fam-way' },
-      el('h3', { class: 'fam-way-title' }, el('span', { class: 'fam-way-n', 'aria-hidden': 'true' }, String(n)), title),
-      content);
+  function way(title, content) {
+    return el('section', { class: 'fam-way' }, el('h3', { class: 'fam-way-title' }, title), content);
   }
 
-  // The QR code on its raised panel, with its step label and caption.
-  function qrPanel(link, caption) {
+  function qrPanel(link, name) {
     return el('figure', { class: 'fam-qr-panel' },
-      el('h3', { class: 'fam-way-title' }, el('span', { class: 'fam-way-n', 'aria-hidden': 'true' }, '1'), 'Scan'),
+      el('h3', { class: 'fam-way-title' }, name + ' is here with you'),
       F.qrCard(link),
-      el('figcaption', null, caption));
+      el('figcaption', null, name + ' scans this with their phone camera.'));
+  }
+
+  function farPanel(answer, choice, link, name, regenerate) {
+    var row = F.linkRow(link, 'Copy the link', { title: 'Join my Octo family', text: 'Your sign-in link for Octo:' });
+    var line = function (words) { return el('p', { class: 'fam-pop-line' }, words); };
+    if (choice !== 'home') return way(name + ' is somewhere else', [line('Send this link in a message.'), row]);
+    if (answer.awayAllowed === false) return way('Send ' + name + ' a link', [line(name + ' can listen only on your home Wi-Fi, so this link works there.'), row]);
+    if (answer.anywhereAvailable) return way('Send ' + name + ' a link', [line('It opens only on your home Wi-Fi. Pick “Yes, anywhere” to send one that works from anywhere.'), row]);
+    return way('Send ' + name + ' a link', [line('It opens only on your home Wi-Fi.'), row, addressBlock(regenerate)]);
   }
 
   // A grey stand-in for the QR code and the link while Octo answers.
@@ -2042,8 +2477,8 @@
 
   var whereCount = 0;
 
-  // Where the link or address is for: two equal options, Anywhere and At home, the chosen one
-  // filled with a check, and one line under them saying what it uses. Anywhere is hidden for
+  // Whether they listen away from home: two equal options, Yes, anywhere and Only at home, the
+  // chosen one filled with a check, and one line under them saying what it uses. Anywhere is hidden for
   // someone who may not listen away; without an outside address it stays choosable, marked
   // with an info icon, and asks for one.
   function linkChoice(answer, choice, onPick, forName) {
@@ -2052,7 +2487,8 @@
       F.icon(choice === 'anywhere' ? 'globe' : 'house'),
       el('span', null, choice === 'anywhere'
         ? (answer.anywhereAvailable ? 'Uses ' + answer.publicUrl : 'Needs your outside address first')
-        : 'Uses your home network (' + hostOf(homeBase) + ')'));
+        : answer.awayAllowed === false ? 'Uses your home network (' + hostOf(homeBase) + ')'
+          : forName + '’s link and app use your home address, so they work only on your home Wi-Fi.'));
     if (answer.awayAllowed === false) {
       return el('div', { class: 'fam-where-wrap' },
         el('p', { class: 'fam-choice-note' }, F.icon('house'),
@@ -2060,7 +2496,7 @@
         uses);
     }
     var id = 'fam-where-' + (++whereCount);
-    var options = [['anywhere', 'Anywhere', 'globe'], ['home', 'At home', 'house']];
+    var options = [['anywhere', 'Yes, anywhere', 'globe'], ['home', 'Only at home', 'house']];
     var buttons = [];
     var group = el('div', { class: 'fam-where', role: 'radiogroup', 'aria-labelledby': id });
     options.forEach(function (option, i) {
@@ -2093,24 +2529,20 @@
       group.appendChild(button);
     });
     return el('div', { class: 'fam-where-wrap' },
-      el('p', { class: 'fam-where-label', id: id }, forName ? 'Where will they use it?' : 'Where will you use it?'),
+      el('p', { class: 'fam-where-label', id: id }, 'Will ' + forName + ' listen away from home too?'),
       group,
       uses);
   }
 
-  // What the "At home only" choice, or a missing outside address, means, above the QR code.
-  function homeNote(answer, choice, regenerate) {
-    if (choice === 'anywhere' && !answer.anywhereAvailable) {
-      return el('section', { class: 'fam-needs-address' },
-        el('h3', { class: 'fam-needs-title' }, F.icon('globe'), 'Set your outside address first'),
-        el('p', { class: 'fam-help' }, 'Links that work anywhere use the address people reach Octo at from outside, through your reverse proxy or tunnel.'),
-        session.owner
-          ? el('div', { class: 'fam-stack' },
-            el('div', null, el('a', { class: 'btn btn-sm', href: dashboardLink(OUTSIDE_ADDRESS), target: '_blank', rel: 'noopener' }, F.icon('out'), 'Set it on Music server')),
-            addressField(function (url, words) { if (url && regenerate) regenerate(words); }))
-          : el('p', { class: 'fam-help' }, 'Ask whoever runs this server to set its outside address.'));
-    }
-    return null;
+  function addressBlock(regenerate) {
+    return el('section', { class: 'fam-needs-address' },
+      el('h3', { class: 'fam-needs-title' }, F.icon('globe'), 'Set your outside address first'),
+      el('p', { class: 'fam-help' }, 'Links that work anywhere use the address people reach Octo at from outside, through your reverse proxy or tunnel.'),
+      session.owner
+        ? el('div', { class: 'fam-stack' },
+          el('div', null, el('a', { class: 'btn btn-sm', href: dashboardLink(OUTSIDE_ADDRESS), target: '_blank', rel: 'noopener' }, F.icon('out'), 'Set it on Music server')),
+          addressField(function (url, words) { if (url && regenerate) regenerate(words); }))
+        : el('p', { class: 'fam-help' }, 'Ask whoever runs this server to set its outside address.'));
   }
 
   function pickDefault(answer) {
@@ -2153,22 +2585,21 @@
       if (!choice || (choice === 'anywhere' && data.awayAllowed === false)) choice = pickDefault(data);
       subLine(pop, [lifetime(data.inviteDays)]);
       var link = (data.links && data.links[choice]) || data.inviteLink;
+      var regenerate = function (words) { flash = words; load(); };
       var top = el('div', { class: 'fam-pop-top' },
         linkChoice(data, choice, function (v) { choice = v; draw(current); }, name),
         flash ? el('p', { class: 'inline-note ok' }, F.icon('check'), flash) : null);
       flash = null;
-      var needs = homeNote(data, choice, function (words) { flash = words; load(); });
       F.clear(pop.body);
       if (choice === 'anywhere' && !data.anywhereAvailable) {
-        F.append(pop.body, [top, needs]);
+        F.append(pop.body, [top, addressBlock(regenerate)]);
         return;
       }
-      F.append(pop.body, [top, needs, el('div', { class: 'fam-pair' },
-        qrPanel(link, name + ' scans this with their phone'),
-        el('div', { class: 'fam-pair-info' },
-          way(2, 'Or send ' + name + ' this link',
-            F.linkRow(link, 'Copy the link', { title: 'Join my Octo family', text: 'Your sign-in link for Octo:' })),
-          way(3, 'Then', el('p', { class: 'fam-pop-line' }, name + ' picks a password, then signs in on any app.'))))]);
+      F.append(pop.body, [top,
+        el('div', { class: 'fam-pair' }, qrPanel(link, name), el('div', { class: 'fam-pair-info' }, farPanel(data, choice, link, name, regenerate))),
+        el('p', { class: 'fam-pop-line' }, reset
+          ? name + ' picks a new password, then signs in again on each app.'
+          : name + ' picks a name and password, gets the Octo app, then sees how to bring their music.')]);
     }
 
     async function load() {
