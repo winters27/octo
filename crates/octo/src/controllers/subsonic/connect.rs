@@ -168,6 +168,10 @@ pub async fn leave(State(state): State<AppState>, req: Request) -> AppResult {
     Ok(ok(&state, json!({ "ok": true })))
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "the error is the answer itself, sent at once"
+)]
 async fn signed_in(state: &AppState, req: Request) -> Result<(SubsonicCall, ConnectSession), Response> {
     let call = SubsonicCall::read(state, req).await?;
     if call.incoming.body.len() > BODY_MAX {
@@ -180,6 +184,10 @@ async fn signed_in(state: &AppState, req: Request) -> Result<(SubsonicCall, Conn
 /// Who is asking, from which device. `fresh` checks the sign-in with Navidrome itself (the
 /// event stream, once per connection); otherwise the cached check answers, as every request
 /// during playback would otherwise ask Navidrome again.
+#[allow(
+    clippy::result_large_err,
+    reason = "the error is the answer itself, sent at once"
+)]
 pub(crate) async fn connect_caller(
     state: &AppState,
     call: &SubsonicCall,
@@ -233,6 +241,10 @@ pub(crate) async fn connect_caller(
     })
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "the error is the answer itself, sent at once"
+)]
 async fn octo_account(state: &AppState, call: &SubsonicCall) -> Result<(String, Option<String>), Response> {
     let bearer = extract_bearer_header(call.headers());
     let ip = call
@@ -254,6 +266,10 @@ async fn octo_account(state: &AppState, call: &SubsonicCall) -> Result<(String, 
     }
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "the error is the answer itself, sent at once"
+)]
 async fn navidrome_account(state: &AppState, call: &SubsonicCall, fresh: bool) -> Result<String, Response> {
     if fresh {
         if let Some(refused) = check_caller(state, call).await {
@@ -286,7 +302,10 @@ fn printable(text: &str, max: usize) -> bool {
     !text.is_empty() && text.len() <= max && text.chars().all(|c| c == ' ' || c.is_ascii_graphic())
 }
 
-#[allow(clippy::result_large_err)]
+#[allow(
+    clippy::result_large_err,
+    reason = "the error is the answer itself, sent at once"
+)]
 fn body_of<T: DeserializeOwned>(state: &AppState, call: &SubsonicCall) -> Result<T, Response> {
     serde_json::from_slice(&call.incoming.body)
         .map_err(|error| failed(state, 10, &format!("Octo could not read this request: {error}")))
