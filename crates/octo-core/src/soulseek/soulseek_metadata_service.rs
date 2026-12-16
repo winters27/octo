@@ -984,7 +984,10 @@ mod tests {
         assert!(changed.video_artists.is_empty());
         assert_eq!(changed.artists, ["A", "B"]);
         changed.isrc = Some("USUM72214829".into());
-        assert_eq!(changed.credit_recording(), DeezerRecording::new(None, Some("USUM72214829")));
+        assert_eq!(
+            changed.credit_recording(),
+            DeezerRecording::new(None, Some("USUM72214829"))
+        );
     }
 
     #[test]

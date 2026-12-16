@@ -577,8 +577,14 @@ async fn the_track_search_remembers_each_hit_and_its_explicit_word() {
         .expect("remembered");
     assert_eq!(dracula.explicit_content, Some(explicit_status::EXPLICIT));
     assert_eq!(dracula.album_id, Some(5));
-    assert_eq!(rows[0].recording, DeezerRecording::new(Some(11), Some("USUM72214829")));
-    assert_eq!(rows[1].recording, DeezerRecording::new(Some(12), Some("USUM72214830")));
+    assert_eq!(
+        rows[0].recording,
+        DeezerRecording::new(Some(11), Some("USUM72214829"))
+    );
+    assert_eq!(
+        rows[1].recording,
+        DeezerRecording::new(Some(12), Some("USUM72214830"))
+    );
     assert_eq!(dracula.recording, rows[0].recording);
     let borderline = h
         .service

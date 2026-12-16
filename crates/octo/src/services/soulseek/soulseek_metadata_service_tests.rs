@@ -487,7 +487,10 @@ async fn get_album_populates_songs_with_album_id_and_registry_ids() {
         assert_eq!(routing.album.as_deref(), Some("Test Album"));
     }
 
-    assert_eq!(h.lookup(&album.songs[0].id).deezer_recording, DeezerRecording::new(Some(19), None));
+    assert_eq!(
+        h.lookup(&album.songs[0].id).deezer_recording,
+        DeezerRecording::new(Some(19), None)
+    );
     assert_eq!(album.songs[0].duration, Some(180));
     assert_eq!(album.songs[0].track, Some(1));
 }
