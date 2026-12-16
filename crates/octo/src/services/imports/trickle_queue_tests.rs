@@ -512,3 +512,20 @@ fn put_back_music_db_uses_short_backoff_and_persists_wait_count() {
     assert_eq!(queue.retry("alice", &["a"]), 1);
     assert_eq!(queue.get("alice", "a").expect("a").music_db_waits, 0);
 }
+
+/// Fails without the change: one person's open songs could only be read by copying every job.
+#[test]
+fn open_keys_are_one_persons_queued_and_running_songs() {
+    let queue = TrickleQueue::default();
+    queue.add("alice", [song("a"), song("b"), song("c")].iter());
+    queue.add("bob", [song("d")].iter());
+    queue.update("alice", "c", |job| {
+        job.state = import_track_states::DONE.to_string();
+    });
+    let running = queue.take_next_where(|job| job.key == "b").expect("b starts");
+    assert_eq!(running.key, "b");
+    assert_eq!(
+        queue.open_keys_of("ALICE"),
+        HashSet::from(["a".to_string(), "b".to_string()])
+    );
+}

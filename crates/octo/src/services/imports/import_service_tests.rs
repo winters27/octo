@@ -1606,3 +1606,139 @@ async fn likes_that_wait_for_a_sign_in_say_so() {
     assert!(rig.service.likes().wants_sign_in("bob"));
     assert!(keeper.ids_given().is_empty());
 }
+
+/// Fails without the change: a deleted account only lost its likes, so its lists, queued
+/// songs, pause and the import caches stayed, and the trickle went on fetching for it.
+#[tokio::test]
+async fn forgetting_a_person_leaves_nothing_of_theirs_and_fetches_nothing_more() {
+    let rig = rig().await;
+    rig.service.hold_everything_of("alice");
+    rig.service.hold_everything_of("bob");
+    assert_eq!(
+        rig.service.held_of("alice"),
+        [
+            "lists",
+            "queue",
+            "paused",
+            "likes",
+            "songs",
+            "rematch",
+            "learning",
+            "dirty_playlists",
+            "playlist_retries"
+        ]
+    );
+    rig.queue
+        .add("carol", [song("carol-1", "Teardrop", "Massive Attack", 330)].iter());
+
+    rig.service.forget_person("ALICE").await;
+    rig.service.forget_person("carol").await;
+
+    assert_eq!(rig.service.held_of("alice"), Vec::<&str>::new());
+    assert_eq!(rig.service.held_of("bob").len(), 9, "Bob keeps all of his");
+    assert!(rig.queue.snapshot(Some("carol")).is_empty());
+    assert!(
+        !rig.trickle.tick().await,
+        "Bob is paused and nothing of Alice's or Carol's is left to start"
+    );
+}
+
+/// Fails without the change: nothing counted the songs of a person's lists that cannot play
+/// yet, each once, by what the server lets them do.
+#[tokio::test]
+async fn songs_waiting_counts_each_song_that_cannot_play_yet_once() {
+    use octo_core::settings::OutsideMusic;
+
+    let rig = rig().await;
+    let missing = |key: &str| ImportTrack {
+        key: key.into(),
+        title: format!("Song {key}"),
+        artist: "Artist".into(),
+        ..Default::default()
+    };
+    let have = |key: &str| ImportTrack {
+        library_id: Some(format!("nd-{key}")),
+        ..missing(key)
+    };
+    let list = |owner: &str, id: &str, tracks: Vec<ImportTrack>, streaming: bool| ImportList {
+        id: id.into(),
+        owner: owner.into(),
+        name: id.into(),
+        source: import_sources::FILE.into(),
+        tracks,
+        stream_without_downloading: streaming,
+        ..Default::default()
+    };
+    rig.store
+        .save(list("alice", "file-a", vec![missing("k1"), missing("k2"), have("k3")], false));
+    rig.store
+        .save(list("alice", "file-b", vec![missing("k1"), missing("k4")], false));
+    rig.store
+        .save(list("alice", "file-c", vec![missing("k4"), missing("k5")], true));
+    rig.store.save(list("bob", "file-d", vec![missing("k6")], false));
+
+    assert_eq!(rig.service.list_count("ALICE"), 3);
+    assert_eq!(
+        rig.service.songs_waiting("alice"),
+        2,
+        "k1 once and k2; k3 is here, k4 and k5 play from the web"
+    );
+    rig.queue.add("alice", [missing("k2")].iter());
+    assert_eq!(rig.service.songs_waiting("alice"), 1, "k2 is being kept");
+
+    let mut settings = (*rig.service.settings.current()).clone();
+    settings.imports.songs_per_hour = 0;
+    rig.service.settings.set(settings.clone());
+    assert_eq!(rig.service.songs_waiting("alice"), 2, "nothing is kept at 0 an hour");
+    settings.imports.songs_per_hour = 20;
+    settings.subsonic.outside_music = OutsideMusic::StreamOnly;
+    rig.service.settings.set(settings.clone());
+    assert_eq!(
+        rig.service.songs_waiting("alice"),
+        2,
+        "no copies are kept while the server only streams"
+    );
+    settings.subsonic.outside_music = OutsideMusic::Off;
+    rig.service.settings.set(settings);
+    assert_eq!(
+        rig.service.songs_waiting("alice"),
+        0,
+        "nothing can be done while outside music is off"
+    );
+    assert_eq!(rig.service.songs_waiting("nobody"), 0);
+}
+
+/// Fails without the change: a song queued for an account that only saves counted as on its
+/// way, though the trickle never keeps it for them.
+#[tokio::test]
+async fn songs_queued_for_an_account_that_only_saves_still_wait() {
+    use crate::services::family::test_support::{World, member};
+    use crate::services::imports::ImportFamily;
+    use octo_core::family::abilities::Preset;
+
+    let rig = rig().await;
+    let angel = song("k1", "Angel", "Massive Attack", 379);
+    rig.store.save(ImportList {
+        id: "file-a".into(),
+        owner: "alice".into(),
+        name: "A".into(),
+        source: import_sources::FILE.into(),
+        tracks: vec![angel.clone()],
+        ..Default::default()
+    });
+    rig.queue.add("alice", [angel].iter());
+    assert_eq!(rig.service.songs_waiting("alice"), 0);
+
+    let world = World::new(None);
+    let mut alice = member("alice", Preset::Listener, 6);
+    alice
+        .edits
+        .insert("AddToLibrary".into(), serde_json::json!("SaveOnly"));
+    world.family.upsert_member(alice);
+    let (requests, _fetcher) = world.list_requests();
+    rig.service.use_family(ImportFamily {
+        gate: world.gate(),
+        requests: Arc::downgrade(&requests),
+    });
+    assert_eq!(rig.service.songs_waiting("alice"), 1);
+}

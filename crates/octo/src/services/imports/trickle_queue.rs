@@ -473,6 +473,45 @@ impl TrickleQueue {
         }
     }
 
+    /// The keys of one person's songs still queued or running, without copying their jobs.
+    pub fn open_keys_of(&self, owner: &str) -> HashSet<String> {
+        self.state
+            .lock()
+            .jobs
+            .values()
+            .filter(|job| eq_ignore_case(&job.owner, owner) && import_track_states::open(&job.state))
+            .map(|job| job.key.clone())
+            .collect()
+    }
+
+    /// Marks every song of this person's that is being fetched as abandoned: it runs to its end,
+    /// and then leaves the queue with no row ([`Self::drop_abandoned`]). Answers how many.
+    pub fn abandon_running(&self, owner: &str) -> i32 {
+        let mut state = self.state.lock();
+        let mut marked = 0;
+        for job in state.jobs.values_mut().filter(|job| {
+            job.state == import_track_states::DOWNLOADING && !job.abandoned && eq_ignore_case(&job.owner, owner)
+        }) {
+            job.abandoned = true;
+            marked += 1;
+        }
+        if marked > 0 {
+            self.write(&state);
+        }
+        marked
+    }
+
+    /// Takes one song off the queue when it was abandoned, answering it; a song that was not is
+    /// left as it is.
+    pub fn drop_abandoned(&self, owner: &str, key: &str) -> Option<TrickleJob> {
+        let mut state = self.state.lock();
+        let id = key_of(owner, key);
+        let job = state.jobs.get(&id).filter(|job| job.abandoned).cloned()?;
+        state.jobs.remove(&id);
+        self.write(&state);
+        Some(job)
+    }
+
     /// The ISRCs of the songs still queued or running.
     pub fn open_isrcs(&self) -> HashSet<String> {
         self.state

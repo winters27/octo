@@ -63,6 +63,7 @@ const AWAY_OFF: &str = "Managing the family from away from home is off on this s
 const NOT_A_MANAGER: &str = "Only people who manage the family can do that.";
 const NOT_AN_APPROVER: &str = "Only people who approve requests can do that.";
 const MEMBERS_ONLY: &str = "This is for family members.";
+const NOT_MEMBER: &str = "not_member";
 const PAUSED: &str = "This account is paused by the family owner.";
 
 /// Every route of the Family page's API and the dashboard's Family entry.
@@ -106,6 +107,10 @@ pub fn routes() -> RouteSet {
         .route(
             "/api/family/me/password",
             put(change_password).layer(DefaultBodyLimit::max(SIGN_IN_BODY)),
+        )
+        .route(
+            "/api/family/me/leave",
+            post(leave_family).layer(DefaultBodyLimit::max(SIGN_IN_BODY)),
         )
         .route("/api/family/me/quality", put(set_quality))
         .route("/api/family/me/ntfy", put(set_ntfy))
@@ -188,6 +193,11 @@ pub fn no_content() -> Response {
     res.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
+}
+
+/// The answer while a removal or a leave goes on in the background.
+pub fn still_working() -> Response {
+    answer(StatusCode::ACCEPTED, &json!({ "working": true }))
 }
 
 pub fn refusal(status: StatusCode, message: &str) -> Response {
@@ -599,7 +609,10 @@ impl Web {
         let signed = self.signed(state).await?;
         match state.family_store.member(signed.user()) {
             Some(member) => Ok((signed, member)),
-            None => Err(refusal(StatusCode::FORBIDDEN, MEMBERS_ONLY)),
+            None => Err(answer(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": MEMBERS_ONLY, "code": NOT_MEMBER }),
+            )),
         }
     }
 

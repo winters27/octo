@@ -24,6 +24,7 @@ use crate::services::common::acquisition_tracker::{
     AcquisitionEnd, AcquisitionSnapshot, AcquisitionState, AcquisitionTracker, key_of,
 };
 use crate::services::common::{HeartAcquisitionCoordinator, TrackAcquisitionQueue};
+use crate::services::family::FamilyPool;
 use crate::services::gate::Target;
 use crate::services::library::LibraryOwnership;
 use crate::services::outside_music::outside_saves;
@@ -235,6 +236,9 @@ pub type FinishedListener = Arc<dyn Fn(&TrickleJob) + Send + Sync>;
 /// The places, in the jobs it is given, of the queued songs that wait for MusicBrainz to answer.
 pub type HeldSeam = Arc<dyn Fn(Vec<TrickleJob>) -> BoxFuture<'static, HashSet<usize>> + Send + Sync>;
 pub type HeldListener = Arc<dyn Fn(&str) + Send + Sync>;
+/// Handed a song whose person was removed while it was fetched, once it ended, to let go of what
+/// it left.
+pub type AbandonedListener = Arc<dyn Fn(TrickleJob) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// Seams, so the pace and the outcomes can be tested without downloading anything.
 #[derive(Clone)]
@@ -296,6 +300,7 @@ pub struct TrickleWorker {
     /// The queued songs held for MusicBrainz at the latest tick, by owner and key.
     held: Mutex<HashSet<String>>,
     held_listeners: Mutex<Vec<HeldListener>>,
+    abandoned: Mutex<Vec<AbandonedListener>>,
 }
 
 /// The services the real trickle fetches with.
@@ -330,6 +335,7 @@ impl TrickleWorker {
             finished: Mutex::new(Vec::new()),
             held: Mutex::new(HashSet::new()),
             held_listeners: Mutex::new(Vec::new()),
+            abandoned: Mutex::new(Vec::new()),
         })
     }
 
@@ -543,6 +549,32 @@ impl TrickleWorker {
     /// Someone has songs held for MusicBrainz: told their name on each tick that holds one.
     pub fn on_held(&self, listener: HeldListener) {
         self.held_listeners.lock().push(listener);
+    }
+
+    /// A song whose person was removed while it was fetched ended: handed the job, so what it
+    /// left can be let go of.
+    pub fn on_abandoned(&self, listener: AbandonedListener) {
+        self.abandoned.lock().push(listener);
+    }
+
+    /// Ends an abandoned song without a trace: it leaves the queue with no row, the finished
+    /// listeners are not told, and each abandoned listener is handed it. False for a song that was
+    /// not abandoned, which ends as usual.
+    fn dropped_if_abandoned(&self, owner: &str, key: &str) -> bool {
+        let Some(job) = self.queue.drop_abandoned(owner, key) else {
+            return false;
+        };
+        info!(
+            "Trickle: '{} - {}' for {} ended after they were removed; nothing of it is kept",
+            job.artist, job.title, job.owner
+        );
+        let listeners = self.abandoned.lock().clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            for listener in listeners {
+                let _detached = runtime.spawn(listener(job.clone()));
+            }
+        }
+        true
     }
 
     /// What the trickle is doing for this person.
@@ -802,6 +834,10 @@ impl TrickleWorker {
         }
         .await;
         if let Err(e) = outcome {
+            if self.dropped_if_abandoned(&job.owner, &job.key) {
+                *self.current.lock() = None;
+                return;
+            }
             if let Some(later) = e.downcast_ref::<TrickleCheckLater>() {
                 if later.reason.is_music_db() {
                     self.queue.put_back_music_db(
@@ -924,7 +960,7 @@ impl TrickleWorker {
                         Some("Octo lost track of this download three times."),
                         None,
                     );
-                } else {
+                } else if !self.dropped_if_abandoned(owner, track_key) {
                     self.queue.update(owner, track_key, |j| {
                         j.state = import_track_states::QUEUED.to_string();
                         j.detail = Some("Checking again".to_string());
@@ -945,6 +981,9 @@ impl TrickleWorker {
     }
 
     fn finish(&self, job: &TrickleJob, state: &str, detail: Option<&str>, library_id: Option<String>) {
+        if self.dropped_if_abandoned(&job.owner, &job.key) {
+            return;
+        }
         self.queue.update(&job.owner, &job.key, |j| {
             j.state = state.to_string();
             j.detail = detail.map(str::to_string);
@@ -1017,6 +1056,29 @@ async fn last_look(
         }
         .into()),
     }
+}
+
+/// The abandoned listener over the family pool. The pool file the abandoned song's download
+/// became, when it is its person's or nobody's, is let go of as [`FamilyPool::let_go`] lets go of
+/// a download that landed for someone who no longer wants it: their link goes, the file goes to
+/// Octo's trash once nobody else has it, and the album and artist folders left empty go with it.
+/// A song that put nothing in the pool (it was in the library already, it failed, or it went to
+/// the shared library) leaves nothing to let go of.
+pub fn let_go_in(pool: Arc<FamilyPool>) -> AbandonedListener {
+    Arc::new(move |job: TrickleJob| {
+        let pool = pool.clone();
+        Box::pin(async move {
+            let Some(file) = job
+                .acquisition_key
+                .as_deref()
+                .and_then(|download| pool.store().find_by_outside_id(download))
+                .filter(|file| file.refs.is_empty() || file.refs.iter().any(|name| eq_ignore_case(name, &job.owner)))
+            else {
+                return;
+            };
+            pool.let_go(&file.path, &job.owner).await;
+        })
+    })
 }
 
 /// A job's name among the held songs: its owner, ignoring case, and its key.

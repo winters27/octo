@@ -215,6 +215,10 @@ pub struct TrickleJob {
     /// How many times MusicBrainz or Deezer could not answer before this song could start.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub music_db_waits: u32,
+    /// Its person was removed while it was fetched: when it ends it leaves the queue with no
+    /// row, and what it wrote is let go of.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub abandoned: bool,
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -242,6 +246,7 @@ impl Default for TrickleJob {
             video_id: None,
             video_length_only: false,
             music_db_waits: 0,
+            abandoned: false,
         }
     }
 }

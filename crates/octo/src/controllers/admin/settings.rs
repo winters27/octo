@@ -757,6 +757,7 @@ pub fn render(
             "NotifyFamilyDevices".into(),
             Node::Bool(notif.notify_family_devices),
         );
+        section.insert("NotifyFamilyLeft".into(), Node::Bool(notif.notify_family_left));
     }
     // SpotiFLAC is off by default, and listed like Family: once it is in use or saved.
     let spotiflac = &current.spotiflac;

@@ -238,6 +238,46 @@ impl ImportStore {
         true
     }
 
+    /// How many lists one person has, counted without copying them.
+    pub fn count_of(&self, owner: &str) -> usize {
+        self.lists
+            .lock()
+            .iter()
+            .filter(|list| eq_ignore_case(&list.owner, owner))
+            .count()
+    }
+
+    /// How many of one person's songs have no library copy, are in none of their lists that
+    /// play from the web and are not among `kept`: each song once, counted without copying the
+    /// lists.
+    pub fn count_waiting(&self, owner: &str, kept: &HashSet<String>) -> usize {
+        let lists = self.lists.lock();
+        let mut on_web: HashSet<&str> = HashSet::new();
+        let mut missing: HashSet<&str> = HashSet::new();
+        for list in lists.iter().filter(|list| eq_ignore_case(&list.owner, owner)) {
+            for track in &list.tracks {
+                if list.stream_without_downloading {
+                    on_web.insert(&track.key);
+                } else if track.library_id.is_none() && !kept.contains(&track.key) {
+                    missing.insert(&track.key);
+                }
+            }
+        }
+        missing.difference(&on_web).count()
+    }
+
+    /// Removes every list one person has, in one write. Answers how many went.
+    pub fn remove_all_of(&self, owner: &str) -> usize {
+        let mut lists = self.lists.lock();
+        let before = lists.len();
+        lists.retain(|list| !eq_ignore_case(&list.owner, owner));
+        let removed = before - lists.len();
+        if removed > 0 {
+            self.write(&lists);
+        }
+        removed
+    }
+
     // Called with the lock held.
     fn write(&self, lists: &[ImportList]) {
         *self.previews.lock() = None;
@@ -363,5 +403,24 @@ mod tests {
             ImportStore::new(Some(path)).get("ALICE", "x").map(|l| l.name),
             Some("X2".into())
         );
+    }
+
+    /// Fails without the change: a person's lists could only be counted by copying them all and
+    /// removed one at a time.
+    #[test]
+    fn a_persons_lists_are_counted_and_removed_without_touching_anyone_elses() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("imports.json");
+        let store = ImportStore::new(Some(path.clone()));
+        store.save(list("alice", "a", "A", import_sources::FILE));
+        store.save(list("Alice", "b", "B", import_sources::FILE));
+        store.save(list("bob", "c", "C", import_sources::FILE));
+        assert_eq!(store.count_of("ALICE"), 2);
+        assert_eq!(store.remove_all_of("alice"), 2);
+        assert_eq!(store.count_of("alice"), 0);
+        assert_eq!(store.remove_all_of("alice"), 0);
+        let reloaded = ImportStore::new(Some(path));
+        assert_eq!(reloaded.count_of("alice"), 0);
+        assert_eq!(reloaded.count_of("bob"), 1);
     }
 }

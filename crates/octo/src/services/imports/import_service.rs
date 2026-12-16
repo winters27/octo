@@ -1,6 +1,6 @@
 //! The import service: every person's imported lists, their matching and their playlists.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -246,10 +246,93 @@ impl ImportService {
         self.trickle.clone()
     }
 
+    /// The queue the trickle works through (tests).
+    #[cfg(test)]
+    pub(crate) fn queue(&self) -> &Arc<TrickleQueue> {
+        &self.queue
+    }
+
+    /// The lock one person's imports and their forgetting take (tests).
+    #[cfg(test)]
+    pub(crate) fn import_gate(&self, user: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.gate(user)
+    }
+
     /// The persistent list store (tests).
     #[cfg(test)]
     pub(crate) fn store(&self) -> &Arc<ImportStore> {
         &self.store
+    }
+
+    /// Gives this person something in every store and cache that keeps a person's import state
+    /// (tests). [`Self::held_of`] names each one that still does.
+    #[cfg(test)]
+    pub(crate) fn hold_everything_of(&self, user: &str) {
+        let song = |key: &str| ImportTrack {
+            key: key.to_string(),
+            title: format!("Song {key}"),
+            artist: "Artist".to_string(),
+            ..Default::default()
+        };
+        let entry = format!("{user}\nfile-held");
+        self.store.save(ImportList {
+            id: "file-held".to_string(),
+            owner: user.to_string(),
+            name: "Held".to_string(),
+            source: import_sources::FILE.to_string(),
+            likes: true,
+            tracks: vec![song("held-1"), song("held-2")],
+            ..Default::default()
+        });
+        self.queue.add(user, [song("held-1"), song("held-2")].iter());
+        self.queue.update(user, "held-2", |job| {
+            job.state = import_track_states::DONE.to_string();
+        });
+        self.queue.set_paused(user, true);
+        self.likes.keep(
+            user,
+            &SavedBeside {
+                albums: Vec::new(),
+                artists: vec!["Artist".to_string()],
+            },
+        );
+        self.likes.look_again_soon(user, self.now());
+        self.cache_song(user, "held-song", serde_json::json!({ "id": "held-song" }));
+        self.rematch_later(user);
+        self.learn_later(user);
+        self.mark_dirty(entry.clone());
+        self.back_off(&entry);
+    }
+
+    /// The stores and caches that still keep something of this person's (tests).
+    #[cfg(test)]
+    pub(crate) fn held_of(&self, user: &str) -> Vec<&'static str> {
+        let listener = to_lower_invariant(user);
+        let theirs = |entry: &String| {
+            entry
+                .split_once('\n')
+                .is_some_and(|(owner, _)| eq_ignore_case(owner, user))
+        };
+        let likes = self
+            .likes
+            .people_waiting_for_music()
+            .iter()
+            .any(|name| eq_ignore_case(name, user))
+            || self.likes.turn(user, self.now()) != Turn::Give;
+        [
+            ("lists", self.store.count_of(user) > 0),
+            ("queue", !self.queue.snapshot(Some(user)).is_empty()),
+            ("paused", self.queue.is_paused(user)),
+            ("likes", likes),
+            ("songs", self.songs.lock().keys().any(|(name, _)| *name == listener)),
+            ("rematch", self.rematch.lock().iter().any(|name| eq_ignore_case(name, user))),
+            ("learning", self.learning.lock().iter().any(|name| eq_ignore_case(name, user))),
+            ("dirty_playlists", self.dirty_playlists.lock().iter().any(theirs)),
+            ("playlist_retries", self.playlist_retries.lock().keys().any(theirs)),
+        ]
+        .into_iter()
+        .filter_map(|(store, holds)| holds.then_some(store))
+        .collect()
     }
 
     fn now(&self) -> DateTime<Utc> {
@@ -275,6 +358,74 @@ impl ImportService {
             self.store.update_all(user, |list| list.likes = false);
         }
         self.likes.forget_person(user);
+    }
+
+    /// Nothing more is fetched for this person, at once: their keeping is paused, their waiting
+    /// songs are taken back, and a song of theirs still being fetched is abandoned, so when it
+    /// ends it leaves no row and what it wrote is let go of.
+    pub fn stop_fetching_for(&self, user: &str) {
+        self.queue.set_paused(user, true);
+        self.queue.cancel_queued(user, None);
+        self.queue.abandon_running(user);
+    }
+
+    /// A person's account is gone: their lists, the songs waiting to be kept for them, their
+    /// pause and everything held for their lists go, so nothing more is fetched for them and the
+    /// next person of that name starts with nothing. A song already downloading for them
+    /// finishes. An import of theirs under way finishes first.
+    pub async fn forget_person(&self, user: &str) {
+        let gate = self.gate(user);
+        let _held = gate.lock().await;
+        self.forget_likes_of(user);
+        self.store.remove_all_of(user);
+        self.queue.cancel_queued(user, None);
+        self.queue.clear_finished(user);
+        self.queue.set_paused(user, false);
+        let listener = to_lower_invariant(user);
+        let theirs = |entry: &String| {
+            entry
+                .split_once('\n')
+                .is_some_and(|(owner, _)| eq_ignore_case(owner, user))
+        };
+        self.songs.lock().retain(|(name, _), _| *name != listener);
+        self.rematch.lock().retain(|name| !eq_ignore_case(name, user));
+        self.learning.lock().retain(|name| !eq_ignore_case(name, user));
+        self.dirty_playlists.lock().retain(|entry| !theirs(entry));
+        self.playlist_retries.lock().retain(|entry, _| !theirs(entry));
+        self.forget_unheld_answers();
+    }
+
+    /// How many lists this person has, counted without copying them.
+    pub fn list_count(&self, user: &str) -> usize {
+        self.store.count_of(user)
+    }
+
+    /// The songs of this person's lists that cannot be heard yet: not on this server, in none of
+    /// their lists that play from the web, and not being kept, each once. A song waiting to be
+    /// kept still counts while keeping cannot run for them (no songs an hour, copies not saved
+    /// on this server, or an account that only saves). None while outside music is off, since
+    /// nothing can be done about them then. The one count `me.songsWaiting` and the imports'
+    /// totals read.
+    pub fn songs_waiting(&self, user: &str) -> usize {
+        if !self.settings.current().subsonic.outside_music.shows_outside() || self.store.count_of(user) == 0 {
+            return 0;
+        }
+        let kept = if self.keeps_for(user) {
+            self.queue.open_keys_of(user)
+        } else {
+            HashSet::new()
+        };
+        self.store.count_waiting(user, &kept)
+    }
+
+    fn keeps_for(&self, user: &str) -> bool {
+        let settings = self.settings.current();
+        outside_saves(&settings).is_ok()
+            && settings.imports.effective_songs_per_hour() > 0
+            && self
+                .family
+                .get()
+                .is_none_or(|family| !matches!(family.gate.decide(Some(user)), WriteDecision::Refuse { .. }))
     }
 
     /// The likes imports bring.
