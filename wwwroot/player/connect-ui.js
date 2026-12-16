@@ -182,9 +182,10 @@
       banner.hidden = !targetId;
       doc.body.classList.toggle('is-controlling', Boolean(targetId));
       if (!targetId) return;
-      const name = deviceName(targetId);
+      const name = remote.device()?.name || deviceName(targetId);
       const label = $('connect-banner-label');
-      if (label) label.textContent = `Controlling ${name}`;
+      const away = connect.getStatus() !== 'online' || remote.device()?.online === false;
+      if (label) label.textContent = away ? `Controlling ${name} · Reconnecting…` : `Controlling ${name}`;
       const title = $('queue-drawer-title');
       if (title) title.textContent = `Up Next on ${name}`;
     }
@@ -522,7 +523,11 @@
     }
 
     function remoteChanged(info = {}) {
-      if (info.lost) toast(`Switched back to this ${selfWord()}`, 'info', { showArt: false });
+      if (info.lost) {
+        toast(info.name
+          ? `${info.name} went offline. Controls are back on this ${selfWord()}.`
+          : `Switched back to this ${selfWord()}.`, 'info', { showArt: false });
+      }
       if (remote.targetId()) renderRemote();
       else renderChrome(localSnapshot());
       sync();

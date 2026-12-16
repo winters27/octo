@@ -178,7 +178,7 @@
   function positionAt(device, anchor, monoMs) {
     if (!device || !anchor) return 0;
     const duration = Number(device.current?.durationMs) || 0;
-    const moving = Boolean(device.playing && !device.buffering && device.current?.kind !== 'radio');
+    const moving = Boolean(device.playing && !device.buffering && device.online !== false && device.current?.kind !== 'radio');
     const rate = Number(device.playbackRate) || 1;
     const raw = anchor.positionMs + (moving ? Math.max(0, monoMs - anchor.monoMs) * rate : 0);
     return Math.max(0, duration > 0 ? Math.min(raw, duration) : raw);
@@ -269,11 +269,11 @@
       if (idleTimer !== null) cancel(idleTimer);
       idleTimer = null;
       controller = null;
+      setStatus('offline');
       if (view.devices.length) {
         view = emptyView();
         onView?.(view);
       }
-      setStatus('offline');
       const base = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
       attempt += 1;
       retryTimer = later(() => {
@@ -486,7 +486,10 @@
     }
 
     function reconnect() {
-      if (!running) return;
+      if (!running) {
+        resume();
+        return;
+      }
       clearTimers();
       controller?.abort?.();
       attempt = 0;
@@ -641,6 +644,8 @@
     let lastPositionAt = 0;
     let remoteStart = false;
     let remoteStartTimer = null;
+    let pendingExplicit = false;
+    let selfActiveRevision = 0;
     let blocked = false;
     let debounce = null;
     let heartbeat = null;
@@ -711,6 +716,7 @@
         const explicit = playing && !remoteStart;
         lastPlaying = playing;
         if (playing) clearRemoteStart();
+        pendingExplicit = explicit ? !connect.isOnline() : (playing && pendingExplicit);
         lastKey = keyOf(snap);
         send(snap, explicit);
         syncHeartbeat(playing);
@@ -743,7 +749,25 @@
     function connected() {
       carryQueue = true;
       lastKey = '';
-      send(engine.getSnapshot());
+      const snap = engine.getSnapshot();
+      const explicit = pendingExplicit && Boolean(snap.playing);
+      pendingExplicit = false;
+      send(snap, explicit);
+    }
+
+    function viewed(view) {
+      if (!view?.selfDeviceId) return;
+      if (view.activeDeviceId === view.selfDeviceId) {
+        selfActiveRevision = Math.max(selfActiveRevision, Number(view.activeRevision) || 0);
+        return;
+      }
+      if (!view.full || !selfActiveRevision || !view.activeDeviceId || pendingExplicit) return;
+      if ((Number(view.activeRevision) || 0) <= selfActiveRevision) return;
+      selfActiveRevision = Number(view.activeRevision) || 0;
+      if (!engine.getSnapshot().playing || !settings.pauseWhenElsewhere()) return;
+      const by = view.devices?.find(d => d.deviceId === view.activeDeviceId)?.name || 'another device';
+      engine.pause();
+      onNotice?.(`Playback moved to ${by}`, { kind: 'moved', byDeviceName: by });
     }
 
     function clearRemoteStart() {
@@ -1024,6 +1048,7 @@
       changed,
       ticked,
       connected,
+      viewed,
       apply,
       playBlocked,
       stopped,
@@ -1105,9 +1130,39 @@
       return connect.getView();
     }
 
+    let held = null;
+
+    function reconnecting() {
+      return typeof connect.getStatus === 'function' && connect.getStatus() !== 'online';
+    }
+
+    function remember(d) {
+      const anchor = view().anchors?.get(d.deviceId) || null;
+      held = { device: d, anchor };
+    }
+
+    function frozen() {
+      if (!held) return null;
+      if (held.device.online !== false) {
+        const now = connect.monoNow();
+        const positionMs = positionAt(held.device, held.anchor, now);
+        held = { device: { ...held.device, online: false }, anchor: { positionMs, monoMs: now } };
+      }
+      return held.device;
+    }
+
     function device() {
       if (!target) return null;
-      return view().devices.find(d => d.deviceId === target) || null;
+      const found = view().devices.find(d => d.deviceId === target) || null;
+      if (found) {
+        remember(found);
+        return found;
+      }
+      return reconnecting() ? frozen() : null;
+    }
+
+    function anchorOf(d) {
+      return view().anchors?.get(d.deviceId) || (held?.device.deviceId === d.deviceId ? held.anchor : undefined);
     }
 
     function targetId() {
@@ -1117,22 +1172,21 @@
     function snapshot() {
       const d = device();
       if (!d) return null;
-      const v = view();
       const now = connect.monoNow();
-      let held = null;
+      let heldPosition = null;
       if (seekHold) {
         const settled = d.revision > seekHold.revision || now - seekHold.at > SEEK_SETTLE_MS;
         if (settled) seekHold = null;
-        else held = seekHold.positionMs + (d.playing ? (now - seekHold.at) * (Number(d.playbackRate) || 1) : 0);
+        else heldPosition = seekHold.positionMs + (d.playing ? (now - seekHold.at) * (Number(d.playbackRate) || 1) : 0);
       }
-      const snap = remoteSnapshot(optimistic ? { ...d, ...optimistic } : d, v.anchors.get(d.deviceId), now, held);
-      return snap;
+      return remoteSnapshot(optimistic ? { ...d, ...optimistic } : d, anchorOf(d), now, heldPosition);
     }
 
     function control(deviceId) {
       target = deviceId || null;
       optimistic = null;
       seekHold = null;
+      held = null;
       onChange?.();
     }
 
@@ -1144,10 +1198,16 @@
       if (!target) return;
       const v = view();
       if (!v.devices.some(d => d.deviceId === target)) {
+        if (reconnecting()) {
+          onChange?.({ reconnecting: true });
+          return;
+        }
+        const name = held?.device.name || '';
         target = null;
         optimistic = null;
         seekHold = null;
-        onChange?.({ lost: true });
+        held = null;
+        onChange?.({ lost: true, name });
         return;
       }
       optimistic = null;
@@ -1157,6 +1217,11 @@
     async function send(action, guess = null) {
       const d = device();
       if (!d) return { ok: false, errorCode: 'target_offline' };
+      if (reconnecting()) {
+        const result = { ok: false, errorCode: 'not_connected' };
+        onFailed?.(d, action, result);
+        return result;
+      }
       if (guess) {
         optimistic = { ...(optimistic || {}), ...guess };
         onChange?.();

@@ -2958,7 +2958,8 @@
     const connect = connectKit.createConnect({
       client,
       identity: connectIdentity,
-      onView: () => {
+      onView: view => {
+        connectBridge?.viewed(view);
         remote?.viewChanged();
         connectUi?.sync();
       },
@@ -10525,8 +10526,19 @@
 
     window.addEventListener('online', () => {
       if (ui.extensionsTimer) ui.profilePromise = hydrateUserProfile();
-      if (connectWanted()) connect.resume();
+      if (connectWanted()) connect.reconnect();
     });
+
+    let wakeWall = Date.now();
+    let wakeMono = performance.now();
+    setInterval(() => {
+      const wall = Date.now();
+      const mono = performance.now();
+      const slept = (wall - wakeWall) - (mono - wakeMono) > 20000;
+      wakeWall = wall;
+      wakeMono = mono;
+      if (slept && connectWanted()) connect.reconnect();
+    }, 15000);
 
     doc.addEventListener('visibilitychange', () => {
       if (doc.hidden) {

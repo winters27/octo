@@ -717,3 +717,53 @@ test('commands run one after another, so a slow one is never overtaken', async (
   await flush();
   assert.deepEqual(done, ['playNext', 'next']);
 });
+
+test('a blip on this browser keeps control; the device missing after reconnecting hands control back', () => {
+  let status = 'online';
+  let view = {
+    selfDeviceId: 'me',
+    devices: [{ deviceId: 'pc', name: 'PC', playing: true, positionMs: 5000, current: { trackId: 't', durationMs: 200000 } }],
+    anchors: new Map([['pc', { positionMs: 5000, monoMs: 0 }]]),
+  };
+  const changes = [];
+  const remote = C.createRemote({
+    connect: { getView: () => view, getStatus: () => status, monoNow: () => 1000, command: async () => ({ ok: true }) },
+    timers: fakeClock(),
+    onChange: info => changes.push(info || {}),
+  });
+  remote.control('pc');
+  remote.snapshot();
+  status = 'offline';
+  view = { selfDeviceId: '', devices: [], anchors: new Map() };
+  remote.viewChanged();
+  assert.equal(remote.targetId(), 'pc');
+  assert.equal(remote.snapshot().track.id, 't');
+  assert.equal(changes.at(-1).reconnecting, true);
+  status = 'online';
+  view = { selfDeviceId: 'me', devices: [{ deviceId: 'me' }], anchors: new Map() };
+  remote.viewChanged();
+  assert.equal(remote.targetId(), null);
+  assert.deepEqual({ ...changes.at(-1) }, { lost: true, name: 'PC' });
+});
+
+test('after a drop, a device that took over while this one kept playing pauses it here; a play pressed offline wins instead', async () => {
+  const took = { full: true, selfDeviceId: 'me', activeDeviceId: 'pc', activeRevision: 6, devices: [{ deviceId: 'pc', name: 'PC' }] };
+  const a = bridgeHarness({ engine: fakeEngine({ playing: true }) });
+  a.bridge.viewed({ full: true, selfDeviceId: 'me', activeDeviceId: 'me', activeRevision: 4, devices: [] });
+  a.bridge.viewed({ ...took, full: false, activeRevision: 5 });
+  assert.equal(a.engine.getSnapshot().playing, true, 'an ordinary update leaves it to the server pause');
+  a.bridge.viewed(took);
+  assert.equal(a.engine.getSnapshot().playing, false);
+  assert.deepEqual(a.notices.at(-1), ['Playback moved to PC', 'moved']);
+
+  const b = bridgeHarness({ engine: fakeEngine({ playing: false }), online: false });
+  b.bridge.viewed({ full: true, selfDeviceId: 'me', activeDeviceId: 'me', activeRevision: 4, devices: [] });
+  b.engine.set({ playing: true });
+  b.bridge.changed(b.engine.getSnapshot());
+  b.bridge.viewed(took);
+  assert.equal(b.engine.getSnapshot().playing, true, 'a play pressed offline is not undone');
+
+  const c = bridgeHarness({ engine: fakeEngine({ playing: true }) });
+  c.bridge.viewed(took);
+  assert.equal(c.engine.getSnapshot().playing, true, 'a tab never active this session is left alone');
+});
