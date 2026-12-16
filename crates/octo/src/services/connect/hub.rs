@@ -35,6 +35,9 @@ pub const STALL_EVICT: Duration = Duration::from_secs(15);
 pub const TRANSFER_WAIT: Duration = Duration::from_millis(2500);
 /// How long a command is remembered, for retries and for its acknowledgement.
 pub const COMMAND_TTL: Duration = Duration::from_secs(60);
+/// How long a sent command's first try waits for its answer before a retry of it is sent
+/// again: the apps' own wait for an answer.
+pub const ANSWER_WAIT: Duration = Duration::from_secs(4);
 pub const STREAMS_PER_USER: usize = 12;
 pub const DEVICES_PER_USER: usize = 16;
 pub const RECENT_COMMANDS: usize = 64;
@@ -252,6 +255,30 @@ struct Recent {
     command_id: String,
     at: Instant,
     reply: CommandReply,
+    answer: Option<Answer>,
+}
+
+/// How the device a command went to said it went.
+#[derive(Debug, Clone)]
+struct Answer {
+    target: String,
+    ok: bool,
+    code: Option<String>,
+    message: Option<String>,
+}
+
+fn answer_event(command_id: &str, answer: &Answer) -> Bytes {
+    sse(
+        "commandAck",
+        &json!({
+            "commandId": command_id,
+            "targetDeviceId": answer.target,
+            "ok": answer.ok,
+            "errorCode": answer.code,
+            "message": answer.message,
+            "serverNowMs": now_ms(),
+        }),
+    )
 }
 
 /// What a move of playback did, for its answer.
@@ -274,7 +301,7 @@ struct TransferCommit {
 }
 
 enum PendingKind {
-    Command,
+    Command { answer_by: Instant },
     Transfer(TransferCommit),
 }
 
@@ -429,7 +456,7 @@ impl Bucket {
         self.devices.get(id).map(|d| d.name.clone()).unwrap_or_default()
     }
 
-    /// Tells the device that sent a command how it went.
+    /// Tells the device that sent a command how it went, and returns what it was told.
     fn relay_ack(
         &mut self,
         key: &PendingKey,
@@ -438,22 +465,18 @@ impl Bucket {
         code: Option<&str>,
         message: Option<&str>,
         now: Instant,
-    ) {
+    ) -> Answer {
         let (from, command_id) = key;
-        let event = sse(
-            "commandAck",
-            &json!({
-                "commandId": command_id,
-                "targetDeviceId": target,
-                "ok": ok,
-                "errorCode": code,
-                "message": message,
-                "serverNowMs": now_ms(),
-            }),
-        );
+        let answer = Answer {
+            target: target.to_string(),
+            ok,
+            code: code.map(str::to_string),
+            message: message.map(str::to_string),
+        };
         if let Some(sender) = self.devices.get_mut(from) {
-            deliver(sender, Frame::Event(event), now);
+            deliver(sender, Frame::Event(answer_event(command_id, &answer)), now);
         }
+        answer
     }
 
     /// The receiving device started: it becomes the one playing, and the one before pauses.
@@ -789,8 +812,10 @@ impl ConnectHub {
     }
 
     /// Sends `request.action` from `session`'s device to another of the same person's devices.
-    /// A retry of a command already delivered gets the same answer and is not sent again; one
-    /// that could not be delivered is tried again.
+    /// A retry of a command already delivered gets the first try's whole outcome: the same
+    /// reply, and the target's answer sent again once it came. A retry while the first try
+    /// still waits for its answer is not sent again. One that could not be delivered, or whose
+    /// first try had no answer within [`ANSWER_WAIT`], is sent again.
     pub fn command(
         &self,
         session: &ConnectSession,
@@ -811,12 +836,26 @@ impl ConnectHub {
                 .get_mut(&session.username)
                 .ok_or(ConnectError::NotConnected)?;
             bucket.prune(now, streams, effects);
+            let key = (session.device_id.clone(), command_id.to_string());
             if let Some(earlier) = bucket
                 .recent
                 .iter()
                 .find(|r| r.from == session.device_id && r.command_id == command_id)
             {
-                return Ok(earlier.reply.clone());
+                let reply = earlier.reply.clone();
+                if let Some(answer) = earlier.answer.clone() {
+                    if let Some(sender) = bucket.devices.get_mut(&session.device_id) {
+                        deliver(sender, Frame::Event(answer_event(command_id, &answer)), now);
+                    }
+                    return Ok(reply);
+                }
+                let waiting = bucket
+                    .pending
+                    .get(&key)
+                    .is_some_and(|p| matches!(p.kind, PendingKind::Command { answer_by } if now < answer_by));
+                if waiting {
+                    return Ok(reply);
+                }
             }
             let sender = bucket
                 .devices
@@ -859,13 +898,18 @@ impl ConnectHub {
             };
             if accepted {
                 bucket.remember_pending(
-                    (session.device_id.clone(), command_id.to_string()),
+                    key,
                     Pending {
                         target: request.target_device_id.clone(),
                         expires: now + COMMAND_TTL,
-                        kind: PendingKind::Command,
+                        kind: PendingKind::Command {
+                            answer_by: now + ANSWER_WAIT,
+                        },
                     },
                 );
+                bucket
+                    .recent
+                    .retain(|r| r.from != session.device_id || r.command_id != command_id);
                 if bucket.recent.len() >= RECENT_COMMANDS {
                     bucket.recent.pop_front();
                 }
@@ -874,6 +918,7 @@ impl ConnectHub {
                     command_id: command_id.to_string(),
                     at: now,
                     reply: reply.clone(),
+                    answer: None,
                 });
             }
             Ok(reply)
@@ -911,8 +956,8 @@ impl ConnectHub {
                 return AckOutcome::Unknown;
             };
             match pending.kind {
-                PendingKind::Command => {
-                    bucket.relay_ack(
+                PendingKind::Command { .. } => {
+                    let answer = bucket.relay_ack(
                         &key,
                         &session.device_id,
                         ack.ok,
@@ -920,6 +965,14 @@ impl ConnectHub {
                         ack.message.as_deref(),
                         now,
                     );
+                    let (from, command_id) = &key;
+                    if let Some(recent) = bucket
+                        .recent
+                        .iter_mut()
+                        .find(|r| r.from == *from && r.command_id == *command_id)
+                    {
+                        recent.answer = Some(answer);
+                    }
                     AckOutcome::Relayed
                 }
                 PendingKind::Transfer(commit) if commit.expired || now > commit.deadline => {

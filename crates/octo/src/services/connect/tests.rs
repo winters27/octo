@@ -6,8 +6,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::hub::{
-    AckOutcome, COALESCE, ConnectError, ConnectHub, ConnectSession, GRACE, OpenRefusal, STREAMS_PER_USER,
-    Subscription, TRANSFER_WAIT, plan_transfer,
+    ANSWER_WAIT, AckOutcome, COALESCE, ConnectError, ConnectHub, ConnectSession, GRACE, OpenRefusal,
+    STREAMS_PER_USER, Subscription, TRANSFER_WAIT, plan_transfer,
 };
 use super::types::{
     AckRequest, ClientConnectAction, CommandRequest, DeviceCapabilities, NowPlayingTrack, PlaybackReport,
@@ -524,6 +524,99 @@ async fn a_retried_command_is_answered_again_but_sent_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_retry_after_the_answer_hears_the_same_answer_again() {
+    let hub = ConnectHub::new(512);
+    let mut phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
+    let mut pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
+    let request = command("pc", "once", ClientConnectAction::Next);
+    let first = hub.command(&session("sam", "phone"), &request).expect("answered");
+    assert!(next_named(&mut pc, "command", SOON).await.is_some());
+    let refusal = AckRequest {
+        error_code: Some("nothing_next".into()),
+        message: Some("End of the queue".into()),
+        ..ack("once", false)
+    };
+    assert_eq!(hub.ack(&session("sam", "pc"), &refusal), AckOutcome::Relayed);
+    let heard = next_named(&mut phone, "commandAck", SOON)
+        .await
+        .expect("an answer");
+    let again = hub.command(&session("sam", "phone"), &request).expect("answered");
+    assert_eq!(first, again);
+    let replayed = next_named(&mut phone, "commandAck", SOON)
+        .await
+        .expect("the answer again");
+    for field in ["commandId", "targetDeviceId", "ok", "errorCode", "message"] {
+        assert_eq!(replayed[field], heard[field], "{field}");
+    }
+    assert_eq!(replayed["errorCode"], "nothing_next");
+    assert!(
+        next_named(&mut pc, "command", SOON).await.is_none(),
+        "not sent twice"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_while_the_first_try_waits_is_answered_by_the_first() {
+    let hub = ConnectHub::new(512);
+    let mut phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
+    let mut pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
+    let request = command("pc", "slow", ClientConnectAction::Pause);
+    let first = hub.command(&session("sam", "phone"), &request).expect("answered");
+    assert!(next_named(&mut pc, "command", SOON).await.is_some());
+    let again = hub.command(&session("sam", "phone"), &request).expect("answered");
+    assert_eq!(first, again);
+    assert!(
+        next_named(&mut pc, "command", SOON).await.is_none(),
+        "not sent twice"
+    );
+    assert!(next_named(&mut phone, "commandAck", SOON).await.is_none());
+    assert_eq!(
+        hub.ack(&session("sam", "pc"), &ack("slow", true)),
+        AckOutcome::Relayed
+    );
+    let answer = next_named(&mut phone, "commandAck", SOON)
+        .await
+        .expect("the answer");
+    assert_eq!(answer["ok"], true);
+    assert!(
+        next_named(&mut phone, "commandAck", SOON).await.is_none(),
+        "answered once"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_after_the_first_try_went_unanswered_is_sent_again() {
+    let hub = ConnectHub::new(512);
+    let mut phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
+    let mut pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
+    let request = command("pc", "lost", ClientConnectAction::Play);
+    let first = hub.command(&session("sam", "phone"), &request).expect("answered");
+    assert!(next_named(&mut pc, "command", SOON).await.is_some());
+    tokio::time::advance(ANSWER_WAIT).await;
+    let again = hub.command(&session("sam", "phone"), &request).expect("answered");
+    assert_eq!(first, again);
+    let resent = next_named(&mut pc, "command", SOON).await.expect("sent again");
+    assert_eq!(resent["commandId"], "lost");
+    assert_eq!(
+        hub.ack(&session("sam", "pc"), &ack("lost", true)),
+        AckOutcome::Relayed
+    );
+    assert_eq!(
+        next_named(&mut phone, "commandAck", SOON)
+            .await
+            .expect("the answer")["ok"],
+        true
+    );
+    let after = hub.command(&session("sam", "phone"), &request).expect("answered");
+    assert!(after.accepted);
+    assert!(
+        next_named(&mut phone, "commandAck", SOON).await.is_some(),
+        "kept for later retries"
+    );
+    assert!(next_named(&mut pc, "command", SOON).await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_device_without_a_stream_cannot_report() {
     let hub = ConnectHub::new(512);
     assert_eq!(
@@ -910,7 +1003,10 @@ async fn new_rows_under_the_same_queue_revision_reach_the_other_devices() {
             .expect("the phone")
     };
     let ids = ["a", "b", "c"];
-    for (index, rows) in [(0, vec![row(0, "a"), row(1, "b")]), (1, vec![row(1, "b"), row(2, "c")])] {
+    for (index, rows) in [
+        (0, vec![row(0, "a"), row(1, "b")]),
+        (1, vec![row(1, "b"), row(2, "c")]),
+    ] {
         let mut report = playing(&ids, index);
         report.queue_tracks = Some(rows);
         hub.publish(&session("sam", "phone"), report.into())
