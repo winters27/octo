@@ -66,7 +66,8 @@
 
   function onDeviceNote(device, opts = {}) {
     if (!device) return { end: '.', opts };
-    return { end: ` on ${device}`, opts: { ...opts, ...DEVICE_NOTE } };
+    const { track, artUrl, ...rest } = opts;
+    return { end: ` on ${device}`, opts: { ...rest, ...DEVICE_NOTE } };
   }
 
   function platformIcon(platform) {

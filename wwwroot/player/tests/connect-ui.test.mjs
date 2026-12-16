@@ -162,6 +162,7 @@ test('queue notes for another device name it, carry the device mark and end with
   assert.equal(`Playing 4 songs next${there.end}`, 'Playing 4 songs next on PC');
   assert.equal(there.opts.mark, 'device');
   assert.equal(there.opts.showArt, false);
+  assert.equal(there.opts.track, undefined, 'the device mark shows, not the song art');
   const here = U.onDeviceNote('', { track: { id: 'a' } });
   assert.equal(`Playing 4 songs next${here.end}`, 'Playing 4 songs next.');
   assert.equal(here.opts.mark, undefined);
