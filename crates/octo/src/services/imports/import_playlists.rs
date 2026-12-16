@@ -6,7 +6,12 @@ use async_trait::async_trait;
 use octo_core::common::dotnet::eq_ignore_case;
 use tracing::{info, warn};
 
+use octo_core::i18n::Lang;
+use octo_core::i18n::words::Words;
+use octo_core::key;
+
 use super::ImportList;
+use super::import_facts::{NoteFacts, NoteKind};
 use super::import_models::import_sources;
 use crate::services::library::library_api::LibraryApi;
 use crate::services::playlists::held_playlists::HeldSlot;
@@ -17,13 +22,13 @@ use crate::services::subsonic::NavidromeIdentityService;
 pub struct PlaylistSyncResult {
     pub ok: bool,
     pub playlist_id: Option<String>,
-    pub note: Option<String>,
+    pub note: Option<NoteFacts>,
     pub deleted: bool,
     pub songs: i32,
 }
 
 impl PlaylistSyncResult {
-    fn failed(playlist_id: Option<String>, note: Option<String>, songs: i32) -> Self {
+    fn failed(playlist_id: Option<String>, note: Option<NoteFacts>, songs: i32) -> Self {
         PlaylistSyncResult {
             ok: false,
             playlist_id,
@@ -138,7 +143,9 @@ impl ImportPlaylists {
         self
     }
 
-    pub async fn sync(&self, list: &ImportList) -> PlaylistSyncResult {
+    /// Makes or fills the list's playlist; a playlist it makes is described in `lang`, its
+    /// owner's language.
+    pub async fn sync(&self, list: &ImportList, lang: Lang) -> PlaylistSyncResult {
         let mut playlist_id = list.playlist_id.clone();
         let mut note = list.playlist_note.clone();
         let mut made = false;
@@ -161,7 +168,8 @@ impl ImportPlaylists {
                 Some(true) => {}
             }
         } else {
-            let Some(id) = self.navidrome.create(&list.name, Some(comment(list))).await else {
+            let described = comment(list).render(lang);
+            let Some(id) = self.navidrome.create(&list.name, Some(&described)).await else {
                 return PlaylistSyncResult::failed(None, note, 0);
             };
             made = true;
@@ -169,11 +177,13 @@ impl ImportPlaylists {
             if !admin.as_deref().is_some_and(|a| eq_ignore_case(a, &list.owner))
                 && !self.navidrome.give_to(&id, &list.owner).await
             {
-                note = Some(format!(
-                    "Navidrome lists it under {}: it could not be given to {}.",
-                    admin.as_deref().unwrap_or("Octo's admin account"),
-                    list.owner
-                ));
+                note = Some(
+                    NoteKind::NotGiven {
+                        admin: admin.clone(),
+                        owner: list.owner.clone(),
+                    }
+                    .into(),
+                );
                 warn!(
                     "Playlist {id} for {} stays the admin's: Navidrome would not change its owner",
                     list.owner
@@ -278,7 +288,7 @@ impl ImportPlaylists {
     async fn give_up(
         &self,
         playlist_id: String,
-        note: Option<String>,
+        note: Option<NoteFacts>,
         made: bool,
         songs: i32,
     ) -> PlaylistSyncResult {
@@ -290,14 +300,12 @@ impl ImportPlaylists {
     }
 }
 
-fn comment(list: &ImportList) -> &'static str {
-    match list.source.as_str() {
-        import_sources::SPOTIFY_LIKED => {
-            "Your liked songs on Spotify, from the ones in your library. Octo keeps it up to date."
-        }
-        import_sources::FILE => "Imported by Octo from a file.",
-        _ => "Imported from Spotify by Octo, from the songs in your library. Octo keeps it up to date.",
-    }
+fn comment(list: &ImportList) -> Words {
+    Words::new(match list.source.as_str() {
+        import_sources::SPOTIFY_LIKED => key!("imports.playlist.comment_liked"),
+        import_sources::FILE => key!("imports.playlist.comment_file"),
+        _ => key!("imports.playlist.comment_link"),
+    })
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use octo_core::json::datetime;
 use serde::{Deserialize, Serialize};
 
+use super::import_facts::{DetailFacts, NoteFacts, PartialFacts, null_when_none};
 use crate::services::state_file::null_as_default;
 
 /// Where a list came from. The words are a contract with the dashboard and the Octo apps.
@@ -116,8 +117,10 @@ pub struct ImportList {
     pub total: i32,
     #[serde(deserialize_with = "null_as_default")]
     pub tracks: Vec<ImportTrack>,
-    /// Why only part of it could be read, in words, or None when it is whole.
-    pub partial: Option<String>,
+    /// Why only part of it could be read, or None when it is whole: `Partial` in English for
+    /// older Octos, with `PartialKind` and `PartialArgs` beside it.
+    #[serde(flatten, default, serialize_with = "null_when_none")]
+    pub partial: Option<PartialFacts>,
     #[serde(with = "datetime::utc")]
     pub read_utc: DateTime<Utc>,
     #[serde(with = "datetime::utc_option")]
@@ -129,8 +132,10 @@ pub struct ImportList {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stream_without_downloading: bool,
     pub playlist_id: Option<String>,
-    /// Whose the playlist is in Navidrome, when Octo could not give it to the owner.
-    pub playlist_note: Option<String>,
+    /// Whose the playlist is in Navidrome, when Octo could not give it to the owner:
+    /// `PlaylistNote` in English for older Octos, with `NoteKind` and `NoteArgs` beside it.
+    #[serde(flatten, default, serialize_with = "null_when_none")]
+    pub playlist_note: Option<NoteFacts>,
     /// Its missing songs go to the trickle, and so does every song added to it later.
     pub get_missing: bool,
     /// No longer on the account. Kept while it is a playlist or fetching, so nothing is lost.
@@ -194,8 +199,10 @@ pub struct TrickleJob {
     pub isrc: Option<String>,
     #[serde(deserialize_with = "null_as_default")]
     pub state: String,
-    /// What happened, in words, or what it is waiting for.
-    pub detail: Option<String>,
+    /// What happened, or what it is waiting for: `Detail` in English for older Octos, with
+    /// `DetailKind` and `DetailArgs` beside it.
+    #[serde(flatten, default, serialize_with = "null_when_none")]
+    pub detail: Option<DetailFacts>,
     /// provider:externalId of its download, while and after it runs.
     pub acquisition_key: Option<String>,
     pub library_id: Option<String>,

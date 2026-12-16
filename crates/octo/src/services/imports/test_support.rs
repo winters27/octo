@@ -21,6 +21,7 @@ pub struct FakeNavidrome {
     pub fail_add: Mutex<bool>,
     pub fail_delete: Mutex<bool>,
     pub fail_create: Mutex<bool>,
+    pub comments: Mutex<Vec<Option<String>>>,
 }
 
 impl Default for FakeNavidrome {
@@ -34,6 +35,7 @@ impl Default for FakeNavidrome {
             fail_add: Mutex::new(false),
             fail_delete: Mutex::new(false),
             fail_create: Mutex::new(false),
+            comments: Mutex::new(Vec::new()),
         }
     }
 }
@@ -50,8 +52,9 @@ impl FakeNavidrome {
 
 #[async_trait]
 impl PlaylistNavidrome for FakeNavidrome {
-    async fn create(&self, name: &str, _comment: Option<&str>) -> Option<String> {
+    async fn create(&self, name: &str, comment: Option<&str>) -> Option<String> {
         self.calls.lock().push(format!("create {name}"));
+        self.comments.lock().push(comment.map(str::to_string));
         if *self.fail_create.lock() {
             return None;
         }

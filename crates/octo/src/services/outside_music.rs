@@ -1,6 +1,8 @@
 //! The one answer to "may this server save a song it found online?", the words every
 //! refusal uses, and the one wait the saving path takes while the answer is no.
 
+use octo_core::i18n::words::Words;
+use octo_core::key;
 use octo_core::settings::{AppSettings, LibraryAction, OutsideMusic, SettingsStore};
 use tokio_util::sync::CancellationToken;
 
@@ -18,6 +20,29 @@ impl OutsideMusicRefused {
             OutsideMusic::StreamOnly | OutsideMusic::StreamAndSave => STREAM_ONLY_SAVES,
         }
     }
+
+    /// [`Self::words`] in any language.
+    pub fn said(self) -> Words {
+        match self.0 {
+            OutsideMusic::Off => outside_off(),
+            OutsideMusic::StreamOnly | OutsideMusic::StreamAndSave => stream_only_saves(),
+        }
+    }
+}
+
+/// [`STREAM_ONLY_SAVES`] in any language.
+pub fn stream_only_saves() -> Words {
+    Words::new(key!("shared.outside.stream_only"))
+}
+
+/// [`OUTSIDE_OFF`] in any language.
+pub fn outside_off() -> Words {
+    Words::new(key!("shared.outside.off"))
+}
+
+/// [`SAVES_OFF_WAITING`] in any language.
+pub fn saves_off_waiting() -> Words {
+    Words::new(key!("shared.outside.saves_off_waiting"))
 }
 
 pub fn outside_saves(settings: &AppSettings) -> Result<(), OutsideMusicRefused> {

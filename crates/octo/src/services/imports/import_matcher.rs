@@ -11,6 +11,8 @@ use octo_core::common::romanize::{has_non_ascii_letters, romanized_key};
 use octo_core::common::song_identity::{SongIdentity, SongRef};
 use octo_core::common::version_gap::{self, Against};
 use octo_core::common::{live_version, version_variant};
+use octo_core::i18n::words::Words;
+use octo_core::key;
 use parking_lot::Mutex;
 use tracing::{debug, warn};
 
@@ -24,8 +26,11 @@ use crate::services::library::duplicate_scan_worker::is_lossless_file;
 use crate::services::library::library_api::LibraryApi;
 use crate::services::library::library_ownership::LibraryOwnership;
 use crate::services::library::navidrome_song_walk::{
-    PageSink, ReadAll, WalkFailure, WalkStep, read_all_over, read_all_over_pages,
+    FailureKind, PageSink, ReadAll, SongSort, WalkFailure, WalkStep, read_all_over, read_all_over_pages,
 };
+
+/// The Navidrome setting that lets Octo read past its depth bug, as people type it.
+const DEPTH_SETTING: &str = "ND_DEVOFFSETOPTIMIZE=1073741824";
 use crate::services::library::quality_upgrade_worker::LibrarySongRow;
 use crate::services::local::ILocalLibraryService;
 
@@ -100,7 +105,7 @@ pub struct KnownIsrcs {
 pub struct ImportMatcher {
     gate: tokio::sync::Mutex<()>,
     index: Mutex<Option<(Arc<LibraryIndex>, DateTime<Utc>)>>,
-    problem: Mutex<Option<String>>,
+    problem: Mutex<Option<Words>>,
     read_all: Mutex<ReadAll>,
     clock: Mutex<Clock>,
     scope: Option<ScopeResolver>,
@@ -130,13 +135,6 @@ pub struct ImportMatcher {
 
 impl ImportMatcher {
     pub const KEEP_INDEX_FOR: TimeDelta = TimeDelta::minutes(10);
-
-    /// The problem for a library that could not be read with no admin sign-in to blame.
-    pub const CANNOT_READ_LIBRARY: &str = "Octo could not read your Navidrome library, so it cannot tell which songs you have. Octo needs a Navidrome admin sign-in, set under Music server.";
-
-    /// How every other problem with reading the library begins; what Octo knows of why follows.
-    pub const CANNOT_READ_LIBRARY_BASE: &str =
-        "Octo could not read your Navidrome library, so it cannot tell which songs you have.";
 
     /// Over Navidrome's song list.
     pub fn new(navidrome: Arc<dyn LibraryApi>) -> Self {
@@ -668,13 +666,24 @@ impl ImportMatcher {
 
     /// The problem to show for a library that could not be read: the sign-in sentence for a
     /// missing admin sign-in, else the plain one and what Octo knows of why.
-    fn problem_of(failure: &WalkFailure) -> String {
+    fn problem_of(failure: &WalkFailure) -> Words {
         if failure.is_sign_in() {
-            return Self::CANNOT_READ_LIBRARY.to_string();
+            return Words::new(key!("imports.library.no_sign_in"));
         }
-        match failure.detail() {
-            Some(detail) => format!("{} {detail}", Self::CANNOT_READ_LIBRARY_BASE),
-            None => Self::CANNOT_READ_LIBRARY_BASE.to_string(),
+        match &failure.kind {
+            FailureKind::Refused { .. } if failure.kind.is_depth_bug() => {
+                Words::new(key!("imports.library.too_deep")).arg("setting", DEPTH_SETTING)
+            }
+            FailureKind::Refused { .. } => Words::new(key!("imports.library.navidrome_error")),
+            FailureKind::Repeated { .. } | FailureKind::Moved { .. } | FailureKind::Miscounted { .. } => {
+                match failure.sort {
+                    SongSort::RecentlyAdded => {
+                        Words::new(key!("imports.library.changing_by_date")).arg("setting", DEPTH_SETTING)
+                    }
+                    SongSort::Id => Words::new(key!("imports.library.changing")),
+                }
+            }
+            _ => Words::new(key!("imports.library.unread")),
         }
     }
 
@@ -687,7 +696,7 @@ impl ImportMatcher {
     }
 
     /// Why the last match could not read the library, in words, or None when it could.
-    pub fn problem(&self) -> Option<String> {
+    pub fn problem(&self) -> Option<Words> {
         self.problem.lock().clone()
     }
 

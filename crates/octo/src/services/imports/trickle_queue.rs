@@ -17,6 +17,7 @@ use octo_core::json::datetime;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use super::import_facts::{DetailFacts, DetailKind};
 use super::import_models::import_track_states;
 use super::{ImportTrack, TrickleJob};
 use crate::services::framework::DotnetDictionary;
@@ -59,7 +60,7 @@ pub fn load(path: &Path) -> TrickleFile {
     for job in &mut file.jobs {
         if job.state == import_track_states::DOWNLOADING {
             job.state = import_track_states::QUEUED.to_string();
-            job.detail = Some("Octo restarted while this was running; it goes again.".to_string());
+            job.detail = Some(DetailKind::Restarted.into());
         }
     }
     file
@@ -399,7 +400,7 @@ impl TrickleQueue {
 
     /// Puts these words on a song while it is still running, for while it is checked; a song
     /// skipped or taken back meanwhile keeps its own.
-    pub fn say_while_running(&self, owner: &str, key: &str, detail: &str) {
+    pub fn say_while_running(&self, owner: &str, key: &str, detail: DetailKind) {
         let now = self.now();
         let mut state = self.state.lock();
         let Some(job) = state
@@ -409,7 +410,7 @@ impl TrickleQueue {
         else {
             return;
         };
-        job.detail = Some(detail.to_string());
+        job.detail = Some(detail.into());
         job.updated_utc = now;
         self.write(&state);
     }
@@ -422,7 +423,7 @@ impl TrickleQueue {
     /// for it, and its turn stays used whatever `turn_back` says, so it is not taken again on the
     /// next tick. A song no longer running (finished, skipped, taken back or already put back)
     /// is left as it is.
-    pub fn put_back(&self, owner: &str, key: &str, detail: &str, turn_back: bool) {
+    pub fn put_back(&self, owner: &str, key: &str, detail: DetailKind, turn_back: bool) {
         let now = self.now();
         let mut state = self.state.lock();
         let id = key_of(owner, key);
@@ -435,7 +436,7 @@ impl TrickleQueue {
             return;
         };
         job.state = import_track_states::QUEUED.to_string();
-        job.detail = Some(detail.to_string());
+        job.detail = Some(detail.into());
         job.queued_utc = now;
         job.updated_utc = now;
         if !checked {
@@ -459,7 +460,7 @@ impl TrickleQueue {
         &self,
         owner: &str,
         key: &str,
-        detail: &str,
+        detail: DetailKind,
         turn_back: bool,
         backoff: TimeDelta,
     ) {
@@ -475,7 +476,7 @@ impl TrickleQueue {
             return;
         };
         job.state = import_track_states::QUEUED.to_string();
-        job.detail = Some(detail.to_string());
+        job.detail = Some(detail.into());
         job.queued_utc = now;
         job.updated_utc = now;
         job.music_db_waits = job.music_db_waits.saturating_add(1);
@@ -517,7 +518,7 @@ impl TrickleQueue {
 
     /// Sets the words on queued songs, each named by its owner and key, with one write: None
     /// clears them. A song no longer queued is left as it is.
-    pub fn set_queued_details(&self, details: &[(String, String, Option<String>)]) {
+    pub fn set_queued_details(&self, details: &[(String, String, Option<DetailKind>)]) {
         if details.is_empty() {
             return;
         }
@@ -532,7 +533,7 @@ impl TrickleQueue {
             else {
                 continue;
             };
-            job.detail = detail.clone();
+            job.detail = detail.clone().map(DetailFacts::from);
             job.updated_utc = now;
             changed = true;
         }
@@ -656,7 +657,7 @@ impl TrickleQueue {
             |job, checking| job.state == import_track_states::QUEUED || checking,
             |job| {
                 job.state = import_track_states::SKIPPED.to_string();
-                job.detail = Some("Skipped".to_string());
+                job.detail = Some(DetailKind::Skipped.into());
             },
         )
     }

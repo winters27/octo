@@ -11,9 +11,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use octo_core::settings::{AppSettings, ImportSettings};
 
+use octo_core::i18n::Lang;
+
 use super::super::ImportTrack;
 use super::super::trickle_queue::tests::{moving_clock, song};
 use super::*;
+
+const CHECKING: &str = "Checking against the music database";
+const READING_LIBRARY: &str = "Waiting to read your library";
+
+/// A song's words as an English reader reads them.
+fn said(detail: &Option<DetailFacts>) -> Option<String> {
+    detail.as_ref().map(DetailFacts::english)
+}
 
 struct Rig {
     now: Arc<Mutex<DateTime<Utc>>>,
@@ -206,7 +216,13 @@ async fn a_fetched_song_is_done_with_its_library_id() {
     let job = rig.queue.get("alice", "a").expect("a");
     assert_eq!(job.state, import_track_states::DONE);
     assert_eq!(job.library_id.as_deref(), Some("nd-soulseek:a"));
-    assert_eq!(job.detail.as_deref(), Some("Fetched from Soulseek"));
+    assert_eq!(said(&job.detail).as_deref(), Some("Fetched from Soulseek"));
+    assert_eq!(
+        job.detail.as_ref().and_then(DetailFacts::kind),
+        Some(&DetailKind::Fetched {
+            source: Some("Soulseek".to_string())
+        })
+    );
     assert_eq!(rig.finished.lock().len(), 1);
 }
 
@@ -226,7 +242,7 @@ async fn a_song_that_throws_says_why_in_plain_words_with_no_server_path() {
     rig.tick().await;
     let job = rig.queue.get("alice", "a").expect("a");
     assert_eq!(job.state, import_track_states::NOT_FOUND);
-    let detail = job.detail.unwrap_or_default();
+    let detail = said(&job.detail).unwrap_or_default();
     assert!(!detail.contains("/data/config"), "{detail}");
     assert!(!detail.contains("Octo.Something"), "{detail}");
 }
@@ -243,7 +259,7 @@ async fn a_song_already_in_the_library_is_never_downloaded() {
     let job = rig.queue.get("alice", "a").expect("a");
     assert_eq!(job.state, import_track_states::DONE);
     assert_eq!(job.library_id.as_deref(), Some("nd-owned"));
-    assert_eq!(job.detail.as_deref(), Some("Already in your library"));
+    assert_eq!(said(&job.detail).as_deref(), Some("Already in your library"));
 }
 
 #[tokio::test]
@@ -253,7 +269,7 @@ async fn a_song_no_source_had_is_not_found_with_the_reason() {
     rig.tick().await;
     let job = rig.queue.get("alice", "a").expect("a");
     assert_eq!(job.state, import_track_states::NOT_FOUND);
-    assert_eq!(job.detail.as_deref(), Some("Nobody on Soulseek had it."));
+    assert_eq!(said(&job.detail).as_deref(), Some("Nobody on Soulseek had it."));
 }
 
 #[tokio::test]
@@ -386,7 +402,7 @@ async fn it_waits_while_mornyes_check_keeps_the_only_source() {
         trickle_states::WAITING_FOR_MORNYE_CHECK
     );
     assert_eq!(
-        trickle_states::label(trickle_states::WAITING_FOR_MORNYE_CHECK, false),
+        trickle_states::label(trickle_states::WAITING_FOR_MORNYE_CHECK, false).render(Lang::En),
         "Waiting for Mornye's check"
     );
     rig.mornye_out.store(false, Ordering::SeqCst);
@@ -405,7 +421,7 @@ async fn it_waits_while_mornye_is_the_only_source_and_does_not_answer() {
         trickle_states::WAITING_FOR_MORNYE
     );
     assert_eq!(
-        trickle_states::label(trickle_states::WAITING_FOR_MORNYE, false),
+        trickle_states::label(trickle_states::WAITING_FOR_MORNYE, false).render(Lang::En),
         "Waiting for Mornye"
     );
     rig.mornye_down.store(false, Ordering::SeqCst);
@@ -722,7 +738,7 @@ async fn a_download_nobody_reports_on_is_checked_again() {
     rig.tick().await;
     let job = rig.queue.get("alice", "a").expect("a");
     assert_eq!(job.state, import_track_states::QUEUED);
-    assert_eq!(job.detail.as_deref(), Some("Checking again"));
+    assert_eq!(said(&job.detail).as_deref(), Some("Checking again"));
 }
 
 #[tokio::test]
@@ -843,7 +859,7 @@ async fn a_job_put_back_for_a_check_is_queued_again_and_says_why() {
     rig.tick().await;
     let job = rig.queue.get("alice", "a").expect("a");
     assert_eq!(job.state, import_track_states::QUEUED);
-    assert_eq!(job.detail.as_deref(), Some(CHECKING));
+    assert_eq!(said(&job.detail).as_deref(), Some(CHECKING));
     assert_eq!(job.attempts, 0, "a put-back is not an attempt");
     assert!(rig.started.lock().is_empty(), "nothing was fetched");
 }
@@ -897,7 +913,7 @@ async fn songs_waiting_for_musicbrainz_are_held_and_the_rest_keep_going() {
     assert_eq!(*rig.started.lock(), ["b"]);
     let a = rig.queue.get("alice", "a").expect("a");
     assert_eq!(a.state, import_track_states::QUEUED);
-    assert_eq!(a.detail.as_deref(), Some(WAITING_FOR_ANSWER));
+    assert_eq!(said(&a.detail).as_deref(), Some(WAITING_FOR_ANSWER));
     assert!(told.lock().iter().any(|owner| owner == "alice"));
 
     // Only "a" is left: the trickle waits for MusicBrainz and never looks at it again.
@@ -981,7 +997,9 @@ async fn a_song_starts_with_its_check_words_cleared_and_its_attempt_counted() {
     let checking = rig.queue.clone();
     rig.worker.configure(move |seams| {
         seams.owned = Arc::new(move |job| {
-            checking.update(&job.owner, &job.key, |j| j.detail = Some(CHECKING.to_string()));
+            checking.update(&job.owner, &job.key, |j| {
+                j.detail = Some(DetailKind::Checking.into())
+            });
             Box::pin(async { Ok(None) })
         });
         seams.start = Arc::new(move |job| {
@@ -1015,7 +1033,7 @@ async fn a_song_put_back_while_the_library_cannot_be_read_waits_for_its_next_tur
     assert!(rig.tick().await);
     assert!(!rig.tick().await, "no second look until its next turn");
     assert_eq!(
-        rig.queue.get("alice", "a").expect("a").detail.as_deref(),
+        said(&rig.queue.get("alice", "a").expect("a").detail).as_deref(),
         Some(READING_LIBRARY)
     );
     rig.advance(TimeDelta::minutes(5));
@@ -1206,24 +1224,85 @@ async fn a_song_queued_while_the_hold_is_worked_out_is_checked_before_it_starts(
     assert!(rig.started.lock().is_empty());
     let late = rig.queue.get("alice", "late").expect("late");
     assert_eq!(late.state, import_track_states::QUEUED);
-    assert_eq!(late.detail.as_deref(), Some(WAITING_FOR_ANSWER));
+    assert_eq!(said(&late.detail).as_deref(), Some(WAITING_FOR_ANSWER));
 }
 
 #[test]
 fn every_state_has_words_and_an_unknown_one_reads_as_work() {
     use trickle_states::*;
-    assert_eq!(label(IDLE, false), "Nothing to fetch");
-    assert_eq!(label(RUNNING, true), "Fetching");
-    assert_eq!(label(RUNNING, false), "Waiting for the next turn");
+    let english = |state: &str, downloading: bool| label(state, downloading).render(Lang::En);
+    assert_eq!(english(IDLE, false), "Nothing to fetch");
+    assert_eq!(english(RUNNING, true), "Fetching");
+    assert_eq!(english(RUNNING, false), "Waiting for the next turn");
     assert_eq!(
-        label(WAITING_FOR_MUSIC_DATABASE, false),
+        english(WAITING_FOR_MUSIC_DATABASE, false),
         "Waiting for MusicBrainz"
     );
     assert_eq!(
-        label(WAITING_FOR_MUSIC_FOLDER, false),
+        english(WAITING_FOR_MUSIC_FOLDER, false),
         "Waiting for the music folder"
     );
-    assert_eq!(label("somethingNew", false), "Working on it");
+    assert_eq!(english("somethingNew", false), "Working on it");
+}
+
+/// Every state reads in Russian with no Latin outside names, and differs from its English.
+/// Fails without: `trickle_worker.rs`.
+#[test]
+fn every_trickle_label_reads_in_russian() {
+    use trickle_states::*;
+    let brands = octo_core::i18n::brands();
+    for state in [
+        IDLE,
+        RUNNING,
+        PAUSED,
+        OFF,
+        YIELDING,
+        WAITING_FOR_SOULSEEK,
+        WAITING_FOR_MORNYE_CHECK,
+        WAITING_FOR_MORNYE,
+        WAITING_FOR_MUSIC_DATABASE,
+        WAITING_FOR_MUSIC_FOLDER,
+        SAVES_OFF,
+        "somethingNew",
+    ] {
+        for downloading in [false, true] {
+            let russian = label(state, downloading).render(Lang::Ru);
+            assert_eq!(
+                octo_core::i18n::latin_left(&russian, &brands),
+                None,
+                "{state}: {russian}"
+            );
+            assert_ne!(russian, label(state, downloading).render(Lang::En), "{state}");
+        }
+    }
+}
+
+/// A wait for MusicBrainz says the queue's own words for it, so a held song keeps saying them.
+/// Fails without: `trickle_worker.rs`.
+#[test]
+fn the_wait_for_musicbrainz_reads_as_its_kind() {
+    assert_eq!(DetailKind::WaitingForAnswer.english(), WAITING_FOR_ANSWER);
+    let later = TrickleCheckLater {
+        detail: WAITING_FOR_ANSWER.to_string(),
+        turn_back: true,
+        reason: CheckLaterReason::MusicBrainz,
+    };
+    assert_eq!(later.kind(), DetailKind::WaitingForAnswer);
+    let library = TrickleCheckLater {
+        detail: READING_LIBRARY.to_string(),
+        turn_back: false,
+        reason: CheckLaterReason::LibraryUnread,
+    };
+    assert_eq!(library.kind(), DetailKind::ReadingLibrary);
+    let other = TrickleCheckLater {
+        detail: "Waiting for Deezer".to_string(),
+        turn_back: true,
+        reason: CheckLaterReason::Deezer,
+    };
+    assert_eq!(
+        other.kind(),
+        DetailKind::WaitingHold("Waiting for Deezer".to_string())
+    );
 }
 
 #[tokio::test]
@@ -1389,7 +1468,10 @@ async fn while_saves_are_off_the_trickle_takes_nothing_stamps_nothing_and_says_w
     assert!(rig.queue.last_start_utc().is_none(), "no turn was stamped");
     let status = rig.worker.status_for("alice");
     assert_eq!(status.state, trickle_states::SAVES_OFF);
-    assert_eq!(trickle_states::label(status.state, false), SAVES_OFF_WAITING);
+    assert_eq!(
+        trickle_states::label(status.state, false).render(Lang::En),
+        SAVES_OFF_WAITING
+    );
 
     set_outside_music(&rig.settings, OutsideMusic::StreamAndSave);
     assert!(rig.tick().await);
@@ -1419,7 +1501,7 @@ async fn pre_download_music_db_check_later_uses_short_backoff_and_falls_back_aft
                     .into());
                 }
                 let key = format!("soulseek:{}", job.key);
-                queue_ref.say_while_running(&job.owner, &job.key, "Searching by track name");
+                queue_ref.say_while_running(&job.owner, &job.key, DetailKind::SearchingByName);
                 rows_ref
                     .lock()
                     .insert(key.clone(), row(&key, AcquisitionState::Done));
@@ -1445,7 +1527,7 @@ async fn pre_download_music_db_check_later_uses_short_backoff_and_falls_back_aft
     assert!(rig.tick().await, "fallback round starts");
     let job = rig.queue.get("alice", "a").expect("a");
     assert_eq!(job.state, import_track_states::DONE);
-    assert_ne!(job.detail.as_deref(), Some(WAITING_FOR_ANSWER));
+    assert_ne!(said(&job.detail).as_deref(), Some(WAITING_FOR_ANSWER));
     assert_eq!(*waits_seen.lock(), vec![0, 1, 2, 3]);
 }
 
@@ -1648,7 +1730,7 @@ async fn wired_trickle_closes_unstarted_tracker_row_on_check_later_and_threads_f
     assert_eq!(*saw_fallback.lock(), vec![false, false, false, true]);
     let done = queue.get("alice", "a").expect("a");
     assert_eq!(done.state, import_track_states::DONE);
-    assert_ne!(done.detail.as_deref(), Some(WAITING_FOR_ANSWER));
+    assert_ne!(said(&done.detail).as_deref(), Some(WAITING_FOR_ANSWER));
 }
 
 #[tokio::test]

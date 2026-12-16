@@ -3,8 +3,11 @@
 //! camelCase, nulls kept.
 
 use chrono::{DateTime, Utc};
+use octo_core::i18n::Lang;
+use octo_core::i18n::words::Words;
 use octo_core::json::datetime;
 use serde::Serialize;
+use serde_json::Value;
 
 /// Everything the import page shows for one person. LibraryProblem says why Octo cannot tell
 /// which songs the library has, when it cannot; until then nothing is fetched.
@@ -146,13 +149,15 @@ pub struct TrickleView {
     pub next: Vec<TrackView>,
 }
 
-/// The answer to an action: whether it did what was asked, what to tell the person, and anything
-/// it made.
+/// The answer to an action: whether it did what was asked, what to tell the person (sentences
+/// rendered in their language by [`ImportActionResult::json`], as `message`), and anything it
+/// made.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportActionResult {
     pub ok: bool,
-    pub message: String,
+    #[serde(skip)]
+    pub words: Vec<Words>,
     pub url: Option<String>,
     pub list_id: Option<String>,
     pub count: i32,
@@ -165,10 +170,10 @@ pub struct ImportActionResult {
 }
 
 impl ImportActionResult {
-    pub fn ok(message: impl Into<String>) -> Self {
+    pub fn ok(words: Words) -> Self {
         ImportActionResult {
             ok: true,
-            message: message.into(),
+            words: vec![words],
             url: None,
             list_id: None,
             count: 0,
@@ -177,11 +182,54 @@ impl ImportActionResult {
         }
     }
 
-    pub fn failed(message: impl Into<String>) -> Self {
+    pub fn failed(words: Words) -> Self {
         ImportActionResult {
             ok: false,
-            ..Self::ok(message)
+            ..Self::ok(words)
         }
+    }
+
+    /// These words, then `more` after them.
+    #[must_use]
+    pub fn and(mut self, more: Words) -> Self {
+        self.words.push(more);
+        self
+    }
+
+    /// These words, then every sentence of `more` after them.
+    #[must_use]
+    pub fn and_all(mut self, more: impl IntoIterator<Item = Words>) -> Self {
+        self.words.extend(more);
+        self
+    }
+
+    /// What to tell the person, in `lang`: each sentence, one space between them, and a full
+    /// stop after a line that ends in a word or a bracket when another line follows it (a
+    /// library-full line has none of its own).
+    pub fn message(&self, lang: Lang) -> String {
+        let said: Vec<String> = self.words.iter().map(|words| words.render(lang)).collect();
+        let last = said.len().saturating_sub(1);
+        said.into_iter()
+            .enumerate()
+            .map(|(at, text)| {
+                if at < last && text.ends_with(|end: char| end.is_alphanumeric() || end == ')') {
+                    format!("{text}.")
+                } else {
+                    text
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// The answer as the apps, the Family page and the dashboard read it, its `message` in
+    /// `lang`.
+    pub fn json(&self, lang: Lang) -> Value {
+        let mut value = serde_json::to_value(self).unwrap_or_else(|_| Value::Object(Default::default()));
+        if let Value::Object(map) = &mut value {
+            map.insert("message".to_string(), Value::String(self.message(lang)));
+        }
+        value
     }
 
     pub fn with_count(mut self, count: i32) -> Self {

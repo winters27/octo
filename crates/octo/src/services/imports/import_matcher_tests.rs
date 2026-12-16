@@ -2,6 +2,8 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use octo_core::i18n::Lang;
+
 use super::super::import_keys::ImportKeys;
 use super::super::test_support::row;
 use super::*;
@@ -157,8 +159,8 @@ async fn a_library_that_cannot_be_read_keeps_what_the_last_match_found() {
     assert!(!matcher.match_tracks(&mut tracks).await);
     assert_eq!(tracks[0].library_id.as_deref(), Some("kept"));
     assert_eq!(
-        matcher.problem().as_deref(),
-        Some(ImportMatcher::CANNOT_READ_LIBRARY_BASE)
+        matcher.problem().map(|words| words.render(Lang::En)).as_deref(),
+        Some("Octo could not read your Navidrome library, so it cannot tell which songs you have.")
     );
 }
 
@@ -181,6 +183,17 @@ fn failing(kind: FailureKind, deep: bool) -> ReadAll {
     })
 }
 
+/// A walk that fails with `kind` while reading in `sort` order.
+fn failing_by(kind: FailureKind, sort: SongSort) -> ReadAll {
+    Arc::new(move |_sink: PageSink| {
+        let kind = kind.clone();
+        Box::pin(async move {
+            let failure: Result<WalkEnd, (WalkFailure, bool)> = Err((WalkFailure { kind, sort }, false));
+            failure
+        })
+    })
+}
+
 /// The problem keeps its clause and adds what Octo knows of why; a missing sign-in keeps the
 /// sentence that names it.
 /// Fails without: `import_matcher.rs`.
@@ -197,7 +210,7 @@ async fn a_library_that_cannot_be_read_says_why_after_its_clause() {
     assert!(!matcher.match_tracks(&mut tracks).await);
 
     assert_eq!(
-        matcher.problem().as_deref(),
+        matcher.problem().map(|words| words.render(Lang::En)).as_deref(),
         Some(
             "Octo could not read your Navidrome library, so it cannot tell which songs you have. Navidrome cannot list more than 50,000 songs for Octo. Set ND_DEVOFFSETOPTIMIZE=1073741824 on it."
         )
@@ -206,9 +219,53 @@ async fn a_library_that_cannot_be_read_says_why_after_its_clause() {
     let signed_out = ImportMatcher::with_reader(failing(FailureKind::NoSignIn, false));
     assert!(!signed_out.match_tracks(&mut tracks).await);
     assert_eq!(
-        signed_out.problem().as_deref(),
-        Some(ImportMatcher::CANNOT_READ_LIBRARY)
+        signed_out
+            .problem()
+            .map(|words| words.render(Lang::En))
+            .as_deref(),
+        Some(
+            "Octo could not read your Navidrome library, so it cannot tell which songs you have. Octo needs a Navidrome admin sign-in, set under Music server."
+        )
     );
+}
+
+/// Every reason the library could not be read says the same in English as the walk's own
+/// words after the clause, and in Russian with no Latin outside names and the setting.
+/// Fails without: `import_matcher.rs`.
+#[tokio::test]
+async fn every_library_problem_reads_as_the_walk_says_and_in_russian() {
+    let refused = |line: &str, start: usize| FailureKind::Refused {
+        start,
+        status: 500,
+        line: line.to_string(),
+    };
+    let mut allowed = octo_core::i18n::brands();
+    allowed.push("ND_DEVOFFSETOPTIMIZE".to_string());
+    for (kind, sort) in [
+        (refused("ambiguous column name: id", 0), SongSort::RecentlyAdded),
+        (refused("boom", 10), SongSort::Id),
+        (FailureKind::Repeated { start: 3 }, SongSort::RecentlyAdded),
+        (FailureKind::Moved { start: 3 }, SongSort::Id),
+        (FailureKind::Network("down".to_string()), SongSort::Id),
+    ] {
+        let failure = WalkFailure {
+            kind: kind.clone(),
+            sort,
+        };
+        let matcher = ImportMatcher::with_reader(failing_by(kind, sort));
+        let mut tracks = vec![track("A", "B", Some(200), None)];
+        assert!(!matcher.match_tracks(&mut tracks).await);
+        let problem = matcher.problem().expect("a problem");
+        let walk_says = failure.detail().map_or(
+            "Octo could not read your Navidrome library, so it cannot tell which songs you have.".to_string(),
+            |detail| {
+                format!("Octo could not read your Navidrome library, so it cannot tell which songs you have. {detail}")
+            },
+        );
+        assert_eq!(problem.render(Lang::En), walk_says, "{failure:?}");
+        let russian = problem.render(Lang::Ru);
+        assert_eq!(octo_core::i18n::latin_left(&russian, &allowed), None, "{russian}");
+    }
 }
 
 /// A walk that restarts hands the matcher a library with no song twice.

@@ -24,6 +24,13 @@ use super::super::trickle_worker::{OwnedSong, TrickleSeams};
 use super::*;
 use crate::services::library::quality_upgrade_worker::LibrarySongRow;
 
+/// A kept list's partial note as an English reader reads it.
+fn partial_of(list: &ImportList) -> Option<String> {
+    list.partial
+        .as_ref()
+        .map(|partial| partial_words(partial, Lang::En))
+}
+
 const THEIRS: &str = "37i9dQZF1DXcBWIGoYBM5M";
 
 #[tokio::test]
@@ -254,7 +261,7 @@ impl Rig {
             ..Default::default()
         });
         self.service.match_and_follow("alice").await;
-        self.service.overview("alice")
+        self.service.overview("alice", Lang::En)
     }
 
     async fn calls(&self) -> Vec<String> {
@@ -279,7 +286,12 @@ async fn lists_saved_from_a_spotify_account_stay_matched_and_are_never_read_agai
     let liked = Rig::list(&overview, "Liked Songs");
     assert_eq!((liked.total, liked.have, liked.missing), (2, 1, 1));
     assert!(!liked.can_refresh);
-    assert_eq!(liked.partial.as_deref(), Some(ACCOUNT_LIST_NOTE));
+    assert_eq!(
+        liked.partial.as_deref(),
+        Some(
+            "Octo does not read Spotify accounts, so this list stays as it was. Export it with TuneMyMusic and import the file to bring it up to date, or remove it."
+        )
+    );
     let road = Rig::list(&overview, "Road trip");
     assert_eq!((road.have, road.missing), (1, 1));
     assert!(!road.can_refresh);
@@ -291,8 +303,8 @@ async fn lists_saved_from_a_spotify_account_stay_matched_and_are_never_read_agai
     // Read again: matched against the library, nothing asked of Spotify.
     let id = liked.id.clone();
     let again = rig.service.refresh("alice", &id).await.expect("answered");
-    assert!(again.ok, "{}", again.message);
-    assert_eq!(again.message, "Matched against your library again.");
+    assert!(again.ok, "{}", again.message(Lang::En));
+    assert_eq!(again.message(Lang::En), "Matched against your library again.");
 
     // Kept and stale, the loop still leaves them as they are.
     rig.service.set_get_missing("alice", &id, true);
@@ -312,7 +324,7 @@ async fn a_saved_file_with_a_spotify_accounts_list_loads_and_keeps_it() {
     let path = dir.path().join("imports.json");
     std::fs::copy(FIXTURE, &path).expect("copies the fixture");
     let rig = rig_over(Arc::new(ImportStore::new(Some(path.clone())))).await;
-    let overview = rig.service.overview("brandon");
+    let overview = rig.service.overview("brandon", Lang::En);
     let liked = overview
         .lists
         .iter()
@@ -320,11 +332,11 @@ async fn a_saved_file_with_a_spotify_accounts_list_loads_and_keeps_it() {
         .expect("the saved Liked Songs");
     assert!(liked.keep_playlist && liked.get_missing);
     assert!(!liked.can_refresh);
-    assert_eq!(liked.partial.as_deref(), Some(ACCOUNT_LIST_NOTE));
+    assert_eq!(liked.partial, Some(account_list_note().render(Lang::En)));
 
     // It can be removed like any list.
     let removed = rig.service.remove("brandon", &liked.id);
-    assert!(removed.ok, "{}", removed.message);
+    assert!(removed.ok, "{}", removed.message(Lang::En));
     assert!(
         !ImportStore::new(Some(path))
             .lists_of("brandon")
@@ -350,7 +362,7 @@ async fn fetching_a_list_queues_its_missing_songs_and_stopping_takes_them_back()
     // Angel is the only song Road trip misses, and Liked Songs already queued it.
     assert_eq!(rig.service.set_get_missing("alice", &road, true).count, 0);
     assert_eq!(rig.queue.snapshot(Some("alice")).len(), 1);
-    let detail = rig.service.detail("alice", &road).expect("detail");
+    let detail = rig.service.detail("alice", &road, Lang::En).expect("detail");
     let angel = detail.tracks.iter().find(|t| t.title == "Angel").expect("angel");
     assert_eq!(angel.state, import_track_states::QUEUED);
 
@@ -366,9 +378,9 @@ async fn a_playlist_is_kept_and_a_fetched_song_takes_its_place() {
     let overview = rig.saved_from_spotify().await;
     let road = Rig::list(&overview, "Road trip").id.clone();
     let made = rig.service.set_playlist("alice", &road, true).await;
-    assert!(made.ok, "{}", made.message);
+    assert!(made.ok, "{}", made.message(Lang::En));
     assert_eq!(rig.navidrome.playlist("pl1"), ["nd-halo"]);
-    let overview = rig.service.overview("alice");
+    let overview = rig.service.overview("alice", Lang::En);
     assert_eq!(
         overview
             .lists
@@ -400,7 +412,7 @@ async fn a_playlist_is_kept_and_a_fetched_song_takes_its_place() {
     rig.service.loop_once().await.expect("a pass");
 
     assert_eq!(rig.navidrome.playlist("pl1"), ["nd-halo", "nd-angel"]);
-    let overview = rig.service.overview("alice");
+    let overview = rig.service.overview("alice", Lang::En);
     let list = overview.lists.iter().find(|l| l.id == road).expect("road");
     assert_eq!((list.have, list.missing), (2, 0));
 }
@@ -413,20 +425,26 @@ async fn a_list_comes_from_a_link_or_a_file() {
         .add_link("bob", &format!("https://open.spotify.com/playlist/{THEIRS}?si=x"))
         .await
         .expect("answered");
-    assert!(link.ok, "{}", link.message);
+    assert!(link.ok, "{}", link.message(Lang::En));
     assert_eq!(link.count, 3);
 
     let csv =
         "Track Name,Artist Name(s),Track Duration (ms)\nTeardrop,Massive Attack,330000\nNope,Nobody,1000\n";
-    let file = rig.service.add_file("bob", "Gym.csv", csv.as_bytes()).await;
-    assert!(file.ok, "{}", file.message);
-    let overview = rig.service.overview("bob");
+    let file = rig
+        .service
+        .add_file("bob", "Gym.csv", csv.as_bytes(), Lang::En)
+        .await;
+    assert!(file.ok, "{}", file.message(Lang::En));
+    let overview = rig.service.overview("bob", Lang::En);
     let gym = Rig::list(&overview, "Gym");
     assert_eq!((gym.have, gym.missing), (1, 1));
     assert!(!gym.can_refresh);
-    assert!(rig.service.overview("alice").lists.is_empty());
+    assert!(rig.service.overview("alice", Lang::En).lists.is_empty());
 
-    let bad = rig.service.add_file("bob", "x.csv", b"a,b\n1,2\n").await;
+    let bad = rig
+        .service
+        .add_file("bob", "x.csv", b"a,b\n1,2\n", Lang::En)
+        .await;
     assert!(!bad.ok);
 }
 
@@ -443,13 +461,21 @@ async fn one_person_keeps_at_most_500_lists_and_a_file_of_the_same_name_still_re
         });
     }
     let csv = "Track Name,Artist Name(s)\nTeardrop,Massive Attack\n";
-    let refused = rig.service.add_file("bob", "Gym.csv", csv.as_bytes()).await;
+    let refused = rig
+        .service
+        .add_file("bob", "Gym.csv", csv.as_bytes(), Lang::En)
+        .await;
     assert!(!refused.ok);
     assert_eq!(
-        refused.message,
+        refused.message(Lang::En),
         "That would make more than 500 lists, the most Octo keeps for one person. Remove some first."
     );
-    assert!(rig.service.add_file("alice", "Gym.csv", csv.as_bytes()).await.ok);
+    assert!(
+        rig.service
+            .add_file("alice", "Gym.csv", csv.as_bytes(), Lang::En)
+            .await
+            .ok
+    );
 }
 
 // ---- "Keep as playlist" after a failure -------------------------------------------------------
@@ -460,7 +486,10 @@ async fn one_person_keeps_at_most_500_lists_and_a_file_of_the_same_name_still_re
 async fn a_playlist_navidrome_would_not_take_waits_longer_each_time() {
     let rig = rig().await;
     let csv = "Track Name,Artist Name(s)\nTeardrop,Massive Attack\n";
-    let added = rig.service.add_file("alice", "Gym.csv", csv.as_bytes()).await;
+    let added = rig
+        .service
+        .add_file("alice", "Gym.csv", csv.as_bytes(), Lang::En)
+        .await;
     let id = added.list_id.expect("an id");
     *rig.navidrome.fail_add.lock() = true;
 
@@ -498,7 +527,7 @@ async fn a_playlist_navidrome_would_not_take_waits_longer_each_time() {
     // Once Navidrome takes it, the playlist is made and the waits are over.
     *rig.navidrome.fail_add.lock() = false;
     let made = rig.service.set_playlist("alice", &id, true).await;
-    assert!(made.ok, "{}", made.message);
+    assert!(made.ok, "{}", made.message(Lang::En));
     assert_eq!(rig.navidrome.playlists.lock().len(), 1);
 }
 
@@ -518,11 +547,16 @@ async fn a_listeners_list_is_one_request_until_an_approver_says_yes() {
     rig.service.use_family(ImportFamily {
         gate: world.gate(),
         requests: Arc::downgrade(&requests),
+        languages: world.family.clone(),
     });
 
     let asked = rig.service.set_get_missing("alice", &road, true);
-    assert!(asked.ok, "{}", asked.message);
-    assert!(asked.message.starts_with("Asked for a copy"), "{}", asked.message);
+    assert!(asked.ok, "{}", asked.message(Lang::En));
+    assert!(
+        asked.message(Lang::En).starts_with("Asked for a copy"),
+        "{}",
+        asked.message(Lang::En)
+    );
     assert!(
         rig.queue.snapshot(Some("alice")).is_empty(),
         "nothing fetched yet"
@@ -540,7 +574,7 @@ async fn a_listeners_list_is_one_request_until_an_approver_says_yes() {
 
     // Approved: the list fetches like anyone's.
     let approved = rig.service.approve_family_list("alice", &road);
-    assert!(approved.ok, "{}", approved.message);
+    assert!(approved.ok, "{}", approved.message(Lang::En));
     assert_eq!(rig.queue.snapshot(Some("alice")).len(), 1);
 }
 
@@ -563,11 +597,12 @@ async fn an_account_that_only_saves_cannot_fetch_a_list() {
     rig.service.use_family(ImportFamily {
         gate: world.gate(),
         requests: Arc::downgrade(&requests),
+        languages: world.family.clone(),
     });
     let refused = rig.service.set_get_missing("alice", &road, true);
     assert!(!refused.ok);
     assert_eq!(
-        refused.message,
+        refused.message(Lang::En),
         crate::services::family::library_write_gate::SAVE_ONLY_MESSAGE
     );
     assert!(requests.requests_of("alice").is_empty());
@@ -589,6 +624,7 @@ async fn members_who_add_at_once_fetch_lists_as_always() {
     rig.service.use_family(ImportFamily {
         gate: world.gate(),
         requests: Arc::downgrade(&requests),
+        languages: world.family.clone(),
     });
     assert_eq!(rig.service.set_get_missing("alice", &road, true).count, 1);
     assert!(requests.requests_of("alice").is_empty());
@@ -601,12 +637,12 @@ async fn a_plain_list_is_read_whichever_way_round_names_the_library() {
     let backward = "Teardrop - Massive Attack\nHalo - Beyonce\nNope - Nobody\n";
     let file = rig
         .service
-        .add_file("bob", "Backward.txt", backward.as_bytes())
+        .add_file("bob", "Backward.txt", backward.as_bytes(), Lang::En)
         .await;
-    assert!(file.ok, "{}", file.message);
+    assert!(file.ok, "{}", file.message(Lang::En));
     let detail = rig
         .service
-        .detail("bob", file.list_id.as_deref().unwrap_or_default())
+        .detail("bob", file.list_id.as_deref().unwrap_or_default(), Lang::En)
         .expect("the list");
     assert_eq!(detail.list.name, "Backward");
     assert_eq!((detail.list.have, detail.list.missing), (2, 1));
@@ -620,12 +656,13 @@ async fn a_plain_list_is_read_whichever_way_round_names_the_library() {
             "bob",
             Some("Forward"),
             "Massive Attack - Teardrop\nBeyonce - Halo\n",
+            Lang::En,
         )
         .await;
-    assert!(forward.ok, "{}", forward.message);
+    assert!(forward.ok, "{}", forward.message(Lang::En));
     let detail = rig
         .service
-        .detail("bob", forward.list_id.as_deref().unwrap_or_default())
+        .detail("bob", forward.list_id.as_deref().unwrap_or_default(), Lang::En)
         .expect("the list");
     assert_eq!((detail.list.have, detail.list.missing), (2, 0));
     assert_eq!(detail.tracks[1].artist, "Beyonce");
@@ -634,24 +671,38 @@ async fn a_plain_list_is_read_whichever_way_round_names_the_library() {
 #[tokio::test]
 async fn pasted_text_is_a_list_of_its_own_name_and_says_what_it_needs() {
     let rig = rig().await;
-    let pasted = rig.service.add_text("bob", None, "1. Beyonce - Halo\n").await;
-    assert!(pasted.ok, "{}", pasted.message);
-    assert_eq!(pasted.message, "Added Pasted list, 1 song.");
-    assert_eq!(Rig::list(&rig.service.overview("bob"), "Pasted list").have, 1);
+    let pasted = rig
+        .service
+        .add_text("bob", None, "1. Beyonce - Halo\n", Lang::En)
+        .await;
+    assert!(pasted.ok, "{}", pasted.message(Lang::En));
+    assert_eq!(pasted.message(Lang::En), "Added Pasted list, 1 song.");
+    assert_eq!(
+        Rig::list(&rig.service.overview("bob", Lang::En), "Pasted list").have,
+        1
+    );
     // The same name again replaces it.
     let again = rig
         .service
-        .add_text("bob", Some("  "), "Massive Attack - Teardrop\nBeyonce - Halo\n")
+        .add_text(
+            "bob",
+            Some("  "),
+            "Massive Attack - Teardrop\nBeyonce - Halo\n",
+            Lang::En,
+        )
         .await;
-    assert!(again.ok, "{}", again.message);
-    assert_eq!(rig.service.overview("bob").lists.len(), 1);
+    assert!(again.ok, "{}", again.message(Lang::En));
+    assert_eq!(rig.service.overview("bob", Lang::En).lists.len(), 1);
 
     let empty = rig
         .service
-        .add_text("bob", Some("Nothing"), "\n# only a note\n")
+        .add_text("bob", Some("Nothing"), "\n# only a note\n", Lang::En)
         .await;
     assert!(!empty.ok);
-    assert_eq!(empty.message, crate::services::imports::text_list::NO_SONGS);
+    assert_eq!(
+        empty.message(Lang::En),
+        "No songs found. Each line should read Artist - Title."
+    );
 }
 
 #[tokio::test]
@@ -671,9 +722,10 @@ async fn the_overview_says_who_approves_only_when_a_member_waits_for_approval() 
     rig.service.use_family(ImportFamily {
         gate: world.gate(),
         requests: Arc::downgrade(&requests),
+        languages: world.family.clone(),
     });
 
-    let alice = serde_json::to_value(rig.service.overview("alice")).expect("json");
+    let alice = serde_json::to_value(rig.service.overview("alice", Lang::En)).expect("json");
     assert_eq!(
         alice["approval"],
         serde_json::json!({"needed": true, "by": "winters"})
@@ -684,7 +736,7 @@ async fn the_overview_says_who_approves_only_when_a_member_waits_for_approval() 
         ("winters", "the owner"),
         ("stranger", "outside the family"),
     ] {
-        let view = serde_json::to_value(rig.service.overview(user)).expect("json");
+        let view = serde_json::to_value(rig.service.overview(user, Lang::En)).expect("json");
         assert!(view.get("approval").is_none(), "{user} ({why}): {view}");
     }
 
@@ -692,7 +744,7 @@ async fn the_overview_says_who_approves_only_when_a_member_waits_for_approval() 
     let mut off = (*world.settings.current()).clone();
     off.family.enabled = false;
     world.settings.set(off);
-    let alice = serde_json::to_value(rig.service.overview("alice")).expect("json");
+    let alice = serde_json::to_value(rig.service.overview("alice", Lang::En)).expect("json");
     assert!(alice.get("approval").is_none(), "{alice}");
 }
 
@@ -1010,7 +1062,7 @@ async fn adding_a_link_or_a_list_forgets_answers_no_list_holds() {
     rig.store.remove("alice", &id);
     assert!(
         rig.service
-            .add_text("alice", Some("Notes"), "Massive Attack - Teardrop")
+            .add_text("alice", Some("Notes"), "Massive Attack - Teardrop", Lang::En)
             .await
             .ok
     );
@@ -1108,7 +1160,7 @@ async fn an_answer_learned_while_the_forget_looks_is_kept() {
 #[tokio::test]
 async fn the_trickle_names_its_state_in_words() {
     let rig = rig().await;
-    let view = serde_json::to_value(rig.service.overview("alice")).expect("json");
+    let view = serde_json::to_value(rig.service.overview("alice", Lang::En)).expect("json");
     assert_eq!(view["trickle"]["state"], "idle");
     assert_eq!(view["trickle"]["label"], "Nothing to fetch");
 }
@@ -1125,7 +1177,7 @@ async fn under_stream_only_getting_missing_songs_is_refused_and_streaming_still_
 
     let asked = rig.service.set_get_missing("alice", &road, true);
     assert!(!asked.ok);
-    assert_eq!(asked.message, STREAM_ONLY_SAVES);
+    assert_eq!(asked.message(Lang::En), STREAM_ONLY_SAVES);
     let missing: Vec<String> = rig
         .store
         .get("alice", &road)
@@ -1138,13 +1190,13 @@ async fn under_stream_only_getting_missing_songs_is_refused_and_streaming_still_
     assert!(!missing.is_empty());
     let chosen = rig.service.get_songs("alice", &road, &missing);
     assert!(!chosen.ok);
-    assert_eq!(chosen.message, STREAM_ONLY_SAVES);
+    assert_eq!(chosen.message(Lang::En), STREAM_ONLY_SAVES);
     for answer in [
         rig.service.retry("alice", None),
         rig.service.pause("alice", false),
     ] {
         assert!(!answer.ok);
-        assert_eq!(answer.message, STREAM_ONLY_SAVES);
+        assert_eq!(answer.message(Lang::En), STREAM_ONLY_SAVES);
     }
     assert!(rig.service.pause("alice", true).ok, "pausing is always fine");
     assert!(rig.queue.snapshot(None).is_empty());
@@ -1201,7 +1253,7 @@ async fn under_off_a_list_cannot_become_a_streaming_playlist() {
 
     let answer = rig.service.set_streaming("alice", &road, true);
     assert!(!answer.ok);
-    assert_eq!(answer.message, OUTSIDE_OFF);
+    assert_eq!(answer.message(Lang::En), OUTSIDE_OFF);
     assert!(
         rig.service.set_streaming("alice", &road, false).ok,
         "turning it off is fine"
@@ -1219,12 +1271,12 @@ async fn a_streaming_snapshot_with_auto_refresh_updates_without_downloading_and_
     let id = added.list_id.unwrap();
     assert!(rig.service.set_streaming("alice", &id, true).ok);
     let enabled = rig.service.set_auto_refresh("alice", &id, true);
-    assert!(enabled.ok, "{}", enabled.message);
+    assert!(enabled.ok, "{}", enabled.message(Lang::En));
     assert!(rig.store.get("alice", &id).unwrap().auto_refresh);
 
     let file = rig
         .service
-        .add_text("alice", Some("Manual"), "Massive Attack - Teardrop")
+        .add_text("alice", Some("Manual"), "Massive Attack - Teardrop", Lang::En)
         .await;
     let file_id = file.list_id.unwrap();
     assert!(!rig.service.set_auto_refresh("alice", &file_id, true).ok);
@@ -1282,7 +1334,7 @@ async fn youtube_playlist_link_imports_pins_videos_and_refreshes_on_schedule() {
         .add_link("alice", "https://music.youtube.com/playlist?list=PLytdemo12345")
         .await
         .unwrap();
-    assert!(added.ok, "{}", added.message);
+    assert!(added.ok, "{}", added.message(Lang::En));
     let id = added.list_id.unwrap();
     assert_eq!(id, "link-youtube-PLytdemo12345");
     assert_eq!(added.count, 2);
@@ -1425,10 +1477,10 @@ async fn a_whole_list_is_never_cut_back_when_spotify_later_shows_only_part_of_it
         .add_link("alice", &format!("https://open.spotify.com/playlist/{THEIRS}"))
         .await
         .unwrap();
-    assert_eq!(added.message, "Added Road trip, 140 songs.");
+    assert_eq!(added.message(Lang::En), "Added Road trip, 140 songs.");
     let id = added.list_id.unwrap();
     let whole = rig.store.get("alice", &id).unwrap();
-    assert_eq!((whole.tracks.len(), whole.partial.as_deref()), (140, None));
+    assert_eq!((whole.tracks.len(), partial_of(&whole)), (140, None));
 
     assert!(rig.service.set_auto_refresh("alice", &id, true).ok);
     *rig.now.lock() += TimeDelta::days(1);
@@ -1438,9 +1490,7 @@ async fn a_whole_list_is_never_cut_back_when_spotify_later_shows_only_part_of_it
     assert_eq!(after.tracks, whole.tracks);
     assert!(after.read_utc > whole.read_utc);
     assert!(
-        after
-            .partial
-            .as_deref()
+        partial_of(&after)
             .is_some_and(|note| note.contains("only 100 songs") && note.contains("kept the 140")),
         "{:?}",
         after.partial
@@ -1519,21 +1569,23 @@ async fn refresh_failure_surfaces_no_playable_and_unsupported_notes_in_partial()
 
     let empty = rig.store.get("alice", "link-youtube-PLempty123456").unwrap();
     assert!(
-        empty
-            .partial
-            .as_deref()
-            .is_some_and(|n| n.contains("no playable")),
+        partial_of(&empty).is_some_and(|n| n.contains("no playable")),
         "expected 'no playable' refresh note in partial, got {:?}",
         empty.partial
     );
+    assert_eq!(
+        empty.partial.as_ref().and_then(PartialFacts::kind),
+        Some(&PartialKind::LinkRefused(LinkRefusal::NoPlayableVideos))
+    );
     let unsup = rig.store.get("alice", "link-youtube-PLunsup123456").unwrap();
     assert!(
-        unsup
-            .partial
-            .as_deref()
-            .is_some_and(|n| n.contains("does not support")),
+        partial_of(&unsup).is_some_and(|n| n.contains("does not support")),
         "expected 'does not support' refresh note in partial, got {:?}",
         unsup.partial
+    );
+    assert_eq!(
+        unsup.partial.as_ref().and_then(PartialFacts::kind),
+        Some(&PartialKind::LinkRefused(LinkRefusal::ShimOutdated))
     );
 }
 
@@ -1552,10 +1604,10 @@ async fn liked_songs_become_favorites_as_the_library_gets_them() {
     let csv = "Title,Artist,Duration\nTeardrop,Massive Attack,331\nAngel,Massive Attack,379\n";
     let added = rig
         .service
-        .add_file("bob", "Liked Songs (1).csv", csv.as_bytes())
+        .add_file("bob", "Liked Songs (1).csv", csv.as_bytes(), Lang::En)
         .await;
     assert_eq!(
-        added.message,
+        added.message(Lang::En),
         "Added Liked Songs (1), 2 songs. 1 on this server · 1 plays from the web. The 1 in your library goes into your favorites now, and the rest join them once they arrive."
     );
     pass().await;
@@ -1601,9 +1653,12 @@ async fn likes_that_wait_for_a_sign_in_say_so() {
     keeper.signed_out.lock().insert("bob".into());
     rig.service.likes().use_keeper(keeper.clone());
     let text = "Massive Attack - Teardrop\nBeyonce - Halo\n";
-    let added = rig.service.add_text("bob", Some("Liked Songs"), text).await;
+    let added = rig
+        .service
+        .add_text("bob", Some("Liked Songs"), text, Lang::En)
+        .await;
     assert_eq!(
-        added.message,
+        added.message(Lang::En),
         "Added Liked Songs, 2 songs. They go into your favorites the next time bob opens a music app connected to Octo."
     );
     rig.service.loop_once().await.unwrap();
@@ -1754,6 +1809,7 @@ async fn songs_queued_for_an_account_that_only_saves_still_wait() {
     rig.service.use_family(ImportFamily {
         gate: world.gate(),
         requests: Arc::downgrade(&requests),
+        languages: world.family.clone(),
     });
     assert_eq!(rig.service.songs_waiting("alice"), 1);
 }
@@ -1805,6 +1861,7 @@ fn alice_in_family(
     rig.service.use_family(crate::services::imports::ImportFamily {
         gate: world.gate(),
         requests: Arc::downgrade(&requests),
+        languages: world.family.clone(),
     });
     (world, requests, fetcher)
 }
@@ -1823,6 +1880,7 @@ async fn new_lists_play_from_the_web_unless_outside_music_is_off() {
             "bob",
             Some("Gym"),
             "Massive Attack - Teardrop\nNobody - Nothing\n",
+            Lang::En,
         )
         .await;
     let id = added.list_id.clone().expect("an id");
@@ -1836,7 +1894,7 @@ async fn new_lists_play_from_the_web_unless_outside_music_is_off() {
     assert!(streams(&id));
     assert!(rig.service.set_streaming("bob", &id, false).ok);
     rig.service
-        .add_text("bob", Some("Gym"), "Massive Attack - Teardrop\n")
+        .add_text("bob", Some("Gym"), "Massive Attack - Teardrop\n", Lang::En)
         .await;
     assert!(!streams(&id), "a list read again keeps its own choice");
     let link = rig
@@ -1851,7 +1909,7 @@ async fn new_lists_play_from_the_web_unless_outside_music_is_off() {
     set_outside_music(&rig.service.settings, OutsideMusic::Off);
     let quiet = rig
         .service
-        .add_text("bob", Some("Quiet"), "Nobody - Nothing\n")
+        .add_text("bob", Some("Quiet"), "Nobody - Nothing\n", Lang::En)
         .await;
     assert!(!streams(quiet.list_id.as_deref().expect("an id")));
 }
@@ -1865,17 +1923,21 @@ async fn the_sent_answer_counts_each_song_once_by_where_it_plays() {
 
     let rig = rig().await;
     let csv = "Track Name,Artist Name(s)\nTeardrop,Massive Attack\nNothing,Nobody\nTeardrop,Massive Attack\n";
-    let added = rig.service.add_file("bob", "Road trip.csv", csv.as_bytes()).await;
+    let added = rig
+        .service
+        .add_file("bob", "Road trip.csv", csv.as_bytes(), Lang::En)
+        .await;
     assert_eq!(
-        added.message,
+        added.message(Lang::En),
         "Added Road trip, 3 songs. 1 on this server · 1 plays from the web."
     );
     let here = rig
         .service
-        .add_text("bob", Some("Home"), "Massive Attack - Teardrop\n")
+        .add_text("bob", Some("Home"), "Massive Attack - Teardrop\n", Lang::En)
         .await;
     assert_eq!(
-        here.message, "Added Home, 1 song.",
+        here.message(Lang::En),
+        "Added Home, 1 song.",
         "nothing more to say when every song is here"
     );
 
@@ -1886,10 +1948,11 @@ async fn the_sent_answer_counts_each_song_once_by_where_it_plays() {
             "bob",
             Some("Quiet"),
             "Massive Attack - Teardrop\nNobody - Nothing\nSomebody - Something\n",
+            Lang::En,
         )
         .await;
     assert_eq!(
-        quiet.message,
+        quiet.message(Lang::En),
         "Added Quiet, 3 songs. 1 on this server · 2 not on this server. Songs found online are off on this server."
     );
 }
@@ -1908,11 +1971,12 @@ async fn a_kid_never_gets_songs_from_the_web_through_imports() {
             "alice",
             Some("Gym"),
             "Massive Attack - Teardrop\nNobody - Nothing\n",
+            Lang::En,
         )
         .await;
     let id = added.list_id.clone().expect("an id");
     assert_eq!(
-        added.message,
+        added.message(Lang::En),
         "Added Gym, 2 songs. 1 on this server · 1 not on this server yet."
     );
     let streams = || {
@@ -1927,7 +1991,10 @@ async fn a_kid_never_gets_songs_from_the_web_through_imports() {
         rig.service.stream_all("alice"),
     ] {
         assert!(!refused.ok);
-        assert_eq!(refused.message, KID_WEB);
+        assert_eq!(
+            refused.message(Lang::En),
+            "Songs from the web can’t be checked for clean words, so they don’t play on accounts set to clean songs only."
+        );
     }
     assert!(!streams());
     assert!(
@@ -1941,7 +2008,7 @@ async fn a_kid_never_gets_songs_from_the_web_through_imports() {
         .update("alice", &id, |list| list.stream_without_downloading = true);
     let rows: Vec<Option<String>> = rig
         .service
-        .detail("alice", &id)
+        .detail("alice", &id, Lang::En)
         .expect("the list")
         .tracks
         .into_iter()
@@ -1964,14 +2031,14 @@ async fn a_streaming_lists_rows_name_the_song_each_plays_as() {
         ExternalIdRegistry::make_short_id(&super::super::import_streaming::preview_routing(&missing));
     let ids: Vec<Option<String>> = rig
         .service
-        .detail("bob", "file-a")
+        .detail("bob", "file-a", Lang::En)
         .expect("the list")
         .tracks
         .into_iter()
         .map(|row| row.song_id)
         .collect();
     assert_eq!(ids, [Some("nd-k1".to_string()), Some(preview)]);
-    let other = rig.service.detail("bob", "file-b").expect("the list");
+    let other = rig.service.detail("bob", "file-b", Lang::En).expect("the list");
     assert!(other.tracks.iter().all(|row| row.song_id.is_none()));
     let json = serde_json::to_value(&other.tracks[0]).expect("json");
     assert!(json.get("songId").is_none(), "{json}");
@@ -1994,9 +2061,9 @@ async fn streaming_every_list_turns_on_each_matched_list_once() {
         ..matched_list("bob", "file-d", &[], &["k4"], false)
     });
     let streamed = rig.service.stream_all("bob");
-    assert!(streamed.ok, "{}", streamed.message);
+    assert!(streamed.ok, "{}", streamed.message(Lang::En));
     assert_eq!(
-        streamed.message,
+        streamed.message(Lang::En),
         "Songs from 2 lists that aren't on this server now play from the web. 1 list waits until Octo has checked it against your library."
     );
     assert_eq!(streamed.count, 2);
@@ -2011,33 +2078,38 @@ async fn streaming_every_list_turns_on_each_matched_list_once() {
     let waits = rig.service.stream_all("bob");
     assert!(!waits.ok, "only a list nobody has matched yet is left");
     assert_eq!(
-        waits.message,
-        rig.service
-            .matcher()
-            .problem()
-            .unwrap_or_else(|| LISTS_NOT_CHECKED.to_string())
+        waits.message(Lang::En),
+        rig.service.matcher().problem().map_or_else(
+            || "Octo has not checked your lists against your library yet. Try again in a moment.".to_string(),
+            |problem| problem.render(Lang::En)
+        )
     );
     rig.store
         .update("bob", "file-d", |list| list.matched_utc = Some(Utc::now()));
     let last = rig.service.stream_all("bob");
     assert_eq!((last.count, last.list_ids), (1, vec!["file-d".to_string()]));
     assert_eq!(
-        rig.service.stream_all("bob").message,
+        rig.service.stream_all("bob").message(Lang::En),
         "Every list already plays from the web."
     );
     assert_eq!(
-        rig.service.set_streaming("bob", "file-a", false).message,
+        rig.service
+            .set_streaming("bob", "file-a", false)
+            .message(Lang::En),
         "Songs not on this server no longer play from this list."
     );
     assert_eq!(
-        rig.service.set_streaming("bob", "file-a", true).message,
+        rig.service.set_streaming("bob", "file-a", true).message(Lang::En),
         "Songs from this list that aren't on this server now play from the web."
     );
 
     set_outside_music(&rig.service.settings, OutsideMusic::Off);
     let refused = rig.service.stream_all("bob");
     assert!(!refused.ok);
-    assert_eq!(refused.message, OUTSIDE_OFF);
+    assert_eq!(
+        refused.message(Lang::En),
+        crate::services::outside_music::OUTSIDE_OFF
+    );
 }
 
 /// Fails without the change: keeping every list's songs took one call per list, each queueing
@@ -2060,9 +2132,9 @@ async fn keeping_every_list_queues_once_and_stopping_takes_it_all_back() {
     rig.store.save(matched_list("bob", "file-e", &["k0"], &[], false));
 
     let kept = rig.service.set_get_missing_all("bob", true);
-    assert!(kept.ok, "{}", kept.message);
+    assert!(kept.ok, "{}", kept.message(Lang::En));
     assert_eq!(
-        kept.message,
+        kept.message(Lang::En),
         "Octo will keep 3 songs here, up to 20 an hour. 1 list waits until Octo has checked it against your library."
     );
     assert_eq!(kept.count, 3);
@@ -2074,7 +2146,10 @@ async fn keeping_every_list_queues_once_and_stopping_takes_it_all_back() {
     assert_eq!(queued_count(&rig, "bob"), 3);
 
     let stopped = rig.service.set_get_missing_all("bob", false);
-    assert_eq!(stopped.message, "Stopped. 3 waiting songs were taken back.");
+    assert_eq!(
+        stopped.message(Lang::En),
+        "Stopped. 3 waiting songs were taken back."
+    );
     assert_eq!(stopped.count, 3);
     assert!(!keeping("file-a") && !keeping("file-b"));
     assert_eq!(queued_count(&rig, "bob"), 0);
@@ -2112,19 +2187,23 @@ async fn one_ask_keeps_every_list_whatever_is_left_of_the_week() {
         .save(matched_list("alice", "file-c", &[], &["k4"], false));
     assert_eq!(
         rig.service
-            .overview("alice")
+            .overview("alice", Lang::En)
             .approval
             .and_then(|approval| approval.asked_utc),
         None
     );
 
     let asked = rig.service.set_get_missing_all("alice", true);
-    assert!(asked.ok, "{}", asked.message);
-    assert!(asked.message.starts_with("Asked for copies"), "{}", asked.message);
+    assert!(asked.ok, "{}", asked.message(Lang::En));
+    assert!(
+        asked.message(Lang::En).starts_with("Asked for copies"),
+        "{}",
+        asked.message(Lang::En)
+    );
     assert_eq!(asked.list_ids, ["file-a", "file-b", "file-c"]);
     assert_eq!(queued_count(&rig, "alice"), 0, "nothing is kept before a yes");
     let again = rig.service.set_get_missing_all("alice", true);
-    assert!(again.ok, "{}", again.message);
+    assert!(again.ok, "{}", again.message(Lang::En));
 
     let made = requests.requests_of("alice");
     assert_eq!(made.len(), 1);
@@ -2143,7 +2222,7 @@ async fn one_ask_keeps_every_list_whatever_is_left_of_the_week() {
         )
     );
     assert_eq!(requests.quota_used("alice"), 1);
-    let view = rig.service.overview("alice");
+    let view = rig.service.overview("alice", Lang::En);
     assert_eq!(
         view.approval.and_then(|approval| approval.asked_utc),
         Some(made[0].created)
@@ -2184,7 +2263,7 @@ async fn approving_every_list_keeps_what_each_misses_and_a_later_list_asks_again
     );
 
     let approved = rig.service.approve_family_list("alice", ALL_LISTS);
-    assert!(approved.ok, "{}", approved.message);
+    assert!(approved.ok, "{}", approved.message(Lang::En));
     assert_eq!(queued_count(&rig, "alice"), 2, "k1 and k2, each once");
     let yes = |id: &str| rig.store.get("alice", id).expect("the list").family_approved;
     assert!(yes("file-a") && yes("file-b"));
@@ -2196,8 +2275,12 @@ async fn approving_every_list_keeps_what_each_misses_and_a_later_list_asks_again
     rig.store
         .save(matched_list("alice", "file-d", &[], &["k4"], false));
     let later = rig.service.set_get_missing_all("alice", true);
-    assert!(later.ok, "{}", later.message);
-    assert!(later.message.contains("Asked for copies"), "{}", later.message);
+    assert!(later.ok, "{}", later.message(Lang::En));
+    assert!(
+        later.message(Lang::En).contains("Asked for copies"),
+        "{}",
+        later.message(Lang::En)
+    );
     assert!(!yes("file-d"));
     assert_eq!(requests.requests_of("alice").len(), 2);
 }
@@ -2218,7 +2301,7 @@ async fn the_wait_counts_other_peoples_turns_and_none_while_keeping_cannot_move(
     };
     rig.queue.add("bob", queued("bob", 30).iter());
     rig.queue.add("carol", queued("carol", 2).iter());
-    let totals = || rig.service.overview("alice").totals;
+    let totals = || rig.service.overview("alice", Lang::En).totals;
     assert_eq!(
         totals().eta_hours_if_all,
         Some(2),
@@ -2261,7 +2344,7 @@ async fn totals_count_each_song_once_across_every_list() {
         .save(matched_list("bob", "file-b", &["k1"], &["k2", "k4", "k5"], false));
     rig.queue
         .add("bob", [song("k4", "Song k4", "Artist", 200)].iter());
-    let totals = rig.service.overview("bob").totals;
+    let totals = rig.service.overview("bob", Lang::En).totals;
     assert_eq!(
         (
             totals.on_server,
@@ -2292,7 +2375,7 @@ async fn the_overview_says_where_copies_go_and_how_many_more_fit() {
     let (world, _requests, _fetcher) = alice_in_family(&rig, Preset::Member, &[]);
     rig.store
         .save(matched_list("alice", "file-a", &[], &["k1"], false));
-    let alice = rig.service.overview("alice").totals;
+    let alice = rig.service.overview("alice", Lang::En).totals;
     assert_eq!(alice.destination, "own");
     assert_eq!(
         (alice.space_used_bytes, alice.space_limit_bytes),
@@ -2310,7 +2393,7 @@ async fn the_overview_says_where_copies_go_and_how_many_more_fit() {
         .edits
         .insert("MusicGoesTo".into(), serde_json::json!("Shared"));
     world.family.upsert_member(shared);
-    let bob = rig.service.overview("bob").totals;
+    let bob = rig.service.overview("bob", Lang::En).totals;
     assert_eq!(
         (bob.destination.as_str(), bob.space_limit_bytes, bob.room_for),
         ("shared", 0, None)
@@ -2321,17 +2404,16 @@ async fn the_overview_says_where_copies_go_and_how_many_more_fit() {
 /// would join every answer the apps already read.
 #[test]
 fn answers_keep_their_old_shape_and_add_only_what_they_carry() {
-    let plain = serde_json::to_value(ImportActionResult::ok("Done.")).expect("json");
+    let done = || ImportActionResult::ok(Words::new(octo_core::key!("imports.matched_again")));
+    let plain = done().json(Lang::En);
     assert_eq!(
         plain,
-        serde_json::json!({"ok": true, "message": "Done.", "url": null, "listId": null, "count": 0})
+        serde_json::json!({"ok": true, "message": "Matched against your library again.", "url": null, "listId": null, "count": 0})
     );
-    let more = serde_json::to_value(
-        ImportActionResult::ok("Done.")
-            .with_lists(vec!["file-a".to_string()])
-            .with_eta(Some(3)),
-    )
-    .expect("json");
+    let more = done()
+        .with_lists(vec!["file-a".to_string()])
+        .with_eta(Some(3))
+        .json(Lang::En);
     assert_eq!(more["listIds"], serde_json::json!(["file-a"]));
     assert_eq!(more["etaHours"], 3);
 }
@@ -2361,7 +2443,7 @@ async fn keepable_counts_exactly_what_keeping_every_list_queues() {
         .save(matched_list("bob", "file-a", &["k0"], &["k1"], true));
     rig.queue.add("bob", tracks(&["k1"]).iter());
     not_found("k1");
-    let one = rig.service.overview("bob").totals;
+    let one = rig.service.overview("bob", Lang::En).totals;
     assert_eq!(
         (
             one.keepable,
@@ -2389,7 +2471,7 @@ async fn keepable_counts_exactly_what_keeping_every_list_queues() {
         matched_utc: None,
         ..matched_list("bob", "file-c", &[], &["k7"], false)
     });
-    let all = rig.service.overview("bob").totals;
+    let all = rig.service.overview("bob", Lang::En).totals;
     assert_eq!(
         (
             all.on_server,
@@ -2402,8 +2484,8 @@ async fn keepable_counts_exactly_what_keeping_every_list_queues() {
         "k0 and k3 (done, not matched again yet) here; k1, k2 (skipped), k4 and k5 play from the web; k6 is being kept; only k4 and k5 (not found long ago) would be queued, not k7 of a list nobody has matched; k1 has no copy"
     );
     let kept = rig.service.set_get_missing_all("bob", true);
-    assert_eq!(kept.count, 2, "{}", kept.message);
-    let after = rig.service.overview("bob").totals;
+    assert_eq!(kept.count, 2, "{}", kept.message(Lang::En));
+    let after = rig.service.overview("bob", Lang::En).totals;
     assert_eq!((after.keepable, after.saving, after.no_copy), (0, 3, 1));
 }
 
@@ -2422,7 +2504,7 @@ async fn songs_of_streaming_lists_wait_for_someone_set_to_clean_songs_only() {
     rig.store
         .save(matched_list("alice", "file-b", &[], &["k2"], false));
     let counts = || {
-        let totals = rig.service.overview("alice").totals;
+        let totals = rig.service.overview("alice", Lang::En).totals;
         (
             totals.plays_from_web,
             totals.waiting,
@@ -2475,7 +2557,10 @@ async fn stopping_every_list_takes_back_only_what_the_lists_held_and_the_waiting
     );
 
     let stopped = rig.service.set_get_missing_all("bob", false);
-    assert_eq!(stopped.message, "Stopped. 2 waiting songs were taken back.");
+    assert_eq!(
+        stopped.message(Lang::En),
+        "Stopped. 2 waiting songs were taken back."
+    );
     let left: HashSet<String> = rig
         .queue
         .snapshot(Some("bob"))
@@ -2489,13 +2574,13 @@ async fn stopping_every_list_takes_back_only_what_the_lists_held_and_the_waiting
     assert!(rig.service.set_get_missing_all("alice", true).ok);
     let withdrawn = rig.service.set_get_missing_all("alice", false);
     assert_eq!(
-        withdrawn.message,
+        withdrawn.message(Lang::En),
         "Stopped keeping copies. Your ask for copies was taken back."
     );
     assert_eq!(requests.requests_of("alice")[0].state, RequestState::Cancelled);
     assert_eq!(
         rig.service
-            .overview("alice")
+            .overview("alice", Lang::En)
             .approval
             .and_then(|approval| approval.asked_utc),
         None
@@ -2520,13 +2605,13 @@ async fn keeping_every_list_at_no_songs_an_hour_says_so_and_queues_nothing() {
     let bob = rig.service.set_get_missing_all("bob", true);
     assert!(!bob.ok);
     assert_eq!(
-        bob.message,
+        bob.message(Lang::En),
         "Keeping copies is off on this server, so songs play from the web only."
     );
     let alice = rig.service.set_get_missing_all("alice", true);
     assert!(!alice.ok);
     assert_eq!(
-        alice.message,
+        alice.message(Lang::En),
         "Keeping copies is off on this server, so songs play from the web only. Ask winters to turn it on."
     );
     assert_eq!(queued_count(&rig, "bob") + queued_count(&rig, "alice"), 0);
@@ -2552,18 +2637,102 @@ async fn keeping_one_list_at_no_songs_an_hour_answers_like_keeping_every_list() 
     for (user, id) in [("bob", "file-a"), ("alice", "file-b")] {
         let one = rig.service.set_get_missing(user, id, true);
         let all = rig.service.set_get_missing_all(user, true);
-        assert!(!one.ok, "{user}: {}", one.message);
-        assert_eq!(one.message, all.message, "{user}");
+        assert!(!one.ok, "{user}: {}", one.message(Lang::En));
+        assert_eq!(one.message(Lang::En), all.message(Lang::En), "{user}");
         assert_eq!(queued_count(&rig, user), 0, "{user}");
         assert!(!rig.store.get(user, id).expect("the list").get_missing, "{user}");
     }
     assert_eq!(
-        rig.service.set_get_missing("bob", "file-a", true).message,
+        rig.service
+            .set_get_missing("bob", "file-a", true)
+            .message(Lang::En),
         "Keeping copies is off on this server, so songs play from the web only."
     );
     assert_eq!(
-        rig.service.set_get_missing("alice", "file-b", true).message,
+        rig.service
+            .set_get_missing("alice", "file-b", true)
+            .message(Lang::En),
         "Keeping copies is off on this server, so songs play from the web only. Ask winters to turn it on."
     );
     assert!(requests.requests_of("alice").is_empty(), "nothing to ask for");
+}
+
+/// What an import answers, its lists and its trickle read in Russian with no Latin outside
+/// names, and the list Octo names itself is named in Russian.
+/// Fails without: `import_service.rs`.
+#[tokio::test]
+async fn answers_and_views_read_in_russian() {
+    let rig = rig().await;
+    let brands = octo_core::i18n::brands();
+    let latin = |text: &str| octo_core::i18n::latin_left(text, &brands);
+    let added = rig
+        .service
+        .add_text(
+            "bob",
+            None,
+            "Massive Attack - Teardrop\nNobody - Nothing\n",
+            Lang::Ru,
+        )
+        .await;
+    assert!(added.ok, "{}", added.message(Lang::En));
+    let said = added.message(Lang::Ru);
+    assert_eq!(latin(&said), None, "{said}");
+    let id = added.list_id.clone().expect("an id");
+    for answer in [
+        rig.service.stream_all("bob"),
+        rig.service.set_streaming("bob", &id, false),
+        rig.service.set_get_missing("bob", &id, true),
+        rig.service.get_songs("bob", &id, &["k".to_string()]),
+        rig.service.pause("bob", true),
+        rig.service.pause("bob", false),
+        rig.service.retry("bob", None),
+        rig.service.skip("bob", &[]),
+        rig.service.clear_finished("bob"),
+        rig.service.set_auto_refresh("bob", &id, true),
+        rig.service.set_get_missing_all("bob", false),
+        rig.service.set_streaming("bob", "none", true),
+    ] {
+        let said = answer.message(Lang::Ru);
+        assert_eq!(latin(&said), None, "{said}");
+        assert_ne!(said, answer.message(Lang::En));
+    }
+    let overview = rig.service.overview("bob", Lang::Ru);
+    let list = overview
+        .lists
+        .iter()
+        .find(|list| list.id == id)
+        .expect("the list");
+    assert_eq!(latin(&list.name), None, "{}", list.name);
+    assert_eq!(latin(&overview.trickle.label), None, "{}", overview.trickle.label);
+    let detail = rig.service.detail("bob", &id, Lang::Ru).expect("the list");
+    for track in &detail.tracks {
+        if let Some(said) = &track.detail {
+            assert_eq!(latin(said), None, "{said}");
+        }
+    }
+    let services = serde_json::to_value(rig.service.services(Lang::Ru)).expect("json");
+    assert_eq!(services["services"][2]["id"], "yandex-music");
+}
+
+/// A link that is refused answers in the reader's language.
+/// Fails without: `import_service.rs`.
+#[tokio::test]
+async fn a_refused_link_answers_in_russian() {
+    let rig = rig().await;
+    let refused = rig
+        .service
+        .add_link("bob", "https://example.com/not-a-playlist")
+        .await
+        .expect("an answer");
+    assert!(!refused.ok);
+    assert_eq!(
+        refused.message(Lang::En),
+        "That is not a link to a Spotify or YouTube playlist."
+    );
+    let said = refused.message(Lang::Ru);
+    assert_eq!(
+        octo_core::i18n::latin_left(&said, &octo_core::i18n::brands()),
+        None,
+        "{said}"
+    );
 }
