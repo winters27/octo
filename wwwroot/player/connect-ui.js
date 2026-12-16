@@ -108,14 +108,52 @@
     let pausedSince = 0;
     let hiddenSince = 0;
     let blockedFrom = '';
+    let announcedId = '';
+    const siblings = new Set();
+    const tabs = typeof root.BroadcastChannel === 'function' ? new root.BroadcastChannel('octo-connect-tabs') : null;
+
+    const openedAt = now();
+
+    function announce() {
+      const id = connect.getView().selfDeviceId;
+      if (!tabs || !id || id === announcedId) return;
+      announcedId = id;
+      tabs.postMessage({ type: 'hello', id, openedAt });
+    }
+
+    function heard(message) {
+      if (!message?.id) return;
+      if (message.id === connect.getView().selfDeviceId) {
+        if (message.type !== 'hello') return;
+        if (Number(message.openedAt) <= openedAt) {
+          identity.renewTab();
+          announcedId = '';
+          connect.reconnect();
+        } else {
+          tabs.postMessage({ type: 'hello', id: message.id, openedAt });
+        }
+        return;
+      }
+      if (message.type === 'bye') {
+        siblings.delete(message.id);
+      } else if (message.type === 'hello' && !siblings.has(message.id)) {
+        siblings.add(message.id);
+        const id = connect.getView().selfDeviceId;
+        if (id) tabs.postMessage({ type: 'hello', id, openedAt });
+      } else {
+        return;
+      }
+      renderPopover();
+    }
 
     function selfWord() {
       return 'browser';
     }
 
     function deviceName(id) {
-      if (!id) return 'this browser';
-      const d = connect.getView().devices.find(x => x.deviceId === id);
+      const view = connect.getView();
+      if (!id || id === view.selfDeviceId) return `this ${selfWord()}`;
+      const d = view.devices.find(x => x.deviceId === id);
       return d?.name || 'the other device';
     }
 
@@ -166,7 +204,9 @@
     function rowHtml(device, choice, { self = false, active = false } = {}) {
       const name = esc(device.name || (self ? identity.name : 'Device'));
       const sub = self && !device.current ? '' : esc(subtitleOf(device));
-      const badge = self ? `<span class="connect-badge">This ${selfWord()}</span>` : '';
+      const badge = self
+        ? `<span class="connect-badge">This ${selfWord()}</span>`
+        : (siblings.has(device.deviceId) ? '<span class="connect-badge">Other tab</span>' : '');
       const check = active ? '<svg class="ic connect-check" aria-hidden="true"><use href="#pi-check"/></svg>' : '';
       const offline = device.online === false;
       const hint = choice.hint ? `<span class="connect-row-hint">${esc(choice.hint)}</span>` : '';
@@ -441,6 +481,7 @@
     }
 
     function sync() {
+      announce();
       syncButtons();
       syncBanner();
       syncQueueTitle();
@@ -561,6 +602,14 @@
       doc.addEventListener('visibilitychange', () => {
         hiddenSince = doc.hidden ? now() : 0;
       });
+      if (tabs) {
+        tabs.onmessage = ev => heard(ev.data);
+        root.addEventListener?.('pagehide', () => {
+          const id = connect.getView().selfDeviceId || announcedId;
+          if (id) tabs.postMessage({ type: 'bye', id });
+          announcedId = '';
+        });
+      }
       later(sync, 0);
     }
 

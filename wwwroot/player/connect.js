@@ -483,6 +483,14 @@
       post('octoConnectLeave', {}, { keepalive: true }).catch(() => {});
     }
 
+    function reconnect() {
+      if (!running) return;
+      clearTimers();
+      controller?.abort?.();
+      attempt = 0;
+      open();
+    }
+
     function resume() {
       if (!running) {
         if (stopReason === 'revoked' || stopReason === 'signed_out' || stopReason === 'off') return;
@@ -501,6 +509,7 @@
       stop,
       leave,
       resume,
+      reconnect,
       command,
       transfer,
       publish,
