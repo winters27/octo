@@ -48,6 +48,12 @@
     return `${device} couldn't do that.`;
   }
 
+  function volumeWords(device, volume, muted = false) {
+    const level = muted ? 'Muted' : `${Math.round(Math.max(0, Math.min(1, Number(volume) || 0)) * 100)}%`;
+    if (!device) return { label: 'Volume', value: level, readout: '' };
+    return { label: `${device} volume`, value: level, readout: `${device} · ${level}` };
+  }
+
   function subtitleOf(device) {
     if (device.online === false) return 'Reconnecting…';
     const current = device.current;
@@ -773,6 +779,7 @@
     AWAY_UNLATCH_MS,
     moveWords,
     commandWords,
+    volumeWords,
     subtitleOf,
     deviceState,
     rowChoice,

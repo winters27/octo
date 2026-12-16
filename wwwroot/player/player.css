@@ -3401,7 +3401,28 @@ html[data-theme="daylight"] .dock-status-pill { color: var(--accent); }
 }
 html[data-theme="daylight"] .queue-badge { box-shadow: 0 0 0 2px #ffffff; }
 /* Volume: the button stays; its slider opens beside it while the pointer or focus is there */
-.vol-wrap { display: flex; align-items: center; gap: 0; }
+.vol-wrap { position: relative; display: flex; align-items: center; gap: 0; }
+.vol-readout {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 10px);
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--sheet-bg);
+  box-shadow: var(--float-depth);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 560;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  opacity: 0;
+  transform: translateY(4px);
+  pointer-events: none;
+  transition: opacity var(--t-fast) ease, transform var(--t-fast) ease;
+}
+.vol-readout[hidden] { display: none; }
+.vol-wrap:hover .vol-readout,
+.vol-wrap:focus-within .vol-readout { opacity: 1; transform: none; }
 .vol-wrap .range-bar {
   width: 72px;
   opacity: 1;

@@ -3062,6 +3062,24 @@
       syncConnect();
     }
 
+    function labelVolume(snap) {
+      const device = controlling() ? connectUi.deviceName(remote.targetId()) : '';
+      const words = root.OctoConnectUi.volumeWords(device, snap.volume, snap.muted);
+      for (const id of ['dock-volume', 'imm-volume']) {
+        const slider = $(id);
+        if (!slider) continue;
+        slider.setAttribute('aria-label', words.label);
+        slider.setAttribute('aria-valuetext', words.value);
+        if (words.readout) slider.title = words.readout;
+        else slider.removeAttribute('title');
+      }
+      const readout = $('dock-vol-readout');
+      if (readout) {
+        readout.hidden = !words.readout;
+        readout.textContent = words.readout;
+      }
+    }
+
     function onDevice() {
       return controlling() ? ` on ${connectUi.deviceName(remote.targetId())}` : '';
     }
@@ -3746,6 +3764,7 @@
         immVol.value = String(volVal);
         immVol.style.setProperty('--range-pct', volPct);
       }
+      labelVolume(snap);
       const volIconName = snap.muted || snap.volume === 0 ? 'pi-volume-mute' : 'pi-volume';
       const dockMute = $('dock-mute');
       if (dockMute.dataset.icon !== volIconName) {

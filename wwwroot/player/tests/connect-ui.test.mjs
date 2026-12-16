@@ -130,6 +130,12 @@ test('a move started here reports once and does not also say the music moved awa
   assert.equal(h.remote.targetId(), 'pc');
 });
 
+test('the volume slider names the device it changes and its level while controlling', () => {
+  assert.deepEqual({ ...U.volumeWords('PC', 0.45) }, { label: 'PC volume', value: '45%', readout: 'PC · 45%' });
+  assert.equal(U.volumeWords('PC', 0.45, true).readout, 'PC · Muted');
+  assert.deepEqual({ ...U.volumeWords('', 0.8) }, { label: 'Volume', value: '80%', readout: '' });
+});
+
 test('the popover has four states: off, offline, alone and with devices', () => {
   const view = { selfDeviceId: 'me', activeDeviceId: 'pc', devices: [{ deviceId: 'me' }, { deviceId: 'pc', name: 'PC' }] };
   assert.equal(U.deviceState(view, { enabled: false }, 'online', 'B').kind, 'disabled');
