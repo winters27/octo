@@ -94,6 +94,13 @@
     return `saved|${changedMs}`;
   }
 
+  function offerKey(shown) {
+    if (shown.place) return `${shown.kind}|${placeKey(shown.place)}`;
+    if (shown.kind === 'saved') return savedKey(shown.saved.changedMs);
+    if (shown.kind === 'lost') return `lost|${shown.lost.base ?? shown.lost.deviceId}`;
+    return shown.kind;
+  }
+
   function offerNoticeKey(code) {
     if (code === 'no_place') return 'connect.err_no_place';
     if (code === 'target_slow') return 'connect.err_target_slow_here';
@@ -276,6 +283,7 @@
     let tick = null;
     let notice = null;
     let offer = NO_OFFER;
+    let shownKey = offerKey(NO_OFFER);
     let earlier = [];
 
     function input() {
@@ -300,13 +308,18 @@
       };
     }
 
-    function refresh() {
+    function refresh(nextNotice) {
       const i = input();
       offer = deriveOffer(i);
+      if (offer.kind !== 'moving' && offerKey(offer) !== shownKey) {
+        shownKey = offerKey(offer);
+        notice = null;
+      }
+      if (nextNotice !== undefined) notice = nextNotice;
       earlier = earlierPlaces(i);
       if (tick !== null) cancel(tick);
       const busy = status !== 'online' || moving || pending;
-      tick = later(refresh, busy ? OFFER_RULES.TICK_MS : OFFER_RULES.TICK_IDLE_MS);
+      tick = later(() => refresh(), busy ? OFFER_RULES.TICK_MS : OFFER_RULES.TICK_IDLE_MS);
       onChange?.(offer);
     }
 
@@ -336,17 +349,16 @@
       if (moving === HERE) moving = null;
     }
 
-    function finishMove() {
+    function finishMove(nextNotice) {
       if (giveUp !== null) cancel(giveUp);
       giveUp = null;
       moving = null;
       pending = false;
-      refresh();
+      refresh(nextNotice);
     }
 
     function refuse(code, name) {
-      notice = { code, device: name || null };
-      finishMove();
+      finishMove({ code, device: name || null });
     }
 
     function giveUpMove() {
@@ -354,14 +366,12 @@
       cancelPending();
       connect.cancelSelfMoves?.();
       abandonStart();
-      notice = { code: 'target_slow', device: null };
-      refresh();
+      refresh({ code: 'target_slow', device: null });
     }
 
     function startProblem(code) {
       if (moving !== HERE) return;
-      notice = code === 'autoplay_blocked' ? null : { code, device: null };
-      finishMove();
+      finishMove(code === 'autoplay_blocked' ? null : { code, device: null });
     }
 
     async function awaitOnline() {
@@ -431,8 +441,7 @@
         moving = null;
         pending = false;
         if (!online) {
-          notice = { code: 'cant_reach', device: name || null };
-          refresh();
+          refresh({ code: 'cant_reach', device: name || null });
           return false;
         }
         refresh();
@@ -493,7 +502,10 @@
         live = null;
         notOnlineSince = at;
       }
-      if (mapped === 'online') notOnlineSince = null;
+      if (mapped === 'online') {
+        notOnlineSince = null;
+        notice = null;
+      }
       status = mapped;
       if (revoked) {
         on = false;

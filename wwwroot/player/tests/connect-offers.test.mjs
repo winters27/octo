@@ -15,7 +15,7 @@ vm.createContext(sandbox);
 vm.runInContext(read('../connect-ui.js').toString('utf8'), sandbox);
 const U = sandbox.window.OctoConnectUi;
 
-const OFFERS_SHA256 = 'a7c32645e2139802ba20e2f82c8785e99a8031bb84366273805e8c776e12bd6a';
+const OFFERS_SHA256 = 'a5491b47c41fd6b622efa8c0868fdb333007e7968e1545c130357234a1db1870';
 const plain = value => JSON.parse(JSON.stringify(value));
 
 function memoryStore(entries = []) {
@@ -420,6 +420,33 @@ test('a tap while not online says the server can\'t be reached at once when the 
   r.online([pc()]);
   await r.clock.advance(1000);
   assert.equal(r.takes.length, 0, 'nothing plays later by itself');
+});
+
+test('a notice stays through a song change in the same session and clears when the offer changes or Connect comes online', async () => {
+  const r = rig();
+  const stored = pc({ live: false, playing: false, deviceId: null });
+  r.online([stored]);
+  const tapped = r.offers.tap();
+  await flush();
+  r.takes[0].resolve({ ok: false, errorCode: 'no_place' });
+  assert.equal(await tapped, false);
+  assert.equal(r.offers.notice().code, 'no_place');
+  r.online([{ ...stored, current: { trackId: 's2', title: 'Odd Look' } }]);
+  assert.equal(r.offers.notice().code, 'no_place', 'a new song in the same session keeps it');
+  r.online([{ ...pc(), baseDeviceId: 'x_tv', name: 'TV', session: 5 }, stored]);
+  assert.equal(r.offers.offer().kind, 'playing');
+  assert.equal(r.offers.notice(), null, 'another device\'s music clears it');
+
+  const offline = rig();
+  offline.online([stored]);
+  offline.drop();
+  offline.onReconnect(() => offline.drop());
+  assert.equal(await offline.offers.tap(), false);
+  assert.equal(offline.offers.notice().code, 'cant_reach');
+  offline.onReconnect(null);
+  offline.online([stored]);
+  assert.equal(offline.offers.offer().kind, 'last_played');
+  assert.equal(offline.offers.notice(), null, 'Connect online again clears it');
 });
 
 test('a play here drops a take-here in flight and its late reply', async () => {
