@@ -259,6 +259,13 @@ test('a devices update without a queue keeps the queue it had', () => {
   assert.equal(changed[0].queueTrackIds, undefined);
 });
 
+test('new rows under the same queue revision replace the old rows', () => {
+  const before = [{ deviceId: 'a', queueRevision: 2, queueTrackIds: ['x', 'y', 'z'], queueTracks: [{ index: 0, trackId: 'x' }] }];
+  const moved = C.mergeDevices(before, [{ deviceId: 'a', queueRevision: 2, queueTrackIds: ['x', 'y', 'z'], queueTracks: [{ index: 1, trackId: 'y' }] }]);
+  assert.equal(moved[0].queueTracks[0].index, 1);
+  assert.equal(moved[0].queueTracks[0].trackId, 'y');
+});
+
 test('a long queue goes out as a window around the song playing', () => {
   const queue = Array.from({ length: 600 }, (_, i) => ({ id: `t${i}`, title: `Song ${i}`, duration: 200 }));
   const slice = C.queueWindow(queue, 350);
@@ -469,6 +476,19 @@ test('reports carry the queue only when it changed, and pressing play here says 
   await h.clock.advance(300);
   assert.deepEqual(Array.from(h.published[2].queueTrackIds), ['a', 'b', 'c']);
   assert.ok(h.published[2].queueRevision > h.published[0].queueRevision);
+});
+
+test('playing on through a long queue sends the moved rows under the same revision', async () => {
+  const queue = songs(Array.from({ length: 100 }, (_, i) => `t${i}`));
+  const h = bridgeHarness({ engine: fakeEngine({ queue, index: 20, track: queue[20] }) });
+  h.bridge.connected();
+  assert.equal(h.published[0].queueTracks[0].index, 15);
+  h.engine.set({ index: 21, track: queue[21] });
+  h.bridge.changed(h.engine.getSnapshot());
+  await h.clock.advance(300);
+  const next = h.published.at(-1);
+  assert.equal(next.queueTracks[0].index, 16);
+  assert.equal(next.queueRevision, h.published[0].queueRevision);
 });
 
 test('playback a remote command started is never reported as pressing play here', async () => {
