@@ -66,7 +66,7 @@
     return { kind: others.length ? 'devices' : 'alone', self, others, active };
   }
 
-  function rowChoice(device, { selfId, activeId, selfPlaying, selfLoaded = selfPlaying, targetId }) {
+  function rowChoice(device, { selfId, activeId, selfPlaying, targetId }) {
     const isSelf = device.deviceId === selfId;
     if (isSelf) {
       if (targetId) return { primary: 'moveHere', hint: 'Move playback here' };
@@ -75,9 +75,8 @@
     }
     if (device.online === false) return { primary: 'none', hint: '' };
     if (device.deviceId === targetId) return { primary: 'none', hint: 'Controlling' };
-    const loaded = Boolean(device.playing || device.current);
-    if (loaded && selfLoaded && !targetId) return { primary: 'choose', hint: '' };
-    if (loaded) return { primary: 'control', hint: 'Control' };
+    if (device.playing && selfPlaying && !targetId) return { primary: 'choose', hint: '' };
+    if (device.playing || device.current) return { primary: 'control', hint: 'Control' };
     return { primary: 'moveThere', hint: `Move playback to ${device.name || 'this device'}` };
   }
 
@@ -291,7 +290,6 @@
           selfId: view.selfDeviceId,
           activeId: view.activeDeviceId,
           selfPlaying: Boolean(local.playing),
-          selfLoaded: Boolean(local.track || local.activeRadio),
           targetId,
         };
         parts.push('<div class="connect-list">');
@@ -458,8 +456,7 @@
       }
       if (name === 'moveThere') {
         close();
-        const local = localSnapshot();
-        move(deviceId, !remote.targetId() && (local.track || local.activeRadio) ? connect.getView().selfDeviceId : undefined);
+        move(deviceId, !remote.targetId() && localSnapshot().playing ? connect.getView().selfDeviceId : undefined);
         return;
       }
       if (name === 'moveHere') {
@@ -727,6 +724,7 @@
       open,
       close,
       isOpen,
+      act,
       move,
       moveHere,
       remoteChanged,

@@ -26,8 +26,8 @@ test('a device already playing is controlled, an idle one takes the music, and t
 test('a paused device with a song is controlled, and only an empty device takes the music', () => {
   const paused = { deviceId: 'pc', playing: false, current: { title: 'Song' } };
   assert.equal(U.rowChoice(paused, ctx({ activeId: 'pc' })).primary, 'control');
-  assert.equal(U.rowChoice(paused, ctx({ activeId: 'pc', selfLoaded: true })).primary, 'choose');
-  assert.equal(U.rowChoice({ deviceId: 'tv', playing: false }, ctx({ selfLoaded: true })).primary, 'moveThere');
+  assert.equal(U.rowChoice(paused, ctx({ activeId: 'pc' })).hint, 'Control');
+  assert.equal(U.rowChoice({ deviceId: 'tv', playing: false }, ctx()).primary, 'moveThere');
   assert.doesNotMatch(U.moveWords('already_there', 'PC', 'Me'), /already playing/);
 });
 
@@ -35,6 +35,71 @@ test('two devices playing at once ask which is meant; a reconnecting device offe
   assert.equal(U.rowChoice({ deviceId: 'pc', playing: true }, ctx({ selfPlaying: true })).primary, 'choose');
   assert.equal(U.rowChoice({ deviceId: 'pc', online: false, playing: true }, ctx()).primary, 'none');
   assert.equal(U.rowChoice({ deviceId: 'pc', playing: true }, ctx({ targetId: 'pc' })).hint, 'Controlling');
+});
+
+test('the two-button choice shows only while both this browser and the other device play', () => {
+  const playing = { deviceId: 'pc', playing: true, current: { title: 'Song' } };
+  const paused = { deviceId: 'pc', playing: false, current: { title: 'Song' } };
+  assert.equal(U.rowChoice(playing, ctx({ activeId: 'pc', selfPlaying: true })).primary, 'choose');
+  assert.equal(U.rowChoice(playing, ctx({ activeId: 'pc', selfPlaying: false })).primary, 'control');
+  assert.equal(U.rowChoice(paused, ctx({ activeId: 'me', selfPlaying: true })).primary, 'control');
+  assert.equal(U.rowChoice(paused, ctx({ activeId: 'pc', selfPlaying: false })).primary, 'control');
+});
+
+function uiHarness({ local = {}, devices = [], activeId = null, targetId = null, hidden = false } = {}) {
+  const transfers = [];
+  const toasts = [];
+  const listeners = {};
+  const doc = {
+    hidden,
+    activeElement: null,
+    body: { classList: { toggle() {} } },
+    getElementById: () => null,
+    addEventListener: (name, fn) => { (listeners[name] ||= []).push(fn); },
+  };
+  const view = { selfDeviceId: 'me', activeDeviceId: activeId, devices: [{ deviceId: 'me', name: 'Me' }, ...devices] };
+  let target = targetId;
+  const remote = {
+    targetId: () => target,
+    device: () => view.devices.find(d => d.deviceId === target) || null,
+    control: id => { target = id || null; },
+    release: () => { target = null; },
+    snapshot: () => null,
+  };
+  const connect = {
+    getView: () => view,
+    getStatus: () => 'online',
+    transfer: async (to, opts) => { transfers.push({ to, from: opts.fromDeviceId }); return { ok: true }; },
+  };
+  const ui = U.createConnectUi({
+    doc,
+    connect,
+    remote,
+    identity: { name: 'Me' },
+    getSettings: () => ({ enabled: true }),
+    localSnapshot: () => ({ playing: false, ...local }),
+    supported: () => true,
+    signedIn: () => true,
+    renderChrome() {},
+    renderTick() {},
+    toast: (text, kind, opts) => toasts.push({ text, kind, opts }),
+    esc: s => String(s),
+    timers: { setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {} },
+  });
+  const show = () => { doc.hidden = false; for (const fn of listeners.visibilitychange || []) fn(); };
+  return { ui, transfers, toasts, remote, doc, show };
+}
+
+test('moving music to a device sends this browser\'s music only while it plays here', async () => {
+  const paused = uiHarness({ local: { track: { id: 'a' } }, activeId: 'pc', devices: [{ deviceId: 'pc', name: 'PC', playing: true }, { deviceId: 'tv', name: 'TV' }] });
+  paused.ui.act('moveThere', 'tv');
+  await Promise.resolve();
+  assert.deepEqual(paused.transfers, [{ to: 'tv', from: 'pc' }]);
+
+  const playing = uiHarness({ local: { playing: true, track: { id: 'a' } }, activeId: 'me', devices: [{ deviceId: 'pc', name: 'PC', playing: true }] });
+  playing.ui.act('moveThere', 'pc');
+  await Promise.resolve();
+  assert.deepEqual(playing.transfers, [{ to: 'pc', from: 'me' }]);
 });
 
 test('the popover has four states: off, offline, alone and with devices', () => {
