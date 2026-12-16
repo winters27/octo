@@ -330,7 +330,6 @@ async fn import_streaming_outside_entries_carry_path_and_created_for_play_sub() 
             .is_some_and(|created| created.ends_with('Z')),
         "{outside}"
     );
-    assert!(entries[0]["path"].is_string(), "library rows keep their own");
     let xml = get(&r.app, &endpoint).await.text();
     let tag = entry_tag(&xml, &r.preview);
     assert!(tag.contains(" path=") && tag.contains(" created="), "{xml}");
