@@ -167,6 +167,12 @@ test('queue notes for another device name it, carry the device mark and end with
   assert.equal(here.opts.mark, undefined);
 });
 
+test('the controlling strip\'s x says Stop controlling, and only the ask strip\'s x dismisses', () => {
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  assert.match(html, /id="connect-banner-release" aria-label="Stop controlling" title="Stop controlling"/);
+  assert.match(html, /id="connect-autoplay-dismiss" aria-label="Dismiss"/);
+});
+
 test('the popover has four states: off, offline, alone and with devices', () => {
   const view = { selfDeviceId: 'me', activeDeviceId: 'pc', devices: [{ deviceId: 'me' }, { deviceId: 'pc', name: 'PC' }] };
   assert.equal(U.deviceState(view, { enabled: false }, 'online', 'B').kind, 'disabled');
