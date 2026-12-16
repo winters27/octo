@@ -7419,6 +7419,7 @@ body.is-controlling #dock-signal-dot,
 body.is-controlling #imm-codec-badge { display: none !important; }
 
 .connect-popover { width: 340px; max-width: calc(100vw - 24px); padding: 8px; }
+.connect-popover:focus { outline: none; }
 .connect-head { display: flex; align-items: center; min-height: 34px; padding: 4px 10px 2px; }
 .connect-head-title { font-size: 14px; font-weight: 620; line-height: 1.3; color: var(--ink); }
 .connect-section-title {

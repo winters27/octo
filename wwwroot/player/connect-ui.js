@@ -320,7 +320,8 @@
       clampPopover(pop, trigger, 340);
       backLayers?.open('connect-popover', () => close());
       syncButtons();
-      items()[0]?.focus();
+      if (!pop.hasAttribute('tabindex')) pop.setAttribute('tabindex', '-1');
+      (items()[0] || pop).focus();
     }
 
     function close({ restoreFocus = true } = {}) {
@@ -412,12 +413,6 @@
     }
 
     function onPopoverKey(ev) {
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        ev.stopPropagation();
-        close();
-        return;
-      }
       if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp' && ev.key !== 'Home' && ev.key !== 'End') return;
       const list = items();
       if (!list.length) return;
@@ -428,6 +423,13 @@
           : ev.key === 'ArrowDown' ? (at + 1) % list.length
             : (at - 1 + list.length) % list.length;
       list[next].focus();
+    }
+
+    function onDocKey(ev) {
+      if (!isOpen() || ev.key !== 'Escape') return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      close();
     }
 
     function onDocClick(ev) {
@@ -589,6 +591,7 @@
       pop?.addEventListener('click', onPopoverClick);
       pop?.addEventListener('keydown', onPopoverKey);
       doc.addEventListener('click', onDocClick);
+      doc.addEventListener('keydown', onDocKey, true);
       $('connect-banner-here')?.addEventListener('click', () => moveHere());
       $('connect-banner-release')?.addEventListener('click', () => remote.release());
       $('connect-banner-open')?.addEventListener('click', ev => {

@@ -109,7 +109,9 @@ test('two tabs see each other, one steers the other, and closing a tab leaves th
     const before = await title(a);
     await b.click('#dock-next');
     await a.waitForFunction(was => document.getElementById('dock-title').textContent !== was, before, { timeout: 8000 });
-    assert.equal(await title(b), await title(a), 'the controller shows what the other tab plays');
+    const now = await title(a);
+    await b.waitForFunction(want => document.getElementById('dock-title').textContent === want, now, { timeout: 5000 });
+    assert.equal(await title(b), now, 'the controller shows what the other tab plays');
 
     await b.close();
     const c = await openTab(context);
@@ -183,7 +185,10 @@ async function onTop(page, selector) {
       [r.right - 12, r.bottom - 12],
     ];
     const inView = r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight;
-    return inView && points.every(([x, y]) => el.contains(document.elementFromPoint(x, y)));
+    const hits = points.map(([x, y]) => document.elementFromPoint(x, y));
+    const ok = inView && hits.every(hit => el.contains(hit));
+    const name = hit => (hit ? `${hit.tagName.toLowerCase()}#${hit.id}.${String(hit.className).split(' ')[0]}` : 'none');
+    return ok ? 'on top' : `rect ${Math.round(r.left)},${Math.round(r.top)} ${Math.round(r.width)}x${Math.round(r.height)} in ${innerWidth}x${innerHeight}; hits ${hits.map(name).join(' | ')}`;
   }, selector);
 }
 
@@ -200,7 +205,7 @@ for (const [label, viewport, trigger] of [
       assert.equal(await page.isVisible('#queue-drawer-backdrop .queue-drawer'), true, 'the queue drawer is open');
       await page.evaluate(sel => document.querySelector(sel).click(), trigger);
       await page.waitForSelector('#connect-popover:not([hidden])');
-      assert.equal(await onTop(page, '#connect-popover'), true, 'above the queue drawer');
+      assert.equal(await onTop(page, '#connect-popover'), 'on top', 'above the queue drawer');
       await page.keyboard.press('Escape');
       assert.equal(await page.isHidden('#connect-popover'), true);
 
@@ -209,7 +214,7 @@ for (const [label, viewport, trigger] of [
       await page.waitForSelector('#immersive-view:not([hidden])', { timeout: 5000 });
       await page.click('#imm-devices');
       await page.waitForSelector('#connect-popover:not([hidden])');
-      assert.equal(await onTop(page, '#connect-popover'), true, 'above Now Playing');
+      assert.equal(await onTop(page, '#connect-popover'), 'on top', 'above Now Playing');
       const first = await page.evaluate(() => document.activeElement?.closest('#connect-popover') !== null);
       assert.equal(first, true, 'focus moves into the popover');
       await page.keyboard.press('ArrowDown');
