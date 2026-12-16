@@ -6,6 +6,7 @@
   'use strict';
 
   const IDLE_UNLATCH_MS = 10 * 60 * 1000;
+  const MOVE_QUEUE_MAX = 400;
   const AWAY_UNLATCH_MS = 5 * 60 * 1000;
   const UNLATCH_CHECK_MS = 30 * 1000;
   const TICK_MS = 250;
@@ -116,6 +117,8 @@
     let blockedFrom = '';
     let blockedFromId = '';
     let unlatchedFrom = null;
+    let pressing = false;
+    let renderLater = false;
     let announcedId = '';
     const siblings = new Set();
     const tabs = typeof root.BroadcastChannel === 'function' ? new root.BroadcastChannel('octo-connect-tabs') : null;
@@ -322,6 +325,10 @@
     function renderPopover() {
       const pop = $('connect-popover');
       if (!pop || pop.hidden) return;
+      if (pressing) {
+        renderLater = true;
+        return;
+      }
       const focused = doc.activeElement && pop.contains(doc.activeElement)
         ? `${doc.activeElement.dataset?.connectAct || ''}|${doc.activeElement.dataset?.device || ''}`
         : '';
@@ -393,7 +400,10 @@
       const skipped = Number(result.skippedLocalCount) || 0;
       if (skipped === 1) notes.push(`1 song stayed on ${from}.`);
       if (skipped > 1) notes.push(`${skipped} songs stayed on ${from}.`);
-      if (result.sleepTimerDropped) notes.push(`Sleep timer didn't move to ${to}.`);
+      const albumTimerHere = fromId === connect.getView().selfDeviceId && localSnapshot().sleepMode === 'endOfAlbum';
+      if (result.sleepTimerDropped || albumTimerHere) notes.push(`Sleep timer didn't move to ${to}.`);
+      const total = fromId === connect.getView().selfDeviceId ? (localSnapshot().queue?.length || 0) : 0;
+      if (total > MOVE_QUEUE_MAX) notes.push(`Only ${MOVE_QUEUE_MAX} of ${total} songs moved.`);
       toast(notes.length ? `Playing on ${to}. ${notes.join(' ')}` : `Playing on ${to}`, 'info', { showArt: false });
       return true;
     }
@@ -665,6 +675,16 @@
       const pop = $('connect-popover');
       pop?.addEventListener('click', onPopoverClick);
       pop?.addEventListener('keydown', onPopoverKey);
+      pop?.addEventListener('pointerdown', () => { pressing = true; });
+      const letGo = () => {
+        if (!pressing) return;
+        pressing = false;
+        if (!renderLater) return;
+        renderLater = false;
+        later(renderPopover, 0);
+      };
+      doc.addEventListener('pointerup', letGo, true);
+      doc.addEventListener('pointercancel', letGo, true);
       doc.addEventListener('click', onDocClick);
       doc.addEventListener('keydown', onDocKey, true);
       $('connect-banner-here')?.addEventListener('click', () => moveHere());

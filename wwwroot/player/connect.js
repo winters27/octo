@@ -1123,6 +1123,7 @@
     const cancel = timers?.clearTimeout || (id => clearTimeout(id));
     let target = null;
     let optimistic = null;
+    let optimisticRevision = null;
     let seekHold = null;
     let volumeTimer = null;
     let volumeNext = null;
@@ -1213,7 +1214,7 @@
         onChange?.({ lost: true, name });
         return;
       }
-      optimistic = null;
+      if (optimistic && device()?.revision !== optimisticRevision) optimistic = null;
       onChange?.();
     }
 
@@ -1227,6 +1228,7 @@
       }
       if (guess) {
         optimistic = { ...(optimistic || {}), ...guess };
+        optimisticRevision = d.revision;
         onChange?.();
       }
       const result = await connect.command(d.deviceId, action, { commandId });
@@ -1261,6 +1263,7 @@
     function setVolume(volume) {
       const value = Math.max(0, Math.min(1, Number(volume) || 0));
       optimistic = { ...(optimistic || {}), volume: value, muted: value <= 0 };
+      optimisticRevision = device()?.revision ?? null;
       onChange?.();
       volumeNext = value;
       if (volumeTimer !== null) return;
