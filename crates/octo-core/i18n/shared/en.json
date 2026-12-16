@@ -1,5 +1,8 @@
 {
   "strings": {
+    "shared.outside.off": "Songs found online are off on this server.",
+    "shared.outside.saves_off_waiting": "Waiting: this server doesn't save songs found online.",
+    "shared.outside.stream_only": "This server plays songs found online but doesn't save them.",
     "shared.probe.sample": "{name}: this answer is in your language."
   },
   "plurals": {

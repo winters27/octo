@@ -5,6 +5,9 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
 use crate::family::device::parse_networks;
+use crate::i18n::Lang;
+use crate::i18n::words::Words;
+use crate::key;
 
 /// The `MembersPath` value that keeps members' music next to the music folder.
 pub const MEMBERS_NEXT_TO_MUSIC: &str = "Auto";
@@ -83,12 +86,17 @@ impl FamilySettings {
     /// What to tell the owner when requests come through a proxy at `proxy` that is not trusted:
     /// the exact setting that fixes it.
     pub fn untrusted_proxy_fix(&self, proxy: std::net::IpAddr) -> String {
-        let value = self.trusted_with(proxy);
-        format!(
-            "Octo is reached through a proxy at {proxy} that it does not trust, so everyone counts \
-             as away from home. Set Family:TrustedProxies (environment variable \
-             FAMILY__TRUSTEDPROXIES) to \"{value}\" and restart Octo."
-        )
+        self.untrusted_proxy_words(proxy).render(Lang::En)
+    }
+
+    /// [`Self::untrusted_proxy_fix`] as words, for the Family page to say in its reader's
+    /// language.
+    pub fn untrusted_proxy_words(&self, proxy: std::net::IpAddr) -> Words {
+        Words::new(key!("family.page.session.untrusted_proxy"))
+            .arg("proxy", proxy.to_string())
+            .arg("setting", "Family:TrustedProxies")
+            .arg("variable", "FAMILY__TRUSTEDPROXIES")
+            .arg("value", self.trusted_with(proxy))
     }
 
     /// The same, for the dashboard's Settings page while the environment is where the value is set:

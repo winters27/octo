@@ -4,6 +4,8 @@
 use super::abilities::{Abilities, AddToLibrary, RequestQuality};
 use super::device::NetworkPlace;
 use super::quality::{DeviceQualityMode, QualityPreference};
+use crate::i18n::words::Words;
+use crate::key;
 
 /// What a heart on a song does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,23 +155,30 @@ pub fn may_share(a: &Abilities) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestDecision {
     /// Not allowed, with the words the member reads.
-    Refuse(String),
+    Refuse(Words),
     /// Waits for an approver.
     Pending,
     /// Approved at once.
     AutoApprove,
 }
 
-/// `Some("Your library is full (10.2 of 10 GB)")` when the member's personal library holds
-/// their storage limit or more; None when there is room or no limit.
-pub fn storage_full(a: &Abilities, used_bytes: u64) -> Option<String> {
+/// "Your library is full (10.2 of 10 GB)" when the member's personal library holds their
+/// storage limit or more; None when there is room or no limit.
+pub fn storage_full(a: &Abilities, used_bytes: u64) -> Option<Words> {
     let limit = a.storage_limit_bytes()?;
     (used_bytes >= limit).then(|| {
-        format!(
-            "Your library is full ({:.1} of {} GB)",
-            used_bytes as f64 / 1_000_000_000.0,
-            a.storage_limit_gb
-        )
+        Words::new(key!("family.request.library_full"))
+            .arg("used", format!("{:.1}", used_bytes as f64 / 1_000_000_000.0))
+            .arg("limit", u64::from(a.storage_limit_gb))
+    })
+}
+
+/// "This account can ask for FLAC copies at most." for the highest quality `a` may ask for.
+pub fn quality_cap(a: &Abilities) -> Words {
+    Words::new(match a.request_quality {
+        RequestQuality::Best => key!("family.request.quality_cap_best"),
+        RequestQuality::Flac => key!("family.request.quality_cap_flac"),
+        RequestQuality::Mp3 => key!("family.request.quality_cap_youtube"),
     })
 }
 
@@ -183,15 +192,12 @@ pub fn request_decision(
     storage_used_bytes: u64,
 ) -> RequestDecision {
     if quality.rank() > a.request_quality.rank() {
-        return RequestDecision::Refuse(format!(
-            "This account can ask for {} copies at most.",
-            a.request_quality.label()
-        ));
+        return RequestDecision::Refuse(quality_cap(a));
     }
     if a.weekly_request_limit > 0 && used >= a.weekly_request_limit {
-        return RequestDecision::Refuse(format!(
-            "You have used all {} of your requests this week.",
-            a.weekly_request_limit
+        return RequestDecision::Refuse(Words::plural(
+            key!("family.request.weekly_used"),
+            u64::from(a.weekly_request_limit),
         ));
     }
     if a.auto_approve && storage_full(a, storage_used_bytes).is_none() {
@@ -205,6 +211,7 @@ pub fn request_decision(
 mod tests {
     use super::*;
     use crate::family::abilities::{MusicGoesTo, Preset, StreamCap};
+    use crate::i18n::{Lang, brands, latin_left};
 
     fn listener() -> Abilities {
         Abilities::preset(Preset::Listener)
@@ -566,10 +573,13 @@ mod tests {
     #[test]
     fn flac_above_kid_max_is_refused() {
         let kid = Abilities::preset(Preset::Kid);
-        let RequestDecision::Refuse(message) = request_decision(&kid, RequestQuality::Flac, 0, 0) else {
+        let RequestDecision::Refuse(words) = request_decision(&kid, RequestQuality::Flac, 0, 0) else {
             panic!("refused");
         };
-        assert!(message.contains("YouTube"), "{message}");
+        let message = words.render(Lang::En);
+        assert_eq!(message, "This account can ask for YouTube copies at most.");
+        let russian = words.render(Lang::Ru);
+        assert_eq!(latin_left(&russian, &brands()), None, "{russian}");
         assert_eq!(
             request_decision(&kid, RequestQuality::Mp3, 0, 0),
             RequestDecision::Pending
@@ -578,11 +588,18 @@ mod tests {
 
     #[test]
     fn limit_reached_is_refused_with_count() {
-        let RequestDecision::Refuse(message) = request_decision(&listener(), RequestQuality::Best, 10, 0)
+        let RequestDecision::Refuse(words) = request_decision(&listener(), RequestQuality::Best, 10, 0)
         else {
             panic!("refused");
         };
-        assert!(message.contains("10"), "{message}");
+        assert_eq!(
+            words.render(Lang::En),
+            "You have used all 10 of your requests this week."
+        );
+        assert_eq!(
+            words.render(Lang::Ru),
+            "На этой неделе вы использовали все запросы: 10."
+        );
         assert_eq!(
             request_decision(&listener(), RequestQuality::Best, 9, 0),
             RequestDecision::Pending
@@ -612,8 +629,12 @@ mod tests {
         let member = Abilities::preset(Preset::Member); // 50 GB
         assert_eq!(storage_full(&member, 49_999_999_999), None);
         assert_eq!(
-            storage_full(&member, 51_200_000_000).as_deref(),
-            Some("Your library is full (51.2 of 50 GB)")
+            storage_full(&member, 51_200_000_000).map(|words| words.render(Lang::En)),
+            Some("Your library is full (51.2 of 50 GB)".to_string())
+        );
+        assert_eq!(
+            storage_full(&member, 51_200_000_000).map(|words| words.render(Lang::Ru)),
+            Some("Медиатека заполнена, ГБ: 51.2 из 50".to_string())
         );
         assert_eq!(
             request_decision(&member, RequestQuality::Best, 0, 60_000_000_000),
