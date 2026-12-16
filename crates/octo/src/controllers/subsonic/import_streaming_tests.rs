@@ -330,9 +330,13 @@ async fn import_streaming_outside_entries_carry_path_and_created_for_play_sub() 
             .is_some_and(|created| created.ends_with('Z')),
         "{outside}"
     );
+    assert!(outside["genre"].is_string(), "a stored row too: {outside}");
     let xml = get(&r.app, &endpoint).await.text();
     let tag = entry_tag(&xml, &r.preview);
-    assert!(tag.contains(" path=") && tag.contains(" created="), "{xml}");
+    assert!(
+        tag.contains(" path=") && tag.contains(" created=") && tag.contains(" genre="),
+        "{xml}"
+    );
 
     let by_agent = auth("alice", "good", "desktop");
     let reply = send(

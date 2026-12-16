@@ -2282,7 +2282,10 @@ fn a_file_facts_client_gets_a_unique_clean_path_a_stable_date_and_a_genre_on_out
     dated.year = Some(2019);
     let dated = play_sub.convert_song_to_json(&dated);
     assert_eq!(dated["path"], "AC_DC/Live_Loud/01 _Hidden.m4a");
-    assert_eq!(dated["created"], "2019-01-01T00:00:00.000Z");
+    assert_eq!(
+        dated["created"], "1970-01-01T00:00:00.000Z",
+        "never newer than a song really added"
+    );
     assert_eq!(
         play_sub.convert_song_to_json(&outside_track("ext-1", "Interlude", 3, None))["created"],
         first["created"],
@@ -2317,6 +2320,7 @@ fn a_file_facts_client_gets_a_genre_key_on_outside_albums() {
     };
     let row = file_facts_builder().convert_album_to_json(&album);
     assert_eq!(row["genre"], "");
+    assert_eq!(row["created"], "1970-01-01T00:00:00.000Z");
     let xml = file_facts_builder().convert_album_to_xml(&album, NS);
     assert_eq!(xml.attribute("genre"), Some(""));
     let plain = builder().convert_album_to_json(&album);

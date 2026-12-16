@@ -348,6 +348,10 @@ pub fn with_outside_music_extension(reply: SubsonicReply, format: &str, version:
 /// and `size` only when the stream's exact size is known.
 pub const FILE_ONLY_FIELDS: &[&str] = &["path", "size", "created"];
 
+/// The `created` a [`ServeShape::FileFacts`] client gets on an outside row: the Unix epoch, the
+/// same on every answer and older than anything really added.
+const NEVER_ADDED: &str = "1970-01-01T00:00:00.000Z";
+
 /// The private key a row made for this answer carries until it is written, so a stored-rows
 /// answer that also holds it leaves it as it is. Never sent.
 pub const FRESH_ROW_MARK: &str = "\u{0}octoFresh";
@@ -940,7 +944,7 @@ impl SubsonicResponseBuilder {
         fields.insert("coverArt".into(), album.id.clone().into());
         fields.insert("songCount".into(), song_count.into());
         fields.insert("duration".into(), self.album_seconds(album).into());
-        fields.insert("created".into(), millis(&self.clock.now()).into());
+        fields.insert("created".into(), self.album_created(album).into());
         if let Some(year) = album.year {
             fields.insert("year".into(), year.into());
         }
@@ -997,7 +1001,7 @@ impl SubsonicResponseBuilder {
         fields.insert("genre".into(), genre.into());
         fields.insert("coverArt".into(), album.id.clone().into());
         fields.insert("duration".into(), self.album_seconds(album).into());
-        fields.insert("created".into(), millis(&self.clock.now()).into());
+        fields.insert("created".into(), self.album_created(album).into());
         fields.insert("artistId".into(), artist_id.into());
         fields.insert("songCount".into(), album.song_count.unwrap_or(0).into());
         fields.insert("bpm".into(), 0.into());
@@ -1712,9 +1716,9 @@ impl SubsonicResponseBuilder {
     /// An outside row's `path` and `created` for a [`ServeShape::FileFacts`] client, placed where
     /// Navidrome writes them. The path reads as a library file's: artist and album folders, then
     /// the disc (past the first), the two-digit track and the title, each part with no slash and
-    /// none empty, so two songs of one album never share it. `created` is the same on every
-    /// answer: the first day of the song's year, else the Unix epoch, so an outside song never
-    /// lists as newer than the songs really added.
+    /// none empty, so two songs of one album never share it. `created` is [`NEVER_ADDED`] on every
+    /// answer, so an outside song never lists as newer than the songs really added, and a genre
+    /// the catalog does not know is `""` on a row made now and a stored one alike.
     fn write_file_facts(&self, fields: &mut Fields) {
         let part = |key: &str, fallback: &str| {
             let text = fields
@@ -1742,10 +1746,9 @@ impl SubsonicResponseBuilder {
             part("title", "Unknown Title"),
             part("suffix", "m4a"),
         );
-        let created = match number("year").filter(|year| (1..=9999).contains(year)) {
-            Some(year) => format!("{year:04}-01-01T00:00:00.000Z"),
-            None => "1970-01-01T00:00:00.000Z".to_string(),
-        };
+        if !fields.get("genre").is_some_and(Value::is_string) {
+            put_after(fields, "track", "genre", "".into());
+        }
         let after = ["bitRate", "duration", "suffix"]
             .into_iter()
             .find(|key| fields.contains_key(*key))
@@ -1756,7 +1759,17 @@ impl SubsonicResponseBuilder {
         } else {
             "path"
         };
-        put_after(fields, after, "created", created.into());
+        put_after(fields, after, "created", NEVER_ADDED.into());
+    }
+
+    /// An album row's `created` for this answer's client: [`NEVER_ADDED`] for an outside album
+    /// and a [`ServeShape::FileFacts`] client, now otherwise.
+    fn album_created(&self, album: &Album) -> String {
+        if !album.is_local && self.id_registry.album_shape() == ServeShape::FileFacts {
+            NEVER_ADDED.to_string()
+        } else {
+            millis(&self.clock.now())
+        }
     }
 
     /// An album as an AlbumID3 row (getArtist, search3, the ID3 lists), for this answer's client.

@@ -282,7 +282,7 @@ pub fn json_row(kind: RowKind, fields: &Fields, shape: ServeShape) -> Fields {
         .filter(|(name, value)| {
             kept(kind, name, shape)
                 && (numeric_length && name.as_str() == "duration"
-                    || keeps_empty(shape, name)
+                    || keeps_empty(shape, name) && value.is_string()
                     || !rule(kind, name).is_some_and(|rule| rule.json_omit && empty(value)))
         })
         .map(|(name, value)| (name.clone(), value.clone()))
