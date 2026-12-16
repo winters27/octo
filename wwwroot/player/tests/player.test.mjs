@@ -5824,6 +5824,7 @@ test('T-W1g: modal-fix class cleanup within 190ms, #imm-more radio visibility, #
     syncTrackHeartOrAdd() {},
     syncBufferingVisual() {},
     renderPlaybackTick() {},
+    labelVolume() {},
     syncTrackRowIndicators() {},
     renderStarButtons: () => '',
     loadLyricsForTrack() {},
