@@ -212,12 +212,12 @@
     const write = (key, value) => {
       try {
         local?.setItem(key, JSON.stringify(value));
-      } catch { /* ignore */ }
+      } catch {}
     };
     const drop = key => {
       try {
         local?.removeItem(key);
-      } catch { /* ignore */ }
+      } catch {}
     };
     return {
       name,
@@ -485,7 +485,8 @@
 
     function statusChanged(next) {
       const mapped = next === 'online' ? 'online' : next === 'connecting' ? 'connecting' : 'offline';
-      if (mapped === status) return;
+      const revoked = next === 'stopped' && connect.getStopReason?.() === 'revoked';
+      if (mapped === status && !revoked) return;
       const at = now();
       if (status === 'online') {
         if (live) held = { rows: live, atMs: at };
@@ -494,6 +495,10 @@
       }
       if (mapped === 'online') notOnlineSince = null;
       status = mapped;
+      if (revoked) {
+        on = false;
+        held = null;
+      }
       refresh();
     }
 
@@ -727,6 +732,7 @@
     offers = null,
     unlockAudio = null,
     coverUrl = null,
+    stripVisible = () => true,
     timers = null,
     now = () => Date.now(),
   } = {}) {
@@ -833,7 +839,7 @@
       doc.body.classList.toggle('is-controlling', Boolean(targetId));
       const control = $('connect-banner-control');
       if (control) control.hidden = !targetId;
-      const shown = targetId ? null : syncOffer();
+      const shown = targetId ? hideOffer() : syncOffer();
       banner.hidden = !targetId && !shown;
       measureStrips();
       if (!targetId) return;
@@ -884,17 +890,20 @@
 
     let shownKind = '';
 
+    function hideOffer() {
+      const strip = $('connect-offer');
+      if (strip) strip.hidden = true;
+      shownKind = '';
+      return false;
+    }
+
     function syncOffer() {
       const strip = $('connect-offer');
       if (!strip || !offers) return false;
       const shown = offers.offer();
       const note = offers.notice();
       const visible = shown.kind !== 'none' && shown.kind !== 'saved';
-      if (!visible && !note) {
-        strip.hidden = true;
-        shownKind = '';
-        return false;
-      }
+      if (!visible && !note) return hideOffer();
       strip.hidden = false;
       const lines = visible ? offerLines(shown) : { head: '', age: '', sub: '' };
       const set = (id, text) => {
@@ -922,10 +931,12 @@
       if (actions) {
         const html = visible ? offerActions(shown).join('') : '';
         if (actions.dataset.html !== html) {
+          const hadFocus = Boolean(doc.activeElement && actions.contains?.(doc.activeElement));
           actions.dataset.html = html;
           actions.innerHTML = html;
+          actions.hidden = !html;
+          if (hadFocus) (actions.querySelector?.('[data-offer-act]') || strip).focus?.();
         }
-        actions.hidden = !html;
       }
       const close = $('connect-offer-close');
       if (close) close.hidden = shown.kind === 'moving' && !note;
@@ -1210,7 +1221,7 @@
         || view.selfDeviceId;
       moving = true;
       const here = toId === view.selfDeviceId;
-      const slow = offers ? null : later(() => toast(`Moving playback to ${deviceName(toId)}…`, 'info', DEVICE_NOTE), 700);
+      const slow = offers && stripVisible() ? null : later(() => toast(`Moving playback to ${deviceName(toId)}…`, 'info', DEVICE_NOTE), 700);
       if (here) unlockAudio?.();
       else offers?.movingTo(deviceName(toId));
       let result;
@@ -1403,10 +1414,12 @@
 
     function remoteChanged(info = {}) {
       offers?.setControlling(Boolean(remote.targetId()));
-      if (info.lost && offers && info.change) {
+      const onStrip = Boolean(info.lost && offers && info.change);
+      if (onStrip) {
         offers.lost(info.change);
         root.OctoConnect?.timingLine?.('lost', connect.serverNow?.() ?? now(), info.change.trackId || '', info.change.positionMs ?? 0);
-      } else if (info.lost) {
+      }
+      if (info.lost && (!onStrip || !stripVisible())) {
         toast(info.name
           ? `${info.name} went offline. Controls are back on this ${selfWord()}.`
           : `Switched back to this ${selfWord()}`, 'info', DEVICE_NOTE);

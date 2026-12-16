@@ -126,9 +126,10 @@ const pc = (extra = {}) => ({
   ...extra,
 });
 
-function rig({ local = memoryStore(), hasPlaces = true, replies = [] } = {}) {
+function rig({ local = memoryStore(), hasPlaces = true, replies = [], boot = false } = {}) {
   const clock = fakeClock();
   let status = 'connecting';
+  let stopReason = '';
   let drops = 0;
   let view = { selfDeviceId: 'c_me', selfBaseDeviceId: 'x_me', serverNowMs: clock.now(), devices: [], places: null };
   const takes = [];
@@ -139,6 +140,7 @@ function rig({ local = memoryStore(), hasPlaces = true, replies = [] } = {}) {
   let onReconnect = null;
   const connect = {
     getStatus: () => status,
+    getStopReason: () => stopReason,
     getView: () => view,
     drops: () => drops,
     reconnect: () => {
@@ -168,8 +170,13 @@ function rig({ local = memoryStore(), hasPlaces = true, replies = [] } = {}) {
     abandonStart: () => { abandoned += 1; },
   });
   const store = U.createOfferStore(local, 'https://music.example', 'sam');
-  offers.setConnect(true, hasPlaces);
-  offers.setAccount(store);
+  if (boot) {
+    offers.setAccount(store);
+    offers.setConnect(true, Boolean(store.readCache()));
+  } else {
+    offers.setConnect(true, hasPlaces);
+    offers.setAccount(store);
+  }
   for (const reply of replies) takes.push(reply);
   return {
     clock,
@@ -196,6 +203,11 @@ function rig({ local = memoryStore(), hasPlaces = true, replies = [] } = {}) {
     setStatus(next) {
       status = next;
       offers.statusChanged(next);
+    },
+    revoke() {
+      status = 'stopped';
+      stopReason = 'revoked';
+      offers.statusChanged('stopped');
     },
   };
 }
@@ -240,6 +252,37 @@ test('cached rows show before Connect is online, as not live, and the cache is p
   assert.equal(local.getItem(again.store.cacheKey), null);
   assert.equal(local.getItem(again.store.dismissedKey), null);
   assert.equal(again.offers.offer().kind, 'none');
+});
+
+test('at boot the cache shows before the server lists what it offers, as last played, and a tap offline says the server can\'t be reached', async () => {
+  const appSrc = read('../app.js').toString('utf8');
+  const boot = appSrc.slice(appSrc.indexOf('async function bootSession()'), appSrc.indexOf('await client.ping();'));
+  assert.match(boot, /const placesStore = connectStore\(\);\s*if \(placesStore\) \{\s*connectOffers\.setAccount\(placesStore\);\s*connectOffers\.setConnect\(connectSettings\.enabled, Boolean\(placesStore\.readCache\(\)\)\);\s*\}/);
+
+  const local = memoryStore();
+  rig({ local }).online([pc()]);
+  const r = rig({ local, boot: true });
+  r.setStatus('off');
+  await r.clock.advance(60000);
+  const shown = r.offers.offer();
+  assert.equal(shown.kind, 'last_played');
+  assert.equal(U.words('connect.last_played_on', { device: shown.place.name }), 'Last played on Home PC');
+  const tapped = r.offers.tap();
+  await r.clock.advance(U.OFFER_RULES.TAP_WAIT_MS);
+  assert.equal(await tapped, false);
+  assert.equal(r.offers.notice().code, 'cant_reach');
+  assert.equal(r.takes.length, 0);
+});
+
+test('a revoked device stops offering the music it last saw', () => {
+  const r = rig();
+  r.online([pc()]);
+  assert.equal(r.offers.offer().kind, 'playing');
+  r.revoke();
+  assert.equal(r.offers.input().connect, 'off');
+  assert.equal(r.offers.input().held, null);
+  assert.equal(r.offers.offer().kind, 'none');
+  assert.equal(r.offers.earlier().length, 0);
 });
 
 test('a server without places deletes the cache; places unavailable keeps it', () => {

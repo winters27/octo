@@ -443,7 +443,7 @@ function fakeEngine(initial = {}) {
   return engine;
 }
 
-function bridgeHarness({ engine = fakeEngine(), pauseWhenElsewhere = true, online = true, stations = null, accepted = true } = {}) {
+function bridgeHarness({ engine = fakeEngine(), pauseWhenElsewhere = true, online = true, stations = null, accepted = true, enabled = true, getSong = null } = {}) {
   const clock = fakeClock();
   const published = [];
   const notices = [];
@@ -458,9 +458,9 @@ function bridgeHarness({ engine = fakeEngine(), pauseWhenElsewhere = true, onlin
   const bridge = C.createBridge({
     connect,
     engine,
-    client: { getSong: async id => ({ id, title: `Song ${id}`, duration: 100 }) },
+    client: { getSong: getSong || (async id => ({ id, title: `Song ${id}`, duration: 100 })) },
     identity,
-    settings: { enabled: () => true, pauseWhenElsewhere: () => pauseWhenElsewhere },
+    settings: { enabled: () => enabled, pauseWhenElsewhere: () => pauseWhenElsewhere },
     resolveStation: stations || (async ({ stationId }) => (stationId === 'st1' ? { id: 'st1', name: 'Jazz', streamUrl: 'http://x' } : null)),
     onNotice: (text, info) => { notices.push([text, info.kind]); infos.push(info); },
     onBlocked: () => { blockedShown += 1; },
@@ -609,6 +609,50 @@ test('taking over keeps the order, place and position, and fills in songs it was
   const filled = h.engine.calls.filter(c => c[0] === 'updateTrackMetadata').map(c => c[1]).sort();
   assert.deepEqual(filled, ['x', 'z']);
   assert.match(h.notices[0][0], /2 songs stayed on PC/);
+});
+
+test('a person\'s play during the fill still fills in every song the move left as an id', async () => {
+  const gates = [];
+  const h = bridgeHarness({
+    getSong: id => new Promise(resolve => gates.push(() => resolve({ id, title: `Song ${id}`, duration: 100 }))),
+  });
+  h.bridge.apply({
+    commandId: 't1',
+    serverNowMs: 1000,
+    fromDeviceName: 'PC',
+    action: {
+      type: 'loadTransfer',
+      expiresAtServerMs: 3500,
+      queueTrackIds: ['x', 'y', 'z'],
+      queueTracks: [{ index: 1, trackId: 'y', title: 'Why', durationMs: 120000 }],
+      startIndex: 1,
+      positionMs: 0,
+      play: false,
+    },
+  });
+  await flush();
+  assert.equal(gates.length, 2);
+  h.bridge.personPlayed({ newList: false });
+  for (const open of gates.splice(0)) open();
+  await flush();
+  const filled = h.engine.calls.filter(c => c[0] === 'updateTrackMetadata').map(c => c[1]).sort();
+  assert.deepEqual(filled, ['x', 'z']);
+});
+
+test('a play here starts no report timer while Connect is off or not connected', async () => {
+  const off = bridgeHarness({ enabled: false, engine: fakeEngine({ queue: songs(['a']), index: 0, track: songs(['a'])[0] }) });
+  off.engine.set({ playing: true });
+  off.bridge.changed(off.engine.getSnapshot());
+  assert.equal(off.clock.pending(), 0);
+
+  const away = bridgeHarness({ online: false, engine: fakeEngine({ queue: songs(['a']), index: 0, track: songs(['a'])[0] }) });
+  away.engine.set({ playing: true });
+  away.bridge.changed(away.engine.getSnapshot());
+  assert.equal(away.clock.pending(), 1, 'only the offline queue save floor runs');
+  away.setOnline(true);
+  away.bridge.connected();
+  await away.clock.advance(C.HEARTBEAT_MS);
+  assert.ok(away.published.length >= 2, 'once connected the heartbeat reports');
 });
 
 test('a move that arrives after its time is refused and nothing starts', async () => {

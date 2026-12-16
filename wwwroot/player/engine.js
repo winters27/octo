@@ -158,6 +158,7 @@
     onPlayBlocked = null,
     mediaRouter = null,
     onPersonPlay = null,
+    savesByIndex = null,
   } = {}) {
     let radioAttempt = 0;
     let radioHeard = false;
@@ -258,7 +259,6 @@
     let lastSent = null;
     let saveFailed = false;
     let loads = 0;
-    const silenced = new Map();
     let sleepTickTimer = null;
     let pendingMeta = null; // { deck, fn }
     let pendingAfterCrossfade = [];
@@ -554,9 +554,12 @@
       const posMs = Math.floor(state.currentTime * 1000);
       const cur = currentTrack()?.id || '';
       const opts = keepalive ? { keepalive: true } : {};
-      const sent = byIndex
-        ? client.savePlayQueueByIndex(ids, index, posMs, opts).catch(err => (byId ? client.savePlayQueue(ids, cur, posMs, opts) : Promise.reject(err)))
-        : client.savePlayQueue(ids, cur, posMs, opts);
+      const unloadByIndex = byIndex && (!byId || savesByIndex?.() !== false);
+      const sent = keepalive
+        ? (unloadByIndex ? client.savePlayQueueByIndex(ids, index, posMs, opts) : client.savePlayQueue(ids, cur, posMs, opts))
+        : byIndex
+          ? client.savePlayQueueByIndex(ids, index, posMs, opts).catch(err => (byId ? client.savePlayQueue(ids, cur, posMs, opts) : Promise.reject(err)))
+          : client.savePlayQueue(ids, cur, posMs, opts);
       return Promise.resolve(sent).then(changed => {
         const stamp = typeof changed === 'string' ? Date.parse(changed) : NaN;
         ownStampMs = Number.isFinite(stamp) ? stamp : null;
@@ -909,7 +912,6 @@
       precisionTimer.stop();
       clearStagedDeck();
       const deck = activeDeck();
-      silenced.delete(deck);
       const track = currentTrack();
       if (!track || !deck) {
         state.playing = false;
@@ -1791,7 +1793,6 @@
     function playRadio(station) {
       if (!station?.streamUrl || !radioEl) return;
       loads += 1;
-      silenced.delete(radioEl);
       clearRadioSession();
       clearPendingMeta();
       precisionTimer.stop();
@@ -1896,22 +1897,12 @@
       const els = Array.from(new Set([...decks, radioEl].filter(Boolean)));
       for (const el of els) {
         if (!el.paused || el.src || typeof el.play !== 'function') continue;
-        silenced.set(el, { play: 1, pause: 1 });
         el.src = SILENT_SRC;
         el.play()?.catch?.(() => {});
         el.pause?.();
         el.removeAttribute?.('src');
-        el.src = '';
         el.load?.();
       }
-    }
-
-    function swallowed(el, type) {
-      const left = silenced.get(el);
-      if (!left || !left[type]) return false;
-      left[type] -= 1;
-      if (!left.play && !left.pause) silenced.delete(el);
-      return true;
     }
 
     async function restoreSavedQueue() {
@@ -1945,14 +1936,14 @@
       const isPrimary = () => !state.activeRadio && state.activeDeckIdx === deckIdx;
 
       el.addEventListener('play', () => {
-        if (swallowed(el, 'play') || !isPrimary()) return;
+        if (!isPrimary()) return;
         state.playing = true;
         state.loading = false;
         syncMediaSession();
         notify();
       });
       el.addEventListener('pause', () => {
-        if (swallowed(el, 'pause') || !isPrimary()) return;
+        if (!isPrimary()) return;
         state.playing = false;
         state.loading = false;
         if (owedSince) scheduleQueueSave();
@@ -2030,14 +2021,14 @@
 
     if (radioEl && !decks.includes(radioEl) && typeof radioEl.addEventListener === 'function') {
       radioEl.addEventListener('play', () => {
-        if (swallowed(radioEl, 'play') || !state.activeRadio || state.radioFailed) return;
+        if (!state.activeRadio || state.radioFailed) return;
         state.playing = true;
         state.loading = radioEl.readyState === undefined ? false : radioEl.readyState < 3;
         syncMediaSession();
         notify();
       });
       radioEl.addEventListener('pause', () => {
-        if (swallowed(radioEl, 'pause') || !state.activeRadio) return;
+        if (!state.activeRadio) return;
         clearTimeout(radioTimer);
         state.playing = false;
         state.loading = false;

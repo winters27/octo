@@ -2969,6 +2969,7 @@
       mediaRouter: () => (controlling() ? engine : null),
       onPersonPlay: personPlayed,
       radioDiscoveryAvailable: () => ui.supportsRadioDiscovery,
+      savesByIndex: () => (ui.extensionsRead ? hasOpenSubsonicExtension(ui.extensions, 'indexBasedQueue') : null),
     });
 
     const connect = connectKit.createConnect({
@@ -10599,6 +10600,7 @@
       offers: connectOffers,
       unlockAudio: () => localEngine.unlockAudio(),
       coverUrl: id => client.coverArtUrl?.(id, 96) || '',
+      stripVisible: () => !isOverlayActive($('immersive-view')),
       getSettings: () => connectSettings,
       setSettings: setConnectSettings,
       supported: () => Boolean(ui.supportsConnect),
@@ -13013,6 +13015,11 @@
       if (!client.isSignedIn()) {
         showAuthScreen();
         return;
+      }
+      const placesStore = connectStore();
+      if (placesStore) {
+        connectOffers.setAccount(placesStore);
+        connectOffers.setConnect(connectSettings.enabled, Boolean(placesStore.readCache()));
       }
       try {
         await client.ping();

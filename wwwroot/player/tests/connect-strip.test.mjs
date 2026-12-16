@@ -171,30 +171,154 @@ test('the saved-queue preload gives way to anything loaded here while it was bei
   assert.equal(eng.getSnapshot().track.id, 'mine');
 });
 
-test('a strip tap unlocks sound on every idle element without telling anyone it played', () => {
-  const deckA = fakeAudio();
-  const deckB = fakeAudio();
-  const radio = fakeAudio();
+function chromiumAudio() {
+  const listeners = new Map();
+  const queued = new Set();
+  let srcAttr = null;
+  const el = {
+    paused: true,
+    currentTime: 0,
+    duration: 200,
+    volume: 1,
+    muted: false,
+    plays: 0,
+    error: null,
+    get src() {
+      if (srcAttr === null) return '';
+      return srcAttr === '' ? 'http://localhost/player/' : srcAttr;
+    },
+    set src(value) { srcAttr = String(value); },
+    hasAttribute: name => name === 'src' && srcAttr !== null,
+    removeAttribute(name) { if (name === 'src') srcAttr = null; },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener() {},
+    emit(type) { for (const fn of listeners.get(type) || []) fn(); },
+    queue(type) {
+      const task = { type };
+      queued.add(task);
+      setImmediate(() => {
+        if (queued.delete(task)) el.emit(type);
+      });
+    },
+    load() {
+      queued.clear();
+      el.error = null;
+      if (srcAttr === '') {
+        el.error = { code: 4 };
+        el.queue('error');
+      }
+    },
+    play() {
+      el.plays += 1;
+      if (el.paused) {
+        el.paused = false;
+        el.queue('play');
+      }
+      return Promise.resolve();
+    },
+    pause() {
+      if (el.paused) return;
+      el.paused = true;
+      el.queue('pause');
+    },
+  };
+  return el;
+}
+
+test('a strip tap unlocks sound on every idle element without telling anyone it played', async () => {
+  const deckA = chromiumAudio();
+  const deckB = chromiumAudio();
+  const radio = chromiumAudio();
   const changes = [];
   const eng = Eng.createEngine({ audio: deckA, audioB: deckB, radioAudio: radio, client: savingClient(), onChange: snap => changes.push(snap.playing) });
-  deckA.play = function () {
-    this.plays += 1;
-    this.paused = false;
-    this.emit('play');
-    return Promise.resolve();
-  };
-  deckA.pause = function () {
-    this.paused = true;
-    this.emit('pause');
-  };
   eng.unlockAudio();
+  await flush();
   assert.equal(deckA.plays, 1);
   assert.equal(deckB.plays, 1);
   assert.equal(radio.plays, 1);
-  assert.equal(deckA.src, '');
+  assert.equal(deckA.hasAttribute('src'), false);
   assert.equal(changes.includes(true), false);
   eng.playTracks(tracks(['a']), 0);
+  await flush();
   assert.equal(eng.getSnapshot().playing, true, 'a real play after the unlock still counts');
+});
+
+test('a strip tap with the saved queue preloaded never plays the preloaded song', async () => {
+  const deckA = chromiumAudio();
+  const deckB = chromiumAudio();
+  const radio = chromiumAudio();
+  const client = savingClient({ saved: { entry: tracks(['old1', 'old2']), currentIndex: 1, position: 9000 } });
+  const eng = Eng.createEngine({ audio: deckA, audioB: deckB, radioAudio: radio, client });
+  await eng.restoreSavedQueue();
+  assert.equal(eng.getSnapshot().track.id, 'old2');
+  eng.unlockAudio();
+  await flush();
+  assert.equal(eng.getSnapshot().playing, false);
+  assert.equal(deckA.hasAttribute('src'), false);
+  assert.equal(deckA.plays, 1, 'only the silent unlock played');
+});
+
+test('the engine empties an element\'s src only inside detachElement', () => {
+  const engineSrc = read('../engine.js').replace(/\r\n/g, '\n');
+  const start = engineSrc.indexOf('function detachElement(el) {');
+  assert.ok(start > 0);
+  const end = engineSrc.indexOf('\n    }\n', start);
+  assert.ok(end > start);
+  const outside = engineSrc.slice(0, start) + engineSrc.slice(end);
+  assert.equal((outside.match(/\.src = ''/g) || []).length, 0, 'an empty src resolves to the page and fires an error that reloads the queued song');
+});
+
+test('after a strip tap, a song promoted onto the second deck that pauses reads paused', async () => {
+  const deckA = chromiumAudio();
+  const deckB = chromiumAudio();
+  const radio = chromiumAudio();
+  const eng = Eng.createEngine({ audio: deckA, audioB: deckB, radioAudio: radio, client: savingClient() });
+  eng.unlockAudio();
+  await flush();
+  eng.playTracks(tracks(['a', 'b']), 0);
+  await flush();
+  assert.equal(eng.getSnapshot().playing, true);
+  deckA.currentTime = 199.98;
+  deckA.emit('timeupdate');
+  await flush();
+  assert.equal(eng.getSnapshot().track.id, 'b');
+  assert.equal(deckB.paused, false, 'the second deck plays the promoted song');
+  eng.pause();
+  await flush();
+  assert.equal(eng.getSnapshot().playing, false);
+});
+
+test('the owed save on leaving uses the queue call the server lists, with no second try', async () => {
+  const sent = [];
+  const client = {
+    isSignedIn: () => true,
+    getQuality: () => ({ key: 'original', shortLabel: 'Original' }),
+    streamUrl: id => `/rest/stream?id=${id}`,
+    scrobble: () => Promise.resolve(),
+    savePlayQueueByIndex: (ids, index, positionMs, opts = {}) => {
+      sent.push(['byIndex', Boolean(opts.keepalive)]);
+      return Promise.reject(new Error('gone'));
+    },
+    savePlayQueue: (ids, current, positionMs, opts = {}) => {
+      sent.push(['byId', Boolean(opts.keepalive)]);
+      return Promise.resolve(null);
+    },
+  };
+  let byIndex = false;
+  const eng = Eng.createEngine({ audio: fakeAudio(), client, savesByIndex: () => byIndex });
+  eng.playTracks(tracks(['a']), 0);
+  await eng.flushOwedSave();
+  assert.deepEqual(sent, [['byId', true]]);
+
+  sent.length = 0;
+  byIndex = true;
+  eng.playTracks(tracks(['b']), 0);
+  await eng.flushOwedSave();
+  assert.deepEqual(sent, [['byIndex', true]], 'nothing else goes out while the page unloads');
+  assert.match(appSrc, /savesByIndex: \(\) => \(ui\.extensionsRead \? hasOpenSubsonicExtension\(ui\.extensions, 'indexBasedQueue'\) : null\)/);
 });
 
 test('the sound probe reads the deck\'s own clock, past the transcode offset', () => {
@@ -239,28 +363,34 @@ test('the strip\'s age sits outside its live region, and toasts sit above the st
   assert.doesNotMatch(offerCss, /#[0-9a-f]{3,8}\b/i, 'the strip uses the player\'s tokens');
 });
 
-function fakeElement(id, height = 0) {
-  return {
+function fakeElement(id, height = 0, focus = () => {}) {
+  let html = '';
+  let first = null;
+  const el = {
     id,
     hidden: true,
     textContent: '',
-    innerHTML: '',
     dataset: {},
     attrs: {},
     classList: { toggle() {} },
     getBoundingClientRect: () => ({ height }),
     setAttribute(name, value) { this.attrs[name] = value; },
     addEventListener() {},
+    get innerHTML() { return html; },
+    set innerHTML(value) {
+      html = String(value);
+      const act = html.match(/data-offer-act="(\w+)"/);
+      first = act ? { parent: el, dataset: { offerAct: act[1] }, focus() { focus(this); } } : null;
+    },
+    querySelector: () => first,
+    contains: node => node === el || node?.parent === el,
+    focus() { focus(el); },
   };
+  return el;
 }
 
-function stripHarness(offer, notice = null) {
+function stripHarness(offer, notice = null, { stripVisible = () => true } = {}) {
   const els = new Map();
-  for (const [id, h] of [['connect-banner', 64], ['connect-autoplay', 44], ['connect-banner-control', 0], ['connect-offer', 0],
-    ['connect-offer-words', 0], ['connect-offer-age', 0], ['connect-offer-sub', 0], ['connect-offer-notice', 0],
-    ['connect-offer-lead', 0], ['connect-offer-actions', 0], ['connect-offer-close', 0], ['dock-devices-btn', 0]]) {
-    els.set(id, fakeElement(id, h));
-  }
   const props = {};
   const classes = new Set();
   const doc = {
@@ -273,28 +403,66 @@ function stripHarness(offer, notice = null) {
     getElementById: id => els.get(id) || null,
     addEventListener() {},
   };
+  const focus = node => { doc.activeElement = node; };
+  for (const [id, h] of [['connect-banner', 64], ['connect-autoplay', 44], ['connect-banner-control', 0], ['connect-offer', 0],
+    ['connect-offer-words', 0], ['connect-offer-age', 0], ['connect-offer-sub', 0], ['connect-offer-notice', 0],
+    ['connect-offer-lead', 0], ['connect-offer-actions', 0], ['connect-offer-close', 0], ['dock-devices-btn', 0],
+    ['connect-autoplay-label', 0], ['connect-autoplay-play', 0], ['connect-autoplay-pause', 0]]) {
+    els.set(id, fakeElement(id, h, focus));
+  }
   const view = { selfDeviceId: 'me', selfBaseDeviceId: 'x_me', activeDeviceId: 'pc', devices: [{ deviceId: 'me' }, { deviceId: 'pc', name: 'Home PC', playing: true }], places: [] };
+  const lost = [];
+  const toasts = [];
+  const timeouts = [];
+  let target = null;
   const offers = {
     offer: () => offer,
     notice: () => notice,
     earlier: () => [],
     input: () => ({ serverNow: 0 }),
     setControlling() {},
+    lost: change => lost.push(change),
+    movingTo() {},
   };
   const ui = U.createConnectUi({
     doc,
-    connect: { getView: () => view, getStatus: () => 'online', getStopReason: () => '' },
-    remote: { targetId: () => null, device: () => null },
+    connect: { getView: () => view, getStatus: () => 'online', getStopReason: () => '', transfer: async () => ({ ok: true }) },
+    remote: {
+      targetId: () => target,
+      device: () => (target ? { deviceId: target, name: 'Home PC', online: true } : null),
+      release() { target = null; },
+      control(id) { target = id; },
+      snapshot: () => null,
+    },
     identity: { name: 'Me' },
     getSettings: () => ({ enabled: true }),
     localSnapshot: () => ({ playing: false }),
     supported: () => true,
     signedIn: () => true,
+    renderChrome() {},
+    toast: (text, kind) => toasts.push([text, kind]),
     esc: s => String(s),
     offers,
-    timers: { setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {} },
+    stripVisible,
+    timers: {
+      setTimeout: (fn, ms) => { timeouts.push({ fn, ms }); return timeouts.length; },
+      clearTimeout() {},
+      setInterval: () => 0,
+      clearInterval() {},
+    },
   });
-  return { ui, els, props, classes };
+  return {
+    ui,
+    els,
+    props,
+    classes,
+    doc,
+    lost,
+    toasts,
+    timeouts,
+    setOffer(next) { offer = next; },
+    control(id) { target = id; },
+  };
 }
 
 const place = {
@@ -337,4 +505,69 @@ test('the strip for a device playing now offers Move here and Control, and a los
   const none = stripHarness({ kind: 'none' }, { code: 'cant_reach', device: 'Home PC' });
   none.ui.sync();
   assert.equal(none.els.get('connect-offer-notice').textContent, "Can't reach your server. Try again in a moment.");
+});
+
+test('controlling another device hides the offer strip it was showing', () => {
+  const h = stripHarness({ kind: 'playing', place: { ...place, live: true, playing: true } });
+  h.ui.sync();
+  assert.equal(h.els.get('connect-offer').hidden, false);
+  h.control('pc');
+  h.ui.sync();
+  assert.equal(h.els.get('connect-offer').hidden, true);
+  assert.equal(h.els.get('connect-banner-control').hidden, false);
+});
+
+test('a lost device and a slow move still speak by toast while the strip is out of sight', async () => {
+  const change = { base: 'x_pc', deviceId: 'c_pc', name: 'Home PC', trackId: 's1', title: 'Nightcall', positionMs: 61000 };
+  const seen = stripHarness({ kind: 'none' });
+  seen.ui.remoteChanged({ lost: true, name: 'Home PC', change });
+  assert.equal(seen.lost.length, 1);
+  assert.deepEqual(seen.toasts, []);
+  await seen.ui.moveHere();
+  assert.equal(seen.timeouts.some(t => t.ms === 700), false);
+
+  const hidden = stripHarness({ kind: 'none' }, null, { stripVisible: () => false });
+  hidden.ui.remoteChanged({ lost: true, name: 'Home PC', change });
+  assert.equal(hidden.lost.length, 1);
+  assert.deepEqual(hidden.toasts[0], ['Home PC went offline. Controls are back on this browser.', 'info']);
+  await hidden.ui.moveHere();
+  const slow = hidden.timeouts.find(t => t.ms === 700);
+  assert.ok(slow, 'the slow-move toast is set while the strip is hidden');
+  slow.fn();
+  assert.equal(hidden.toasts.at(-1)[0], 'Moving playback to this browser…');
+  assert.match(appSrc, /stripVisible: \(\) => !isOverlayActive\(\$\('immersive-view'\)\),/);
+});
+
+test('an autoplay-blocked local start shows the autoplay banner with Play', () => {
+  assert.match(appSrc, /startLocal: async action => \{\s*const result = await connectBridge\.startLocal\(action\);\s*if \(result\?\.errorCode === 'autoplay_blocked'\) connectUi\?\.playBlocked\(action\.fromDeviceName \|\| 'another device'\);/);
+  assert.match(indexHtml, /<div class="connect-strip is-ask glaze frosted" id="connect-autoplay" role="alert" hidden>[\s\S]*?id="connect-autoplay-play"/);
+  const h = stripHarness({ kind: 'none' });
+  h.ui.playBlocked('Home PC');
+  assert.equal(h.els.get('connect-autoplay').hidden, false);
+  assert.equal(h.els.get('connect-autoplay-label').textContent, 'Music from Home PC is ready here.');
+  assert.equal(h.els.get('connect-autoplay-pause').hidden, true);
+  assert.equal(h.props['--strip-h'], '44px');
+  const offers = U.createOffers({ connect: { getView: () => ({}), cancelSelfMoves() {} }, timers: { setTimeout: () => 0, clearTimeout() {} } });
+  offers.startProblem('autoplay_blocked');
+  assert.equal(offers.notice(), null, 'the strip adds no second message under the banner');
+});
+
+test('a strip tap that re-renders the actions keeps focus on the strip, not the page', () => {
+  const h = stripHarness({ kind: 'last_played', place, ageMs: 60000 });
+  h.ui.sync();
+  const resume = h.els.get('connect-offer-actions').querySelector('[data-offer-act]');
+  h.doc.activeElement = resume;
+  h.setOffer({ kind: 'moving', name: null });
+  h.ui.sync();
+  assert.equal(h.doc.activeElement, h.els.get('connect-offer'), 'with no actions left the strip itself holds focus');
+  assert.match(indexHtml, /<div class="connect-offer" id="connect-offer" tabindex="-1" hidden>/);
+
+  h.setOffer({ kind: 'last_played', place, ageMs: 60000 });
+  h.ui.sync();
+  h.doc.activeElement = h.els.get('connect-offer-actions').querySelector('[data-offer-act]');
+  h.setOffer({ kind: 'playing', place: { ...place, live: true, playing: true } });
+  h.ui.sync();
+  const first = h.els.get('connect-offer-actions').querySelector('[data-offer-act]');
+  assert.equal(h.doc.activeElement, first);
+  assert.equal(first.dataset.offerAct, 'take');
 });

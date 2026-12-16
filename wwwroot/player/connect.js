@@ -904,7 +904,7 @@
         pendingExplicit = explicit ? !connect.isOnline() : (playing && pendingExplicit);
         lastKey = keyOf(snap);
         send(snap, explicit);
-        syncHeartbeat(playing);
+        if (settings.enabled() && connect.isOnline()) syncHeartbeat(playing);
         syncFloor(snap);
         if (!playing) timing('sound-stop', snap);
         else if (!run) timing('sound-start', snap);
@@ -1184,7 +1184,7 @@
           });
           if (!local && action.sleepTimer?.kind === 'end_of_track') engine.setSleepTimer('endOfTrack');
           else if (!local && action.sleepTimer?.kind === 'time') engine.setSleepTimerUntil(Number(action.sleepTimer.endsAtServerMs) || 0);
-          fillPending(tracks, wanted);
+          fillPending(tracks);
           const skipped = Number(action.skippedLocalCount) || 0;
           if (skipped > 0) {
             onNotice?.(skipped === 1
@@ -1220,7 +1220,7 @@
       return list.map(id => found.get(id)).filter(Boolean);
     }
 
-    function fillPending(tracks, wanted = () => true) {
+    function fillPending(tracks) {
       const ids = Array.from(new Set(tracks.filter(t => t.connectPending).map(t => t.id)));
       if (!ids.length) return;
       let next = 0;
@@ -1229,7 +1229,7 @@
           const id = ids[next];
           next += 1;
           const song = await client.getSong?.(id).catch(() => null);
-          if (song && wanted()) engine.updateTrackMetadata(id, { ...song, connectPending: false });
+          if (song) engine.updateTrackMetadata(id, { ...song, connectPending: false });
         }
       }
       for (let i = 0; i < Math.min(RESOLVE_AT_ONCE, ids.length); i += 1) worker();
