@@ -102,7 +102,7 @@ test('two tabs see each other, one steers the other, and closing a tab leaves th
   try {
     await startAlbum(a);
     const b = await openTab(context);
-    assert.match(await devicesTextUntil(b, /Playing on /), /Playing on /);
+    assert.match(await devicesTextUntil(b, /Playing (on |in your other tab)/), /Playing in your other tab/);
 
     await act(b, 'control');
     await b.waitForSelector('#connect-banner:not([hidden])');
