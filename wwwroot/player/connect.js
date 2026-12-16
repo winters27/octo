@@ -19,7 +19,7 @@
   const START_WAIT_MS = 1500;
   const BACKOFF_MS = [1000, 2000, 4000, 8000, 15000, 30000];
   const SEEN_MAX = 64;
-  const STOP_CODES = new Set([40, 41, 43, 50]);
+  const STOP_CODES = new Set([40, 41, 43, 44, 50]);
   const QUEUE_IDS_MAX = 400;
   const KEEP_BEFORE = 50;
   const ROWS_BEFORE = 5;
