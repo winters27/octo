@@ -523,7 +523,7 @@ async fn a_clip_read_keeps_the_performers_by_track_and_isrc_without_another_requ
     assert!(h.service.cached_credits(&other).is_none());
     h.service.clear_caches();
     assert!(h.service.cached_credits(&by_code).is_none());
-    assert_eq!(h.calls("/track/"), 1);
+    assert_eq!(h.paths().await, ["/track/19"]);
 }
 
 #[tokio::test]
