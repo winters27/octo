@@ -1118,11 +1118,15 @@ impl SubsonicResponseBuilder {
                 "name": artist.name,
                 "coverArt": artist.id,
                 "albumCount": albums.len(),
-                "album": albums.iter().map(|a| Value::Object(self.convert_album_to_json(a))).collect::<Vec<_>>(),
             });
             if let Some(url) = artist.image_url.as_deref().filter(|u| !u.is_empty()) {
                 page["artistImageUrl"] = url.into();
             }
+            page["album"] = albums
+                .iter()
+                .map(|a| Value::Object(self.convert_album_to_json(a)))
+                .collect::<Vec<_>>()
+                .into();
             if more_coming {
                 page["octoAlbumsPending"] = true.into();
             }

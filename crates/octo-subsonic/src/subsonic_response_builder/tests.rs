@@ -305,6 +305,17 @@ fn create_artist_response_json_format_returns_artist_data() {
         url_json["subsonic-response"]["artist"]["artistImageUrl"],
         "https://cdn.example/artist.jpg"
     );
+    let keys: Vec<&str> = url_json["subsonic-response"]["artist"]
+        .as_object()
+        .expect("an artist")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        ["id", "name", "coverArt", "albumCount", "artistImageUrl", "album"],
+        "the artist's keys keep the order the recorded answers have"
+    );
 }
 
 #[test]
