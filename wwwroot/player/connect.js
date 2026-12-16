@@ -769,7 +769,7 @@
       if (!engine.getSnapshot().playing || !settings.pauseWhenElsewhere()) return;
       const by = view.devices?.find(d => d.deviceId === view.activeDeviceId)?.name || 'another device';
       engine.pause();
-      onNotice?.(`Playback moved to ${by}`, { kind: 'moved', byDeviceName: by });
+      onNotice?.(`Paused here. ${by} started playing`, { kind: 'elsewhere', byDeviceName: by });
     }
 
     function clearRemoteStart() {
@@ -855,17 +855,23 @@
       return action.expectedQueueRevision === undefined || Number(action.expectedQueueRevision) === queueRevision;
     }
 
-    function pausedBy(action) {
+    function pausedBy(command) {
+      const action = command.action || {};
       const by = String(action.byDeviceName || 'another device');
       if (action.reason === 'transfer_expired') {
         engine.pause();
         return;
       }
-      if (action.reason === 'playing_elsewhere' && !settings.pauseWhenElsewhere()) return;
+      if (action.reason === 'transferred') {
+        engine.pause();
+        onNotice?.(`Playback moved to ${by}`, { kind: 'moved', byDeviceName: by, byDeviceId: String(command.fromDeviceId || '') });
+        return;
+      }
+      if (!settings.pauseWhenElsewhere()) return;
       const snap = engine.getSnapshot();
       if (!snap.playing && !snap.loading) return;
       engine.pause();
-      onNotice?.(`Playback moved to ${by}`, { kind: 'moved', byDeviceName: by });
+      onNotice?.(`Paused here. ${by} started playing`, { kind: 'elsewhere', byDeviceName: by });
     }
 
     async function takeOver(command) {
@@ -908,7 +914,7 @@
       const snap = engine.getSnapshot();
       switch (action.type) {
         case 'pauseSystem':
-          pausedBy(action);
+          pausedBy(command);
           return { ok: true };
         case 'loadTransfer':
           return takeOver(command);

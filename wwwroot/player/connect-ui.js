@@ -11,6 +11,7 @@
   const UNLATCH_CHECK_MS = 30 * 1000;
   const TICK_MS = 250;
   const TRIGGERS = ['dock-devices-btn', 'topbar-devices', 'imm-devices'];
+  const DEVICE_NOTE = Object.freeze({ showArt: false, mark: 'device' });
 
   const MOVE_WORDS = {
     target_unresponsive: to => `${to} didn't respond. It may be asleep or offline.`,
@@ -119,6 +120,7 @@
     let pressing = false;
     let renderLater = false;
     let announcedId = '';
+    const seenLater = [];
     const siblings = new Set();
     const tabs = typeof root.BroadcastChannel === 'function' ? new root.BroadcastChannel('octo-connect-tabs') : null;
 
@@ -402,7 +404,7 @@
       if (result.sleepTimerDropped || albumTimerHere) notes.push(`Sleep timer didn't move to ${to}.`);
       const total = fromId === connect.getView().selfDeviceId ? (localSnapshot().queue?.length || 0) : 0;
       if (total > MOVE_QUEUE_MAX) notes.push(`Only ${MOVE_QUEUE_MAX} of ${total} songs moved.`);
-      toast(notes.length ? `Playing on ${to}. ${notes.join(' ')}` : `Playing on ${to}`, 'info', { showArt: false });
+      toast(notes.length ? `Playing on ${to}. ${notes.join(' ')}` : `Playing on ${to}`, 'info', DEVICE_NOTE);
       return true;
     }
 
@@ -413,7 +415,7 @@
         || (localSnapshot().playing ? view.selfDeviceId : view.activeDeviceId)
         || view.selfDeviceId;
       moving = true;
-      const slow = later(() => toast(`Moving playback to ${deviceName(toId)}…`, 'info', { showArt: false }), 700);
+      const slow = later(() => toast(`Moving playback to ${deviceName(toId)}…`, 'info', DEVICE_NOTE), 700);
       let result;
       try {
         result = await connect.transfer(toId, { fromDeviceId: from, play: true });
@@ -542,12 +544,36 @@
       const { id, name } = unlatchedFrom;
       unlatchedFrom = null;
       toast(`Switched back to this ${selfWord()}. ${name} was paused.`, 'info', {
-        showArt: false,
+        ...DEVICE_NOTE,
         actionLabel: `Control ${name}`,
         onAction: () => {
           if (connect.getView().devices.some(dev => dev.deviceId === id)) remote.control(id);
         },
       });
+    }
+
+    function tellWhenSeen(text, opts = {}) {
+      seenLater.push({ text, opts });
+      if (!doc.hidden) tellSeen();
+    }
+
+    function tellSeen() {
+      for (const note of seenLater.splice(0)) toast(note.text, 'info', { ...DEVICE_NOTE, ...note.opts });
+    }
+
+    function movedAway(id, name) {
+      const view = connect.getView();
+      if (!id || id === view.selfDeviceId || moving) return;
+      if (getSettings().enabled && remote.targetId() !== id) remote.control(id);
+      tellWhenSeen(`Playback moved to ${name || deviceName(id)}`);
+    }
+
+    function notice(text, info = {}) {
+      if (info.kind === 'moved' && info.byDeviceId) {
+        movedAway(info.byDeviceId, info.byDeviceName);
+        return;
+      }
+      tellWhenSeen(text);
     }
 
     function syncUnlatch() {
@@ -573,7 +599,7 @@
       if (info.lost) {
         toast(info.name
           ? `${info.name} went offline. Controls are back on this ${selfWord()}.`
-          : `Switched back to this ${selfWord()}.`, 'info', { showArt: false });
+          : `Switched back to this ${selfWord()}`, 'info', DEVICE_NOTE);
       }
       if (remote.targetId()) renderRemote();
       else renderChrome(localSnapshot());
@@ -705,7 +731,10 @@
       });
       doc.addEventListener('visibilitychange', () => {
         hiddenSince = doc.hidden ? now() : 0;
-        if (!doc.hidden) tellUnlatched();
+        if (!doc.hidden) {
+          tellUnlatched();
+          tellSeen();
+        }
       });
       if (tabs) {
         tabs.onmessage = ev => heard(ev.data);
@@ -727,6 +756,8 @@
       act,
       move,
       moveHere,
+      movedAway,
+      notice,
       remoteChanged,
       remoteFailed,
       playBlocked,

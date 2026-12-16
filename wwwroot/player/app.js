@@ -2825,6 +2825,12 @@
           el.classList.remove('has-art');
         });
         el.appendChild(img);
+      } else if (opts.mark === 'device') {
+        const mark = doc.createElement('span');
+        mark.className = 'toast-mark';
+        mark.innerHTML = '<svg class="ic" aria-hidden="true"><use href="#pi-device"/></svg>';
+        el.appendChild(mark);
+        el.classList.add('has-mark');
       }
       const span = doc.createElement('span');
       span.className = 'toast-msg';
@@ -3011,10 +3017,7 @@
         pauseWhenElsewhere: () => connectSettings.pauseWhenElsewhere,
       },
       resolveStation: findConnectStation,
-      onNotice: (message, info) => toast(message, 'info', {
-        showArt: false,
-        ...(info?.kind === 'moved' ? { actionLabel: 'Devices', onAction: () => connectUi?.open() } : {}),
-      }),
+      onNotice: (message, info) => connectUi?.notice(message, info),
       onBlocked: () => connectUi?.playBlocked(ui.connectFrom, ui.connectFromId),
       userActivated: () => window.navigator?.userActivation?.hasBeenActive !== false,
     });

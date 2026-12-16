@@ -442,6 +442,7 @@ function bridgeHarness({ engine = fakeEngine(), pauseWhenElsewhere = true, onlin
   const clock = fakeClock();
   const published = [];
   const notices = [];
+  const infos = [];
   let blockedShown = 0;
   const connect = { isOnline: () => online, publish: report => { published.push(report); return Promise.resolve({ ok: true }); } };
   const bridge = C.createBridge({
@@ -451,11 +452,11 @@ function bridgeHarness({ engine = fakeEngine(), pauseWhenElsewhere = true, onlin
     identity,
     settings: { enabled: () => true, pauseWhenElsewhere: () => pauseWhenElsewhere },
     resolveStation: async ({ stationId }) => (stationId === 'st1' ? { id: 'st1', name: 'Jazz', streamUrl: 'http://x' } : null),
-    onNotice: (text, info) => notices.push([text, info.kind]),
+    onNotice: (text, info) => { notices.push([text, info.kind]); infos.push(info); },
     onBlocked: () => { blockedShown += 1; },
     timers: clock,
   });
-  return { clock, engine, bridge, published, notices, blocked: () => blockedShown };
+  return { clock, engine, bridge, published, notices, infos, blocked: () => blockedShown };
 }
 
 const songs = ids => ids.map(id => ({ id, title: `Song ${id}`, artist: 'A', album: 'B', duration: 180, coverArt: `al-${id}` }));
@@ -591,7 +592,7 @@ test('a pause from elsewhere follows the setting; an expired move stops quietly'
   const on = bridgeHarness({ engine: fakeEngine({ playing: true }) });
   await on.bridge.apply({ commandId: 's1', action: { type: 'pauseSystem', reason: 'playing_elsewhere', byDeviceName: 'Phone' } });
   assert.deepEqual(on.engine.calls, [['pause']]);
-  assert.deepEqual(on.notices, [['Playback moved to Phone', 'moved']]);
+  assert.deepEqual(on.notices, [['Paused here. Phone started playing', 'elsewhere']]);
 
   const off = bridgeHarness({ engine: fakeEngine({ playing: true }), pauseWhenElsewhere: false });
   await off.bridge.apply({ commandId: 's2', action: { type: 'pauseSystem', reason: 'playing_elsewhere', byDeviceName: 'Phone' } });
@@ -603,6 +604,13 @@ test('a pause from elsewhere follows the setting; an expired move stops quietly'
   await late.bridge.apply({ commandId: 's4', action: { type: 'pauseSystem', reason: 'transfer_expired', byDeviceName: 'PC' } });
   assert.deepEqual(late.engine.calls, [['pause']]);
   assert.equal(late.notices.length, 0);
+});
+
+test('music moved away says where it went and names that device, even when it was paused here', async () => {
+  const h = bridgeHarness({ engine: fakeEngine({ playing: false }) });
+  await h.bridge.apply({ commandId: 's9', fromDeviceId: 'pc', action: { type: 'pauseSystem', reason: 'transferred', byDeviceName: 'PC' } });
+  assert.deepEqual(h.notices, [['Playback moved to PC', 'moved']]);
+  assert.equal(h.infos[0].byDeviceId, 'pc');
 });
 
 test('volume steps never unmute downward, and a step up unmutes quietly', async () => {
@@ -794,7 +802,7 @@ test('after a drop, a device that took over while this one kept playing pauses i
   assert.equal(a.engine.getSnapshot().playing, true, 'an ordinary update leaves it to the server pause');
   a.bridge.viewed(took);
   assert.equal(a.engine.getSnapshot().playing, false);
-  assert.deepEqual(a.notices.at(-1), ['Playback moved to PC', 'moved']);
+  assert.deepEqual(a.notices.at(-1), ['Paused here. PC started playing', 'elsewhere']);
 
   const b = bridgeHarness({ engine: fakeEngine({ playing: false }), online: false });
   b.bridge.viewed({ full: true, selfDeviceId: 'me', activeDeviceId: 'me', activeRevision: 4, devices: [] });

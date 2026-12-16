@@ -102,6 +102,34 @@ test('moving music to a device sends this browser\'s music only while it plays h
   assert.deepEqual(playing.transfers, [{ to: 'pc', from: 'me' }]);
 });
 
+test('when music moves away, this browser controls the device it went to and says so once it is looked at', () => {
+  const h = uiHarness({ hidden: true, activeId: 'pc', devices: [{ deviceId: 'pc', name: 'PC', playing: true }] });
+  h.ui.notice('Playback moved to PC', { kind: 'moved', byDeviceName: 'PC', byDeviceId: 'pc' });
+  assert.equal(h.remote.targetId(), 'pc');
+  assert.equal(h.toasts.length, 0, 'nothing shows while the tab is hidden');
+  h.ui.bind();
+  h.show();
+  assert.equal(h.toasts.length, 1);
+  assert.equal(h.toasts[0].text, 'Playback moved to PC');
+  assert.equal(h.toasts[0].opts.mark, 'device');
+});
+
+test('a pause because another device started its own music does not take control of it', () => {
+  const h = uiHarness({ activeId: 'pc', devices: [{ deviceId: 'pc', name: 'PC', playing: true }] });
+  h.ui.notice('Paused here. PC started playing', { kind: 'elsewhere', byDeviceName: 'PC' });
+  assert.equal(h.remote.targetId(), null);
+  assert.equal(h.toasts[0].text, 'Paused here. PC started playing');
+});
+
+test('a move started here reports once and does not also say the music moved away', async () => {
+  const h = uiHarness({ local: { playing: true }, activeId: 'me', devices: [{ deviceId: 'pc', name: 'PC' }] });
+  h.ui.move('pc', 'me');
+  h.ui.notice('Playback moved to PC', { kind: 'moved', byDeviceName: 'PC', byDeviceId: 'pc' });
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepEqual(h.toasts.map(t => t.text), ['Playing on PC']);
+  assert.equal(h.remote.targetId(), 'pc');
+});
+
 test('the popover has four states: off, offline, alone and with devices', () => {
   const view = { selfDeviceId: 'me', activeDeviceId: 'pc', devices: [{ deviceId: 'me' }, { deviceId: 'pc', name: 'PC' }] };
   assert.equal(U.deviceState(view, { enabled: false }, 'online', 'B').kind, 'disabled');
