@@ -2269,9 +2269,9 @@ fn outside_track(id: &str, title: &str, track: i32, disc: Option<i32>) -> Song {
 /// date added on every answer, in JSON and XML; a genre the catalog does not know is `""`.
 #[test]
 fn a_file_facts_client_gets_a_unique_clean_path_a_stable_date_and_a_genre_on_outside_songs() {
-    let builder = file_facts_builder();
-    let first = builder.convert_song_to_json(&outside_track("ext-1", "Interlude", 3, None));
-    let second = builder.convert_song_to_json(&outside_track("ext-2", "Interlude", 7, Some(2)));
+    let play_sub = file_facts_builder();
+    let first = play_sub.convert_song_to_json(&outside_track("ext-1", "Interlude", 3, None));
+    let second = play_sub.convert_song_to_json(&outside_track("ext-2", "Interlude", 7, Some(2)));
     assert_eq!(first["path"], "AC_DC/Live_Loud/03 Interlude.m4a");
     assert_eq!(second["path"], "AC_DC/Live_Loud/2-07 Interlude.m4a");
     assert_eq!(first["created"], "1970-01-01T00:00:00.000Z");
@@ -2280,16 +2280,16 @@ fn a_file_facts_client_gets_a_unique_clean_path_a_stable_date_and_a_genre_on_out
 
     let mut dated = outside_track("ext-3", "../Hidden", 1, None);
     dated.year = Some(2019);
-    let dated = builder.convert_song_to_json(&dated);
+    let dated = play_sub.convert_song_to_json(&dated);
     assert_eq!(dated["path"], "AC_DC/Live_Loud/01 _Hidden.m4a");
     assert_eq!(dated["created"], "2019-01-01T00:00:00.000Z");
     assert_eq!(
-        builder.convert_song_to_json(&outside_track("ext-1", "Interlude", 3, None))["created"],
+        play_sub.convert_song_to_json(&outside_track("ext-1", "Interlude", 3, None))["created"],
         first["created"],
         "the same on every answer"
     );
 
-    let root = xml_of(&builder.create_song_response("xml", &outside_track("ext-1", "Interlude", 3, None)));
+    let root = xml_of(&play_sub.create_song_response("xml", &outside_track("ext-1", "Interlude", 3, None)));
     let song = child(&root, "song");
     assert_eq!(song.attribute("path"), Some("AC_DC/Live_Loud/03 Interlude.m4a"));
     assert_eq!(song.attribute("created"), Some("1970-01-01T00:00:00.000Z"));
