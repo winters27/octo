@@ -12,7 +12,9 @@ use chrono::{DateTime, Utc};
 use octo_core::common::dotnet::eq_ignore_case;
 use octo_core::family::abilities::RequestQuality;
 use octo_core::family::request::{FamilyRequest, RequestState};
+use octo_core::i18n::words::Words;
 use octo_core::json::datetime;
+use octo_core::key;
 use tracing::warn;
 
 use super::caller::FamilyCaller;
@@ -40,18 +42,18 @@ use crate::services::soulseek::ExternalIdRegistry;
 /// A request error in the family's words: 10 missing or wrong, 50 not allowed, 70 not found.
 pub fn request_failure(e: RequestError) -> FamilyError {
     match e.code {
-        10 => FamilyError::Invalid(e.message),
-        50 => FamilyError::Refused(e.message),
-        70 => FamilyError::NotFound(e.message),
-        _ => FamilyError::Unavailable(e.message),
+        10 => FamilyError::Invalid(e.words),
+        50 => FamilyError::Refused(e.words),
+        70 => FamilyError::NotFound(e.words),
+        _ => FamilyError::Unavailable(e.words),
     }
 }
 
 fn library_failure(e: LibraryError) -> FamilyError {
     match e.code {
-        50 => FamilyError::Refused(e.message),
-        70 => FamilyError::NotFound(e.message),
-        _ => FamilyError::Unavailable(e.message),
+        50 => FamilyError::Refused(e.words),
+        70 => FamilyError::NotFound(e.words),
+        _ => FamilyError::Unavailable(e.words),
     }
 }
 
@@ -140,8 +142,8 @@ impl PlaylistAddRequests for RequestPlaylistAdditions {
         };
         if let Err(e) = service.create_playlist_addition(by, &playlist.id, &playlist.name, song) {
             warn!(
-                "FAMILY the addition of {song} to {} by {by} could not be asked for: {}",
-                playlist.id, e.message
+                "FAMILY the addition of {song} to {} by {by} could not be asked for: {e}",
+                playlist.id
             );
         }
     }
@@ -158,8 +160,15 @@ pub struct PoolFolders {
 
 #[async_trait]
 impl PersonalFolders for PoolFolders {
-    async fn create(&self, username: &str) -> Result<String, String> {
-        self.personal.pool().ensure_member_folder(username).await
+    async fn create(&self, username: &str) -> Result<String, Words> {
+        self.personal
+            .pool()
+            .ensure_member_folder(username)
+            .await
+            .map_err(|reason| {
+                warn!("FAMILY {username}'s folder could not be made: {reason}");
+                Words::new(key!("family.members.folder_not_made"))
+            })
     }
 
     async fn remove_if_empty(&self, username: &str) {
@@ -178,23 +187,26 @@ impl PersonalFolders for PoolFolders {
     /// Writes the marker only where the pool folder plainly is the pool
     /// ([`FamilyPool::mark_when_plainly_ours`]): over records whose files are all missing, Family
     /// stays off and the owner is told the members disk may not be mounted.
-    async fn mark_pool(&self) -> Result<(), String> {
+    async fn mark_pool(&self) -> Result<(), Words> {
         let pool = Arc::clone(self.personal.pool());
         let root = pool.pool_root_path();
+        let not_written = |reason: &dyn std::fmt::Display| {
+            warn!("FAMILY the pool marker could not be written in {root}: {reason}");
+            Words::new(key!("family.enable.marker_not_written")).arg("path", root.as_str())
+        };
         let marked = tokio::task::spawn_blocking(move || pool.mark_when_plainly_ours(true))
             .await
-            .map_err(|e| format!("Octo could not write its marker file in {root} ({e})."))?;
+            .map_err(|e| not_written(&e))?;
         marked.map_err(|e| match e {
-            NotMarked::DiskMissing { recorded } => format!(
-                "Octo cannot find any of the {recorded} family downloads it recorded in {root}, so the members disk may not be mounted. Mount it, then turn Family on again."
-            ),
-            NotMarked::NoMarker => format!(
-                "The family folder {root} has no Octo marker yet. Turn Family on again once its disk is mounted."
-            ),
-            NotMarked::Unreadable => format!(
-                "Octo could not read the family folder {root}; its disk may not be mounted or may not be answering. Family downloads wait until it does."
-            ),
-            NotMarked::Io(e) => format!("Octo could not write its marker file in {root} ({e})."),
+            NotMarked::DiskMissing { recorded } => {
+                Words::plural(key!("family.enable.downloads_missing"), recorded as u64)
+                    .arg("path", root.as_str())
+            }
+            NotMarked::NoMarker => Words::new(key!("family.enable.no_marker")).arg("path", root.as_str()),
+            NotMarked::Unreadable => {
+                Words::new(key!("family.enable.pool_unreadable")).arg("path", root.as_str())
+            }
+            NotMarked::Io(e) => not_written(&e),
         })
     }
 
@@ -215,7 +227,10 @@ impl MemberFiles for PoolFiles {
             .release_member(username, choice)
             .await
             .map(|_| ())
-            .map_err(|e| FamilyError::Unavailable(format!("Octo could not move their files: {e}")))
+            .map_err(|e| {
+                warn!("FAMILY {username}'s files could not be moved: {e}");
+                FamilyError::Unavailable(Words::new(key!("family.members.files_not_moved")))
+            })
     }
 }
 
@@ -426,19 +441,17 @@ impl UnratedCount for IndexUnrated {
         Some(kid_filter::unrated_count(&self.index, &self.scope) as u64)
     }
 
-    async fn mark_now(&self, by: &str) -> Result<String, FamilyError> {
+    async fn mark_now(&self, by: &str) -> Result<Words, FamilyError> {
         if self.backfill.is_busy() {
-            return Ok("Octo is already looking songs up for explicit marks.".into());
+            return Ok(Words::new(key!("family.kids.marking_already")));
         }
         if !self
             .backfill
             .try_enqueue(ExplicitBackfillRequest::new(ExplicitBackfillMode::Preview, by))
         {
-            return Err(FamilyError::Unavailable(
-                "Octo could not start looking the songs up. Try again in a minute.".into(),
-            ));
+            return Err(FamilyError::unavailable(key!("family.kids.marking_not_started")));
         }
-        Ok("Octo is looking the songs up now. When it is done, open Tags and genres in the dashboard and write the marks it found.".into())
+        Ok(Words::new(key!("family.kids.marking_started")))
     }
 }
 
@@ -465,11 +478,11 @@ pub fn caller_for(family: &FamilyStore, user: &str) -> FamilyCaller {
 
 fn playlist_failure(e: PlaylistError) -> FamilyError {
     match e {
-        PlaylistError::NotFound => FamilyError::NotFound("There is no such family playlist.".into()),
-        PlaylistError::NotAllowed(message) => FamilyError::Refused(message.into()),
-        PlaylistError::BlankName => FamilyError::Invalid("Give the playlist a name.".into()),
-        PlaylistError::Changed => FamilyError::Conflict(PlaylistError::Changed.message().into()),
-        PlaylistError::Refused(refused) => FamilyError::Conflict(refused.message().into()),
+        PlaylistError::NotFound => FamilyError::NotFound(Words::new(key!("family.playlists.no_such"))),
+        PlaylistError::NotAllowed(barred) => FamilyError::Refused(barred.words()),
+        PlaylistError::BlankName => FamilyError::Invalid(Words::new(key!("family.playlists.give_name"))),
+        PlaylistError::Changed => FamilyError::Conflict(PlaylistError::Changed.words()),
+        PlaylistError::Refused(refused) => FamilyError::Conflict(refused.words()),
     }
 }
 

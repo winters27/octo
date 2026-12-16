@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use octo_core::common::Clock;
 use octo_core::family::abilities::Preset;
+use octo_core::family::failure::FailureKind;
 use octo_core::models::domain::Song;
 use octo_core::models::subsonic::ScanStatus;
 use octo_core::settings::{AppSettings, SettingsStore, SubsonicSettings};
@@ -494,9 +495,9 @@ impl RequestFetcher for ListFetcher {
         None
     }
 
-    async fn import(&self, user: &str, list_id: &str) -> Result<String, String> {
+    async fn import(&self, user: &str, list_id: &str) -> Result<(), FailureKind> {
         self.imports.lock().push((user.to_string(), list_id.to_string()));
-        Ok("Queued.".into())
+        Ok(())
     }
 }
 

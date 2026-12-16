@@ -13,6 +13,7 @@ use octo_core::family::abilities::{Abilities, Preset};
 use octo_core::family::codes::constant_time_eq;
 use octo_core::family::device::{Device, NetworkPlace};
 use octo_core::family::quality::{DeviceQualityMode, QualityPreference};
+use octo_core::i18n::Lang;
 use octo_core::json::datetime;
 use parking_lot::Mutex;
 use serde::de::{self, Deserializer};
@@ -160,6 +161,11 @@ pub struct FamilyFile {
     /// something other than Original are listed.
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     pub preferences: IndexMap<String, QualityPreference>,
+    /// The language each account last asked in (`X-Octo-Language`), by username, for words
+    /// Octo sends when nobody asks: pushes, playlist notes and list names. A code this build
+    /// does not speak reads as English.
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    pub languages: IndexMap<String, String>,
     pub invites: Vec<Invite>,
 }
 
@@ -172,6 +178,7 @@ impl Default for FamilyFile {
             devices: Vec::new(),
             detected: Vec::new(),
             preferences: IndexMap::new(),
+            languages: IndexMap::new(),
             invites: Vec::new(),
         }
     }
@@ -592,6 +599,43 @@ impl FamilyStore {
             }
         }
         self.save();
+    }
+
+    /// The language an account last asked in, by username (ignoring case); English until it
+    /// asks in one.
+    pub fn language(&self, username: &str) -> Lang {
+        self.state
+            .lock()
+            .languages
+            .iter()
+            .find(|(name, _)| eq_ignore_case(name, username))
+            .and_then(|(_, code)| Lang::parse(code))
+            .unwrap_or_default()
+    }
+
+    /// Remembers the language an account asked in, written only when it changed. True when it
+    /// changed.
+    pub fn remember_language(&self, username: &str, lang: Lang) -> bool {
+        let username = username.trim();
+        if username.is_empty() {
+            return false;
+        }
+        {
+            let mut state = self.state.lock();
+            let same = state
+                .languages
+                .iter()
+                .any(|(name, code)| eq_ignore_case(name, username) && code == lang.code());
+            if same {
+                return false;
+            }
+            state.languages.retain(|name, _| !eq_ignore_case(name, username));
+            state
+                .languages
+                .insert(username.to_string(), lang.code().to_string());
+        }
+        self.save();
+        true
     }
 
     /// Devices seen for the owner and accounts outside the family.
@@ -1066,6 +1110,31 @@ mod tests {
         assert_eq!(store.take_invite("alex-1", now()), None);
         assert_eq!(store.take_invite("alex-2", now()), None);
         assert_eq!(store.take_invite("sam-1", now()).as_deref(), Some("sam"));
+    }
+
+    #[test]
+    fn a_remembered_language_is_written_once_per_change_and_reads_back() {
+        let (_dir, path) = temp();
+        let store = FamilyStore::new(Some(&path));
+        store.upsert_member(member("alex"));
+        let written = std::fs::read_to_string(&path).expect("reads");
+        assert!(!written.contains("Languages"), "{written}");
+        assert_eq!(store.language("alex"), Lang::En);
+        assert!(store.remember_language("alex", Lang::Ru));
+        assert!(
+            !store.remember_language("ALEX", Lang::Ru),
+            "the same language writes nothing"
+        );
+        assert_eq!(store.language("Alex"), Lang::Ru);
+        let reloaded = FamilyStore::new(Some(&path));
+        assert_eq!(reloaded.language("alex"), Lang::Ru);
+        assert!(reloaded.remember_language("alex", Lang::En));
+        assert_eq!(FamilyStore::new(Some(&path)).language("alex"), Lang::En);
+        let mut file = reloaded.snapshot();
+        file.languages.insert("sam".into(), "de".into());
+        std::fs::write(&path, serde_json::to_string(&file).expect("writes")).expect("saves");
+        assert_eq!(FamilyStore::new(Some(&path)).language("sam"), Lang::En);
+        assert!(!store.remember_language(" ", Lang::Ru));
     }
 
     #[test]

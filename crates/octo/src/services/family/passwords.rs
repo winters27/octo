@@ -7,6 +7,8 @@
 //! have no password until a manager resets it.
 
 use octo_core::family::codes::constant_time_eq;
+use octo_core::i18n::words::Words;
+use octo_core::key;
 
 use super::vault::{FamilyVault, SEALED_PREFIX};
 
@@ -40,12 +42,12 @@ pub fn matches(vault: &FamilyVault, stored: &str, typed: &str) -> bool {
 }
 
 /// Whether a new account password is long enough, with the words the member reads when not.
-pub fn acceptable(password: &str) -> Result<(), &'static str> {
+pub fn acceptable(password: &str) -> Result<(), Words> {
     if password.chars().count() < MIN_LENGTH {
-        return Err("Use at least 8 characters.");
+        return Err(Words::new(key!("family.password.too_short")).arg("min", MIN_LENGTH));
     }
     if password.len() > MAX_BYTES {
-        return Err("Use a shorter password: at most 1024 characters.");
+        return Err(Words::new(key!("family.password.too_long")).arg("max", MAX_BYTES));
     }
     Ok(())
 }
@@ -84,6 +86,22 @@ mod tests {
         assert!(acceptable("1234567").is_err());
         assert!(acceptable("12345678").is_ok());
         assert!(acceptable("").is_err());
+    }
+
+    #[test]
+    fn a_refused_password_says_why_in_english_and_russian() {
+        use octo_core::i18n::{Lang, brands, latin_left};
+        let short = acceptable("1234567").expect_err("too short");
+        assert_eq!(short.render(Lang::En), "Use at least 8 characters.");
+        let long = acceptable(&"x".repeat(MAX_BYTES + 1)).expect_err("too long");
+        assert_eq!(
+            long.render(Lang::En),
+            "Use a shorter password: at most 1,024 characters."
+        );
+        for words in [short, long] {
+            let russian = words.render(Lang::Ru);
+            assert_eq!(latin_left(&russian, &brands()), None, "{russian}");
+        }
     }
 
     #[test]

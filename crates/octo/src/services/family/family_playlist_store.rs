@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
+use octo_core::i18n::words::Words;
 use octo_core::json::datetime;
+use octo_core::key;
 use octo_core::soulseek::SoulseekRouting;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -148,14 +150,13 @@ pub enum FamilyAddRefusal {
 }
 
 impl FamilyAddRefusal {
-    pub fn message(self) -> &'static str {
-        match self {
-            FamilyAddRefusal::PersonCap => "Your playlists hold as many songs found online as Octo keeps.",
-            FamilyAddRefusal::ServerCap => {
-                "This server holds as many songs found online in playlists as Octo keeps."
-            }
-            FamilyAddRefusal::SaveFailed => "Octo couldn't save the playlist, so nothing was changed.",
-        }
+    /// What the person reads, rendered in their language by whoever answers.
+    pub fn words(self) -> Words {
+        Words::new(match self {
+            FamilyAddRefusal::PersonCap => key!("family.playlists.person_cap"),
+            FamilyAddRefusal::ServerCap => key!("family.playlists.server_cap"),
+            FamilyAddRefusal::SaveFailed => key!("family.playlists.save_failed"),
+        })
     }
 }
 

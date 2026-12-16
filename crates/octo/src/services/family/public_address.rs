@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use axum::http::HeaderMap;
 use ipnet::IpNet;
+use octo_core::i18n::words::Words;
+use octo_core::key;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -34,14 +36,12 @@ pub fn normalize_address(raw: &str) -> String {
 /// An address the owner typed, normalized, or the plain words saying what is wrong with it.
 /// It must be http or https with a host, and may carry a path prefix (a proxy that serves
 /// Octo under `/octo/`), but no sign-in, query or fragment. Empty clears the address.
-pub fn validate_address(raw: &str) -> Result<String, String> {
+pub fn validate_address(raw: &str) -> Result<String, Words> {
     let normalized = normalize_address(raw);
     if normalized.is_empty() {
         return Ok(String::new());
     }
-    let bad = || {
-        "Type the address people use to reach Octo from outside, like https://music.example.com.".to_string()
-    };
+    let bad = || Words::new(key!("family.address.type_it")).arg("example", "https://music.example.com");
     // Another scheme, or a scheme with nothing after it, would otherwise gain an https:// in
     // front of it.
     let typed = raw.trim().trim_end_matches('/').to_ascii_lowercase();
@@ -54,10 +54,10 @@ pub fn validate_address(raw: &str) -> Result<String, String> {
         return Err(bad());
     }
     if !url.username().is_empty() || url.password().is_some() {
-        return Err("Leave the sign-in out of the address.".to_string());
+        return Err(Words::new(key!("family.address.no_sign_in")));
     }
     if url.query().is_some() || url.fragment().is_some() {
-        return Err("Leave anything after ? or # out of the address.".to_string());
+        return Err(Words::new(key!("family.address.no_query")));
     }
     Ok(normalized)
 }
@@ -269,16 +269,13 @@ pub enum Reach {
 }
 
 impl Reach {
-    pub fn message(self) -> &'static str {
-        match self {
-            Reach::Reachable => "Octo answered at this address, so links on it work away from home.",
-            Reach::NotThisServer => {
-                "Something answered at this address, but it is not this Octo. Check where the address points."
-            }
-            Reach::CouldNotReach => {
-                "Couldn't reach it from inside your network. That can be normal behind some routers; try it from your phone on mobile data."
-            }
-        }
+    /// What the owner reads about the check, rendered in their language by whoever answers.
+    pub fn message(self) -> Words {
+        Words::new(match self {
+            Reach::Reachable => key!("family.address.reachable"),
+            Reach::NotThisServer => key!("family.address.not_this_server"),
+            Reach::CouldNotReach => key!("family.address.could_not_reach"),
+        })
     }
 }
 
@@ -338,6 +335,29 @@ mod tests {
         assert!(validate_address("https://example.com/#x").is_err());
         assert!(validate_address("https://").is_err());
         assert_eq!(validate_address("").as_deref(), Ok(""));
+    }
+
+    #[test]
+    fn address_words_read_in_russian_with_no_english() {
+        use octo_core::i18n::{Lang, brands, latin_left};
+        let bad = validate_address("ftp://example.com").expect_err("refused");
+        assert_eq!(
+            bad.render(Lang::En),
+            "Type the address people use to reach Octo from outside, like https://music.example.com."
+        );
+        let mut allowed = brands();
+        allowed.push("https://music.example.com".to_string());
+        for words in [
+            bad,
+            validate_address("https://user:pw@example.com").expect_err("refused"),
+            validate_address("https://example.com/?x=1").expect_err("refused"),
+            Reach::Reachable.message(),
+            Reach::NotThisServer.message(),
+            Reach::CouldNotReach.message(),
+        ] {
+            let russian = words.render(Lang::Ru);
+            assert_eq!(latin_left(&russian, &allowed), None, "{russian}");
+        }
     }
 
     #[test]

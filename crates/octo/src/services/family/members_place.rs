@@ -19,7 +19,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use indexmap::IndexMap;
+use octo_core::i18n::Lang;
+use octo_core::i18n::words::Words;
 use octo_core::json::dom::Node;
+use octo_core::key;
 use octo_core::settings::family::{FAMILY_FOLDER, next_to_music};
 use octo_core::settings::{AppSettings, SettingsStore};
 use serde::Serialize;
@@ -260,14 +263,14 @@ fn music_of(path: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Where members' music lives now. `skips_dot_folders` is Navidrome's `IgnoreDotFolders`, when
-/// known.
-pub fn place(state: &AppState, skips_dot_folders: Option<bool>) -> MembersPlace {
+/// Where members' music lives now, its words in `lang`. `skips_dot_folders` is Navidrome's
+/// `IgnoreDotFolders`, when known.
+pub fn place(state: &AppState, skips_dot_folders: Option<bool>, lang: Lang) -> MembersPlace {
     let path = members_path(state);
     let mode = mode_of(&path);
     let message = match mode {
-        PlaceMode::NextToMusic => next_to_music_message(&path, skips_dot_folders),
-        PlaceMode::Custom => custom_message(&path),
+        PlaceMode::NextToMusic => say_all(&next_to_music_message(&path, skips_dot_folders), lang),
+        PlaceMode::Custom => custom_message(&path).render(lang),
     };
     MembersPlace {
         mode,
@@ -277,41 +280,51 @@ pub fn place(state: &AppState, skips_dot_folders: Option<bool>) -> MembersPlace 
     }
 }
 
+/// Sentences in `lang`, one space between them.
+pub fn say_all(sentences: &[Words], lang: Lang) -> String {
+    sentences
+        .iter()
+        .map(|words| words.render(lang))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// What the owner reads about a members folder next to the music.
-pub fn next_to_music_message(path: &str, skips_dot_folders: Option<bool>) -> String {
+pub fn next_to_music_message(path: &str, skips_dot_folders: Option<bool>) -> Vec<Words> {
     let music = music_of(path);
-    let mut message = format!(
-        "Members' music is kept next to your library, in {path}. It stays out of your own library in Navidrome."
-    );
+    let mut message = vec![Words::new(key!("family.place.next_to_music")).arg("path", path)];
     let listed = std::fs::read_to_string(Path::new(&music).join(".ndignore"))
         .is_ok_and(|text| lists_family_folder(&text));
     if listed && skips_dot_folders == Some(false) {
-        message.push(' ');
-        message.push_str(DOT_FOLDERS_SCANNED);
+        message.push(dot_folders_scanned());
     } else if !listed && skips_dot_folders != Some(true) {
-        message.push_str(&format!(
-            " Add the line {NDIGNORE_LINE} to {music}/.ndignore so it stays out even if Navidrome is set to scan folders whose names start with a dot."
-        ));
+        message.push(
+            Words::new(key!("family.place.add_ignore_line"))
+                .arg("line", NDIGNORE_LINE)
+                .arg("file", format!("{music}/.ndignore")),
+        );
     }
     message
 }
 
 /// Said when Navidrome scans folders whose names start with a dot.
-const DOT_FOLDERS_SCANNED: &str = "Navidrome is set to scan folders whose names start with a dot, and the .octo-family/ line in your music folder's .ndignore still keeps members' music out of your library.";
+fn dot_folders_scanned() -> Words {
+    Words::new(key!("family.place.dot_folders_scanned"))
+        .arg("line", NDIGNORE_LINE)
+        .arg("file", ".ndignore")
+}
 
 /// What the owner reads about a members folder of their own choosing.
-pub fn custom_message(path: &str) -> String {
-    format!(
-        "Members' music is kept in {path}. Mount that folder at the same path in both the octo and navidrome containers, so Navidrome sees what Octo puts there."
-    )
+pub fn custom_message(path: &str) -> Words {
+    Words::new(key!("family.place.custom")).arg("path", path)
 }
 
 /// What turning Family on adds to its answer: the mount advice for a folder of the owner's
 /// choosing, and the `.ndignore` note when Navidrome scans folders whose names start with a dot.
-pub fn turn_on_note(place: &MembersPlace, skips_dot_folders: Option<bool>) -> Option<String> {
+pub fn turn_on_note(place: &MembersPlace, skips_dot_folders: Option<bool>) -> Option<Words> {
     match place.mode {
         PlaceMode::Custom => Some(custom_message(&place.path)),
-        PlaceMode::NextToMusic if skips_dot_folders == Some(false) => Some(DOT_FOLDERS_SCANNED.to_string()),
+        PlaceMode::NextToMusic if skips_dot_folders == Some(false) => Some(dot_folders_scanned()),
         PlaceMode::NextToMusic => None,
     }
 }
@@ -381,7 +394,9 @@ pub fn parse_choice(raw: Option<&str>) -> FamilyResult<Choice> {
         .all(|part| !part.is_empty() && part != "." && part != "..");
     if !raw.starts_with('/') || path.is_empty() || !plain || path.chars().any(char::is_control) {
         return Err(FamilyError::Invalid(
-            "Say membersPath NextToMusic, or a full folder path that starts with /.".into(),
+            Words::new(key!("family.place.bad_choice"))
+                .arg("field", "membersPath")
+                .arg("choice", NEXT_TO_MUSIC_CHOICE),
         ));
     }
     Ok(Choice::Folder(path.to_string()))
@@ -399,9 +414,9 @@ pub async fn settle(state: &AppState, choice: Choice) -> FamilyResult<String> {
         Choice::Folder(path) => path,
     };
     if wanted != current && state.family_store.has_personal_libraries() {
-        return Err(FamilyError::Conflict(format!(
-            "Members already have music in {current}, and Octo does not move it. Their music stays there."
-        )));
+        return Err(FamilyError::Conflict(
+            Words::new(key!("family.place.already_there")).arg("path", current),
+        ));
     }
     check_writable(state, &wanted).await?;
     persist(state, &wanted)?;
@@ -429,11 +444,11 @@ pub async fn pin_at_start(state: &AppState) {
     state.navidrome_identity.detect_music_folder(false).await;
     let path = members_path(state);
     if let Err(e) = check_writable(state, &path).await {
-        warn!("FAMILY members folder not saved yet: {}", e.message());
+        warn!("FAMILY members folder not saved yet: {e}");
         return;
     }
     if let Err(e) = persist(state, &path) {
-        warn!("FAMILY members folder not saved: {}", e.message());
+        warn!("FAMILY members folder not saved: {e}");
         return;
     }
     keep_out_of_library(state, &path).await;
@@ -542,11 +557,14 @@ async fn check_writable(state: &AppState, path: &str) -> FamilyResult<()> {
             .await;
         return match outcome {
             LoopOutcome::Done(()) => Ok(()),
-            LoopOutcome::GateClosed(wait) => Err(FamilyError::Conflict(wait.line)),
-            LoopOutcome::JudgedError(e) => Err(writable_conflict(path, e)),
-            LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
-                Err(FamilyError::Unavailable("Octo is stopping.".into()))
+            LoopOutcome::GateClosed(wait) => {
+                warn!("FAMILY members folder {path} not checked: {}", wait.line);
+                Err(FamilyError::Conflict(super::pool::gate_closed_words(wait.target)))
             }
+            LoopOutcome::JudgedError(e) => Err(writable_conflict(path, e)),
+            LoopOutcome::GateCancelled | LoopOutcome::TakenBack => Err(FamilyError::Unavailable(Words::new(
+                key!("family.place.stopping"),
+            ))),
         };
     }
 
@@ -575,14 +593,14 @@ fn check_writable_standalone_pool(root: &Path) -> io::Result<()> {
 }
 
 fn writable_conflict(path: &str, err: impl std::fmt::Display) -> FamilyError {
-    FamilyError::Conflict(match mode_of(path) {
-        PlaceMode::NextToMusic => format!(
-            "Octo cannot write to {path} ({err}). Members' music is kept in your music folder, so give Octo write access to it."
-        ),
-        PlaceMode::Custom => format!(
-            "Octo cannot write to {path} ({err}). Mount that folder in the octo container so Octo can write to it, and at the same path in the navidrome container."
-        ),
-    })
+    warn!("FAMILY Octo cannot write to the members folder {path}: {err}");
+    FamilyError::Conflict(
+        match mode_of(path) {
+            PlaceMode::NextToMusic => Words::new(key!("family.place.not_writable_music")),
+            PlaceMode::Custom => Words::new(key!("family.place.not_writable_custom")),
+        }
+        .arg("path", path),
+    )
 }
 
 /// Saves `path` as `Family:MembersPath`.
@@ -592,10 +610,10 @@ fn persist(state: &AppState, path: &str) -> FamilyResult<()> {
         section.insert("MembersPath".to_string(), Node::String(path.to_string()));
         let mut patch = IndexMap::new();
         patch.insert("Family".to_string(), Node::Object(section));
-        state
-            .settings_writer
-            .merge(&patch, &[])
-            .map_err(|e| FamilyError::Unavailable(format!("Octo could not save the setting: {e}")))?;
+        state.settings_writer.merge(&patch, &[]).map_err(|e| {
+            warn!("FAMILY Family:MembersPath could not be saved: {e}");
+            FamilyError::Unavailable(Words::new(key!("family.enable.setting_not_saved")))
+        })?;
         if let Err(e) = state.settings.reload_now() {
             warn!("FAMILY settings could not be read again: {e}");
         }
@@ -610,10 +628,12 @@ fn persist(state: &AppState, path: &str) -> FamilyResult<()> {
             );
             return Ok(());
         }
-        return Err(FamilyError::Conflict(format!(
-            "Family:MembersPath is set to {} in Octo's environment (FAMILY__MEMBERSPATH), which wins over the dashboard. Change it there.",
-            state.settings.current().family.members_path
-        )));
+        return Err(FamilyError::Conflict(
+            Words::new(key!("family.enable.set_in_environment"))
+                .arg("setting", "Family:MembersPath")
+                .arg("value", state.settings.current().family.members_path.clone())
+                .arg("variable", "FAMILY__MEMBERSPATH"),
+        ));
     }
     let mut settings = (*state.settings.current()).clone();
     settings.family.members_path = path.to_string();
@@ -697,11 +717,23 @@ pub(crate) fn ensure_ndignore_with_pass(passes: &PassSet, music_root: &Path) -> 
 /// What the owner reads when the members folder cannot keep links, and how to fix it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkHint {
-    pub message: String,
-    pub fix: String,
+    pub problem: Words,
+    pub fix: Words,
 }
 
-const EITHER_WAY: &str = "Family works either way.";
+impl LinkHint {
+    /// The whole hint in `lang`: the problem, the fix, and that Family works either way.
+    pub fn message(&self, lang: Lang) -> String {
+        say_all(
+            &[
+                self.problem.clone(),
+                self.fix.clone(),
+                Words::new(key!("family.place.either_way")),
+            ],
+            lang,
+        )
+    }
+}
 
 /// The hint for the members folder at `path`, from the file system `/proc/mounts` names for it.
 pub fn link_hint(path: &str) -> LinkHint {
@@ -714,24 +746,23 @@ pub fn link_hint(path: &str) -> LinkHint {
 
 /// [`link_hint`] over the text of a `/proc/mounts`.
 pub fn link_hint_from(mounts: &str, path: &str) -> LinkHint {
-    let (message, fix) = match mount_type(mounts, Path::new(path)).as_deref() {
+    let (problem, fix) = match mount_type(mounts, Path::new(path)).as_deref() {
         Some("fuse.rclone") => (
-            "This disk cannot link files, so a song two members want takes space twice.",
-            "Add --vfs-links to the rclone mount that holds your music, then turn Family off and on to check again.",
+            Words::new(key!("family.place.links_rclone_problem")),
+            Words::new(key!("family.place.links_rclone_fix"))
+                .arg("option", "--vfs-links")
+                .arg("tool", "rclone"),
         ),
         Some("cifs" | "smb3" | "smbfs") => (
-            "Your music is on a network share.",
-            "Add the mfsymlinks mount option so a song two members want is stored once.",
+            Words::new(key!("family.place.links_share_problem")),
+            Words::new(key!("family.place.links_share_fix")).arg("option", "mfsymlinks"),
         ),
         _ => (
-            "Your storage cannot keep links, so Family stores a copy for each member who wants a song.",
-            "Check your storage's docs for symlink support.",
+            Words::new(key!("family.place.links_other_problem")),
+            Words::new(key!("family.place.links_other_fix")),
         ),
     };
-    LinkHint {
-        message: format!("{message} {fix} {EITHER_WAY}"),
-        fix: fix.to_string(),
-    }
+    LinkHint { problem, fix }
 }
 
 /// The file system type of the mount that holds `path`: the longest mount point above it.

@@ -123,10 +123,19 @@ async fn ndignore_created_when_missing() {
     assert_eq!(files_in(music.path()), vec![".ndignore"]);
     // The page says to add the line by hand only while it is missing.
     let path = format!("{}/.octo-family", music.path().to_string_lossy());
-    assert!(!next_to_music_message(&path, None).contains("Add the line"));
+    assert!(!say_all(&next_to_music_message(&path, None), Lang::En).contains("Add the line"));
     let bare = tempfile::tempdir().expect("a temp dir");
     let path = format!("{}/.octo-family", bare.path().to_string_lossy());
-    assert!(next_to_music_message(&path, None).contains("Add the line .octo-family/"));
+    let english = say_all(&next_to_music_message(&path, None), Lang::En);
+    assert!(english.contains("Add the line .octo-family/"), "{english}");
+    let russian = say_all(&next_to_music_message(&path, None), Lang::Ru);
+    let mut allowed = octo_core::i18n::brands();
+    allowed.extend([
+        path.clone(),
+        format!("{}/.ndignore", bare.path().to_string_lossy()),
+        ".octo-family/".to_string(),
+    ]);
+    assert_eq!(octo_core::i18n::latin_left(&russian, &allowed), None, "{russian}");
 }
 
 const MOUNTS: &str = "\
@@ -145,14 +154,19 @@ fn rclone_mount_names_the_links_flag() {
         Some("fuse.rclone")
     );
     let hint = link_hint_from(MOUNTS, "/music/.octo-family");
+    let message = hint.message(Lang::En);
     assert!(
-        hint.message.contains(
+        message.contains(
             "Add --vfs-links to the rclone mount that holds your music, then turn Family off and on to check again."
         ),
-        "{hint:?}"
+        "{message}"
     );
-    assert!(hint.message.ends_with("Family works either way."), "{hint:?}");
-    assert!(hint.fix.contains("--vfs-links"));
+    assert!(message.ends_with("Family works either way."), "{message}");
+    assert!(hint.fix.render(Lang::En).contains("--vfs-links"));
+    let russian = hint.message(Lang::Ru);
+    let mut allowed = octo_core::i18n::brands();
+    allowed.extend(["--vfs-links".to_string(), "rclone".to_string()]);
+    assert_eq!(octo_core::i18n::latin_left(&russian, &allowed), None, "{russian}");
     // A folder on the local disk is not the rclone mount, though its name begins the same.
     assert_eq!(
         mount_type(MOUNTS, Path::new("/musicbox")).as_deref(),
@@ -163,26 +177,38 @@ fn rclone_mount_names_the_links_flag() {
 #[test]
 fn cifs_mount_names_mfsymlinks() {
     let hint = link_hint_from(MOUNTS, "/mnt/my music/.octo-family");
+    let message = hint.message(Lang::En);
     assert!(
-        hint.message.starts_with("Your music is on a network share."),
-        "{hint:?}"
+        message.starts_with("Your music is on a network share."),
+        "{message}"
     );
     assert!(
-        hint.message
-            .contains("Add the mfsymlinks mount option so a song two members want is stored once."),
-        "{hint:?}"
+        message.contains("Add the mfsymlinks mount option so a song two members want is stored once."),
+        "{message}"
     );
-    assert!(hint.message.ends_with("Family works either way."));
+    assert!(message.ends_with("Family works either way."));
     let smb3 = link_hint_from("//nas/a /data smb3 rw 0 0\n", "/data/x");
-    assert!(smb3.fix.contains("mfsymlinks"));
+    assert!(smb3.fix.render(Lang::En).contains("mfsymlinks"));
 }
 
 #[test]
 fn unknown_fuse_mount_gives_the_general_note() {
     let general = "Your storage cannot keep links, so Family stores a copy for each member who wants a song. Check your storage's docs for symlink support. Family works either way.";
-    assert_eq!(link_hint_from(MOUNTS, "/mnt/ssh/members").message, general);
-    assert_eq!(link_hint_from(MOUNTS, "/mnt/nfs/members").message, general);
-    assert_eq!(link_hint_from("", "/members").message, general);
+    assert_eq!(
+        link_hint_from(MOUNTS, "/mnt/ssh/members").message(Lang::En),
+        general
+    );
+    assert_eq!(
+        link_hint_from(MOUNTS, "/mnt/nfs/members").message(Lang::En),
+        general
+    );
+    assert_eq!(link_hint_from("", "/members").message(Lang::En), general);
+    let russian = link_hint_from("", "/members").message(Lang::Ru);
+    assert_eq!(
+        octo_core::i18n::latin_left(&russian, &octo_core::i18n::brands()),
+        None,
+        "{russian}"
+    );
 }
 
 #[test]
@@ -285,7 +311,13 @@ async fn settle_next_to_music_refuses_to_write_when_music_root_gate_is_closed() 
     let err = settle(&state, Choice::NextToMusic)
         .await
         .expect_err("must refuse writing next to a closed music root");
-    assert!(err.message().contains("not mounted"), "{}", err.message());
+    assert_eq!(err.to_string(), "The music folder is not available right now.");
+    let russian = err.say(Lang::Ru);
+    assert_eq!(
+        octo_core::i18n::latin_left(&russian, &octo_core::i18n::brands()),
+        None,
+        "{russian}"
+    );
     assert!(
         !pool_dir.exists(),
         ".octo-family must not be created on a closed music mount"
