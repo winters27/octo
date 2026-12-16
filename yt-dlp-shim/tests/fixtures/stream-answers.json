@@ -324,6 +324,29 @@
       "absent_headers": ["X-Octo-Seconds", "X-Octo-Seconds-From", "X-Octo-Itag"],
       "body": {"error": "busy"}
     },
+    "stream_rate_limited": {
+      "method": "GET",
+      "path": "/stream?id=WM8bTdBs-cw",
+      "status": 503,
+      "headers": {
+        "Retry-After": "120",
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
+      },
+      "absent_headers": ["X-Octo-Seconds", "X-Octo-Seconds-From", "X-Octo-Itag"],
+      "body": {"error": "rate_limited", "retry_after": 120}
+    },
+    "stream_blocked": {
+      "method": "GET",
+      "path": "/stream?id=WM8bTdBs-cw",
+      "status": 503,
+      "headers": {
+        "Retry-After": "900",
+        "X-Octo-Blocked": "1",
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
+      },
+      "absent_headers": ["X-Octo-Seconds", "X-Octo-Seconds-From", "X-Octo-Itag"],
+      "body": {"error": "rate_limited", "retry_after": 900, "blocked": true}
+    },
     "stream_upstream_failed": {
       "method": "GET",
       "path": "/stream?id=WM8bTdBs-cw",
@@ -429,6 +452,16 @@
         "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
       },
       "body": {"error": "busy"}
+    },
+    "search_rate_limited": {
+      "method": "GET",
+      "path": "/search?q=Artist%20Name%20Song%20Title",
+      "status": 503,
+      "headers": {
+        "Retry-After": "120",
+        "X-Octo-Shim-Features": "features=seconds,loudness,urgent,channels; shim=3; ytdlp=2026.11.13; run=zip; boot=3f2a9c1b7e04"
+      },
+      "body": {"error": "rate_limited", "retry_after": 120}
     },
     "loudness_set_bad_id": {
       "method": "GET",

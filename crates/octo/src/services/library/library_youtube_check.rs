@@ -150,7 +150,7 @@ impl YoutubeChecker for AppYoutubeChecker {
             // Both lookups answered and neither had the song.
             Ok(None) => return Compared::NoCopy,
             // The shim said its lane is full: waited out.
-            Err(Failure::Busy) => return Compared::Busy,
+            Err(Failure::Busy | Failure::RateLimited { .. }) => return Compared::Busy,
             // A lookup could not answer: not an answer, so the song is tried again.
             Err(Failure::Unreachable | Failure::Other) => return Compared::Unavailable,
             Err(Failure::Gone | Failure::Refused) => return Compared::Unavailable,

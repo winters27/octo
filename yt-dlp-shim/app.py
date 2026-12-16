@@ -57,6 +57,16 @@ Endpoints:
   of any kind carries X-Octo-Shim-Features (features, shim and yt-dlp
   versions, whether yt-dlp runs unpacked or as the zip, boot id).
 
+  While YouTube rate-limits this address (a failed run's output shows HTTP Error 429, a bot or
+  captcha check, or "try again later"), no yt-dlp starts for a cooldown: a minute, doubling on
+  each rate limit that follows the last up to fifteen minutes, back to a minute after a run that
+  succeeded. Meanwhile every answer that would start yt-dlp is, at once, 503
+  {"error":"rate_limited","retry_after":N} with Retry-After: N ("fresh": true on a fresh one). A
+  full gate stays 503 {"error":"busy"}. Rate limits that go on through two whole fifteen-minute
+  cooldowns with no run succeeding mean YouTube blocks this address: the answer adds
+  "blocked": true and X-Octo-Blocked: 1, one run is let through as each cooldown ends, and the
+  first that succeeds ends the block.
+
   GET /loudness/set?caller=<key>&class=play|next|list&ids=<id,id,id>
       Asks for up to three videos' loudness. class=next replaces every next
       ask `caller` held before (an empty ids drops them). Answers {"queued",
@@ -99,6 +109,7 @@ import ytdlp_unpack
 import dlprogress
 import facts as stream_info
 import loudness as loudness_info
+from cooldown import Cooldown
 from gate import URGENT, TieredGate
 from loudness import LoudnessQueue
 
@@ -453,9 +464,86 @@ def _gate_full(_error):
     return jsonify(error="busy"), 503
 
 
+_RATE_LIMIT_FIRST_SEC = int(os.environ.get("RATE_LIMIT_FIRST_SEC", "60"))
+_RATE_LIMIT_LONGEST_SEC = int(os.environ.get("RATE_LIMIT_LONGEST_SEC", "900"))
+_COOLDOWN = Cooldown(_RATE_LIMIT_FIRST_SEC, _RATE_LIMIT_LONGEST_SEC)
+_RATE_LIMIT_SIGNS = (
+    "try again later",
+    "rate-limit",
+    "rate limit",
+    "captcha",
+    "sign in to confirm you're not a bot",
+    "http error 429",
+)
+
+
+class RateLimited(GateFull):
+    """YouTube rate-limits this address: no yt-dlp starts for `retry_after` seconds. A GateFull, so
+    every caller that sheds a full gate sheds this too. `blocked` when the rate limits went on
+    through two whole longest cooldowns with no run succeeding (Cooldown.blocked)."""
+
+    def __init__(self, retry_after: int, blocked: bool = False):
+        super().__init__(f"rate limited for {retry_after}s")
+        self.retry_after = retry_after
+        self.blocked = blocked
+
+
+@app.errorhandler(RateLimited)
+def _rate_limited(limited):
+    body = {"error": "rate_limited", "retry_after": limited.retry_after}
+    headers = {"Retry-After": str(limited.retry_after)}
+    if limited.blocked:
+        body["blocked"] = True
+        headers["X-Octo-Blocked"] = "1"
+    if _in_fresh_request():
+        body["fresh"] = True
+    return jsonify(body), 503, headers
+
+
+def _rate_limit_in(stderr: Optional[str]) -> bool:
+    """Whether a run's output says YouTube rate-limits this address, read in lower case with
+    YouTube's curly apostrophe as a plain one."""
+    text = (stderr or "").replace("’", "'").lower()
+    return any(sign in text for sign in _RATE_LIMIT_SIGNS)
+
+
 # Set on a thread outside any request (the loudness worker) that wants a full gate raised as
 # GateFull, as a request gets it, instead of answered None like a run that failed.
 _RAISE_BUSY = threading.local()
+
+
+def _raises_busy() -> bool:
+    """Whether a full gate or the cooldown raises here (GateFull, RateLimited) instead of answering
+    None: inside a request, or on a thread that set _RAISE_BUSY.on."""
+    return has_request_context() or getattr(_RAISE_BUSY, "on", False)
+
+
+def _held_by_cooldown(args: list[str], starting: bool = False) -> bool:
+    """Whether the cooldown holds this run back. Where a full gate raises GateFull it raises
+    RateLimited with the seconds left; elsewhere it answers True, and the run starts nothing.
+    `starting` once the run holds its gate slot: while YouTube blocks this address, that is where
+    the one try after each cooldown is let through (Cooldown.admit)."""
+    left = _COOLDOWN.admit() if starting else _COOLDOWN.remaining()
+    if not left:
+        return False
+    log.warning("yt-dlp held back %ds more while YouTube rate-limits: %s", left, " ".join(args))
+    if _raises_busy():
+        raise RateLimited(left, _COOLDOWN.blocked())
+    return True
+
+
+def _youtube_said(returncode: int, stderr: Optional[str], label: str) -> int:
+    """Keeps what a finished run says of YouTube's rate limit: a failed run whose output shows one
+    starts the cooldown (or finds it running), and a run that succeeded ends the back-off. The
+    cooldown's seconds left when the run was rate-limited, else 0."""
+    if returncode != 0 and _rate_limit_in(stderr):
+        left = _COOLDOWN.hit()
+        log.warning("YouTube rate-limited yt-dlp (%s): no yt-dlp starts for %ds", label, left)
+        return left
+    if returncode == 0:
+        _COOLDOWN.clear()
+    return 0
+
 
 # Set on the thread of a /download that wants yt-dlp's progress: _run then starts yt-dlp with
 # Popen and calls `_PROGRESS_SINK.on(fraction)` for every progress line, as it is printed.
@@ -557,7 +645,11 @@ def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
 
     A full gate is None too, except inside a request: there GateFull is raised, which the
     handler answers as 503 {"error":"busy"}, apart from the 502 of a failed run. A thread that
-    set _RAISE_BUSY.on gets GateFull too. `min_wait` makes the wait for a slot at least that many
+    set _RAISE_BUSY.on gets GateFull too. While YouTube's rate-limit cooldown runs no yt-dlp starts:
+    the run is None, or RateLimited where a full gate raises GateFull; a failed run whose output
+    shows the rate limit starts the cooldown and is answered the same way. A `zip_only` run never
+    reaches YouTube, so the cooldown neither holds nor hears it. `min_wait` makes the wait for a
+    slot at least that many
     seconds, whatever the lane's own wait is set to. `zip_only` starts the zip even when an
     unpacked copy is running: the update and the version reads need the zip, which is what
     updates.
@@ -566,16 +658,20 @@ def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
     resolves are queuing behind background prewarm (grep `gate_wait_ms`), and
     `bg` so the two can actually be told apart in the log.
     """
+    if not zip_only and _held_by_cooldown(args):
+        return None
     t_acquire = time.monotonic()
     wait = max(min_wait, _BG_GATE_WAIT_SEC if bg else _GATE_WAIT_SEC)
     if not _GATE.acquire(bg, wait):
         log.warning("yt-dlp gate full after %ds (bg=%d), dropping: %s",
                     wait, int(bg), " ".join(args))
-        if has_request_context() or getattr(_RAISE_BUSY, "on", False):
+        if _raises_busy():
             raise GateFull()
         return None
     gate_ms = (time.monotonic() - t_acquire) * 1000.0
     try:
+        if not zip_only and _held_by_cooldown(args, starting=True):
+            return None
         # NOTE: --no-cache-dir intentionally removed. The cache stores the
         # player base.js + solved nsig signatures; disabling it forced a
         # re-download and re-solve on every fork. A persistent cache volume is
@@ -613,8 +709,11 @@ def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
         wall_ms = (time.monotonic() - t_run) * 1000.0
         log.info("ytdlp label=%s bg=%d gate_wait_ms=%.0f wall_ms=%.0f rc=%d",
                  label, int(bg), gate_ms, wall_ms, cp.returncode)
+        limited = 0 if zip_only else _youtube_said(cp.returncode, cp.stderr, label)
         if cp.returncode != 0:
             log.warning("yt-dlp exit %d (%s): %s", cp.returncode, label, cp.stderr.strip()[:300])
+            if limited and _raises_busy():
+                raise RateLimited(limited, _COOLDOWN.blocked())
             return cp if capture else None
         return cp if capture else cp.stdout
     finally:
@@ -1098,11 +1197,15 @@ def _run_playlist_stream(
     """Stream flat-playlist JSON lines under one overall deadline (gate wait + yt-dlp run),
     enforcing line and byte caps and preserving lines already read if a massive playlist hits
     the deadline or cap."""
+    if _held_by_cooldown(args):
+        return [], "", -1, False, False
     deadline = time.monotonic() + timeout
     wait = _BG_GATE_WAIT_SEC if bg else _GATE_WAIT_SEC
     if not _GATE.acquire(bg, wait):
         raise GateFull()
     try:
+        if _held_by_cooldown(args, starting=True):
+            return [], "", -1, False, False
         remaining = max(10.0, deadline - time.monotonic())
         exe = _exe(False)
         full = [*exe, "--no-warnings", "--yes-playlist", *args]
@@ -1165,7 +1268,9 @@ def _run_playlist_stream(
                         t_err.join(timeout=2)
                 rc = proc.returncode if proc.returncode is not None else -1
                 with lock:
-                    return list(lines), "".join(err_parts), rc, timed_out, truncated
+                    found, stderr = list(lines), "".join(err_parts)
+                _youtube_said(rc, stderr, "playlist")
+                return found, stderr, rc, timed_out, truncated
         except OSError as e:
             log.warning("yt-dlp could not be executed for playlist: %s", e)
             return [], str(e), -1, False, False
@@ -1228,6 +1333,9 @@ def playlist():
             return jsonify(error="timeout"), 504
         kind = _playlist_error_kind(stderr)
         if kind == "busy":
+            left = _COOLDOWN.remaining()
+            if left:
+                raise RateLimited(left, _COOLDOWN.blocked())
             return jsonify(error="busy"), 503
         if kind in ("private", "not_found"):
             return jsonify(error=kind), 404
@@ -1738,10 +1846,12 @@ def _measure_video(video_id: str) -> tuple:
     the background lane by `_measure_resolve`) read whole into ffmpeg. With no URL: ("failed",
     None) when YouTube says the video is gone, ("transient", None) when the gate had no slot or a
     run timed out or was told to try later, ("none", None) for anything else; with one, what
-    `_measure_stream` found."""
+    `_measure_stream` found. A video with no URL cached first waits out YouTube's rate-limit
+    cooldown, so no try is spent on it."""
     _RAISE_BUSY.on = True
     url = _url_cache_get(video_id)
     if not url:
+        _COOLDOWN.wait_out()
         url, trouble = _measure_resolve(video_id)
         if not url:
             return {"removed": "failed", "busy": "transient"}.get(trouble, "none"), None
@@ -2166,14 +2276,7 @@ _FRESH_ENDPOINTS = ("stream", "stream_facts")
 # unavailable. This content isn't available, try again later" and is read as busy before it could
 # read as removed. The text is read in lower case, YouTube's curly apostrophe as a plain one.
 _FRESH_TROUBLES = (
-    ("busy", (
-        "try again later",
-        "rate-limit",
-        "rate limit",
-        "captcha",
-        "sign in to confirm you're not a bot",
-        "http error 429",
-    )),
+    ("busy", _RATE_LIMIT_SIGNS),
     ("removed", (
         "video unavailable",
         "this video has been removed",
@@ -2308,6 +2411,8 @@ def _fresh_resolve(video_id: str, itag: Optional[str] = None, with_channel: bool
     for run_args, label in runs:
         try:
             cp = _run(run_args, timeout=15, label=label, bg=_is_bg(), capture=True)
+        except RateLimited:
+            raise
         except GateFull:
             raise FreshRefused(503, "busy") from None
         if cp is None:
@@ -2748,6 +2853,9 @@ def download():
         _PROGRESS_SINK.on = sink
         try:
             return _run(ytdlp_args, timeout=300, label="download", bg=True, capture=True)
+        except RateLimited:
+            _sweep_partials()
+            raise
         except GateFull:
             return None
         finally:

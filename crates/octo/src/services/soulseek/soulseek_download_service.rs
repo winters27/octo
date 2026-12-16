@@ -80,7 +80,7 @@ use crate::services::gate::{
     Exit, GateCancel, GatedFsError, LoopOutcome, PassSet, RootFileError, RootMatch, TargetSet, UNROOTED,
     gated_fs,
 };
-use crate::services::i_download_service::{AudioStream, DirectStreamInfo, StreamPlay};
+use crate::services::i_download_service::{AudioStream, DirectStream, DirectStreamInfo, StreamPlay};
 use crate::services::library::bad_copy_registry::{
     BadCopyEntry, BadCopyRegistry, BadCopyRole, BadCopyScope, FingerprintRule,
 };
@@ -3915,6 +3915,20 @@ impl SoulseekDownloadService {
         }
     }
 
+    /// What a play that found no stream from the web comes to while the shim's last rate-limited
+    /// answer's wait runs ([`YouTubeResolver::rate_limited_for`]): blocked when that answer said
+    /// YouTube blocks the shim ([`YouTubeResolver::web_blocked`]), else rate limited with the wait
+    /// left. Nothing playable when no such wait runs.
+    fn unplayable(&self) -> DirectStream {
+        if self.youtube.web_blocked() {
+            return DirectStream::Blocked;
+        }
+        match self.youtube.rate_limited_for() {
+            Some(retry_after) => DirectStream::RateLimited { retry_after },
+            None => DirectStream::Unplayable,
+        }
+    }
+
     /// The video a play starts on would not open. When YouTube says it is gone (a person's choice
     /// at once, Octo's own pin once confirmed), the song's own pick is found and opened in its
     /// place, for this very request ([`VideoPicker::after_dead`]). None otherwise, and for a
@@ -4187,16 +4201,16 @@ impl DownloadBackend for SoulseekDownloadService {
         range_header: Option<&str>,
         play: Option<&StreamPlay>,
         cancellation_token: &CancellationToken,
-    ) -> anyhow::Result<Option<DirectStreamInfo>> {
+    ) -> anyhow::Result<DirectStream> {
         if cancellation_token.is_cancelled() {
-            return Ok(None);
+            return Ok(DirectStream::Unplayable);
         }
         if !dotnet::eq_ignore_case(external_provider, SoulseekMetadataService::PROVIDER_NAME) {
-            return Ok(None);
+            return Ok(DirectStream::Unplayable);
         }
 
         let Some(routing) = self.routing_for(external_id) else {
-            return Ok(None);
+            return Ok(DirectStream::Unplayable);
         };
 
         // What the request is to its play. Octo's own reads (no play) start one only from the
@@ -4253,16 +4267,16 @@ impl DownloadBackend for SoulseekDownloadService {
                 Some(video) => Some(video),
                 None => tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => return Ok(None),
+                    _ = cancellation_token.cancelled() => return Ok(DirectStream::Unplayable),
                     picked = self.pick_video(external_id, &routing) => picked,
                 },
             },
         };
         let Some(video_id) = video_id else {
-            return Ok(None);
+            return Ok(self.unplayable());
         };
         if cancellation_token.is_cancelled() {
-            return Ok(None);
+            return Ok(DirectStream::Unplayable);
         }
 
         // A whole copy answers on its own, as long as it is the size the play knows its video to be.
@@ -4277,7 +4291,7 @@ impl DownloadBackend for SoulseekDownloadService {
         let copy = match &self.preview_copies {
             Some(copies) => tokio::select! {
                 biased;
-                _ = cancellation_token.cancelled() => return Ok(None),
+                _ = cancellation_token.cancelled() => return Ok(DirectStream::Unplayable),
                 served = copies.serve(&video_id, range_header, confirmed) => served,
             },
             None => None,
@@ -4287,14 +4301,14 @@ impl DownloadBackend for SoulseekDownloadService {
             None => {
                 let opened = tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => return Ok(None),
+                    _ = cancellation_token.cancelled() => return Ok(DirectStream::Unplayable),
                     opened = self.youtube.open_stream(&video_id, range_header) => opened,
                 };
                 let opened = match opened {
                     Some(opened) => Some((video_id.clone(), opened)),
                     None => tokio::select! {
                         biased;
-                        _ = cancellation_token.cancelled() => return Ok(None),
+                        _ = cancellation_token.cancelled() => return Ok(DirectStream::Unplayable),
                         fallback = self.after_dead_pick(
                             external_id,
                             &routing,
@@ -4306,12 +4320,17 @@ impl DownloadBackend for SoulseekDownloadService {
                 };
                 let Some((video_id, opened)) = opened else {
                     warn!("yt-dlp shim failed to open stream for vid={video_id}");
-                    return Ok(None);
+                    return Ok(self.unplayable());
                 };
                 self.answer_opened(external_id, &routing, &r, video_id, opened, range_header)
             }
         };
-        Ok(Some(self.bound_answer(external_id, play, starts, info)))
+        Ok(DirectStream::Opened(self.bound_answer(
+            external_id,
+            play,
+            starts,
+            info,
+        )))
     }
 
     async fn judge_ahead(

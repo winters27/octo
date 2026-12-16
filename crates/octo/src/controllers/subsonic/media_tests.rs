@@ -1658,6 +1658,70 @@ async fn an_unplayable_outside_stream_is_a_404_with_the_subsonic_error() {
 }
 
 #[tokio::test]
+async fn a_rate_limited_outside_stream_is_a_429_that_names_when_to_try_again() {
+    let navidrome = ping_ok().await;
+    let downloads = Arc::new(FakeStreams::default());
+    downloads.rate_limit("soulseek", "track-id", 120);
+    let library = Arc::new(FakeLibrary::with_external(
+        "external-track",
+        "soulseek",
+        "track-id",
+    ));
+    let state = state_with(playback_settings(&navidrome.uri(), false, false), |inner| {
+        inner.download_service = downloads.clone();
+        inner.local_library = library.clone();
+    });
+    let app = app(&state);
+
+    let response = get(
+        &app,
+        "/rest/stream?id=external-track&f=json&u=alice&t=good&s=salt&v=1.16.1&c=test",
+    )
+    .await;
+
+    assert_eq!(response.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.header("retry-after"), Some("120"));
+    let body: serde_json::Value = serde_json::from_slice(&response.body).expect("JSON");
+    assert_eq!(body["subsonic-response"]["status"], "failed");
+    assert_eq!(body["subsonic-response"]["error"]["code"], 0);
+    assert_eq!(downloads.stream_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn a_blocked_outside_stream_is_a_404_that_says_songs_from_the_web_are_blocked() {
+    let navidrome = ping_ok().await;
+    let downloads = Arc::new(FakeStreams::default());
+    downloads.block("soulseek", "track-id");
+    let library = Arc::new(FakeLibrary::with_external(
+        "external-track",
+        "soulseek",
+        "track-id",
+    ));
+    let state = state_with(playback_settings(&navidrome.uri(), false, false), |inner| {
+        inner.download_service = downloads.clone();
+        inner.local_library = library.clone();
+    });
+    let app = app(&state);
+
+    let response = get(
+        &app,
+        "/rest/stream?id=external-track&f=json&u=alice&t=good&s=salt&v=1.16.1&c=test",
+    )
+    .await;
+
+    assert_eq!(response.status, StatusCode::NOT_FOUND);
+    assert_eq!(response.header("retry-after"), None);
+    let body: serde_json::Value = serde_json::from_slice(&response.body).expect("JSON");
+    assert_eq!(body["subsonic-response"]["status"], "failed");
+    assert_eq!(body["subsonic-response"]["error"]["code"], 70);
+    assert_eq!(
+        body["subsonic-response"]["error"]["message"],
+        "Songs from the web are blocked on this server right now."
+    );
+    assert_eq!(downloads.stream_calls().len(), 1);
+}
+
+#[tokio::test]
 async fn a_size_no_play_has_confirmed_never_refuses_a_range() {
     let navidrome = ping_ok().await;
     let downloads = Arc::new(FakeStreams::default());

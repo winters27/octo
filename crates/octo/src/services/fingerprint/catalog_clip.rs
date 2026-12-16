@@ -1167,7 +1167,9 @@ impl CatalogClip {
         let names = clip_check::artist_names(&artist, &r.artist_names);
         let facts = match self.youtube.facts_fresh(&id).await {
             Lookup::Found(facts) => facts,
-            Lookup::Failed(Failure::Busy | Failure::Unreachable | Failure::Other) => {
+            Lookup::Failed(
+                Failure::Busy | Failure::Unreachable | Failure::Other | Failure::RateLimited { .. },
+            ) => {
                 return Settled::open(ClipReading::Busy(WaitingFor::Shim));
             }
             Lookup::Failed(Failure::Gone | Failure::Refused) | Lookup::None => {
