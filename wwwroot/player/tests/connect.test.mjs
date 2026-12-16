@@ -1,0 +1,656 @@
+// Octo Connect in the web player (connect.js), and the device headers subsonic.js sends:
+//   node --test octo/wwwroot/player/tests/connect.test.mjs
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import vm from 'node:vm';
+
+const read = rel => readFileSync(new URL(rel, import.meta.url), 'utf8');
+
+function load(files) {
+  const sandbox = {
+    window: {},
+    TextEncoder,
+    TextDecoder,
+    URLSearchParams,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Promise,
+  };
+  vm.createContext(sandbox);
+  for (const file of files) vm.runInContext(read(file), sandbox);
+  return sandbox.window;
+}
+
+const { OctoConnect: C, OctoSubsonic: Sub } = load(['../subsonic.js', '../connect.js']);
+
+function memoryStore(entries = []) {
+  const map = new Map(entries);
+  return {
+    map,
+    getItem: k => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: k => map.delete(k),
+  };
+}
+
+function fakeClock() {
+  let now = 0;
+  let seq = 0;
+  const jobs = new Map();
+  return {
+    now: () => now,
+    setTimeout(fn, ms) {
+      seq += 1;
+      jobs.set(seq, { at: now + ms, fn });
+      return seq;
+    },
+    clearTimeout(id) {
+      jobs.delete(id);
+    },
+    setInterval(fn, ms) {
+      seq += 1;
+      const id = seq;
+      const run = () => {
+        jobs.set(id, { at: now + ms, fn: () => { fn(); run(); } });
+      };
+      run();
+      return id;
+    },
+    clearInterval(id) {
+      jobs.delete(id);
+    },
+    async advance(ms) {
+      const end = now + ms;
+      for (;;) {
+        const due = [...jobs.entries()].filter(([, j]) => j.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+        if (!due) break;
+        jobs.delete(due[0]);
+        now = due[1].at;
+        due[1].fn();
+        await flush();
+      }
+      now = end;
+      await flush();
+    },
+    pending: () => jobs.size,
+  };
+}
+
+async function flush() {
+  for (let i = 0; i < 10; i += 1) await new Promise(resolve => setImmediate(resolve));
+}
+
+function eventStream() {
+  const waiting = [];
+  const queued = [];
+  let ended = false;
+  const encoder = new TextEncoder();
+  const reader = {
+    read() {
+      if (queued.length) return Promise.resolve(queued.shift());
+      if (ended) return Promise.resolve({ done: true });
+      return new Promise((resolve, reject) => waiting.push({ resolve, reject }));
+    },
+    cancel() {
+      ended = true;
+      return Promise.resolve();
+    },
+  };
+  const deliver = item => {
+    const next = waiting.shift();
+    if (next) next.resolve(item);
+    else queued.push(item);
+  };
+  return {
+    response: {
+      ok: true,
+      status: 200,
+      headers: { get: k => (k.toLowerCase() === 'content-type' ? 'text/event-stream' : null) },
+      body: { getReader: () => reader },
+    },
+    send(name, data) {
+      deliver({ done: false, value: encoder.encode(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`) });
+    },
+    end() {
+      ended = true;
+      const next = waiting.shift();
+      if (next) next.resolve({ done: true });
+    },
+    fail(signal) {
+      signal?.addEventListener?.('abort', () => {
+        const next = waiting.shift();
+        if (next) next.reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+      });
+    },
+  };
+}
+
+function okEnvelope(octoConnect = {}) {
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: () => 'application/json' },
+    json: async () => ({ 'subsonic-response': { status: 'ok', version: '1.16.1', octoConnect } }),
+  };
+}
+
+function failedEnvelope(code) {
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: () => 'application/json' },
+    json: async () => ({ 'subsonic-response': { status: 'failed', error: { code, message: 'no' } } }),
+  };
+}
+
+const identity = C.loadIdentity({
+  local: memoryStore([[C.INSTALL_KEY, 'web-installid1'], [C.NAME_KEY, "Sam's laptop"]]),
+  session: memoryStore([[C.TAB_KEY, 'tab1']]),
+  userAgent: '',
+});
+
+const client = { restUrl: endpoint => `/rest/${endpoint}?u=sam&t=x&s=y&f=json` };
+
+function harness({ onCommand = async () => ({ ok: true }), onView = () => {}, onStatus = () => {}, answers = {} } = {}) {
+  const clock = fakeClock();
+  const streams = [];
+  const posts = [];
+  const fetchImpl = async (url, init = {}) => {
+    const endpoint = url.split('?')[0].split('/').pop();
+    if (endpoint === 'octoConnectEvents') {
+      const answer = answers.events?.shift?.();
+      if (answer) return answer;
+      const stream = eventStream();
+      stream.fail(init.signal);
+      stream.init = init;
+      streams.push(stream);
+      return stream.response;
+    }
+    posts.push({ endpoint, body: JSON.parse(init.body || '{}'), init });
+    const answer = answers[endpoint];
+    return typeof answer === 'function' ? answer(JSON.parse(init.body || '{}')) : okEnvelope(answer || { ok: true });
+  };
+  const connect = C.createConnect({
+    client,
+    identity,
+    fetchImpl,
+    timers: clock,
+    monoNow: clock.now,
+    random: () => 0.5,
+    onView,
+    onCommand,
+    onStatus,
+  });
+  return { clock, streams, posts, connect };
+}
+
+test('the install id stays, the tab id is per tab, and the name falls back to the browser', () => {
+  const local = memoryStore();
+  const first = C.loadIdentity({ local, session: memoryStore(), userAgent: 'Mozilla/5.0 (Windows NT 10.0) AppleWebKit Chrome/131.0 Safari/537.36' });
+  const again = C.loadIdentity({ local, session: memoryStore(), userAgent: '' });
+  assert.match(first.installId, /^web-[0-9a-f]{24}$/);
+  assert.equal(again.installId, first.installId);
+  assert.notEqual(again.tabId, first.tabId);
+  assert.equal(first.name, 'Chrome on Windows');
+  assert.equal(first.setName('  Kitchen\u0007 speaker  '), 'Kitchen speaker');
+  assert.equal(first.name, 'Kitchen speaker');
+  assert.equal(first.setName(''), 'Chrome on Windows');
+  assert.equal(first.name, 'Chrome on Windows');
+  assert.equal(C.browserName('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit Version/18.0 Mobile Safari/604.1'), 'Safari on iPhone');
+  assert.equal(C.browserName('Mozilla/5.0 (Windows NT 10.0) Chrome/131.0 Safari/537.36 Edg/131.0'), 'Edge on Windows');
+});
+
+test('device headers carry the install, the tab and the name percent-encoded', () => {
+  assert.deepEqual({ ...C.deviceHeaders(identity) }, {
+    'X-Octo-Device-Id': 'web-installid1',
+    'X-Octo-Connect-Session': 'tab1',
+    'X-Octo-Device-Name': 'Sam\'s%20laptop',
+  });
+});
+
+test('every library request carries the device headers, beside its own content type', async () => {
+  const seen = [];
+  const store = memoryStore([['octo.webplayer.session.v1', JSON.stringify({ mode: 'token', username: 'sam', token: 't', salt: 's' })]]);
+  const library = Sub.createClient({
+    storage: store,
+    codecCaps: {},
+    deviceHeaders: () => C.deviceHeaders(identity),
+    fetchImpl: async (url, init) => {
+      seen.push(init);
+      return { ok: true, status: 200, json: async () => ({ 'subsonic-response': { status: 'ok' } }) };
+    },
+  });
+  await library.call('ping');
+  await library.post('savePlayQueue', { id: ['a'] });
+  assert.equal(seen[0].headers['X-Octo-Device-Id'], 'web-installid1');
+  assert.equal(seen[1].headers['X-Octo-Device-Id'], 'web-installid1');
+  assert.match(seen[1].headers['Content-Type'], /x-www-form-urlencoded/);
+});
+
+test('the event parser joins split chunks, CRLF lines and data lines, and skips keepalives', () => {
+  const got = [];
+  const parser = C.createSseParser((name, data) => got.push([name, data]));
+  parser.push(': keepalive\n\nevent: devi');
+  parser.push('ces\r\ndata: {"a":1}\r');
+  parser.push('\n\r\nevent: command\ndata: line one\ndata: line two\n\n');
+  assert.deepEqual(got, [['devices', '{"a":1}'], ['command', 'line one\nline two']]);
+});
+
+test('progress moves on the local clock from where the device was, and stops at the end', () => {
+  const device = { playing: true, buffering: false, positionMs: 60000, updatedAtServerMs: 1000, playbackRate: 1, current: { kind: 'library', durationMs: 61000 } };
+  const anchor = C.anchorFor(device, 1500, 10);
+  assert.equal(anchor.positionMs, 60500);
+  assert.equal(C.positionAt(device, anchor, 210), 60700);
+  assert.equal(C.positionAt(device, anchor, 99999), 61000);
+  const radio = { ...device, current: { kind: 'radio', durationMs: 0 } };
+  assert.equal(C.positionAt(radio, C.anchorFor(radio, 1500, 10), 5000), 60000);
+});
+
+test('a devices update without a queue keeps the queue it had', () => {
+  const before = [{ deviceId: 'a', queueRevision: 2, queueTrackIds: ['x'], queueTracks: [{ index: 0 }] }];
+  const merged = C.mergeDevices(before, [{ deviceId: 'a', queueRevision: 2, positionMs: 5 }]);
+  assert.deepEqual(Array.from(merged[0].queueTrackIds), ['x']);
+  const changed = C.mergeDevices(before, [{ deviceId: 'a', queueRevision: 3 }]);
+  assert.equal(changed[0].queueTrackIds, undefined);
+});
+
+test('a long queue goes out as a window around the song playing', () => {
+  const queue = Array.from({ length: 600 }, (_, i) => ({ id: `t${i}`, title: `Song ${i}`, duration: 200 }));
+  const slice = C.queueWindow(queue, 350);
+  assert.equal(slice.queueCount, 600);
+  assert.equal(slice.queueWindowOffset, 200);
+  assert.equal(slice.queueTrackIds.length, C.QUEUE_IDS_MAX);
+  assert.equal(slice.queueTrackIds[150], 't350');
+  assert.equal(slice.queueTrackIds.at(-1), 't599');
+  const middle = C.queueWindow(queue.concat(queue), 350);
+  assert.equal(middle.queueWindowOffset, 300);
+  assert.equal(middle.queueTrackIds[50], 't350');
+  assert.equal(slice.queueTracks[0].index, 345);
+  assert.equal(slice.queueTracks.length, 40);
+  assert.equal(slice.queueTracks[5].durationMs, 200000);
+});
+
+test('the stream opens with the device headers, comes online on its snapshot and lists devices', async () => {
+  const views = [];
+  const statuses = [];
+  const h = harness({ onView: v => views.push(v), onStatus: s => statuses.push(s) });
+  h.connect.start();
+  await flush();
+  assert.equal(h.streams.length, 1);
+  assert.equal(h.streams[0].init.headers['X-Octo-Device-Id'], 'web-installid1');
+  h.streams[0].send('snapshot', { serverNowMs: 10, selfDeviceId: 'me', activeDeviceId: 'pc', activeRevision: 3, devices: [{ deviceId: 'me' }, { deviceId: 'pc', playing: true }] });
+  await flush();
+  assert.equal(h.connect.getStatus(), 'online');
+  assert.equal(views.at(-1).selfDeviceId, 'me');
+  assert.equal(views.at(-1).devices.length, 2);
+  assert.deepEqual(statuses.slice(0, 2), ['connecting', 'online']);
+});
+
+test('a command is carried out once and answered to its sender; a system pause is not answered', async () => {
+  const done = [];
+  const h = harness({ onCommand: async cmd => { done.push(cmd.action.type); return { ok: true }; } });
+  h.connect.start();
+  await flush();
+  const s = h.streams[0];
+  s.send('snapshot', { serverNowMs: 1, selfDeviceId: 'me', devices: [] });
+  s.send('command', { commandId: 'c1', fromDeviceId: 'phone', action: { type: 'pause' } });
+  s.send('command', { commandId: 'c1', fromDeviceId: 'phone', action: { type: 'pause' } });
+  s.send('command', { commandId: 's1', fromDeviceId: 'pc', action: { type: 'pauseSystem', reason: 'transferred' } });
+  await flush();
+  assert.deepEqual(done, ['pause', 'pauseSystem']);
+  const acks = h.posts.filter(p => p.endpoint === 'octoConnectAck');
+  assert.equal(acks.length, 1);
+  assert.deepEqual({ ...acks[0].body }, { commandId: 'c1', fromDeviceId: 'phone', ok: true });
+});
+
+test('a command waits for its answer, and gives up after four seconds', async () => {
+  const h = harness({ answers: { octoConnectCommand: { accepted: true } } });
+  h.connect.start();
+  await flush();
+  h.streams[0].send('snapshot', { serverNowMs: 1, selfDeviceId: 'me', devices: [] });
+  await flush();
+  const answered = h.connect.command('pc', { type: 'next' });
+  await flush();
+  const sent = h.posts.find(p => p.endpoint === 'octoConnectCommand');
+  h.streams[0].send('commandAck', { commandId: sent.body.commandId, ok: true });
+  assert.deepEqual({ ...(await answered) }, { ok: true, errorCode: '', message: '' });
+  const silent = h.connect.command('pc', { type: 'next' });
+  await h.clock.advance(C.ACK_TIMEOUT_MS + 1);
+  assert.equal((await silent).errorCode, 'timeout');
+  const refused = harness({ answers: { octoConnectCommand: { accepted: false, errorCode: 'target_offline' } } });
+  refused.connect.start();
+  await flush();
+  assert.equal((await refused.connect.command('pc', { type: 'next' })).errorCode, 'target_offline');
+});
+
+test('a quiet stream is dropped after 45 seconds and opened again with backoff', async () => {
+  const h = harness();
+  h.connect.start();
+  await flush();
+  h.streams[0].send('snapshot', { serverNowMs: 1, selfDeviceId: 'me', devices: [] });
+  await flush();
+  await h.clock.advance(C.IDLE_MS - 1);
+  assert.equal(h.streams.length, 1);
+  await h.clock.advance(2);
+  assert.equal(h.connect.getStatus(), 'offline');
+  await h.clock.advance(C.BACKOFF_MS[0] - 10);
+  assert.equal(h.streams.length, 1);
+  await h.clock.advance(20);
+  assert.equal(h.streams.length, 2);
+});
+
+test('a refused sign-in or a revoked stream stops for good; pageshow does not reopen it', async () => {
+  const refused = harness({ answers: { events: [failedEnvelope(40)] } });
+  refused.connect.start();
+  await flush();
+  assert.equal(refused.connect.getStatus(), 'stopped');
+  assert.equal(refused.connect.getStopReason(), 'signed_out');
+  await refused.clock.advance(60000);
+  refused.connect.resume();
+  await flush();
+  assert.equal(refused.streams.length, 0);
+
+  const revoked = harness();
+  revoked.connect.start();
+  await flush();
+  revoked.streams[0].send('snapshot', { serverNowMs: 1, selfDeviceId: 'me', devices: [] });
+  revoked.streams[0].send('revoked', { reason: 'session_revoked' });
+  await flush();
+  assert.equal(revoked.connect.getStatus(), 'stopped');
+  await revoked.clock.advance(60000);
+  assert.equal(revoked.streams.length, 1);
+});
+
+test('leaving signs off with keepalive, and coming back from the back cache reopens', async () => {
+  const h = harness();
+  h.connect.start();
+  await flush();
+  h.streams[0].send('snapshot', { serverNowMs: 1, selfDeviceId: 'me', devices: [] });
+  await flush();
+  h.connect.leave();
+  await flush();
+  const leave = h.posts.find(p => p.endpoint === 'octoConnectLeave');
+  assert.equal(leave.init.keepalive, true);
+  assert.equal(h.connect.getStatus(), 'off');
+  h.connect.resume();
+  await flush();
+  assert.equal(h.streams.length, 2);
+});
+
+function fakeEngine(initial = {}) {
+  let snap = {
+    queue: [],
+    index: -1,
+    track: null,
+    activeRadio: null,
+    playing: false,
+    loading: false,
+    shuffle: false,
+    repeat: 'off',
+    volume: 0.5,
+    muted: false,
+    currentTime: 0,
+    playbackRate: 1,
+    sleepMode: 'off',
+    ...initial,
+  };
+  const calls = [];
+  const engine = {
+    calls,
+    getSnapshot: () => snap,
+    set(next) { snap = { ...snap, ...next }; },
+    play() { calls.push(['play']); },
+    pause() { calls.push(['pause']); snap = { ...snap, playing: false }; },
+    togglePlay() { calls.push(['togglePlay']); },
+    next() { calls.push(['next']); },
+    prev() { calls.push(['prev']); },
+    seek(s) { calls.push(['seek', s]); },
+    setVolume(v) { calls.push(['setVolume', v]); snap = { ...snap, volume: v, muted: v === 0 }; },
+    toggleMute() { calls.push(['toggleMute']); snap = { ...snap, muted: !snap.muted }; },
+    setShuffle(v) { calls.push(['setShuffle', v]); },
+    setRepeat(v) { calls.push(['setRepeat', v]); },
+    jumpTo(i) { calls.push(['jumpTo', i]); },
+    playTracks(t, i) { calls.push(['playTracks', t.length, i]); },
+    adoptQueue(t, i, o) { calls.push(['adoptQueue', t.map(x => x.id), i, { ...o }]); },
+    playNext(t) { calls.push(['playNext', t.id]); },
+    enqueue(t) { calls.push(['enqueue', t.length]); },
+    moveTrack(a, b) { calls.push(['moveTrack', a, b]); },
+    removeAt(i) { calls.push(['removeAt', i]); },
+    playRadio(s) { calls.push(['playRadio', s.name]); },
+    setSleepTimer(m) { calls.push(['setSleepTimer', m]); },
+    setSleepTimerUntil(ms) { calls.push(['setSleepTimerUntil', ms]); },
+    updateTrackMetadata(id, patch) { calls.push(['updateTrackMetadata', id, patch.title]); },
+  };
+  return engine;
+}
+
+function bridgeHarness({ engine = fakeEngine(), pauseWhenElsewhere = true, online = true } = {}) {
+  const clock = fakeClock();
+  const published = [];
+  const notices = [];
+  let blockedShown = 0;
+  const connect = { isOnline: () => online, publish: report => { published.push(report); return Promise.resolve({ ok: true }); } };
+  const bridge = C.createBridge({
+    connect,
+    engine,
+    client: { getSong: async id => ({ id, title: `Song ${id}`, duration: 100 }) },
+    identity,
+    settings: { enabled: () => true, pauseWhenElsewhere: () => pauseWhenElsewhere },
+    resolveStation: async ({ stationId }) => (stationId === 'st1' ? { id: 'st1', name: 'Jazz', streamUrl: 'http://x' } : null),
+    onNotice: (text, info) => notices.push([text, info.kind]),
+    onBlocked: () => { blockedShown += 1; },
+    timers: clock,
+  });
+  return { clock, engine, bridge, published, notices, blocked: () => blockedShown };
+}
+
+const songs = ids => ids.map(id => ({ id, title: `Song ${id}`, artist: 'A', album: 'B', duration: 180, coverArt: `al-${id}` }));
+
+test('reports carry the queue only when it changed, and pressing play here says so', async () => {
+  const h = bridgeHarness({ engine: fakeEngine({ queue: songs(['a', 'b']), index: 0, track: songs(['a'])[0] }) });
+  h.bridge.connected();
+  assert.deepEqual(Array.from(h.published[0].queueTrackIds), ['a', 'b']);
+  assert.equal(h.published[0].current.durationMs, 180000);
+  assert.equal(h.published[0].platform, 'web');
+  assert.equal(h.published[0].name, "Sam's laptop");
+  h.engine.set({ playing: true });
+  h.bridge.changed(h.engine.getSnapshot());
+  assert.equal(h.published[1].explicitPlay, true);
+  assert.equal(h.published[1].queueTrackIds, undefined);
+  h.engine.set({ queue: songs(['a', 'b', 'c']) });
+  h.bridge.changed(h.engine.getSnapshot());
+  await h.clock.advance(300);
+  assert.deepEqual(Array.from(h.published[2].queueTrackIds), ['a', 'b', 'c']);
+  assert.ok(h.published[2].queueRevision > h.published[0].queueRevision);
+});
+
+test('playback a remote command started is never reported as pressing play here', async () => {
+  const h = bridgeHarness({ engine: fakeEngine({ queue: songs(['a']), index: 0, track: songs(['a'])[0] }) });
+  h.bridge.connected();
+  const answer = h.bridge.apply({ commandId: 'c1', action: { type: 'play' } });
+  h.engine.set({ playing: true });
+  h.bridge.changed(h.engine.getSnapshot());
+  assert.deepEqual({ ...(await answer) }, { ok: true });
+  assert.equal(h.published.at(-1).explicitPlay, false);
+});
+
+test('a jump in position goes out at once, ordinary ticks do not', () => {
+  const h = bridgeHarness({ engine: fakeEngine({ queue: songs(['a']), index: 0, track: songs(['a'])[0] }) });
+  h.bridge.connected();
+  const count = h.published.length;
+  h.bridge.ticked({ ...h.engine.getSnapshot(), currentTime: 1 });
+  assert.equal(h.published.length, count);
+  h.bridge.ticked({ ...h.engine.getSnapshot(), currentTime: 90 });
+  assert.equal(h.published.length, count + 1);
+  assert.equal(h.published.at(-1).positionMs, 90000);
+});
+
+test('taking over keeps the order, place and position, and fills in songs it was only given ids for', async () => {
+  const h = bridgeHarness();
+  const answer = h.bridge.apply({
+    commandId: 't1',
+    serverNowMs: 1000,
+    fromDeviceName: 'PC',
+    action: {
+      type: 'loadTransfer',
+      expiresAtServerMs: 3500,
+      queueTrackIds: ['x', 'y', 'z'],
+      queueTracks: [{ index: 1, trackId: 'y', title: 'Why', durationMs: 120000 }],
+      current: { trackId: 'y', title: 'Why', durationMs: 120000 },
+      startIndex: 1,
+      positionMs: 42000,
+      play: false,
+      shuffle: true,
+      repeat: 'all',
+      skippedLocalCount: 2,
+      fromDeviceName: 'PC',
+    },
+  });
+  assert.deepEqual({ ...(await answer) }, { ok: true });
+  const adopt = h.engine.calls.find(c => c[0] === 'adoptQueue');
+  assert.deepEqual(Array.from(adopt[1]), ['x', 'y', 'z']);
+  assert.equal(adopt[2], 1);
+  assert.deepEqual({ ...adopt[3] }, { startAt: 42, play: false, shuffle: true, repeat: 'all' });
+  await flush();
+  const filled = h.engine.calls.filter(c => c[0] === 'updateTrackMetadata').map(c => c[1]).sort();
+  assert.deepEqual(filled, ['x', 'z']);
+  assert.match(h.notices[0][0], /2 songs stayed on PC/);
+});
+
+test('a move that arrives after its time is refused and nothing starts', async () => {
+  const h = bridgeHarness();
+  const answer = await h.bridge.apply({
+    commandId: 't1',
+    serverNowMs: 5000,
+    action: { type: 'loadTransfer', expiresAtServerMs: 3500, queueTrackIds: ['x'], startIndex: 0, play: true },
+  });
+  assert.equal(answer.errorCode, 'transfer_expired');
+  assert.equal(h.engine.calls.length, 0);
+});
+
+test('a browser that blocks sound answers autoplay_blocked and shows the unlock banner', async () => {
+  const h = bridgeHarness();
+  const answer = h.bridge.apply({
+    commandId: 't1',
+    serverNowMs: 1000,
+    action: { type: 'loadTransfer', expiresAtServerMs: 3500, queueTrackIds: ['x'], queueTracks: [{ index: 0, trackId: 'x', title: 'X' }], startIndex: 0, play: true },
+  });
+  await flush();
+  assert.equal(h.bridge.playBlocked(), true);
+  assert.equal((await answer).errorCode, 'autoplay_blocked');
+  assert.equal(h.blocked(), 1);
+  assert.equal(h.bridge.playBlocked(), false, 'a later refusal it did not start is left to the player');
+});
+
+test('a pause from elsewhere follows the setting; an expired move stops quietly', async () => {
+  const on = bridgeHarness({ engine: fakeEngine({ playing: true }) });
+  await on.bridge.apply({ commandId: 's1', action: { type: 'pauseSystem', reason: 'playing_elsewhere', byDeviceName: 'Phone' } });
+  assert.deepEqual(on.engine.calls, [['pause']]);
+  assert.deepEqual(on.notices, [['Playback moved to Phone', 'moved']]);
+
+  const off = bridgeHarness({ engine: fakeEngine({ playing: true }), pauseWhenElsewhere: false });
+  await off.bridge.apply({ commandId: 's2', action: { type: 'pauseSystem', reason: 'playing_elsewhere', byDeviceName: 'Phone' } });
+  assert.equal(off.engine.calls.length, 0);
+  await off.bridge.apply({ commandId: 's3', action: { type: 'pauseSystem', reason: 'transferred', byDeviceName: 'Phone' } });
+  assert.deepEqual(off.engine.calls, [['pause']]);
+
+  const late = bridgeHarness({ engine: fakeEngine({ playing: true }) });
+  await late.bridge.apply({ commandId: 's4', action: { type: 'pauseSystem', reason: 'transfer_expired', byDeviceName: 'PC' } });
+  assert.deepEqual(late.engine.calls, [['pause']]);
+  assert.equal(late.notices.length, 0);
+});
+
+test('volume steps never unmute downward, and a step up unmutes quietly', async () => {
+  const h = bridgeHarness({ engine: fakeEngine({ muted: true, volume: 0.8 }) });
+  await h.bridge.apply({ commandId: 'v1', action: { type: 'stepVolume', delta: -0.05 } });
+  assert.equal(h.engine.calls.length, 0);
+  await h.bridge.apply({ commandId: 'v2', action: { type: 'stepVolume', delta: 0.05 } });
+  assert.deepEqual(h.engine.calls, [['setVolume', 0.15]]);
+});
+
+test('queue edits check the queue they were made on', async () => {
+  const h = bridgeHarness({ engine: fakeEngine({ queue: songs(['a', 'b', 'c']), index: 0 }) });
+  h.bridge.connected();
+  const revision = h.bridge.queueRevision();
+  const stale = await h.bridge.apply({ commandId: 'q1', action: { type: 'moveQueueItem', fromIndex: 2, toIndex: 1, expectedQueueRevision: revision - 1 } });
+  assert.equal(stale.errorCode, 'stale_revision');
+  const fine = await h.bridge.apply({ commandId: 'q2', action: { type: 'moveQueueItem', fromIndex: 2, toIndex: 1, expectedQueueRevision: revision } });
+  assert.equal(fine.ok, true);
+  const wrongSong = await h.bridge.apply({ commandId: 'q3', action: { type: 'removeQueueItem', index: 1, trackId: 'zz', expectedQueueRevision: revision } });
+  assert.equal(wrongSong.errorCode, 'stale_revision');
+  const unknown = await h.bridge.apply({ commandId: 'q4', action: { type: 'playRadio', stationId: 'nope' } });
+  assert.equal(unknown.errorCode, 'station_not_found');
+});
+
+test('the remote shows the other device, holds a seek until it lands, and sends by global index', async () => {
+  const clock = fakeClock();
+  const commands = [];
+  const view = {
+    selfDeviceId: 'me',
+    devices: [{
+      deviceId: 'pc',
+      name: 'PC',
+      revision: 5,
+      playing: true,
+      positionMs: 10000,
+      updatedAtServerMs: 0,
+      playbackRate: 1,
+      queueIndex: 350,
+      queueCount: 600,
+      queueRevision: 9,
+      current: { trackId: 't350', title: 'Now', durationMs: 200000, kind: 'library' },
+      queueTracks: [{ index: 349, trackId: 't349', title: 'Before' }, { index: 350, trackId: 't350', title: 'Now' }, { index: 351, trackId: 't351', title: 'Next' }],
+    }],
+    anchors: new Map([['pc', { positionMs: 10000, monoMs: 0 }]]),
+  };
+  const connect = {
+    getView: () => view,
+    monoNow: clock.now,
+    command: async (target, action) => { commands.push([target, action]); return { ok: true }; },
+  };
+  const remote = C.createRemote({ connect, timers: clock });
+  remote.control('pc');
+  await clock.advance(1000);
+  const snap = remote.snapshot();
+  assert.equal(snap.track.title, 'Now');
+  assert.equal(snap.index, 1);
+  assert.equal(snap.queueTotal, 600);
+  assert.equal(Math.round(snap.currentTime), 11);
+  remote.actions.seek(120);
+  await clock.advance(500);
+  assert.equal(remote.snapshot().currentTime, 120.5);
+  remote.actions.jumpTo(2);
+  remote.actions.removeAt(0);
+  await flush();
+  assert.deepEqual(JSON.parse(JSON.stringify(commands.map(c => c[1]))), [
+    { type: 'seek', positionMs: 120000 },
+    { type: 'jumpTo', index: 351, trackId: 't351' },
+    { type: 'removeQueueItem', index: 349, trackId: 't349', expectedQueueRevision: 9 },
+  ]);
+});
+
+test('controlling another device sends the player controls there; letting go plays here again', async () => {
+  const local = fakeEngine({ queue: songs(['a']) });
+  const sent = [];
+  const remote = {
+    target: null,
+    targetId() { return this.target; },
+    snapshot: () => ({ remote: true, queue: [] }),
+    actions: { togglePlay: () => sent.push('togglePlay'), next: () => sent.push('next') },
+  };
+  const routed = C.routeEngine(local, remote);
+  routed.togglePlay();
+  remote.target = 'pc';
+  routed.togglePlay();
+  routed.next();
+  assert.equal(routed.getSnapshot().remote, true);
+  remote.target = null;
+  routed.next();
+  assert.deepEqual(sent, ['togglePlay', 'next']);
+  assert.deepEqual(local.calls.map(c => c[0]), ['togglePlay', 'next']);
+});

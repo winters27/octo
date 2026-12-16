@@ -153,6 +153,7 @@
     onError,
     radioDiscoveryAvailable = null,
     radioConnectMs = 20000,
+    onPlayBlocked = null,
   } = {}) {
     let radioAttempt = 0;
     let radioHeard = false;
@@ -168,6 +169,9 @@
       else if (typeof onChange === 'function') onChange(snap);
     };
     const reportErr = msg => { if (typeof onError === 'function') onError(msg); };
+    const reportBlocked = err => err?.name === 'NotAllowedError'
+      && typeof onPlayBlocked === 'function'
+      && onPlayBlocked() === true;
 
     const getUserPrefs = () => (prefs?.getUser ? prefs.getUser() : {
       gapless: true,
@@ -900,7 +904,7 @@
             if (nonce !== state.playNonce) return;
             state.loading = false;
             state.playing = false;
-            if (err && err.name !== 'AbortError') {
+            if (err && err.name !== 'AbortError' && !reportBlocked(err)) {
               reportErr('Could not start playback. Check your connection or audio format.');
             }
             notify();
@@ -1376,6 +1380,31 @@
       notify();
     }
 
+    function adoptQueue(tracks, index, { startAt = 0, play: autoplay = true, shuffle = false, repeat = 'off' } = {}) {
+      if (!Array.isArray(tracks) || tracks.length === 0) return;
+      clearRadioSession();
+      pushHistory(currentTrack());
+      state.activeRadio = null;
+      state.queue = tracks.map(t => ({ ...t }));
+      state.originalQueue = state.queue.map(t => ({ ...t }));
+      state.index = Math.max(0, Math.min(Number(index) || 0, state.queue.length - 1));
+      state.shuffle = Boolean(shuffle);
+      state.repeat = ['off', 'all', 'one'].includes(repeat) ? repeat : 'off';
+      loadCurrent(autoplay, { startAt: Math.max(0, Number(startAt) || 0) });
+      if (!autoplay) state.pendingResumeTime = Math.max(0, Number(startAt) || 0);
+    }
+
+    function setShuffle(enabled) {
+      if (Boolean(enabled) !== state.shuffle) toggleShuffle();
+    }
+
+    function setRepeat(mode) {
+      if (!['off', 'all', 'one'].includes(mode) || mode === state.repeat) return;
+      clearStagedDeck();
+      state.repeat = mode;
+      notify();
+    }
+
     function jumpTo(idx) {
       if (idx < 0 || idx >= state.queue.length) return;
       pushHistory(currentTrack());
@@ -1473,7 +1502,7 @@
           if (nonce !== state.playNonce) return;
           state.loading = false;
           state.playing = false;
-          if (err && err.name !== 'AbortError') {
+          if (err && err.name !== 'AbortError' && !reportBlocked(err)) {
             reportErr('Could not resume playback.');
           }
           notify();
@@ -1570,6 +1599,15 @@
         state.muted = true;
       }
       applyAudioVolume();
+      notify();
+    }
+
+    function setSleepTimerUntil(endsAtMs) {
+      const endsAt = Number(endsAtMs) || 0;
+      if (endsAt <= Date.now()) return;
+      setSleepTimer('15m');
+      state.sleepMode = 'custom';
+      state.sleepEndsAt = endsAt;
       notify();
     }
 
@@ -1934,6 +1972,9 @@
       moveTrack,
       removeAt,
       clearQueue,
+      adoptQueue,
+      setShuffle,
+      setRepeat,
       jumpTo,
       next,
       prev,
@@ -1948,6 +1989,7 @@
       setQuality,
       setPlaybackRate,
       setSleepTimer,
+      setSleepTimerUntil,
       setOutputDevice,
       playRadio,
       startSongRadio,

@@ -393,12 +393,32 @@
   <div class="radio-mix-popover" id="radio-mix-popover" role="dialog" aria-label="Radio discovery mix" hidden></div>
   <div class="menu" id="track-action-menu" role="menu" aria-label="Track actions" hidden></div>
   <div class="menu track-menu" id="track-menu" role="menu" aria-label="Track options" hidden></div>
+  <div class="menu connect-popover" id="connect-popover" role="menu" aria-label="Devices" hidden></div>
 
   <!-- The playing cover's light pooling under the dock, and the fade that keeps the canvas off it -->
   <div class="bottom-scrim" id="bottom-scrim" aria-hidden="true"></div>
 
   <!-- ══ THE LENS: one glass capsule for playback; on phones a slab with the tabs ══ -->
   <div class="slab" id="player-slab">
+  <div class="connect-strip glaze frosted" id="connect-banner" role="status" hidden>
+    <button type="button" class="connect-strip-open" id="connect-banner-open" aria-label="Devices">
+      <svg class="ic" aria-hidden="true"><use href="#pi-device"/></svg>
+      <span id="connect-banner-label">Controlling</span>
+    </button>
+    <button type="button" class="connect-strip-action" id="connect-banner-here">Move playback here</button>
+    <button type="button" class="icon-btn-sm connect-strip-close" id="connect-banner-release" aria-label="Stop controlling" title="Stop controlling">
+      <svg class="ic" aria-hidden="true"><use href="#pi-close"/></svg>
+    </button>
+  </div>
+  <div class="connect-strip is-ask glaze frosted" id="connect-autoplay" role="alert" hidden>
+    <span class="connect-strip-text" id="connect-autoplay-label">Playback moved here. Press play to hear it.</span>
+    <button type="button" class="connect-strip-action is-primary" id="connect-autoplay-play">
+      <svg class="ic" aria-hidden="true"><use href="#pi-play"/></svg><span>Play here</span>
+    </button>
+    <button type="button" class="icon-btn-sm connect-strip-close" id="connect-autoplay-dismiss" aria-label="Dismiss" title="Dismiss">
+      <svg class="ic" aria-hidden="true"><use href="#pi-close"/></svg>
+    </button>
+  </div>
   <footer class="dock glaze frosted" id="player-dock" hidden aria-label="Audio player">
     <div class="dock-art" id="dock-art" role="button" tabindex="0" aria-label="Open Now Playing" title="Now Playing (F)">
       <svg class="ic" aria-hidden="true"><use href="#pi-note"/></svg>
@@ -443,6 +463,9 @@
           <svg class="ic" aria-hidden="true"><use href="#pi-repeat"/></svg>
           <span class="repeat-one-dot" id="dock-repeat-one" hidden>1</span>
         </button>
+        <button type="button" class="icon-btn connect-btn connect-mobile-btn" id="dock-devices-mobile" aria-label="Devices" title="Devices" hidden>
+          <svg class="ic" aria-hidden="true"><use href="#pi-device"/></svg>
+        </button>
       </div>
     </div>
 
@@ -462,6 +485,9 @@
       <button type="button" class="icon-btn queue-btn" id="dock-queue-btn" aria-label="Queue" title="Queue (Q)">
         <svg class="ic" aria-hidden="true"><use href="#pi-queue"/></svg>
         <span class="queue-badge" id="dock-queue-count" hidden>0</span>
+      </button>
+      <button type="button" class="icon-btn connect-btn" id="dock-devices-btn" aria-label="Devices" title="Devices" hidden>
+        <svg class="ic" aria-hidden="true"><use href="#pi-device"/></svg>
       </button>
       <div class="vol-wrap">
         <button type="button" class="icon-btn" id="dock-mute" aria-label="Mute" title="Mute (M)">
@@ -566,6 +592,9 @@
         <svg class="ic" aria-hidden="true"><use href="#pi-back"/></svg>
       </button>
       <button type="button" class="imm-quality-badge glaze" id="imm-codec-badge" hidden title="Inspect audio signal path (I)"></button>
+      <button type="button" class="icon-btn connect-btn" id="imm-devices" aria-label="Devices" title="Devices" hidden>
+        <svg class="ic" aria-hidden="true"><use href="#pi-device"/></svg>
+      </button>
       <div class="imm-tabs glaze frosted" role="tablist">
         <span class="tab-pill-thumb" id="imm-tabs-thumb" aria-hidden="true"></span>
         <button type="button" class="imm-tab active" data-imm-tab="lyrics" role="tab" aria-selected="true">Lyrics</button>
@@ -703,6 +732,8 @@
   <script src="/player/subsonic.js"></script>
   <script src="/player/radio_mix.js"></script>
   <script src="/player/engine.js"></script>
+  <script src="/player/connect.js"></script>
+  <script src="/player/connect-ui.js"></script>
   <script src="/player/manage-core.js"></script>
   <script src="/player/manage-inspector.js"></script>
   <script src="/player/manage-smart.js"></script>

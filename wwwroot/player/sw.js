@@ -1,6 +1,6 @@
 // Octo Afterglow Service Worker: stale-while-revalidate for static player shell & fonts.
 // Strict network-only bypass for all audio streams, API calls, radio, and share routes.
-const CACHE_NAME = 'octo-afterglow-shell-v13';
+const CACHE_NAME = 'octo-afterglow-shell-v14';
 
 const SHELL_ASSETS = [
   '/player/',
@@ -11,6 +11,8 @@ const SHELL_ASSETS = [
   '/player/subsonic.js',
   '/player/radio_mix.js',
   '/player/engine.js',
+  '/player/connect.js',
+  '/player/connect-ui.js',
   '/player/manage-core.js',
   '/player/manage-inspector.js',
   '/player/manage-smart.js',

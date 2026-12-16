@@ -52,12 +52,12 @@
 
   // Navidrome's web app flow: sign in with the current password, read the person's record,
   // and send it back with the new password, which Navidrome checks against the current one
-  async function changeOnNavidrome(fetchImpl, { username, current, next }) {
+  async function changeOnNavidrome(fetchImpl, { username, current, next }, deviceHeaders = {}) {
     const kit = pagesKit();
     const login = await fetchImpl('/auth/login', {
       method: 'POST',
       credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...deviceHeaders, 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, password: current }),
     });
     if (login.status === 401) return { ok: false, field: 'current', words: WORDS.currentWrong };
@@ -88,7 +88,7 @@
 
   // Changes the signed-in person's password and says how it went:
   // { ok, via: 'octo' | 'navidrome' } or { ok: false, field?, words }
-  async function changePassword({ client, subsonic, fetchImpl }, { username, current, next }) {
+  async function changePassword({ client, subsonic, fetchImpl, deviceHeaders = {} }, { username, current, next }) {
     const kit = pagesKit();
     const session = subsonic.buildAuthSession({ mode: 'token', username, password: current });
     try {
@@ -100,7 +100,7 @@
       if (kit.httpStatus(err) !== 501) return { ok: false, words: kit.errorWords(err) || kit.WORDS.noAnswer };
     }
     try {
-      return await changeOnNavidrome(fetchImpl, { username, current, next });
+      return await changeOnNavidrome(fetchImpl, { username, current, next }, deviceHeaders);
     } catch (err) {
       return { ok: false, words: kit.errorWords(err) || kit.WORDS.noAnswer };
     }
@@ -203,7 +203,7 @@
         submit.textContent = 'Changing…';
       }
       const result = await changePassword(
-        { client: ctx.client, subsonic: root.OctoSubsonic, fetchImpl: ctx.fetch },
+        { client: ctx.client, subsonic: root.OctoSubsonic, fetchImpl: ctx.fetch, deviceHeaders: ctx.deviceHeaders?.() || {} },
         { username, current: values.current, next: values.next },
       );
       busy = false;

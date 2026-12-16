@@ -1375,9 +1375,18 @@
     const $ = id => doc.getElementById(id);
     bindArtImageListeners(doc);
 
+    const connectKit = root.OctoConnect;
+    const connectIdentity = connectKit.loadIdentity({
+      local: window.localStorage,
+      session: window.sessionStorage,
+      userAgent: window.navigator?.userAgent || '',
+    });
+    let connectSettings = connectKit.loadSettings(window.localStorage);
+
     const client = root.OctoSubsonic.createClient({
       storage: window.localStorage,
       baseOrigin: '',
+      deviceHeaders: () => connectKit.deviceHeaders(connectIdentity),
     });
 
     const prefs = root.OctoPlayerPrefs
@@ -2916,7 +2925,12 @@
       return true;
     }
 
-    const engine = root.OctoPlayerEngine.createEngine({
+    let connectBridge = null;
+    let connectUi = null;
+    let remote = null;
+    const controlling = () => Boolean(remote?.targetId());
+
+    const localEngine = root.OctoPlayerEngine.createEngine({
       audio: $('audio-el'),
       audioB: $('audio-deck-b'),
       radioAudio: $('audio-radio'),
@@ -2926,15 +2940,120 @@
       dsp,
       prefs,
       onChange: snap => {
+        connectBridge?.changed(snap);
+        if (snap.playing) connectUi?.clearBlocked();
+        if (controlling()) return;
         renderPlayerChrome(snap);
         followRadio(snap);
       },
-      onTick: renderPlaybackTick,
+      onTick: snap => {
+        connectBridge?.ticked(snap);
+        if (!controlling()) renderPlaybackTick(snap);
+      },
       onError: msg => toast(msg, 'error'),
+      onPlayBlocked: () => connectBridge?.playBlocked() === true,
       radioDiscoveryAvailable: () => ui.supportsRadioDiscovery,
     });
 
+    const connect = connectKit.createConnect({
+      client,
+      identity: connectIdentity,
+      onView: () => {
+        remote?.viewChanged();
+        connectUi?.sync();
+      },
+      onCommand: command => {
+        if (command.action?.type === 'loadTransfer') ui.connectFrom = command.action.fromDeviceName || command.fromDeviceName || '';
+        return connectBridge.apply(command);
+      },
+      onStatus: status => {
+        if (status === 'online') connectBridge?.connected();
+        else connectBridge?.stopped();
+        connectUi?.sync();
+      },
+    });
+
+    remote = connectKit.createRemote({
+      connect,
+      onChange: info => connectUi?.remoteChanged(info),
+      onFailed: (device, action, result) => connectUi?.remoteFailed(device, action, result),
+    });
+
+    const engine = connectKit.routeEngine(localEngine, remote, {
+      onLocalOnly: what => toast(what === 'setSleepTimer'
+        ? 'Set a sleep timer on the device that is playing.'
+        : 'Song radio starts on this browser only. Stop controlling to start it here.', 'info', { showArt: false }),
+    });
+
+    connectBridge = connectKit.createBridge({
+      connect,
+      engine: localEngine,
+      client,
+      identity: connectIdentity,
+      settings: {
+        enabled: () => connectSettings.enabled,
+        pauseWhenElsewhere: () => connectSettings.pauseWhenElsewhere,
+      },
+      resolveStation: findConnectStation,
+      onNotice: (message, info) => toast(message, 'info', {
+        showArt: false,
+        ...(info?.kind === 'moved' ? { actionLabel: 'Devices', onAction: () => connectUi?.open() } : {}),
+      }),
+      onBlocked: () => connectUi?.playBlocked(ui.connectFrom),
+      userActivated: () => window.navigator?.userActivation?.hasBeenActive !== false,
+    });
+
+    async function findConnectStation({ stationId, stationUuid }) {
+      const matches = s => Boolean(s?.streamUrl) && ((stationId && String(s.id) === String(stationId))
+        || (stationUuid && String(s.stationuuid || s.uuid || '') === String(stationUuid)));
+      const cached = ui.radioStations instanceof Map ? Array.from(ui.radioStations.values()) : [];
+      const known = cached.find(matches);
+      if (known) return known;
+      const fresh = await client.getInternetRadioStations({ timeoutMs: 1500 }).catch(() => []);
+      return (Array.isArray(fresh) ? fresh : []).find(matches) || null;
+    }
+
+    function connectWanted() {
+      return Boolean(ui.supportsConnect && connectSettings.enabled && client.isSignedIn());
+    }
+
+    function syncConnect() {
+      if (connectWanted()) connect.start();
+      else {
+        remote.release();
+        connect.stop();
+      }
+      connectUi?.sync();
+    }
+
+    function leaveConnect() {
+      connectUi?.close({ restoreFocus: false });
+      connectUi?.clearBlocked();
+      remote.release();
+      connect.leave();
+    }
+
+    function setConnectSettings(next) {
+      const wasOn = connectSettings.enabled;
+      connectSettings = connectKit.saveSettings(window.localStorage, next);
+      if (wasOn && !connectSettings.enabled) {
+        remote.release();
+        connect.leave();
+      }
+      syncConnect();
+    }
+
     function playTracksWithUndo(tracks, startIndex = 0, opts = {}) {
+      if (controlling()) {
+        const target = connectUi.deviceName(remote.targetId());
+        engine.playTracks(tracks, startIndex);
+        toast(`Playing on ${target}`, 'info', {
+          track: tracks[startIndex] || tracks[0] || null,
+          actionLabel: 'Move here',
+          onAction: () => connectUi.moveHere(),
+        });
+        return true;
+      }
       const prev = engine.captureQueueState();
       engine.playTracks(tracks, startIndex);
       const activeTrack = tracks[startIndex] || tracks[0] || null;
@@ -4430,6 +4549,7 @@
           toggleRadio: () => engine.togglePlay(),
           liveRadio: () => liveRadioNow(engine.getSnapshot()),
           fetch: (url, init) => fetch(url, init),
+          deviceHeaders: () => connectKit.deviceHeaders(connectIdentity),
         });
       }
       return ui.playerPages || null;
@@ -9250,6 +9370,7 @@
                 </div>
               </div>
             </div>
+            ${ui.supportsConnect ? connectUi.settingsHtml() : ''}
 
             <div class="settings-group">
               <div class="settings-group-title">Transitions &amp; Loudness</div>
@@ -9665,6 +9786,7 @@
       }
 
       async function hydrateOutputDevices(paneEl) {
+        connectUi.bindSettings(paneEl);
         const sel = paneEl?.querySelector('#settings-sink-select');
         if (!sel || !navigator.mediaDevices?.enumerateDevices) return;
         try {
@@ -10111,6 +10233,7 @@
       ui.supportsManage = false;
       ui.supportsLyricsChoice = false;
       ui.supportsRadioFollowUp = false;
+      ui.supportsConnect = false;
       ui.profilePromise = null;
       ui.playlists = [];
       ui.activePlaylistId = '';
@@ -10150,6 +10273,7 @@
       publishLiveState(null, window.localStorage, liveChannel);
       updateDynamicFavicon(doc, '', faviconState);
       syncBufferingVisual(false);
+      if (typeof leaveConnect === 'function') leaveConnect();
       if (typeof engine?.setSleepTimer === 'function') engine.setSleepTimer('off');
       engine.clearQueue();
       client.signOut();
@@ -10250,6 +10374,8 @@
       ui.supportsManage = hasExt('octoManage', 1);
       ui.supportsLyricsChoice = hasExt('octoLyrics', 1);
       ui.supportsRadioFollowUp = hasExt('octoRadioFollowUp', 1);
+      ui.supportsConnect = hasExt('octoConnect', 1);
+      if (typeof syncConnect === 'function') syncConnect();
       if (offered !== ui.supportsRadioDiscovery && typeof renderPlayerChrome === 'function') renderPlayerChrome(engine.getSnapshot());
     }
 
@@ -10291,10 +10417,43 @@
       await Promise.all([
         refreshSidebarPlaylists(),
         typeof resumeAcquisitions === 'function' ? resumeAcquisitions() : Promise.resolve(),
-        engine.restoreSavedQueue(),
+        restoreQueueAfterConnect(),
         (ui.pages?.begin(), openRoute(initialRoute, { updateHash: !window.location.hash })),
       ]);
     }
+
+    async function restoreQueueAfterConnect() {
+      if (connectWanted()) {
+        const waitedUntil = Date.now() + 500;
+        while (!connect.isOnline() && Date.now() < waitedUntil) {
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        const view = connect.getView();
+        const elsewhere = view.devices.find(d => d.deviceId === view.activeDeviceId && d.deviceId !== view.selfDeviceId);
+        if (elsewhere?.playing) return;
+      }
+      await localEngine.restoreSavedQueue();
+    }
+
+    connectUi = root.OctoConnectUi.createConnectUi({
+      doc,
+      connect,
+      remote,
+      identity: connectIdentity,
+      getSettings: () => connectSettings,
+      setSettings: setConnectSettings,
+      supported: () => Boolean(ui.supportsConnect),
+      signedIn: () => client.isSignedIn(),
+      localSnapshot: () => localEngine.getSnapshot(),
+      playHere: () => localEngine.play(),
+      renderChrome: snap => renderPlayerChrome(snap),
+      renderTick: snap => renderPlaybackTick(snap),
+      toast,
+      esc,
+      clampPopover: clampPopoverToViewport,
+      backLayers: ui.backLayers && window.matchMedia?.('(max-width: 768px), (pointer: coarse)').matches ? ui.backLayers : null,
+    });
+    connectUi.bind();
 
     // ── Event Wiring ──────────────────────────────────────────────────
     window.addEventListener('hashchange', ev => {
@@ -10321,13 +10480,17 @@
     // A page restored from the browser's back cache asks the server again what it offers
     window.addEventListener('pageshow', ev => {
       if (ev.persisted && client.isSignedIn()) loadCapabilities(true);
+      if (ev.persisted && connectWanted()) connect.resume();
     });
     window.addEventListener('pagehide', () => {
       stopInitialLibraryScanWatch();
+      remote.release();
+      connect.leave();
     });
 
     window.addEventListener('online', () => {
       if (ui.extensionsTimer) ui.profilePromise = hydrateUserProfile();
+      if (connectWanted()) connect.resume();
     });
 
     doc.addEventListener('visibilitychange', () => {
@@ -10337,6 +10500,7 @@
       } else if (client.isSignedIn()) {
         if (hasInFlightAcquisitions()) pollAcquisitions();
         resumeInitialLibraryScanWatch();
+        if (connectWanted()) connect.resume();
       }
     });
 

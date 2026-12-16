@@ -315,7 +315,7 @@
   const UPLOAD_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
   const UPLOAD_TYPE_WORDS = "Octo can't read HEIC pictures. Choose a JPEG, PNG or WebP.";
 
-  function createClient({ fetchImpl, storage, baseOrigin = '', codecCaps = null, timers = null } = {}) {
+  function createClient({ fetchImpl, storage, baseOrigin = '', codecCaps = null, timers = null, deviceHeaders = null } = {}) {
     const doFetch = fetchImpl || (typeof fetch !== 'undefined' ? fetch.bind(globalThis) : null);
     const startTimer = timers?.setTimeout || ((fn, ms) => setTimeout(fn, ms));
     const stopTimer = timers?.clearTimeout || (id => clearTimeout(id));
@@ -381,7 +381,8 @@
       const init = { credentials: 'same-origin' };
       if (method !== 'GET') init.method = method;
       if (body !== null) init.body = body;
-      if (contentType) init.headers = { 'Content-Type': contentType };
+      const device = typeof deviceHeaders === 'function' ? deviceHeaders() : null;
+      if (contentType || device) init.headers = { ...(device || {}), ...(contentType ? { 'Content-Type': contentType } : {}) };
       const Controller = typeof AbortController !== 'undefined' ? AbortController : null;
       let controller = null;
       let timer = null;
