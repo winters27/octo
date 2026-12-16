@@ -497,11 +497,12 @@ impl Bucket {
         for id in std::iter::once(&commit.from_id).chain(playing_now.as_ref()) {
             if let Some(device) = self.devices.get_mut(id) {
                 *next_id += 1;
+                let reason = if *id == commit.from_id { "transferred" } else { "playing_elsewhere" };
                 let event = system_command(
                     format!("s{:x}-{:x}", now_ms(), *next_id),
                     &commit.to_id,
                     &to_name,
-                    json!({ "type": "pauseSystem", "reason": "transferred", "byDeviceName": to_name }),
+                    json!({ "type": "pauseSystem", "reason": reason, "byDeviceName": to_name }),
                 );
                 let sent = matches!(deliver(device, Frame::Event(event), now), Delivery::Sent);
                 if *id == commit.from_id {

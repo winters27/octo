@@ -172,6 +172,50 @@ async fn a_move_finishes_even_when_the_asking_device_went_away() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_third_device_playing_its_own_music_is_told_another_plays_not_that_its_music_moved() {
+    let hub = ConnectHub::new(512);
+    let mut pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
+    let mut phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
+    let mut tablet = hub.open(&session("sam", "tablet"), "Tablet").expect("opens");
+    hub.publish(&session("sam", "pc"), playing(&["a", "b"], 0).into())
+        .expect("reports");
+    let mut pressed = playing(&["c"], 0);
+    pressed.explicit_play = true;
+    hub.publish(&session("sam", "tablet"), pressed.into())
+        .expect("reports");
+    let _ = next_named(&mut pc, "command", SOON).await.expect("the pc hears of the tablet");
+    hub.publish(&session("sam", "pc"), playing(&["a", "b"], 0).into())
+        .expect("reports");
+    hub.publish(&session("sam", "phone"), receiver().into())
+        .expect("reports");
+    let request = TransferRequest {
+        from_device_id: Some("pc".into()),
+        ..move_to("phone")
+    };
+    let asking = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.transfer(&session("sam", "phone"), &request).await })
+    };
+    let load = next_named(&mut phone, "command", SOON)
+        .await
+        .expect("the queue came");
+    let id = load["commandId"].as_str().expect("an id").to_string();
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &ack(&id, true)),
+        AckOutcome::Relayed
+    );
+    let moved = next_named(&mut pc, "command", SOON).await.expect("the pc pauses");
+    assert_eq!(moved["action"]["reason"], "transferred");
+    let elsewhere = next_named(&mut tablet, "command", SOON)
+        .await
+        .expect("the tablet pauses");
+    assert_eq!(elsewhere["action"]["reason"], "playing_elsewhere");
+    assert_eq!(elsewhere["action"]["byDeviceName"], "Phone");
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "phone");
+    let _ = asking.await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_move_finishes_when_the_controller_signs_off_before_the_answer() {
     let hub = ConnectHub::new(512);
     let mut pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
