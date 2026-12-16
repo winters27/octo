@@ -183,6 +183,19 @@ pub struct ReportRequest {
     pub queue_count: Option<usize>,
     #[serde(default)]
     pub capabilities: Option<DeviceCapabilities>,
+    /// How often the device reports while it stays as it is: 10 s or 20 s while playing,
+    /// 60 s while paused. Clamped to 5 to 60 s.
+    #[serde(default)]
+    pub heartbeat_ms: Option<u32>,
+    /// The device's wall-clock ms when the person started the list it plays now.
+    #[serde(default)]
+    pub list_serial: Option<i64>,
+    /// The device played while it was not connected.
+    #[serde(default)]
+    pub played_offline: bool,
+    /// When it last played while not connected, in server time.
+    #[serde(default)]
+    pub played_offline_at_server_ms: Option<i64>,
 }
 
 impl From<PlaybackReport> for ReportRequest {
@@ -194,8 +207,20 @@ impl From<PlaybackReport> for ReportRequest {
             queue_count: Some(report.queue_count),
             capabilities: Some(report.capabilities.clone()),
             report,
+            ..Default::default()
         }
     }
+}
+
+/// `octoConnectResume`'s body: take the music of the install `from_base_device_id` here.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeRequest {
+    pub from_base_device_id: String,
+    #[serde(default)]
+    pub expect_track_id: Option<String>,
+    #[serde(default)]
+    pub capabilities: DeviceCapabilities,
 }
 
 impl Default for PlaybackReport {
@@ -272,6 +297,7 @@ impl PlaybackReport {
 #[serde(rename_all = "camelCase")]
 pub struct DevicePlaybackState {
     pub device_id: String,
+    pub base_device_id: String,
     pub name: String,
     pub platform: String,
     pub app_version: String,

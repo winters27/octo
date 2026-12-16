@@ -324,6 +324,7 @@ pub async fn run() -> anyhow::Result<()> {
         state.workers.shutdown_until(deadline),
         library_closed
     );
+    state.connect.close_places().await;
     state.accounts.close().await;
     state.user_data.close().await;
     if !report.abandoned.is_empty() {

@@ -1,7 +1,8 @@
 //! The Octo Connect endpoints (`/rest/octoConnect*`): a device's event stream, the list of
-//! the person's open devices, a device's playback reports, commands to another device and
-//! their acknowledgements, moving playback, and signing off. Every endpoint answers JSON only,
-//! needs `X-Octo-Device-Id`, and reaches only the signed-in person's own devices.
+//! the person's open devices and places, a device's playback reports, commands to another
+//! device and their acknowledgements, moving playback, taking another install's music here,
+//! and signing off. Every endpoint answers JSON only, needs `X-Octo-Device-Id`, and reaches
+//! only the signed-in person's own devices.
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -17,13 +18,15 @@ use crate::app::AppState;
 use crate::http::error::AppResult;
 use crate::http::routes::RouteSet;
 use crate::services::accounts::{AccountAuthOutcome, extract_bearer_header};
-use crate::services::connect::types::{AckRequest, CommandRequest, ReportRequest, TransferRequest};
-use crate::services::connect::{AckOutcome, ConnectError, ConnectSession};
+use crate::services::connect::types::{
+    AckRequest, CommandRequest, ReportRequest, ResumeRequest, TransferRequest,
+};
+use crate::services::connect::{AckOutcome, ConnectError, ConnectSession, ResumeOutcome};
 use crate::services::family::Sighting;
 use crate::services::family::device_registry::detected_device_id;
 
 /// The endpoints, as the middleware lists name them (lowercase).
-pub const ENDPOINTS: [&str; 7] = [
+pub const ENDPOINTS: [&str; 8] = [
     "octoconnectevents",
     "octoconnectdevices",
     "octoconnectstate",
@@ -31,6 +34,7 @@ pub const ENDPOINTS: [&str; 7] = [
     "octoconnectack",
     "octoconnecttransfer",
     "octoconnectleave",
+    "octoconnectresume",
 ];
 
 /// The largest body a Connect request may carry.
@@ -47,6 +51,7 @@ pub fn routes() -> RouteSet {
         .subsonic("octoConnectAck", post(ack))
         .subsonic("octoConnectTransfer", post(transfer))
         .subsonic("octoConnectLeave", post(leave))
+        .subsonic("octoConnectResume", post(resume))
 }
 
 /// `GET /rest/octoConnectEvents`: the device's event stream. The sign-in is checked before
@@ -63,7 +68,7 @@ pub async fn events(State(state): State<AppState>, req: Request) -> AppResult {
     let name = crate::middleware::family_gate::sighting(call.headers(), &call.parameters)
         .name
         .unwrap_or_default();
-    match state.connect.open(&session, &name) {
+    match state.connect.open_read(&session, &name).await {
         Ok(subscription) => Ok(event_stream(subscription)),
         Err(refusal) => Ok(failed(&state, 0, refusal.words())),
     }
@@ -82,18 +87,50 @@ fn event_stream(subscription: crate::services::connect::Subscription) -> Respons
     response
 }
 
-/// `octoConnectDevices`: every open device of the caller, once.
+/// `octoConnectDevices`: every open device and every place of the caller, once.
 pub async fn devices(State(state): State<AppState>, req: Request) -> AppResult {
     let (call, session) = match signed_in(&state, req).await {
         Ok(found) => found,
         Err(response) => return Ok(response),
     };
     drop(call);
-    let mut view = state.connect.devices(&session.username);
+    let mut view = state.connect.devices_read(&session.username).await;
     if let Some(map) = view.as_object_mut() {
         map.insert("selfDeviceId".into(), Value::String(session.device_id));
+        map.insert("selfBaseDeviceId".into(), Value::String(session.base_device_id));
     }
     Ok(ok(&state, view))
+}
+
+/// `octoConnectResume`: takes the music of another of the caller's installs here, from its
+/// live device or from where it last stopped.
+pub async fn resume(State(state): State<AppState>, req: Request) -> AppResult {
+    let (call, session) = match signed_in(&state, req).await {
+        Ok(found) => found,
+        Err(response) => return Ok(response),
+    };
+    let request: ResumeRequest = match body_of(&state, &call) {
+        Ok(request) => request,
+        Err(response) => return Ok(response),
+    };
+    Ok(match state.connect.resume(&session, &request).await {
+        Ok(outcome) => ok(&state, resume_answer(outcome)),
+        Err(error) => refused(&state, error),
+    })
+}
+
+fn resume_answer(outcome: ResumeOutcome) -> Value {
+    match outcome {
+        ResumeOutcome::Moved(result) => {
+            let mut answer = serde_json::to_value(result).unwrap_or_else(|_| json!({ "ok": false }));
+            if let Some(map) = answer.as_object_mut() {
+                map.insert("mode".into(), Value::String("moved".into()));
+            }
+            answer
+        }
+        ResumeOutcome::Local(action) => json!({ "ok": true, "mode": "local", "action": action }),
+        ResumeOutcome::Refused(code) => json!({ "ok": false, "errorCode": code }),
+    }
 }
 
 /// `octoConnectState`: the device reports its playback.

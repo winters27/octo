@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::error::UserDataError;
 use super::smart::{SmartPlaylistRules, validate_rules};
 use super::utc::{earlier_utc, later_utc, stored_utc};
+use crate::services::connect::place::{PLACE_MAX_AGE_MS, PLACES_MAX, PlaceOp, StoredPlace};
 use crate::services::manage::item_pictures::{PictureOf, Shown};
 use crate::services::manage::rules::{
     RULES_MAX_BYTES, RuleError, RuleUse, Rules, check_use, validate, words,
@@ -265,10 +266,27 @@ const MIGRATIONS: &[Migration] = &[
         to_version: 9,
         sql: super::utc::ONE_DATE_FORMAT_SQL,
     },
+    Migration {
+        to_version: 10,
+        sql: "
+        CREATE TABLE connect_place (
+            username TEXT NOT NULL COLLATE NOCASE,
+            device_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            platform TEXT NOT NULL,
+            session INTEGER NOT NULL,
+            played_ms INTEGER NOT NULL,
+            saved_ms INTEGER NOT NULL,
+            position_ms INTEGER NOT NULL,
+            place_json TEXT NOT NULL,
+            PRIMARY KEY (username, device_id)
+        );
+    ",
+    },
 ];
 
 pub const USERDATA_SCHEMA: Schema = Schema {
-    version: 9,
+    version: 10,
     min_reader_version: 1,
     migrations: MIGRATIONS,
 };
@@ -426,6 +444,32 @@ pub struct PlayQueueRecord {
     pub changed_by: String,
     pub changed_utc: String,
     pub song_ids: Vec<String>,
+}
+
+/// One `connect_place` row as read; its columns win over the same fields in `place_json`.
+struct PlaceColumns {
+    device_id: String,
+    name: String,
+    platform: String,
+    session: i64,
+    played_ms: i64,
+    saved_ms: i64,
+    position_ms: i64,
+    place_json: String,
+}
+
+impl PlaceColumns {
+    fn into_place(self) -> Option<StoredPlace> {
+        let mut place: StoredPlace = serde_json::from_str(&self.place_json).ok()?;
+        place.base_device_id = self.device_id;
+        place.name = self.name;
+        place.platform = self.platform;
+        place.session = self.session;
+        place.played_ms = self.played_ms;
+        place.saved_ms = self.saved_ms;
+        place.position_ms = u64::try_from(self.position_ms).unwrap_or(0);
+        Some(place)
+    }
 }
 
 /// Persisted per-user bookmark.
@@ -2336,6 +2380,145 @@ impl UserDataStore {
         Ok(())
     }
 
+    /// Applies one change to a person's Connect places. A place is written only over an older
+    /// one, and a written place prunes the person to the newest eight played in the last 30
+    /// days. With `follow_play_queue`, a written place whose song is the person's saved play
+    /// queue's song also moves that queue's position, and nothing else of it.
+    pub async fn apply_place(&self, op: &PlaceOp, follow_play_queue: bool) -> Result<(), UserDataError> {
+        let place_json = match op {
+            PlaceOp::Put { place, .. } => {
+                serde_json::to_string(place).map_err(|error| UserDataError::Store(error.to_string()))?
+            }
+            _ => String::new(),
+        };
+        let store = self.ensure_open().await?;
+        let op = op.clone();
+        store
+            .write(move |tx| {
+                let moved = match &op {
+                    PlaceOp::Put { username, place } => {
+                        let written = tx.execute(
+                            "INSERT INTO connect_place (
+                                username, device_id, name, platform, session,
+                                played_ms, saved_ms, position_ms, place_json
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                             ON CONFLICT(username, device_id) DO UPDATE SET
+                                 name = excluded.name,
+                                 platform = excluded.platform,
+                                 session = excluded.session,
+                                 played_ms = excluded.played_ms,
+                                 saved_ms = excluded.saved_ms,
+                                 position_ms = excluded.position_ms,
+                                 place_json = excluded.place_json
+                             WHERE excluded.saved_ms >= connect_place.saved_ms",
+                            params![
+                                username,
+                                place.base_device_id,
+                                place.name,
+                                place.platform,
+                                place.session,
+                                place.played_ms,
+                                place.saved_ms,
+                                i64::try_from(place.position_ms).unwrap_or(i64::MAX),
+                                place_json
+                            ],
+                        )?;
+                        tx.execute(
+                            "DELETE FROM connect_place WHERE username = ?1 AND (
+                                 played_ms < ?2 OR device_id NOT IN (
+                                     SELECT device_id FROM connect_place WHERE username = ?1
+                                     ORDER BY played_ms DESC LIMIT ?3
+                                 )
+                             )",
+                            params![username, place.saved_ms - PLACE_MAX_AGE_MS, PLACES_MAX as i64],
+                        )?;
+                        (written > 0).then(|| {
+                            (
+                                username.clone(),
+                                place.current.track_id.clone(),
+                                place.position_ms,
+                            )
+                        })
+                    }
+                    PlaceOp::Position {
+                        username,
+                        base_device_id,
+                        track_id,
+                        position_ms,
+                        saved_ms,
+                        played_ms,
+                    } => {
+                        let written = tx.execute(
+                            "UPDATE connect_place SET position_ms = ?3, saved_ms = ?4, played_ms = ?5
+                             WHERE username = ?1 AND device_id = ?2 AND saved_ms <= ?4",
+                            params![
+                                username,
+                                base_device_id,
+                                i64::try_from(*position_ms).unwrap_or(i64::MAX),
+                                saved_ms,
+                                played_ms
+                            ],
+                        )?;
+                        (written > 0).then(|| (username.clone(), track_id.clone(), *position_ms))
+                    }
+                    PlaceOp::Delete {
+                        username,
+                        base_device_id,
+                    } => {
+                        tx.execute(
+                            "DELETE FROM connect_place WHERE username = ?1 AND device_id = ?2",
+                            params![username, base_device_id],
+                        )?;
+                        None
+                    }
+                    PlaceOp::Purge { username } => {
+                        tx.execute("DELETE FROM connect_place WHERE username = ?1", [username])?;
+                        None
+                    }
+                };
+                if follow_play_queue && let Some((username, Some(track_id), position_ms)) = moved {
+                    tx.execute(
+                        "UPDATE play_queue SET position_ms = ?3 WHERE username = ?1 AND current_id = ?2",
+                        params![username, track_id, i64::try_from(position_ms).unwrap_or(i64::MAX)],
+                    )?;
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// A person's stored Connect places; none when `userdata.db` was never made.
+    pub async fn places(&self, username: &str) -> Result<Vec<StoredPlace>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(Vec::new());
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let rows = store
+            .read(move |conn| {
+                conn.prepare(
+                    "SELECT device_id, name, platform, session, played_ms, saved_ms, position_ms, place_json
+                     FROM connect_place WHERE username = ?1",
+                )?
+                .query_map([&username], |r| {
+                    Ok(PlaceColumns {
+                        device_id: r.get(0)?,
+                        name: r.get(1)?,
+                        platform: r.get(2)?,
+                        session: r.get(3)?,
+                        played_ms: r.get(4)?,
+                        saved_ms: r.get(5)?,
+                        position_ms: r.get(6)?,
+                        place_json: r.get(7)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<PlaceColumns>>>()
+            })
+            .await?;
+        Ok(rows.into_iter().filter_map(PlaceColumns::into_place).collect())
+    }
+
     // -------------------------------------------------------------------------
     // Bookmarks
     // -------------------------------------------------------------------------
@@ -2646,6 +2829,7 @@ impl UserDataStore {
                 tx.execute("DELETE FROM player_cap WHERE username = ?1", [&username])?;
                 tx.execute("DELETE FROM pending_favorite WHERE username = ?1", [&username])?;
                 tx.execute("DELETE FROM moved_state WHERE owner = ?1", [&username])?;
+                tx.execute("DELETE FROM connect_place WHERE username = ?1", [&username])?;
                 super::wanted_store::purge(tx, &username)?;
                 Ok(gone)
             })

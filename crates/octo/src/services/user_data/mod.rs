@@ -50,6 +50,7 @@ pub struct UserDataService {
     ann_caches: parking_lot::Mutex<HashMap<String, (AnnotationVersion, Arc<rule_fns::AnnCache>)>>,
     leave_holds: std::sync::OnceLock<LeaveHolds>,
     on_user_purge: std::sync::OnceLock<OnUserPurge>,
+    on_places_purge: std::sync::OnceLock<OnUserPurge>,
 }
 
 impl UserDataService {
@@ -63,6 +64,7 @@ impl UserDataService {
             ann_caches: parking_lot::Mutex::new(HashMap::new()),
             leave_holds: std::sync::OnceLock::new(),
             on_user_purge: std::sync::OnceLock::new(),
+            on_places_purge: std::sync::OnceLock::new(),
         })
     }
 
@@ -386,6 +388,23 @@ impl UserDataService {
         self.store.save_play_queue(record).await
     }
 
+    /// Applies one change to a person's Connect places (see [`UserDataStore::apply_place`]).
+    pub async fn apply_place(
+        &self,
+        op: &crate::services::connect::PlaceOp,
+        follow_play_queue: bool,
+    ) -> Result<(), UserDataError> {
+        self.store.apply_place(op, follow_play_queue).await
+    }
+
+    /// A person's stored Connect places.
+    pub async fn places(
+        &self,
+        username: &str,
+    ) -> Result<Vec<crate::services::connect::StoredPlace>, UserDataError> {
+        self.store.places(username).await
+    }
+
     pub async fn list_bookmarks(&self, username: &str) -> Result<Vec<BookmarkRecord>, UserDataError> {
         self.store.list_bookmarks(username).await
     }
@@ -459,6 +478,9 @@ impl UserDataService {
             .lock()
             .remove(&username.trim().to_ascii_lowercase());
         let held = self.wanted_holds_of(username).await?;
+        if let Some(hook) = self.on_places_purge.get() {
+            hook(username.trim());
+        }
         self.store.purge_user(username).await?;
         if !held.is_empty()
             && let Some(leave) = self.leave_holds.get()
@@ -479,6 +501,12 @@ impl UserDataService {
     /// Sets a hook notified whenever an account is purged (once; later calls are ignored).
     pub fn set_on_user_purge(&self, hook: OnUserPurge) {
         let _ = self.on_user_purge.set(hook);
+    }
+
+    /// Sets what forgets a purged account's Connect places before its rows go (once; later
+    /// calls are ignored).
+    pub fn set_on_places_purge(&self, hook: OnUserPurge) {
+        let _ = self.on_places_purge.set(hook);
     }
 
     /// The albums `username`'s release requests hold, read before their rows go. Only an open store

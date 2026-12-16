@@ -5498,6 +5498,18 @@ impl AppState {
             None,
             None,
         );
+        let connect = Arc::new(crate::services::connect::ConnectHub::with_places(
+            crate::services::connect::ConnectHub::max_streams_from_env(),
+            Arc::new(crate::services::connect::SqlitePlaceStore::new(
+                Arc::clone(&user_data),
+                settings.startup_mode().is_octo(),
+            )),
+            crate::services::connect::wall_clock(),
+        ));
+        {
+            let connect = Arc::clone(&connect);
+            user_data.set_on_places_purge(Arc::new(move |user| connect.purge_user(user)));
+        }
         if let Some(manage) = &manage {
             manage
                 .engine
@@ -5578,7 +5590,7 @@ impl AppState {
             preview_copies: stores.preview_copies,
             converted_copies: stores.converted_copies,
             seek_runs: Default::default(),
-            connect: Default::default(),
+            connect,
             heard_samples: stores.heard_samples,
             own_library,
             backup,
@@ -6397,6 +6409,15 @@ impl AppState {
             overrides.manage_library.clone(),
             overrides.manage_clock.clone(),
         );
+        let connect = Arc::new(crate::services::connect::ConnectHub::with_places(
+            crate::services::connect::ConnectHub::max_streams_from_env(),
+            crate::services::connect::MemoryPlaceStore::new(),
+            crate::services::connect::wall_clock(),
+        ));
+        {
+            let connect = Arc::clone(&connect);
+            user_data.set_on_places_purge(Arc::new(move |user| connect.purge_user(user)));
+        }
         if let Some(manage) = &manage {
             manage
                 .engine
@@ -6456,7 +6477,7 @@ impl AppState {
             preview_copies: stores.preview_copies,
             converted_copies: stores.converted_copies,
             seek_runs: Default::default(),
-            connect: Default::default(),
+            connect,
             heard_samples: stores.heard_samples,
             own_library,
             backup,
