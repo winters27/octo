@@ -47,10 +47,11 @@ any OpenSubsonic server, playlist files), simple marks drawn for Octo in each pr
 | `svc-soundcloud.svg` | Simple Icons `soundcloud` | `#FF5500`, white mark |
 | `svc-pandora.svg` | Simple Icons `pandora` | `#224099`, white mark |
 | `svc-youtube.svg` | Simple Icons `youtube` | white, red mark with the white play triangle |
+| `svc-yandex-music.svg` | Wikimedia Commons `File:Yandex Music icon 2023.svg` (Yandex LLC; public domain as simple geometry, Yandex's trademark) | black, the 2023 burst in its own `#FFBC0D`; its 22 x 22 path set on the 48 grid (4 to 44) in absolute points, nothing redrawn |
 
 `make_sprite.py` copies `currentColor` as it is, so a mark that is white alone takes the color
 of the page it sits on: the dashboard's `.imp-logo`, toast and Move to Octo set white, the
-Family page's tiles its ink. `brands/svc-marks.sha256` pins the ten `svc-*.svg` files (sha256
+Family page's tiles its ink. `brands/svc-marks.sha256` pins the eleven `svc-*.svg` files (sha256
 of each file, LF); the apps' `fixtures/brand-marks.json` is generated from them and records the
 same hashes. The Rust tests in `brand_marks_tests.rs` check that every `b-svc-*` symbol is its
 file as `make_sprite.py` writes it, and the pin. Change a mark, run `make_sprite.py`, then update

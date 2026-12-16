@@ -67,6 +67,11 @@ pub const SERVICES: &[ExportService] = &[
         name: "YouTube",
         tile: "YouTube",
     },
+    ExportService {
+        id: "yandex-music",
+        name: "Yandex Music",
+        tile: "Yandex Music",
+    },
 ];
 
 impl ExportService {
@@ -135,7 +140,8 @@ mod tests {
                 "qobuz",
                 "soundcloud",
                 "pandora",
-                "youtube"
+                "youtube",
+                "yandex-music"
             ]
         );
         for service in &services.services {
@@ -160,5 +166,20 @@ mod tests {
             })
         );
         assert_eq!(json.as_object().map(|o| o.len()), Some(1), "{json}");
+    }
+
+    #[test]
+    fn yandex_music_comes_last_with_its_export_page() {
+        let json = serde_json::to_value(ImportServices::new()).expect("json");
+        assert_eq!(json["services"].as_array().map(Vec::len), Some(11), "{json}");
+        assert_eq!(
+            json["services"][10],
+            serde_json::json!({
+                "id": "yandex-music",
+                "name": "Yandex Music",
+                "exportUrl": "https://www.tunemymusic.com/transfer/yandex-music-to-file",
+                "tile": "Yandex Music"
+            })
+        );
     }
 }

@@ -511,8 +511,13 @@ async fn the_apps_get_the_export_services() {
     let services = envelope["importServices"]["services"]
         .as_array()
         .expect("services");
-    assert_eq!(services.len(), 10);
+    assert_eq!(services.len(), 11);
     assert_eq!(services[0]["id"], "spotify");
+    assert_eq!(services[10]["id"], "yandex-music");
+    assert_eq!(
+        services[10]["exportUrl"],
+        "https://www.tunemymusic.com/transfer/yandex-music-to-file"
+    );
     assert_eq!(
         services[4]["exportUrl"],
         "https://www.tunemymusic.com/transfer/tidal-to-file"

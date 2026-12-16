@@ -87,6 +87,7 @@
     "svc-soundcloud",
     "svc-pandora",
     "svc-youtube",
+    "svc-yandex-music",
     "mig-plex",
     "mig-jellyfin",
     "mig-emby",

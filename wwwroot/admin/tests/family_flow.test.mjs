@@ -726,3 +726,31 @@ test('the dashboard says Not on this server yet, No copy found and Kept for impo
   }
   assert.match(read('../index.html'), /id="imp-retry" hidden>Look for copies again</);
 });
+
+test('Yandex Music has its mark in the sprite and on the dashboard, and the same four steps on the Family page', async () => {
+  const marks = read('../icons.svg').split('\n')
+    .filter(line => line.startsWith('<symbol id="b-svc-'))
+    .map(line => /^<symbol id="b-svc-([^"]+)"/.exec(line)[1]);
+  const badges = /\nconst IMP_BADGES = new Set\(\[([^\]]*)\]\);\n/.exec(read('../admin.js'))[1]
+    .split(',').map(id => id.trim().replace(/^'|'$/g, ''));
+  assert.ok(marks.includes('yandex-music'), 'b-svc-yandex-music is in the sprite');
+  assert.deepEqual([...badges].sort(), [...marks].sort(), 'every service mark in the sprite has its dashboard badge');
+  assert.match(read('../icons.svg'), /\n<symbol id="b-svc-yandex-music" viewBox="0 0 48 48"><path fill="#FFBC0D" d="M [^"]+ Z"\/><\/symbol>\n/);
+
+  const yandex = { id: 'yandex-music', name: 'Yandex Music', tile: 'Yandex Music', exportUrl: 'https://www.tunemymusic.com/transfer/yandex-music-to-file' };
+  const p = await importPage({ services: [yandex] });
+  const tiles = all(p.main, '.imp-svc');
+  assert.deepEqual(tiles.map(tile => words(tile)), ['Yandex Music']);
+  assert.equal(tiles[0].querySelector('.imp-svc-mark use').getAttribute('href'), '#b-svc-yandex-music');
+  tiles[0].click();
+  const sheet = p.sheets[0];
+  assert.equal(sheet.title[1], 'Bring your Yandex Music');
+  assert.equal(sheet.title[0].querySelector('use').getAttribute('href'), '#b-svc-yandex-music');
+  assert.deepEqual(all(sheet.body, 'li').map(words), [
+    'Tap Let’s Start, then pick Yandex Music.',
+    'Sign in to Yandex Music, then choose the playlists and liked songs to bring.',
+    'Pick Export to file, choose CSV, then tap Export.',
+    'Save the file, then come back to Octo.',
+  ]);
+  assert.equal(sheet.options.foot[1].getAttribute('href'), yandex.exportUrl);
+});

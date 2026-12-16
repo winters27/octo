@@ -4317,7 +4317,7 @@ async fn a_member_imports_a_file_and_a_pasted_list_from_the_family_page() {
     let page = f.get("/api/family/me/imports", Some(&alex)).await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
     let page = page.json();
-    assert_eq!(page["services"].as_array().map(Vec::len), Some(10));
+    assert_eq!(page["services"].as_array().map(Vec::len), Some(11));
     assert_eq!(
         page["services"][0]["exportUrl"],
         "https://www.tunemymusic.com/transfer/spotify-to-file"

@@ -13512,7 +13512,7 @@ const impStateWords = {
 const impStateTone = { have: 'good', done: 'good', missing: 'state', queued: 'state', downloading: 'state', notFound: 'warn', skipped: 'warn' };
 const impSourceWords = { spotifyLiked: 'Spotify', spotifyPlaylist: 'Spotify', link: 'Spotify link', file: 'File' };
 // Services with a badge in the sprite; any other one the server lists gets a plain note glyph.
-const IMP_BADGES = new Set(['spotify', 'apple-music', 'youtube-music', 'amazon-music', 'tidal', 'deezer', 'qobuz', 'soundcloud', 'pandora', 'youtube']);
+const IMP_BADGES = new Set(['spotify', 'apple-music', 'youtube-music', 'amazon-music', 'tidal', 'deezer', 'qobuz', 'soundcloud', 'pandora', 'youtube', 'yandex-music']);
 // Two ways in that are not a service, after the services.
 const IMP_OTHER = [
   { id: 'file', name: 'Another file', glyph: 'i-file-arrow-up' },

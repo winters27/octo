@@ -90,7 +90,7 @@ fn sprite_symbol(name: &str, svg: &str) -> String {
 fn every_service_mark_in_the_sprite_is_its_brand_file() {
     let sprite = lf_text(&repo("wwwroot/admin/icons.svg"));
     let files = brand_files();
-    assert_eq!(files.len(), 10, "{files:?}");
+    assert_eq!(files.len(), 11, "{files:?}");
     for (file, svg) in &files {
         let name = file.trim_end_matches(".svg");
         let want = sprite_symbol(name, svg);
@@ -133,4 +133,32 @@ fn the_brand_files_are_the_ones_their_pin_names() {
         have, want,
         "a service mark changed: pin it in svc-marks.sha256 and regenerate the apps' fixtures/brand-marks.json"
     );
+}
+
+#[test]
+fn every_import_service_has_its_mark_on_the_family_page_and_the_dashboard() {
+    let services = crate::services::imports::tunemymusic::SERVICES;
+    let sprite = lf_text(&repo("wwwroot/admin/icons.svg"));
+    let admin = lf_text(&repo("wwwroot/admin/admin.js"));
+    let badges = admin
+        .lines()
+        .find(|line| line.starts_with("const IMP_BADGES = new Set(["))
+        .expect("IMP_BADGES in admin.js");
+    let files: Vec<String> = brand_files().into_iter().map(|(name, _)| name).collect();
+    for service in services {
+        let id = service.id;
+        assert!(
+            files.contains(&format!("svc-{id}.svg")),
+            "{id}: no scripts/admin-icons/brands/svc-{id}.svg"
+        );
+        assert!(
+            sprite.contains(&format!("\n<symbol id=\"b-svc-{id}\" ")),
+            "{id}: no b-svc-{id} in the sprite: add it to icons.json and run make_sprite.py"
+        );
+        assert!(
+            badges.contains(&format!("'{id}'")),
+            "{id}: the dashboard's IMP_BADGES leaves it out, so it shows a plain note"
+        );
+    }
+    assert_eq!(files.len(), services.len(), "one mark for each service: {files:?}");
 }
