@@ -1965,7 +1965,7 @@ async fn a_member_with_the_import_ability_imports_from_a_file_and_pasted_text() 
         answer["subsonic-response"]["importServices"]["services"]
             .as_array()
             .map(Vec::len),
-        Some(10),
+        Some(11),
         "{}",
         services.body
     );

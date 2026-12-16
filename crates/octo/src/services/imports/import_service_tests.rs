@@ -1826,7 +1826,7 @@ async fn new_lists_play_from_the_web_unless_outside_music_is_off() {
         )
         .await;
     let id = added.list_id.clone().expect("an id");
-    assert_eq!(added.list_ids, [id.clone()]);
+    assert_eq!(added.list_ids, std::slice::from_ref(&id));
     let streams = |id: &str| {
         rig.store
             .get("bob", id)
@@ -1845,7 +1845,7 @@ async fn new_lists_play_from_the_web_unless_outside_music_is_off() {
         .await
         .expect("answered");
     let link_id = link.list_id.clone().expect("an id");
-    assert_eq!(link.list_ids, [link_id.clone()]);
+    assert_eq!(link.list_ids, std::slice::from_ref(&link_id));
     assert!(streams(&link_id), "a list from a link plays from the web too");
 
     set_outside_music(&rig.service.settings, OutsideMusic::Off);

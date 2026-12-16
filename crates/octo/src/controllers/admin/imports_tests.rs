@@ -696,7 +696,7 @@ async fn the_dashboard_pastes_a_list_and_lists_the_export_services() {
     let services = send(&rig.app, Method::GET, "/api/admin/imports/services", &auth, None).await;
     assert_eq!(services.status, StatusCode::OK);
     let services = services.json();
-    assert_eq!(services["services"].as_array().expect("services").len(), 10);
+    assert_eq!(services["services"].as_array().expect("services").len(), 11);
     assert!(services.get("spotifyConnect").is_none(), "{services}");
 
     for (verb, uri) in [

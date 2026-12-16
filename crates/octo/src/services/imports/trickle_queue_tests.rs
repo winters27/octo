@@ -151,12 +151,12 @@ fn people_take_turns_in_the_same_order_as_before_whatever_happens_to_the_queue()
                     let filter = dice.below(3);
                     let may_go = move |job: &TrickleJob| match filter {
                         0 => true,
-                        1 => job.key.len() % 2 == 0,
+                        1 => job.key.len().is_multiple_of(2),
                         _ => !eq_ignore_case(&job.owner, "bob"),
                     };
                     let expected = picks_as_before(&queue, &may_go);
                     let taken = queue
-                        .take_next_where(&may_go)
+                        .take_next_where(may_go)
                         .map(|job| key_of(&job.owner, &job.key));
                     assert_eq!(taken, expected, "{at}");
                     picks += 1;
