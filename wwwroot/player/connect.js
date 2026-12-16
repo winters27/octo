@@ -1244,6 +1244,7 @@
       const by = String(action.byDeviceName || 'another device');
       if (action.reason === 'transfer_expired') {
         const moveId = String(action.commandId || '');
+        if (run && !run.commandId) return;
         if (!moveId) engine.pause();
         else if (run && run.commandId === moveId) bump('expired');
         return;

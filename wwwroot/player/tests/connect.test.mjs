@@ -1256,6 +1256,20 @@ test('a backstop pause for another move stops nothing; one for this move stops i
   assert.equal((await answer).ok, false);
 });
 
+test('a backstop pause, with or without a move id, never touches a start planned here', async () => {
+  const h = bridgeHarness();
+  const started = h.bridge.startLocal({ type: 'loadTransfer', queueTrackIds: ['x'], queueTracks: [{ index: 0, trackId: 'x', title: 'X' }], startIndex: 0, positionMs: 0, play: true, positionAtServerMs: null });
+  await flush();
+  h.engine.set({ queue: songs(['x']), index: 0, track: songs(['x'])[0], playing: true, currentTime: 0 });
+  await h.bridge.apply({ commandId: 'b1', action: { type: 'pauseSystem', reason: 'transfer_expired', byDeviceName: 'PC' } });
+  await h.bridge.apply({ commandId: 'b2', action: { type: 'pauseSystem', reason: 'transfer_expired', commandId: '' } });
+  await h.bridge.apply({ commandId: 'b3', action: { type: 'pauseSystem', reason: 'transfer_expired', commandId: 'm1' } });
+  assert.equal(h.engine.calls.some(c => c[0] === 'dropQueue' || c[0] === 'pause'), false);
+  assert.equal(h.bridge.starting(), true);
+  await playFor(h, 200, { from: 0 });
+  assert.equal((await started).ok, true);
+});
+
 test('a move starts where the source is now, and a leftover over 0.75 s is seeked once after sound', async () => {
   const h = bridgeHarness();
   const answer = h.bridge.apply(move({ positionMs: 30000, positionAtServerMs: 900 }));
