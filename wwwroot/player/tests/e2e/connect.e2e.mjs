@@ -27,6 +27,12 @@ after(async () => {
   await browser?.close();
 });
 
+const devicesShown = page => page.waitForFunction(() => ['dock-devices-btn', 'topbar-devices']
+  .some(id => {
+    const el = document.getElementById(id);
+    return Boolean(el && !el.hidden && el.offsetParent !== null);
+  }), null, { timeout: 20000 });
+
 async function signedInContext(viewport = { width: 1280, height: 800 }) {
   const context = await browser.newContext({ viewport, serviceWorkers: 'block' });
   const page = await context.newPage();
@@ -34,7 +40,7 @@ async function signedInContext(viewport = { width: 1280, height: 800 }) {
   await page.fill('#auth-user', USER);
   await page.fill('#auth-pass', PASS);
   await page.click('#auth-submit');
-  await page.waitForSelector('#dock-devices-btn:not([hidden]), #dock-devices-mobile:not([hidden])', { timeout: 20000 });
+  await devicesShown(page);
   return { context, page };
 }
 
@@ -42,7 +48,7 @@ async function openTab(context, viewport = null) {
   const page = await context.newPage();
   if (viewport) await page.setViewportSize(viewport);
   await page.goto(`${BASE}/player/#/home`);
-  await page.waitForSelector('#dock-devices-btn:not([hidden]), #dock-devices-mobile:not([hidden])', { timeout: 20000 });
+  await devicesShown(page);
   return page;
 }
 
@@ -138,7 +144,7 @@ test('a move into a tab that may not play yet keeps the music where it was, and 
       };
     });
     await blocked.goto(`${BASE}/player/#/home`);
-    await blocked.waitForSelector('#dock-devices-btn:not([hidden])', { timeout: 20000 });
+    await devicesShown(blocked);
     assert.match(await devicesTextUntil(a, /Move playback to /), /Move playback to /);
 
     const answer = a.waitForFunction(() => Array.from(document.querySelectorAll('#toast-host .toast'))
@@ -183,7 +189,7 @@ async function onTop(page, selector) {
 
 for (const [label, viewport, trigger] of [
   ['desktop', { width: 1280, height: 800 }, '#dock-devices-btn'],
-  ['phone', { width: 390, height: 844 }, '#dock-devices-mobile'],
+  ['phone', { width: 390, height: 844 }, '#topbar-devices'],
 ]) {
   test(`the Devices popover sits above the queue drawer and Now Playing on ${label}, and Escape gives focus back`, async () => {
     const { context, page } = await signedInContext(viewport);
@@ -191,7 +197,8 @@ for (const [label, viewport, trigger] of [
       await startAlbum(page);
       await page.evaluate(() => document.getElementById('dock-queue-btn')?.click());
       await page.waitForTimeout(400);
-      await page.locator(trigger).click({ force: true });
+      assert.equal(await page.isVisible('#queue-drawer-backdrop .queue-drawer'), true, 'the queue drawer is open');
+      await page.evaluate(sel => document.querySelector(sel).click(), trigger);
       await page.waitForSelector('#connect-popover:not([hidden])');
       assert.equal(await onTop(page, '#connect-popover'), true, 'above the queue drawer');
       await page.keyboard.press('Escape');

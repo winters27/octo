@@ -7412,7 +7412,7 @@ html[data-theme="daylight"] .fix-banner.is-error {
 }
 
 /* ── Octo Connect: Devices button, popover, banners and settings ──────── */
-.connect-mobile-btn { display: none; }
+.connect-topbar-btn { display: none; }
 body.is-controlling #dock-quality,
 body.is-controlling #dock-speed-pill,
 body.is-controlling #dock-signal-dot,
@@ -7596,8 +7596,8 @@ html[data-theme="daylight"] .connect-strip-open { color: var(--accent); }
 html[data-theme="daylight"] .settings-text { background: #ffffff; }
 
 @media (max-width: 768px) {
-  .connect-mobile-btn { display: inline-flex; }
-  .connect-mobile-btn[hidden] { display: none; }
+  .connect-topbar-btn { display: inline-flex; width: 42px; height: 42px; }
+  .connect-topbar-btn[hidden] { display: none; }
   .connect-strip {
     position: relative;
     left: auto;

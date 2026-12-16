@@ -9,6 +9,7 @@
   const AWAY_UNLATCH_MS = 5 * 60 * 1000;
   const UNLATCH_CHECK_MS = 30 * 1000;
   const TICK_MS = 250;
+  const TRIGGERS = ['dock-devices-btn', 'topbar-devices', 'imm-devices'];
 
   const MOVE_WORDS = {
     target_unresponsive: to => `${to} didn't respond. It may be asleep or offline.`,
@@ -163,7 +164,7 @@
       const targetId = remote.targetId();
       const elsewhere = Boolean(view.activeDeviceId && view.activeDeviceId !== view.selfDeviceId);
       const label = targetId ? `Devices. Controlling ${deviceName(targetId)}` : 'Devices';
-      for (const id of ['dock-devices-btn', 'dock-devices-mobile', 'imm-devices']) {
+      for (const id of TRIGGERS) {
         const btn = $(id);
         if (!btn) continue;
         btn.hidden = !show;
@@ -573,7 +574,7 @@
     }
 
     function bind() {
-      for (const id of ['dock-devices-btn', 'dock-devices-mobile', 'imm-devices']) {
+      for (const id of TRIGGERS) {
         const btn = $(id);
         if (!btn) continue;
         btn.dataset.connectOpen = '1';
