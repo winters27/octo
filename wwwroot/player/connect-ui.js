@@ -291,7 +291,7 @@
           selfId: view.selfDeviceId,
           activeId: view.activeDeviceId,
           selfPlaying: Boolean(local.playing),
-          selfLoaded: Boolean(local.current),
+          selfLoaded: Boolean(local.track || local.activeRadio),
           targetId,
         };
         parts.push('<div class="connect-list">');
@@ -459,7 +459,7 @@
       if (name === 'moveThere') {
         close();
         const local = localSnapshot();
-        move(deviceId, !remote.targetId() && local.current ? connect.getView().selfDeviceId : undefined);
+        move(deviceId, !remote.targetId() && (local.track || local.activeRadio) ? connect.getView().selfDeviceId : undefined);
         return;
       }
       if (name === 'moveHere') {

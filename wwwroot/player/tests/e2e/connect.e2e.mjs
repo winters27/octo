@@ -261,3 +261,23 @@ test('media keys while controlling act on the other tab and never start music he
     await context.close();
   }
 });
+
+test('with both tabs playing, the other tab offers Control or Move playback there', async () => {
+  const { context, page: a } = await signedInContext();
+  try {
+    await context.addInitScript(() => {
+      localStorage.setItem('octo.connect.v1', JSON.stringify({ enabled: true, pauseWhenElsewhere: false }));
+    });
+    await a.reload();
+    await devicesShown(a);
+    await startAlbum(a);
+    const b = await openTab(context);
+    await startAlbum(b);
+    assert.equal(await playing(a), true, 'the first tab keeps playing with the setting off');
+    const text = await devicesTextUntil(b, /Move playback there/);
+    assert.match(text, /Control/);
+    assert.match(text, /Move playback there/);
+  } finally {
+    await context.close();
+  }
+});

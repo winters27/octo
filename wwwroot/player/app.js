@@ -10505,14 +10505,7 @@
         }
         const view = connect.getView();
         const elsewhere = view.devices.find(d => d.deviceId === view.activeDeviceId && d.deviceId !== view.selfDeviceId);
-        if (elsewhere?.playing) {
-          toast(`Playing on ${elsewhere.name || 'another device'}`, 'info', {
-            showArt: false,
-            actionLabel: 'Control',
-            onAction: () => remote.control(elsewhere.deviceId),
-          });
-          return;
-        }
+        if (elsewhere?.playing) return;
       }
       await localEngine.restoreSavedQueue();
     }
