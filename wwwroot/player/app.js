@@ -3047,11 +3047,7 @@
       if (controlling()) {
         const target = connectUi.deviceName(remote.targetId());
         engine.playTracks(tracks, startIndex);
-        toast(`Playing on ${target}`, 'info', {
-          track: tracks[startIndex] || tracks[0] || null,
-          actionLabel: 'Move here',
-          onAction: () => connectUi.moveHere(),
-        });
+        toast(`Playing on ${target}`, 'info', { track: tracks[startIndex] || tracks[0] || null });
         return true;
       }
       const prev = engine.captureQueueState();

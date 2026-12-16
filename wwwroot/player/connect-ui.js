@@ -199,7 +199,7 @@
       if (!bar) return;
       bar.hidden = !blockedFrom;
       const label = $('connect-autoplay-label');
-      if (label && blockedFrom) label.textContent = `${blockedFrom} moved playback here. Press play to hear it.`;
+      if (label && blockedFrom) label.textContent = `${blockedFrom} moved playback here.`;
     }
 
     function rowHtml(device, choice, { self = false, active = false } = {}) {
@@ -210,7 +210,8 @@
         : (siblings.has(device.deviceId) ? '<span class="connect-badge">Other tab</span>' : '');
       const check = active ? '<svg class="ic connect-check" aria-hidden="true"><use href="#pi-check"/></svg>' : '';
       const offline = device.online === false;
-      const hint = choice.hint ? `<span class="connect-row-hint">${esc(choice.hint)}</span>` : '';
+      const hintClass = choice.primary === 'none' ? 'connect-row-hint' : 'connect-row-hint is-action';
+      const hint = choice.hint ? `<span class="${hintClass}">${esc(choice.hint)}</span>` : '';
       const body = `
         <svg class="ic connect-row-icon" aria-hidden="true"><use href="#pi-device"/></svg>
         <span class="connect-row-text">
@@ -247,21 +248,24 @@
           : `Ready on this ${selfWord()}`)
         : 'Octo devices';
       const parts = [`<div class="connect-head"><span class="connect-head-title">${head}</span></div>`];
+      const empty = (icon, title, detail, button) => `
+          <div class="connect-empty">
+            <div class="connect-empty-line">
+              <svg class="ic" aria-hidden="true"><use href="#${icon}"/></svg>
+              <div><p class="connect-empty-title">${title}</p><p class="connect-empty-detail">${detail}</p></div>
+            </div>
+            ${button}
+          </div>`;
       if (state.kind === 'disabled') {
-        parts.push(`
-          <div class="connect-empty">
-            <p>Remote control is off.</p>
-            <button type="button" class="connect-chip is-primary" data-connect-act="turnOn">Turn on</button>
-          </div>`);
+        parts.push(empty('pi-device', 'Remote control is off', 'Turn it on to see and control your other Octo devices.',
+          '<button type="button" class="connect-chip is-primary" data-connect-act="turnOn">Turn on</button>'));
       } else if (state.kind === 'offline') {
-        parts.push(`
-          <div class="connect-empty">
-            <p>${state.connecting ? 'Connecting to your other Octo devices…' : 'Offline. Reconnect to see your other Octo devices.'}</p>
-            ${state.connecting ? '' : '<button type="button" class="connect-chip is-primary" data-connect-act="retry">Retry</button>'}
-          </div>`);
+        parts.push(state.connecting
+          ? empty('pi-device', 'Connecting…', 'Looking for your other Octo devices.', '')
+          : empty('pi-device', "You're offline", 'Reconnect to see your other Octo devices.',
+            '<button type="button" class="connect-chip is-primary" data-connect-act="retry">Retry</button>'));
       } else {
         const ctx = { selfId: view.selfDeviceId, activeId: view.activeDeviceId, selfPlaying: Boolean(local.playing), targetId };
-        parts.push('<div class="connect-section-title">Octo devices</div>');
         parts.push('<div class="connect-list">');
         parts.push(rowHtml({ ...state.self, name: identity.name }, rowChoice(state.self, ctx), {
           self: true,
@@ -310,18 +314,30 @@
       return pop ? Array.from(pop.querySelectorAll('button:not([disabled])')) : [];
     }
 
-    function open(from) {
+    function place(pop) {
+      const narrow = root.matchMedia?.('(max-width: 768px)').matches;
+      clampPopover(pop, trigger, narrow ? root.innerWidth - 24 : 340);
+      const dock = trigger?.closest?.('#player-dock');
+      if (!dock) return;
+      const top = dock.getBoundingClientRect().top;
+      if (pop.offsetTop + pop.offsetHeight > top - 8) {
+        pop.style.top = `${Math.max(12, Math.round(top - pop.offsetHeight - 8))}px`;
+        pop.style.transformOrigin = 'bottom right';
+      }
+    }
+
+    function open(from, viaKeyboard = true) {
       const pop = $('connect-popover');
       if (!pop) return;
       trigger = from || $('dock-devices-btn');
       pop.hidden = false;
       pop.classList.remove('is-closing');
       pop.innerHTML = popoverHtml();
-      clampPopover(pop, trigger, 340);
+      place(pop);
       backLayers?.open('connect-popover', () => close());
       syncButtons();
       if (!pop.hasAttribute('tabindex')) pop.setAttribute('tabindex', '-1');
-      (items()[0] || pop).focus();
+      ((viaKeyboard ? items()[0] : null) || pop).focus();
     }
 
     function close({ restoreFocus = true } = {}) {
@@ -335,9 +351,9 @@
       if (restoreFocus && from && from.isConnected && !from.hidden) from.focus();
     }
 
-    function toggle(from) {
+    function toggle(from, viaKeyboard = true) {
       if (isOpen()) close();
-      else open(from);
+      else open(from, viaKeyboard);
     }
 
     function report(result, toId, fromId) {
@@ -421,7 +437,7 @@
       const next = ev.key === 'Home' ? 0
         : ev.key === 'End' ? list.length - 1
           : ev.key === 'ArrowDown' ? (at + 1) % list.length
-            : (at - 1 + list.length) % list.length;
+            : (at < 0 ? list.length - 1 : (at - 1 + list.length) % list.length);
       list[next].focus();
     }
 
@@ -524,7 +540,7 @@
       const custom = identity.customName;
       return `
         <div class="settings-group" id="connect-settings">
-          <div class="settings-group-title">Remote control</div>
+          <div class="settings-group-title">Devices</div>
           <div class="settings-card">
             <div class="settings-row">
               <div class="settings-label-wrap">
@@ -535,7 +551,7 @@
             </div>
             <div class="settings-row settings-row-nested"${settings.enabled ? '' : ' hidden'}>
               <div class="settings-label-wrap">
-                <div class="settings-label" id="connect-set-pause-label">Pause when another device starts playing</div>
+                <div class="settings-label" id="connect-set-pause-label">Pause when another device plays</div>
                 <div class="settings-note">Music stops here when you press play on another device.</div>
               </div>
               <label class="switch"><input type="checkbox" data-connect-set="pauseWhenElsewhere" aria-labelledby="connect-set-pause-label"${settings.pauseWhenElsewhere ? ' checked' : ''} /><span class="switch-track"></span></label>
@@ -584,7 +600,7 @@
         btn.setAttribute('aria-controls', 'connect-popover');
         btn.addEventListener('click', ev => {
           ev.stopPropagation();
-          toggle(btn);
+          toggle(btn, ev.detail === 0);
         });
       }
       const pop = $('connect-popover');
