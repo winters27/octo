@@ -669,3 +669,63 @@ async fn import_streaming_another_songs_download_never_rereads_the_library_on_op
     );
     assert_eq!(entries[1]["id"], r.preview);
 }
+
+/// Fails without the change: a list's rows named no song, so an app could not start the list's
+/// playlist at the row someone pressed.
+#[tokio::test]
+async fn import_streaming_each_row_names_the_entry_it_plays_as() {
+    let r = rig().await;
+    let detail = get(
+        &r.app,
+        &format!("/rest/getImport.view?{AUTH}&f=json&id={}", r.import_id),
+    )
+    .await
+    .envelope();
+    let rows: Vec<String> = detail["import"]["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["songId"].as_str().unwrap().to_string())
+        .collect();
+    let playlist = get(
+        &r.app,
+        &format!("/rest/getPlaylist.view?{AUTH}&f=json&id={}", r.playlist_id),
+    )
+    .await
+    .envelope();
+    let entries: Vec<String> = playlist["playlist"]["entry"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|song| song["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(rows, entries);
+    assert_eq!(rows, ["nd-teardrop", r.preview.as_str(), "nd-teardrop"]);
+}
+
+/// Fails without the change: a list that plays from the web and is also kept as a Navidrome
+/// playlist was listed twice, once as its `oi` list and once as Navidrome's copy.
+#[tokio::test]
+async fn import_streaming_a_list_kept_in_navidrome_too_is_listed_once() {
+    let r = rig().await;
+    r.state.imports.store().update("alice", &r.import_id, |list| {
+        list.keep_playlist = true;
+        list.playlist_id = Some("nd-list".into());
+    });
+    let listing = get(&r.app, &format!("/rest/getPlaylists.view?{AUTH}&f=json"))
+        .await
+        .envelope();
+    let ids: Vec<&str> = listing["playlists"]["playlist"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&r.playlist_id.as_str()), "{ids:?}");
+    assert!(!ids.contains(&"nd-list"), "{ids:?}");
+    let xml = get(&r.app, &format!("/rest/getPlaylists.view?{AUTH}"))
+        .await
+        .text();
+    assert!(xml.contains(&r.playlist_id), "{xml}");
+    assert!(!xml.contains(r#"id="nd-list""#), "{xml}");
+}

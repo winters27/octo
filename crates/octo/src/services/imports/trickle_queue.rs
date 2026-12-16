@@ -6,7 +6,7 @@
 //! A song that could not be found is tried again after two weeks, since what Soulseek has
 //! changes; one someone skipped stays skipped until they ask for it again.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -244,6 +244,43 @@ impl TrickleQueue {
     /// When the trickle last started a song, for its pace.
     pub fn last_start_utc(&self) -> Option<DateTime<Utc>> {
         self.state.lock().last_start
+    }
+
+    /// How many songs each person who has not paused has queued, by their lowercased name,
+    /// counted in one pass without copying their jobs.
+    pub fn queued_by_owner(&self) -> HashMap<String, usize> {
+        let state = self.state.lock();
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for job in state.jobs.values().filter(|job| {
+            job.state == import_track_states::QUEUED
+                && !state.paused.contains_key(&ordinal_ignore_case_key(&job.owner))
+        }) {
+            *counts.entry(to_lower_invariant(&job.owner)).or_default() += 1;
+        }
+        counts
+    }
+
+    /// Of one person's songs `keys`, each once: how many [`Self::add`] would queue now (no job
+    /// holds the song, or it was not found two weeks ago or more) and how many were not found
+    /// less than two weeks ago. Read in one pass under the lock, without copying their jobs.
+    pub fn keepable_of<'a>(&self, owner: &str, keys: impl IntoIterator<Item = &'a str>) -> (usize, usize) {
+        let now = self.now();
+        let state = self.state.lock();
+        let (mut keepable, mut no_copy) = (0, 0);
+        for key in keys.into_iter().filter(|key| !key.trim().is_empty()) {
+            match state.jobs.get(&key_of(owner, key)) {
+                None => keepable += 1,
+                Some(job) if job.state == import_track_states::NOT_FOUND => {
+                    if now - job.updated_utc >= RETRY_NOT_FOUND_AFTER {
+                        keepable += 1;
+                    } else {
+                        no_copy += 1;
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        (keepable, no_copy)
     }
 
     /// The next song, now running, or None. People take turns: the one whose last song started

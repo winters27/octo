@@ -136,6 +136,11 @@ pub fn routes() -> RouteSet {
             "/api/family/me/imports/file",
             post(imports::import_file).layer(DefaultBodyLimit::max(imports::FILE_BODY)),
         )
+        .route("/api/family/me/imports/get-missing", post(imports::keep_all))
+        .route("/api/family/me/imports/pause", post(imports::pause))
+        .route("/api/family/me/imports/stream", post(imports::stream_all))
+        .route("/api/family/me/imports/{id}/stream", post(imports::stream_list))
+        .route("/api/family/me/imports/{id}/get-missing", post(imports::keep_list))
         .route("/api/family/cover/{id}", get(cover))
         .route("/api/family/me/lastfm/{action}", post(last_fm_action))
         .route("/api/family/accounts", get(accounts))

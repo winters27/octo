@@ -1748,3 +1748,55 @@ async fn owner_privacy_marks_hidden_personal_tracks_honestly_on_playlists() {
         "{full}"
     );
 }
+
+/// Fails without the change: an imported list's songs from the web carry no explicit mark, so
+/// a kid's `oi` playlist served them unchecked and its row counted them.
+#[tokio::test]
+async fn a_kids_imported_list_leaves_out_songs_from_the_web() {
+    use crate::services::imports::import_models::import_sources;
+    use crate::services::imports::import_streaming::playlist_id;
+    use crate::services::imports::{ImportList, ImportTrack};
+
+    let f = fixture(true).await;
+    let list = |owner: &str| ImportList {
+        id: "file-mix".into(),
+        owner: owner.into(),
+        name: "Mix".into(),
+        source: import_sources::FILE.into(),
+        stream_without_downloading: true,
+        matched_utc: Some(Utc::now()),
+        tracks: vec![
+            ImportTrack {
+                key: "k-clean".into(),
+                title: "s-clean".into(),
+                artist: "ar-shared".into(),
+                album: Some("al-shared".into()),
+                library_id: Some("s-clean".into()),
+                ..Default::default()
+            },
+            ImportTrack {
+                key: "k-web".into(),
+                title: "Somewhere".into(),
+                artist: "Somebody".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    for owner in ["kid", "alex"] {
+        f.state.imports.store().save(list(owner));
+    }
+    let kid_list = playlist_id(&list("kid"));
+    let kid = f.json("kid", &format!("getPlaylist?id={kid_list}")).await;
+    assert_eq!(ids(&kid["playlist"]["entry"]), ["s-clean"], "{kid}");
+    let alex = f
+        .json("alex", &format!("getPlaylist?id={}", playlist_id(&list("alex"))))
+        .await;
+    assert_eq!(ids(&alex["playlist"]["entry"]).len(), 2, "{alex}");
+    let rows = f.json("kid", "getPlaylists").await;
+    assert_eq!(
+        row(&rows, &kid_list).expect("the kid's list")["songCount"],
+        1,
+        "{rows}"
+    );
+}

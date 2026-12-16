@@ -75,6 +75,39 @@ impl HeartOutcome {
     }
 }
 
+/// The size a song is taken to have when a member's own space holds none to measure.
+pub const TYPICAL_SONG_BYTES: u64 = 10_000_000;
+
+/// Where someone's kept copies go: their own space (what it holds, its limit, 0 for none, and
+/// the average size of a song in it), or the shared library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeepSpace {
+    pub own: bool,
+    pub used_bytes: u64,
+    pub limit_bytes: u64,
+    pub song_bytes: u64,
+}
+
+impl KeepSpace {
+    /// The shared library: no space of their own to fill.
+    pub fn shared() -> Self {
+        KeepSpace {
+            own: false,
+            used_bytes: 0,
+            limit_bytes: 0,
+            song_bytes: TYPICAL_SONG_BYTES,
+        }
+    }
+
+    /// About how many more songs fit in their own space; None when there is no limit.
+    pub fn room_for(&self) -> Option<usize> {
+        (self.own && self.limit_bytes > 0).then(|| {
+            usize::try_from(self.limit_bytes.saturating_sub(self.used_bytes) / self.song_bytes.max(1))
+                .unwrap_or(usize::MAX)
+        })
+    }
+}
+
 /// The gate. See the module comment.
 pub struct LibraryWriteGate {
     settings: Arc<SettingsStore>,
@@ -173,6 +206,39 @@ impl LibraryWriteGate {
     /// Who approves members' requests, as the family knows them: the owner.
     pub fn approver_name(&self) -> String {
         self.family.owner()
+    }
+
+    /// Whether `user` is a member who hears only clean songs: a kid account, unless the owner
+    /// turned that off for them.
+    pub fn clean_only(&self, user: &str) -> bool {
+        self.settings.current().family.enabled
+            && self
+                .family
+                .member(user.trim())
+                .is_some_and(|member| member.abilities().clean_only)
+    }
+
+    /// Where `user`'s kept copies land and how much room their own space has.
+    pub fn keep_space(&self, user: &str) -> KeepSpace {
+        if !self.settings.current().family.enabled {
+            return KeepSpace::shared();
+        }
+        let Some(member) = self.family.member(user.trim()) else {
+            return KeepSpace::shared();
+        };
+        let abilities = member.abilities();
+        if abilities.music_goes_to != MusicGoesTo::Own {
+            return KeepSpace::shared();
+        }
+        KeepSpace {
+            own: true,
+            used_bytes: self.personal.storage_used(&member.username),
+            limit_bytes: abilities.storage_limit_bytes().unwrap_or(0),
+            song_bytes: self
+                .personal
+                .average_song_bytes(&member.username)
+                .unwrap_or(TYPICAL_SONG_BYTES),
+        }
     }
 
     /// [`Self::decide`] for the person behind a request: only a member the family gate signed

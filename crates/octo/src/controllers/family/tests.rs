@@ -47,6 +47,9 @@ mod login_props_tests;
 #[path = "listening_tests.rs"]
 mod listening_tests;
 
+#[path = "imports_tests.rs"]
+mod imports_tests;
+
 #[path = "keep_ready_tests.rs"]
 mod keep_ready_tests;
 

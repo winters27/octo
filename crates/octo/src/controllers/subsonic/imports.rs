@@ -1,7 +1,9 @@
 //! octoImports v1, the import page for the Octo apps, the same lists and trickle the dashboard
 //! shows, for whoever the app signed in as. Every call checks the caller's sign-in with Navidrome
 //! first, as getUpgrades does, and answers JSON. Version 2 adds getImportServices (where to
-//! export a library to a file), importFile and importText.
+//! export a library to a file), importFile and importText. Version 3 adds importAction
+//! streamAll and fetchAll, getImports `totals`, getImport `songId`, and `listIds` and
+//! `etaHours` in answers.
 
 use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
 use axum::http::header;
@@ -250,9 +252,10 @@ fn answer_action(state: &AppState, call: &str, result: &ImportActionResult) -> A
     Ok(octo_answer(state, "importAction", to_value(result)?).into_response())
 }
 
-/// One thing to do: addLink (url), playlist/stream/autoRefresh/fetch (id, on), songs (id,
-/// key...), refresh (id), remove (id), pause, resume, retry (key... or none for every song not
-/// found), skip (key...), clear.
+/// One thing to do: addLink (url), playlist/stream/autoRefresh/fetch (id, on), streamAll (every
+/// matched list plays from the web), fetchAll (on: keep every matched list's songs not on this
+/// server, or stop), songs (id, key...), refresh (id), remove (id), pause, resume, retry (key...
+/// or none for every song not found), skip (key...), clear.
 pub async fn import_action(State(state): State<AppState>, req: Request) -> AppResult {
     let call = match SubsonicCall::read(&state, req).await {
         Ok(call) => call,
@@ -276,8 +279,10 @@ pub async fn import_action(State(state): State<AppState>, req: Request) -> AppRe
             "addlink" => imports.add_link(&user, &url).await?,
             "playlist" => imports.set_playlist(&user, &id, on).await,
             "stream" => imports.set_streaming(&user, &id, on),
+            "streamall" => imports.stream_all(&user),
             "autorefresh" => imports.set_auto_refresh(&user, &id, on),
             "fetch" => imports.set_get_missing(&user, &id, on),
+            "fetchall" => imports.set_get_missing_all(&user, on),
             "songs" => imports.get_songs(&user, &id, &keys),
             "refresh" => imports.refresh(&user, &id).await?,
             "remove" => imports.remove(&user, &id),

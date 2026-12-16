@@ -19,14 +19,46 @@ pub struct ImportOverview {
     pub approval: Option<ApprovalView>,
     /// Link refresh interval in hours (`Imports.RefreshHours`); 0 means scheduled link updates are off.
     pub refresh_hours: i32,
+    /// The person's songs across all their lists, each once (octoImports 3).
+    pub totals: ImportTotals,
 }
 
-/// A family member's lists fetch their missing songs only once `by` approves them.
+/// The songs of all one person's lists, each counted once however many lists hold it:
+/// `onServer` (here, or fetched), `saving` (queued or downloading), `playsFromWeb` (in a list
+/// that streams, while songs from the web play for them), `waiting` (none of those). Of the
+/// songs not here in their matched lists that are not gone, `keepable` is how many Keep copies
+/// would queue now (no job holds the song, or none was found two weeks ago or more) and
+/// `noCopy` how many no source had in the last two weeks. `etaHoursIfAll` is how many hours
+/// keeping every keepable song takes, `etaHoursLeft` how many the songs being kept take; null
+/// while nothing is kept an hour, keeping is paused, off or waits on something, and
+/// `etaHoursIfAll` also while an approver says yes first. `destination` is `own` or `shared`;
+/// `spaceLimitBytes` 0 and `roomFor` null mean there is no limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportTotals {
+    pub on_server: usize,
+    pub plays_from_web: usize,
+    pub waiting: usize,
+    pub saving: usize,
+    pub keepable: usize,
+    pub no_copy: usize,
+    pub eta_hours_if_all: Option<i64>,
+    pub eta_hours_left: Option<i64>,
+    pub destination: String,
+    pub space_used_bytes: u64,
+    pub space_limit_bytes: u64,
+    pub room_for: Option<usize>,
+}
+
+/// A family member's lists fetch their missing songs only once `by` approves them. `askedUtc`
+/// is when they asked for every list at once, while that ask waits; absent otherwise.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalView {
     pub needed: bool,
     pub by: String,
+    #[serde(with = "datetime::utc_option", skip_serializing_if = "Option::is_none")]
+    pub asked_utc: Option<DateTime<Utc>>,
 }
 
 /// One list. Partial says, in words, why it is not the whole source: a link that shows only its
@@ -81,6 +113,9 @@ pub struct TrackView {
     pub progress: Option<f64>,
     #[serde(with = "datetime::utc_option")]
     pub updated_utc: Option<DateTime<Utc>>,
+    /// The id this row plays as in its list's `oi` playlist, while the list streams.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub song_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -121,6 +156,12 @@ pub struct ImportActionResult {
     pub url: Option<String>,
     pub list_id: Option<String>,
     pub count: i32,
+    /// Every list the action brought in or changed (octoImports 3).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub list_ids: Vec<String>,
+    /// How many hours the songs being kept for the person take now (octoImports 3).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eta_hours: Option<i64>,
 }
 
 impl ImportActionResult {
@@ -131,6 +172,8 @@ impl ImportActionResult {
             url: None,
             list_id: None,
             count: 0,
+            list_ids: Vec::new(),
+            eta_hours: None,
         }
     }
 
@@ -153,6 +196,16 @@ impl ImportActionResult {
 
     pub fn with_url(mut self, url: String) -> Self {
         self.url = Some(url);
+        self
+    }
+
+    pub fn with_lists(mut self, list_ids: Vec<String>) -> Self {
+        self.list_ids = list_ids;
+        self
+    }
+
+    pub fn with_eta(mut self, eta_hours: Option<i64>) -> Self {
+        self.eta_hours = eta_hours;
         self
     }
 }

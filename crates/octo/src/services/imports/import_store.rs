@@ -247,16 +247,16 @@ impl ImportStore {
             .count()
     }
 
-    /// How many of one person's songs have no library copy, are in none of their lists that
-    /// play from the web and are not among `kept`: each song once, counted without copying the
-    /// lists.
-    pub fn count_waiting(&self, owner: &str, kept: &HashSet<String>) -> usize {
+    /// How many of one person's songs have no library copy, are not among `kept` and, while
+    /// songs from the web play for them (`web`), are in none of their lists that play from the
+    /// web: each song once, counted without copying the lists.
+    pub fn count_waiting(&self, owner: &str, kept: &HashSet<String>, web: bool) -> usize {
         let lists = self.lists.lock();
         let mut on_web: HashSet<&str> = HashSet::new();
         let mut missing: HashSet<&str> = HashSet::new();
         for list in lists.iter().filter(|list| eq_ignore_case(&list.owner, owner)) {
             for track in &list.tracks {
-                if list.stream_without_downloading {
+                if web && list.stream_without_downloading {
                     on_web.insert(&track.key);
                 } else if track.library_id.is_none() && !kept.contains(&track.key) {
                     missing.insert(&track.key);

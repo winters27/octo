@@ -529,3 +529,50 @@ fn open_keys_are_one_persons_queued_and_running_songs() {
         HashSet::from(["a".to_string(), "b".to_string()])
     );
 }
+
+/// Fails without the change: counting each person's queued songs meant copying every job.
+#[test]
+fn queued_songs_are_counted_by_person_leaving_out_paused_people() {
+    let queue = TrickleQueue::default();
+    queue.add("Alice", [song("a"), song("b"), song("c")].iter());
+    queue.add("bob", [song("d")].iter());
+    queue.add("carol", [song("e"), song("f")].iter());
+    queue.update("alice", "c", |job| {
+        job.state = import_track_states::DONE.to_string();
+    });
+    queue.set_paused("CAROL", true);
+    assert_eq!(
+        queue.queued_by_owner(),
+        HashMap::from([("alice".to_string(), 2), ("bob".to_string(), 1)])
+    );
+}
+
+/// Fails without the change: nothing said how many songs adding them would queue, so a song not
+/// found lately looked like one more to keep.
+#[test]
+fn keepable_songs_are_exactly_the_ones_adding_them_queues() {
+    let (now, clock) = moving_clock();
+    let queue = TrickleQueue::default();
+    queue.set_clock(clock);
+    let keys = [
+        "queued", "running", "done", "skipped", "long-ago", "lately", "new", " ",
+    ];
+    let tracks: Vec<ImportTrack> = keys.into_iter().map(song).collect();
+    queue.add("alice", tracks[..6].iter());
+    queue.update("alice", "long-ago", |job| {
+        job.state = import_track_states::NOT_FOUND.to_string();
+    });
+    *now.lock() += RETRY_NOT_FOUND_AFTER + TimeDelta::days(1);
+    queue.update("alice", "lately", |job| {
+        job.state = import_track_states::NOT_FOUND.to_string();
+    });
+    queue.update("alice", "done", |job| {
+        job.state = import_track_states::DONE.to_string();
+    });
+    assert_eq!(queue.skip("alice", &["skipped"]), 1);
+    assert!(queue.take_next_where(|job| job.key == "running").is_some());
+
+    assert_eq!(queue.keepable_of("ALICE", keys), (2, 1));
+    assert_eq!(queue.add("alice", tracks.iter()), 2, "long-ago and new");
+    assert_eq!(queue.keepable_of("alice", keys), (0, 1));
+}

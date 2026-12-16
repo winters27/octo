@@ -84,3 +84,13 @@ fn row_counts_actual_imported_entries_including_duplicates_not_unread_source_tra
     assert_eq!(fields["public"], false);
     assert_eq!(fields["readonly"], true);
 }
+
+/// Fails without the change: the playlist said its missing songs stream from YouTube and that a
+/// heart keeps them, words the apps no longer use.
+#[test]
+fn the_playlist_says_in_plain_words_where_its_songs_play_from() {
+    assert_eq!(
+        playlist_fields(&snapshot())["comment"],
+        "Imported list. Songs not on this server play from the web."
+    );
+}

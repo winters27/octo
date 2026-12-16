@@ -75,7 +75,7 @@ fn assert_golden(reply: SubsonicReply, file: &str, name: &str) {
 }
 
 /// A recorded extensions list with the extensions added since the 2026.10.03.2 recording:
-/// octoImports (versions 1 and 2) and octoLists (versions 1 and 2) after the extensions it
+/// octoImports (versions 1 to 3) and octoLists (versions 1 and 2) after the extensions it
 /// lists, and octoAcquisitions at versions 1 to 6.
 /// These golden tests keep the older recording and add those entries to it.
 fn recorded_with_ported_extensions(file: &str, name: &str) -> Recorded {
@@ -84,7 +84,7 @@ fn recorded_with_ported_extensions(file: &str, name: &str) -> Recorded {
         let at = want.body.rfind("]}}").expect("the end of the list");
         want.body.insert_str(
             at,
-            r#",{"name":"octoImports","versions":[1,2]},{"name":"octoLists","versions":[1,2]}"#,
+            r#",{"name":"octoImports","versions":[1,2,3]},{"name":"octoLists","versions":[1,2]}"#,
         );
         (
             r#"{"name":"octoAcquisitions","versions":[1]}"#,
@@ -98,7 +98,7 @@ fn recorded_with_ported_extensions(file: &str, name: &str) -> Recorded {
         want.body.insert_str(
             at,
             concat!(
-                "  <openSubsonicExtensions name=\"octoImports\">\n    <versions>1</versions>\n    <versions>2</versions>\n  </openSubsonicExtensions>\n",
+                "  <openSubsonicExtensions name=\"octoImports\">\n    <versions>1</versions>\n    <versions>2</versions>\n    <versions>3</versions>\n  </openSubsonicExtensions>\n",
                 "  <openSubsonicExtensions name=\"octoLists\">\n    <versions>1</versions>\n    <versions>2</versions>\n  </openSubsonicExtensions>\n",
             ),
         );
