@@ -537,7 +537,7 @@
     return null;
   }
 
-  function nowPlayingOf(track, radio) {
+  function nowPlayingOf(track, radio, measuredSec = 0) {
     if (radio) {
       const stationId = radio.id !== undefined && radio.id !== null && !String(radio.id).includes('://') ? String(radio.id) : null;
       const stationUuid = radio.stationuuid || radio.uuid || null;
@@ -562,7 +562,7 @@
       artist: String(track.artist || ''),
       album: String(track.album || ''),
       coverArtId: track.coverArt ? String(track.coverArt) : null,
-      durationMs: Math.round((Number(track.duration) || 0) * 1000),
+      durationMs: Math.round(((Number(track.duration) || 0) > 0 ? Number(track.duration) : (Number(measuredSec) || 0)) * 1000),
       kind: track.outside || track.octoOutside ? 'outside' : 'library',
       playableRemotely: true,
       stationId: null,
@@ -679,7 +679,7 @@
         shuffle: Boolean(snap.shuffle),
         repeat: ['off', 'all', 'one'].includes(snap.repeat) ? snap.repeat : 'off',
         sleepTimer: sleepOf(snap),
-        current: nowPlayingOf(snap.track, radio),
+        current: nowPlayingOf(snap.track, radio, snap.duration),
         queueIndex: index >= 0 ? index : null,
         name: identity.name,
         platform: 'web',
@@ -708,7 +708,8 @@
     function keyOf(snap) {
       const track = snap.activeRadio ? `radio:${snap.activeRadio.name}` : (snap.track?.id || '');
       const order = (snap.queue || []).map(t => t?.id ?? '').join(',');
-      return [track, snap.index, Boolean(snap.loading), snap.shuffle, snap.repeat, snap.volume, snap.muted, snap.sleepMode, order].join('|');
+      const lengthKnown = (Number(snap.duration) || 0) > 0;
+      return [track, snap.index, Boolean(snap.loading), snap.shuffle, snap.repeat, snap.volume, snap.muted, snap.sleepMode, lengthKnown, order].join('|');
     }
 
     function changed(snap) {

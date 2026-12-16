@@ -478,6 +478,24 @@ test('reports carry the queue only when it changed, and pressing play here says 
   assert.ok(h.published[2].queueRevision > h.published[0].queueRevision);
 });
 
+test('a song with no listed length reports the length heard, once the audio knows it', async () => {
+  const outside = { id: 'o1', title: 'New Slang', artist: 'The Shins', album: 'New Slang', duration: 0, coverArt: 'o1' };
+  const h = bridgeHarness({ engine: fakeEngine({ queue: [outside], index: 0, track: outside, playing: true, duration: 0 }) });
+  h.bridge.connected();
+  assert.equal(h.published[0].current.durationMs, 0);
+  h.engine.set({ duration: 231.17 });
+  h.bridge.changed(h.engine.getSnapshot());
+  await h.clock.advance(300);
+  assert.equal(h.published.at(-1).current.durationMs, 231170);
+});
+
+test('a listed length wins over the length heard', () => {
+  const listed = songs(['a'])[0];
+  const h = bridgeHarness({ engine: fakeEngine({ queue: [listed], index: 0, track: listed, duration: 179.6 }) });
+  h.bridge.connected();
+  assert.equal(h.published[0].current.durationMs, 180000);
+});
+
 test('playing on through a long queue sends the moved rows under the same revision', async () => {
   const queue = songs(Array.from({ length: 100 }, (_, i) => `t${i}`));
   const h = bridgeHarness({ engine: fakeEngine({ queue, index: 20, track: queue[20] }) });
