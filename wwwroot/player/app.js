@@ -2980,9 +2980,20 @@
     });
 
     const engine = connectKit.routeEngine(localEngine, remote, {
-      onLocalOnly: what => toast(what === 'setSleepTimer'
-        ? 'Set a sleep timer on the device that is playing.'
-        : 'Song radio starts on this browser only. Stop controlling to start it here.', 'info', { showArt: false }),
+      onLocalOnly: (what, args = []) => {
+        if (what === 'setSleepTimer') {
+          toast('Set a sleep timer on the device that is playing.', 'info', { showArt: false });
+          return;
+        }
+        toast('Song radio plays on this browser only.', 'info', {
+          showArt: false,
+          actionLabel: 'Start here',
+          onAction: () => {
+            remote.release();
+            Promise.resolve(localEngine.startSongRadio(...args)).catch(() => {});
+          },
+        });
+      },
     });
 
     connectBridge = connectKit.createBridge({
@@ -3075,7 +3086,8 @@
       engine.clearQueue();
       if (prev.queue.length > 0) {
         recordUndo('cleared queue', () => engine.restoreQueueState(prev));
-        toast('Queue cleared.', 'info', {
+        const where = prev.remoteDeviceId ? connectUi.deviceName(prev.remoteDeviceId) : '';
+        toast(where ? `Cleared Up Next on ${where}.` : 'Queue cleared.', 'info', {
           actionLabel: 'Undo',
           onAction: () => runUndo({ ignoreExpiry: true }),
         });
@@ -9413,6 +9425,17 @@
             <div class="settings-group">
               <div class="settings-group-title">Sleep Timer, Speed &amp; Scrobbling</div>
               <div class="settings-card">
+                ${snap.remote ? `
+                <div class="settings-row">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">Sleep timer on ${esc(snap.deviceName || 'the other device')}</div>
+                    <div class="settings-note">${snap.sleepMode && snap.sleepMode !== 'off'
+                      ? `${esc(formatSleepBadge(snap))} left`
+                      : 'Set a sleep timer on the device that is playing.'}</div>
+                  </div>
+                  ${snap.sleepMode && snap.sleepMode !== 'off' ? '<button type="button" class="btn btn-sm" data-sleep-cancel-remote="1">Cancel</button>' : ''}
+                </div>
+                <div class="settings-note settings-note-row">Speed and sound settings below apply on this browser only.</div>` : `
                 <div class="settings-row">
                   <div class="settings-label-wrap">
                     <div class="settings-label">Sleep timer</div>
@@ -9427,7 +9450,7 @@
                     <option value="endOfTrack"${snap.sleepMode === 'endOfTrack' ? ' selected' : ''}>End of track</option>
                     <option value="endOfAlbum"${snap.sleepMode === 'endOfAlbum' ? ' selected' : ''}>End of album</option>
                   </select>
-                </div>
+                </div>`}
                 <div class="settings-row">
                   <div class="settings-label-wrap">
                     <div class="settings-label">Playback speed</div>
@@ -9868,6 +9891,21 @@
       }
 
       rootEl?.addEventListener('click', ev => {
+        const cancelRemoteSleep = ev.target.closest('[data-sleep-cancel-remote]');
+        if (cancelRemoteSleep) {
+          cancelRemoteSleep.disabled = true;
+          const name = connectUi.deviceName(remote.targetId());
+          Promise.resolve(engine.setSleepTimer('off')).then(result => {
+            if (result?.ok) {
+              toast(`Sleep timer cancelled on ${name}.`);
+              cancelRemoteSleep.closest('.settings-row')?.querySelector('.settings-note')?.replaceChildren('Set a sleep timer on the device that is playing.');
+              cancelRemoteSleep.remove();
+            } else {
+              cancelRemoteSleep.disabled = false;
+            }
+          });
+          return;
+        }
         const tabBtn = ev.target.closest('[data-settings-tab]');
         if (tabBtn) {
           selectTab(tabBtn.dataset.settingsTab);
@@ -9940,6 +9978,7 @@
           engine.setQuality(el.value);
           toast(`Quality set to ${client.getQuality().shortLabel}.`);
         } else if (el.matches('[data-sleep-select]')) {
+          if (controlling()) return;
           engine.setSleepTimer(el.value);
           const label = el.options[el.selectedIndex]?.text || el.value;
           toast(el.value === 'off' ? 'Sleep timer cancelled.' : `Sleep timer set: ${label}.`);

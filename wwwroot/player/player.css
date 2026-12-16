@@ -7592,6 +7592,7 @@ html[data-theme="daylight"] .connect-topbar-btn.is-active { color: var(--accent)
 .connect-empty .connect-chip { margin-left: 30px; }
 
 .settings-row-nested { padding-left: 40px; }
+.settings-note-row { margin: 0; padding: 10px 16px; }
 .settings-text {
   height: 36px;
   min-width: 228px;

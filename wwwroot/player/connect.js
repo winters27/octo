@@ -225,6 +225,7 @@
     let commandCount = 0;
     let view = emptyView();
     const seen = [];
+    let inOrder = Promise.resolve();
     const waiting = new Map();
 
     function emptyView() {
@@ -388,8 +389,9 @@
       seen.push(id);
       if (seen.length > SEEN_MAX) seen.shift();
       const system = payload.action?.type === 'pauseSystem';
-      Promise.resolve()
-        .then(() => onCommand?.(payload))
+      const run = () => Promise.resolve().then(() => onCommand?.(payload));
+      const done = system ? run() : (inOrder = inOrder.catch(() => {}).then(run));
+      done
         .catch(err => ({ ok: false, errorCode: 'failed', message: String(err?.message || '') }))
         .then(result => {
           if (system) return;
@@ -630,6 +632,7 @@
     const every = timers?.setInterval || ((fn, ms) => setInterval(fn, ms));
     const stopEvery = timers?.clearInterval || (id => clearInterval(id));
     let queueSig = '';
+    let queueIdsSig = '';
     let queueRevision = 0;
     let carryQueue = true;
     let lastPlaying = Boolean(engine.getSnapshot().playing);
@@ -658,7 +661,8 @@
       const queue = radio ? [] : (snap.queue || []);
       const index = radio ? -1 : Number(snap.index);
       const slice = queueWindow(queue, index);
-      const sig = `${slice.queueWindowOffset}\n${slice.queueTrackIds.join('\n')}\n${queue.length}`;
+      const idsSig = `${slice.queueWindowOffset}\n${slice.queueTrackIds.join('\n')}\n${queue.length}`;
+      const sig = `${idsSig}\n${slice.queueTracks?.[0]?.index ?? -1}`;
       const body = {
         playing: Boolean(snap.playing),
         buffering: Boolean(snap.loading),
@@ -677,8 +681,9 @@
         explicitPlay: Boolean(explicit),
       };
       if (sig !== queueSig || carryQueue) {
-        if (sig !== queueSig) queueRevision = Math.max(queueRevision + 1, Date.now());
+        if (idsSig !== queueIdsSig) queueRevision = Math.max(queueRevision + 1, Date.now());
         queueSig = sig;
+        queueIdsSig = idsSig;
         carryQueue = false;
         Object.assign(body, slice, { queueRevision });
       }
@@ -696,7 +701,8 @@
 
     function keyOf(snap) {
       const track = snap.activeRadio ? `radio:${snap.activeRadio.name}` : (snap.track?.id || '');
-      return [track, snap.index, Boolean(snap.loading), snap.shuffle, snap.repeat, snap.volume, snap.muted, snap.sleepMode, snap.queue?.length].join('|');
+      const order = (snap.queue || []).map(t => t?.id ?? '').join(',');
+      return [track, snap.index, Boolean(snap.loading), snap.shuffle, snap.repeat, snap.volume, snap.muted, snap.sleepMode, order].join('|');
     }
 
     function changed(snap) {
@@ -938,10 +944,20 @@
           return started();
         }
         case 'playTracks': {
-          const tracks = await resolveTracks(action.trackIds);
+          const ids = (Array.isArray(action.trackIds) ? action.trackIds : []).map(String).filter(Boolean);
+          const wanted = Math.max(0, Math.min(Number(action.startIndex) || 0, ids.length - 1));
+          const first = ids.length ? await client.getSong?.(ids[wanted]).catch(() => null) : null;
+          let tracks;
+          let startIndex;
+          if (first) {
+            tracks = ids.map((id, i) => (i === wanted ? first : { id, title: '', artist: '', album: '', duration: 0, connectPending: true }));
+            startIndex = wanted;
+          } else {
+            tracks = await resolveTracks(ids.slice(wanted));
+            startIndex = 0;
+          }
           if (!tracks.length) return { ok: false, errorCode: 'not_found', message: "Those songs aren't on this server." };
           markRemoteStart();
-          const startIndex = Math.max(0, Math.min(Number(action.startIndex) || 0, tracks.length - 1));
           if (action.shuffle) {
             engine.setShuffle(true);
             engine.playTracks(tracks, startIndex);
@@ -953,6 +969,7 @@
               repeat: snap.repeat,
             });
           }
+          fillPending(tracks);
           return started();
         }
         case 'playNext': {
@@ -1227,11 +1244,16 @@
         return send({ type: 'removeQueueItem', index: row.connectIndex, trackId: row.id, expectedQueueRevision: d.queueRevision });
       },
       clearQueue: () => send({ type: 'clearUpcoming' }),
-      playTracks: (tracks, startIndex = 0) => send({
-        type: 'playTracks',
-        trackIds: (tracks || []).map(t => String(t.id)).filter(Boolean).slice(0, 400),
-        startIndex: Math.max(0, Number(startIndex) || 0),
-      }),
+      playTracks: (tracks, startIndex = 0) => {
+        const list = tracks || [];
+        const start = Math.max(0, Math.min(Number(startIndex) || 0, list.length - 1));
+        const offset = Math.max(0, Math.min(start - KEEP_BEFORE, list.length - QUEUE_IDS_MAX));
+        const slice = list.slice(offset, offset + QUEUE_IDS_MAX);
+        const at = start - offset;
+        const kept = slice.map((t, i) => ({ id: t?.id ? String(t.id) : '', i })).filter(x => x.id);
+        const keptStart = Math.max(0, kept.findIndex(x => x.i >= at));
+        return send({ type: 'playTracks', trackIds: kept.map(x => x.id), startIndex: keptStart });
+      },
       playNext: track => (track ? send({ type: 'playNext', trackIds: [String(track.id)] }) : null),
       enqueue: tracks => {
         const list = (Array.isArray(tracks) ? tracks : [tracks]).filter(Boolean).map(t => String(t.id));
@@ -1260,10 +1282,27 @@
       };
     }
     routed.getSnapshot = () => (remote.targetId() ? (remote.snapshot() || engine.getSnapshot()) : engine.getSnapshot());
+    routed.captureQueueState = () => {
+      const targetId = remote.targetId();
+      if (!targetId) return engine.captureQueueState();
+      const d = remote.device() || {};
+      const ids = (d.queueTrackIds || []).map(String);
+      const at = (Number(d.queueIndex) || 0) - (Number(d.queueWindowOffset) || 0);
+      const upcoming = ids.slice(Math.max(0, at + 1));
+      return { remoteDeviceId: targetId, upcoming, queue: upcoming };
+    };
+    routed.restoreQueueState = prev => {
+      if (prev?.remoteDeviceId) {
+        if (remote.targetId() !== prev.remoteDeviceId || !prev.upcoming.length) return null;
+        return remote.actions.enqueue(prev.upcoming.map(id => ({ id })));
+      }
+      if (remote.targetId()) return null;
+      return engine.restoreQueueState(prev);
+    };
     routed.startSongRadio = (...args) => {
       if (remote.targetId()) {
-        onLocalOnly?.('startSongRadio');
-        return null;
+        onLocalOnly?.('startSongRadio', args);
+        return Promise.resolve(null);
       }
       return engine.startSongRadio(...args);
     };

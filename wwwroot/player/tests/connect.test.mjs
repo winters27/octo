@@ -654,3 +654,66 @@ test('controlling another device sends the player controls there; letting go pla
   assert.deepEqual(sent, ['togglePlay', 'next']);
   assert.deepEqual(local.calls.map(c => c[0]), ['togglePlay', 'next']);
 });
+
+test('a long list played on another device starts on the song that was tapped', async () => {
+  const commands = [];
+  const connect = {
+    getView: () => ({ selfDeviceId: 'me', devices: [{ deviceId: 'pc', name: 'PC', current: null }], anchors: new Map() }),
+    monoNow: () => 0,
+    command: async (target, action) => { commands.push(action); return { ok: true }; },
+  };
+  const remote = C.createRemote({ connect, timers: fakeClock() });
+  remote.control('pc');
+  const list = Array.from({ length: 1000 }, (_, i) => ({ id: `s${i}` }));
+  await remote.actions.playTracks(list, 450);
+  const sent = commands.at(-1);
+  assert.equal(sent.trackIds.length, 400);
+  assert.equal(sent.trackIds[sent.startIndex], 's450');
+});
+
+test('clearing Up Next while controlling never restores or plays the queue here, and Undo adds the songs back there', async () => {
+  const local = fakeEngine({ queue: songs(['a', 'b']) });
+  const sent = [];
+  const remote = {
+    target: 'pc',
+    targetId() { return this.target; },
+    device: () => ({ queueTrackIds: ['x', 'y', 'z'], queueWindowOffset: 0, queueIndex: 0 }),
+    snapshot: () => ({ remote: true, queue: [] }),
+    actions: {
+      clearQueue: () => sent.push(['clearUpcoming']),
+      enqueue: tracks => sent.push(['addToQueue', tracks.map(t => t.id)]),
+    },
+  };
+  const routed = C.routeEngine(local, remote);
+  const saved = routed.captureQueueState();
+  routed.clearQueue();
+  routed.restoreQueueState(saved);
+  routed.restoreQueueState({ queue: songs(['a']) });
+  assert.deepEqual(sent, [['clearUpcoming'], ['addToQueue', ['y', 'z']]]);
+  assert.equal(local.calls.some(c => c[0] === 'restoreQueueState' || c[0] === 'clearQueue'), false);
+});
+
+test('commands run one after another, so a slow one is never overtaken', async () => {
+  const done = [];
+  let release;
+  const gate = new Promise(r => { release = r; });
+  const h = harness({
+    onCommand: async cmd => {
+      if (cmd.action.type === 'playNext') await gate;
+      done.push(cmd.action.type);
+      return { ok: true };
+    },
+  });
+  h.connect.start();
+  await flush();
+  const s = h.streams[0];
+  s.send('snapshot', { serverNowMs: 1, selfDeviceId: 'me', devices: [] });
+  s.send('command', { commandId: 'a', fromDeviceId: 'phone', action: { type: 'playNext', trackIds: ['z'] } });
+  s.send('command', { commandId: 'b', fromDeviceId: 'phone', action: { type: 'next' } });
+  await flush();
+  assert.deepEqual(done, []);
+  release();
+  await flush();
+  await flush();
+  assert.deepEqual(done, ['playNext', 'next']);
+});
