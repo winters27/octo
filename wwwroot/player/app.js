@@ -3080,8 +3080,16 @@
       }
     }
 
+    function deviceNote(opts) {
+      return root.OctoConnectUi.onDeviceNote(controlling() ? connectUi.deviceName(remote.targetId()) : '', opts);
+    }
+
     function onDevice() {
-      return controlling() ? ` on ${connectUi.deviceName(remote.targetId())}` : '';
+      return deviceNote().end;
+    }
+
+    function queueNote(opts) {
+      return deviceNote(opts).opts;
     }
 
     function syncRemoteMediaSession(snap) {
@@ -4673,9 +4681,9 @@
         if (!songs.length) return;
         for (let i = songs.length - 1; i >= 0; i -= 1) engine.playNext(songs[i]);
         if (songs.length === 1) {
-          toast(`Playing "${songs[0].title || 'song'}" next${onDevice()}.`, 'info', { track: songs[0] });
+          toast(`Playing "${songs[0].title || 'song'}" next${onDevice()}`, 'info', queueNote({ track: songs[0] }));
         } else {
-          toast(`Playing ${songs.length} songs next${onDevice()}.`, 'info', { showArt: false });
+          toast(`Playing ${songs.length} songs next${onDevice()}`, 'info', queueNote({ showArt: false }));
         }
       } catch (err) {
         toast(err.message, 'error');
@@ -4688,9 +4696,9 @@
         if (!songs.length) return;
         engine.enqueue(songs);
         if (songs.length === 1) {
-          toast(`Added "${songs[0].title || 'song'}" to queue${onDevice()}.`, 'info', { track: songs[0] });
+          toast(`Added "${songs[0].title || 'song'}" to queue${onDevice()}`, 'info', queueNote({ track: songs[0] }));
         } else {
-          toast(`Added ${songs.length} songs to queue${onDevice()}.`, 'info', { showArt: false });
+          toast(`Added ${songs.length} songs to queue${onDevice()}`, 'info', queueNote({ showArt: false }));
         }
       } catch (err) {
         toast(err.message, 'error');
@@ -7767,11 +7775,11 @@
         if (!fromImmersive && !inQueue) {
           addItem('playNext', W.menuPlayNext, 'pi-queue', () => {
             engine.playNext(song);
-            toast(`Playing "${song.title}" next${onDevice()}.`, 'info', { track: song });
+            toast(`Playing "${song.title}" next${onDevice()}`, 'info', queueNote({ track: song }));
           });
           addItem('enqueue', W.menuAddQueue, 'pi-plus', () => {
             engine.enqueue([song]);
-            toast(`Added "${song.title}" to queue${onDevice()}.`, 'info', { track: song });
+            toast(`Added "${song.title}" to queue${onDevice()}`, 'info', queueNote({ track: song }));
           });
         }
         addItem('playlist', W.menuAddPlaylist, 'pi-playlist-add', () => openAddToPlaylistModal(song.id));
@@ -11500,10 +11508,10 @@
         startQuickRadio(song, `${song.title} radio`, action === 'discoveryRadio');
       } else if (action === 'playNext') {
         engine.playNext(song);
-        toast(`Playing "${song.title}" next${onDevice()}.`, 'info', { track: song });
+        toast(`Playing "${song.title}" next${onDevice()}`, 'info', queueNote({ track: song }));
       } else if (action === 'enqueue') {
         engine.enqueue([song]);
-        toast(`Added "${song.title}" to queue${onDevice()}.`, 'info', { track: song });
+        toast(`Added "${song.title}" to queue${onDevice()}`, 'info', queueNote({ track: song }));
       } else if (action === 'playlist') {
         openAddToPlaylistModal(song.id);
       }
@@ -12199,7 +12207,7 @@
       if (ev.target.closest('[data-enqueue-detail]') && ui.detailSongs.length) {
         const slice = ui.detailSongs.length > SONGS_QUEUE_CAP ? ui.detailSongs.slice(0, SONGS_QUEUE_CAP) : ui.detailSongs;
         engine.enqueue(slice);
-        toast(`Added ${slice.length} tracks to queue${onDevice()}.`);
+        toast(`Added ${slice.length} tracks to queue${onDevice()}`, 'info', queueNote());
         return;
       }
       const albumRadioBtn = ev.target.closest('[data-album-radio], [data-album-discovery-radio]');
@@ -12303,7 +12311,7 @@
       if (nextBtn) {
         ev.stopPropagation();
         const song = ui.detailSongs[Number(nextBtn.dataset.playNext)];
-        if (song) { engine.playNext(song); toast(`Playing "${song.title}" next${onDevice()}.`, 'info', { track: song }); }
+        if (song) { engine.playNext(song); toast(`Playing "${song.title}" next${onDevice()}`, 'info', queueNote({ track: song })); }
         return;
       }
       const trackMenuBtn = ev.target.closest('[data-track-menu]');
@@ -12339,10 +12347,10 @@
         const clickMode = prefs?.getUser?.().defaultTrackClick || 'playQueue';
         if (clickMode === 'playNext' && song) {
           engine.playNext(song);
-          toast(`Playing "${song.title}" next${onDevice()}.`, 'info', { track: song });
+          toast(`Playing "${song.title}" next${onDevice()}`, 'info', queueNote({ track: song }));
         } else if (clickMode === 'enqueue' && song) {
           engine.enqueue([song]);
-          toast(`Added "${song.title}" to queue${onDevice()}.`, 'info', { track: song });
+          toast(`Added "${song.title}" to queue${onDevice()}`, 'info', queueNote({ track: song }));
         } else if (clickMode === 'playKeep' && song) {
           const snap = engine.getSnapshot();
           if (!snap.queue.length) engine.playTracks([song], 0);

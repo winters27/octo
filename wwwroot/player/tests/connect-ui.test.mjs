@@ -136,6 +136,37 @@ test('the volume slider names the device it changes and its level while controll
   assert.deepEqual({ ...U.volumeWords('', 0.8) }, { label: 'Volume', value: '80%', readout: '' });
 });
 
+test('every row that can act shows its action as a chip, with the device\'s own icon', () => {
+  assert.deepEqual(Array.from(U.chipsFor({ primary: 'control', hint: 'Control' }), c => c[0]), ['control']);
+  assert.deepEqual(Array.from(U.chipsFor({ primary: 'moveHere', hint: 'Move playback here' }), c => c[1]), ['Move playback here']);
+  assert.deepEqual(Array.from(U.chipsFor({ primary: 'choose' }), c => [c[0], c[2]]), [['control', true], ['moveThere', false]]);
+  assert.equal(U.chipsFor({ primary: 'none', hint: 'Playing here' }).length, 0);
+  assert.equal(U.platformIcon('web'), 'pi-globe');
+  assert.equal(U.platformIcon('desktop'), 'pi-monitor');
+  assert.equal(U.platformIcon('android'), 'pi-phone');
+  assert.equal(U.platformIcon('ios'), 'pi-phone');
+  assert.equal(U.platformIcon(undefined), 'pi-device');
+
+  const h = uiHarness({ activeId: 'pc', devices: [{ deviceId: 'pc', name: 'PC', platform: 'desktop', playing: true, current: { title: 'Song' } }] });
+  const html = h.ui.popoverHtml();
+  assert.match(html, /<button[^>]*class="connect-chip"[^>]*data-connect-act="moveHere"[^>]*>Move playback here<\/button>/);
+  assert.match(html, /<button[^>]*class="connect-chip"[^>]*data-connect-act="control"[^>]*data-device="pc"[^>]*>Control<\/button>/);
+  assert.match(html, /#pi-globe/);
+  assert.match(html, /#pi-monitor/);
+  assert.match(html, /<span class="connect-row-name">Me<span class="connect-badge">This browser<\/span>/);
+  assert.doesNotMatch(html, /<button[^>]*class="connect-row/);
+});
+
+test('queue notes for another device name it, carry the device mark and end without a period', () => {
+  const there = U.onDeviceNote('PC', { track: { id: 'a' } });
+  assert.equal(`Playing 4 songs next${there.end}`, 'Playing 4 songs next on PC');
+  assert.equal(there.opts.mark, 'device');
+  assert.equal(there.opts.showArt, false);
+  const here = U.onDeviceNote('', { track: { id: 'a' } });
+  assert.equal(`Playing 4 songs next${here.end}`, 'Playing 4 songs next.');
+  assert.equal(here.opts.mark, undefined);
+});
+
 test('the popover has four states: off, offline, alone and with devices', () => {
   const view = { selfDeviceId: 'me', activeDeviceId: 'pc', devices: [{ deviceId: 'me' }, { deviceId: 'pc', name: 'PC' }] };
   assert.equal(U.deviceState(view, { enabled: false }, 'online', 'B').kind, 'disabled');

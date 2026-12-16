@@ -64,6 +64,25 @@
     return device.playing ? label : `Paused · ${label}`;
   }
 
+  function onDeviceNote(device, opts = {}) {
+    if (!device) return { end: '.', opts };
+    return { end: ` on ${device}`, opts: { ...opts, ...DEVICE_NOTE } };
+  }
+
+  function platformIcon(platform) {
+    if (platform === 'web') return 'pi-globe';
+    if (platform === 'desktop') return 'pi-monitor';
+    if (platform === 'android' || platform === 'ios') return 'pi-phone';
+    return 'pi-device';
+  }
+
+  function chipsFor(choice) {
+    if (choice.primary === 'choose') return [['control', 'Control', true], ['moveThere', 'Move playback there', false]];
+    if (choice.primary === 'control') return [['control', 'Control', false]];
+    if (choice.primary === 'moveHere' || choice.primary === 'moveThere') return [[choice.primary, choice.hint, false]];
+    return [];
+  }
+
   function deviceState(view, settings, status, selfName) {
     if (!settings.enabled) return { kind: 'disabled' };
     if (status !== 'online') return { kind: 'offline', connecting: status === 'connecting' };
@@ -233,30 +252,20 @@
         : (siblings.has(device.deviceId) ? '<span class="connect-badge">Other tab</span>' : '');
       const check = active ? '<svg class="ic connect-check" aria-hidden="true"><use href="#pi-check"/></svg>' : '';
       const offline = device.online === false;
-      const hintClass = choice.primary === 'none' ? 'connect-row-hint' : 'connect-row-hint is-action';
-      const hint = choice.hint ? `<span class="${hintClass}">${esc(choice.hint)}</span>` : '';
-      const body = `
-        <svg class="ic connect-row-icon" aria-hidden="true"><use href="#pi-device"/></svg>
-        <span class="connect-row-text">
-          <span class="connect-row-name">${name}${badge}</span>
-          ${sub ? `<span class="connect-row-sub">${sub}</span>` : ''}
-          ${hint}
-        </span>
-        ${check}`;
-      if (choice.primary === 'choose') {
-        return `
-          <div class="connect-row is-choice${active ? ' is-active' : ''}" role="group" aria-label="${name}">
-            <div class="connect-row-main">${body}</div>
-            <div class="connect-row-actions">
-              <button type="button" class="connect-chip" role="menuitem" data-connect-act="control" data-device="${esc(device.deviceId)}">Control</button>
-              <button type="button" class="connect-chip" role="menuitem" data-connect-act="moveThere" data-device="${esc(device.deviceId)}">Move playback there</button>
-            </div>
-          </div>`;
-      }
-      if (choice.primary === 'none') {
-        return `<div class="connect-row is-static${active ? ' is-active' : ''}${offline ? ' is-offline' : ''}" role="menuitem" aria-disabled="true">${body}</div>`;
-      }
-      return `<button type="button" class="connect-row${active ? ' is-active' : ''}" role="menuitem" data-connect-act="${choice.primary}" data-device="${esc(device.deviceId)}">${body}</button>`;
+      const chips = chipsFor(choice).map(([act, label, primary]) => `<button type="button" class="connect-chip${primary ? ' is-primary' : ''}" role="menuitem" data-connect-act="${act}" data-device="${esc(device.deviceId)}">${esc(label)}</button>`);
+      const note = !chips.length && choice.hint ? `<span class="connect-row-hint">${esc(choice.hint)}</span>` : '';
+      const classes = ['connect-row', active ? 'is-active' : '', offline ? 'is-offline' : '', chips.length ? '' : 'is-static'].filter(Boolean).join(' ');
+      return `
+        <div class="${classes}" role="group" aria-label="${name}">
+          <svg class="ic connect-row-icon" aria-hidden="true"><use href="#${platformIcon(self ? 'web' : device.platform)}"/></svg>
+          <span class="connect-row-text">
+            <span class="connect-row-name">${name}${badge}</span>
+            ${sub ? `<span class="connect-row-sub">${sub}</span>` : ''}
+            ${note}
+            ${chips.length ? `<span class="connect-row-actions">${chips.join('')}</span>` : ''}
+          </span>
+          ${check}
+        </div>`;
     }
 
     function popoverHtml() {
@@ -760,6 +769,7 @@
       close,
       isOpen,
       act,
+      popoverHtml,
       move,
       moveHere,
       movedAway,
@@ -780,6 +790,9 @@
     moveWords,
     commandWords,
     volumeWords,
+    onDeviceNote,
+    platformIcon,
+    chipsFor,
     subtitleOf,
     deviceState,
     rowChoice,

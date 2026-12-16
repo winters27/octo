@@ -4607,6 +4607,10 @@ body.queue-open .toast-host { right: min(436px, calc(100vw - 20px)); }
 }
 .toast:not(:has(.toast-action)) { padding-right: 16px; }
 .toast.has-art { padding-left: 8px; }
+.toast.has-mark { padding-left: 12px; gap: 10px; }
+.toast-mark { display: inline-flex; flex-shrink: 0; color: var(--accent-bright); }
+.toast-mark .ic { width: 18px; height: 18px; }
+html[data-theme="daylight"] .toast-mark { color: var(--accent); }
 .toast-art {
   width: 32px;
   height: 32px;
@@ -7466,18 +7470,11 @@ body.is-controlling #imm-codec-badge { display: none !important; }
   color: var(--ink-1);
   font: inherit;
   text-align: left;
-  cursor: pointer;
-  transition: background var(--t-fast) ease, color var(--t-fast) ease;
 }
-button.connect-row:hover,
-button.connect-row:focus-visible { background: var(--shade); color: var(--ink); outline: none; }
-.connect-row.is-static { cursor: default; }
 .connect-row.is-offline .connect-row-name { color: var(--ink-2); }
 .connect-row.is-offline .connect-row-icon,
 .connect-row.is-offline .connect-check { opacity: 0.6; }
-.connect-row.is-choice { flex-direction: column; align-items: stretch; gap: 8px; cursor: default; }
-.connect-row-main { display: flex; align-items: flex-start; gap: 12px; }
-.connect-row-actions { display: flex; flex-wrap: wrap; gap: 6px; padding-left: 32px; }
+.connect-row-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .connect-row-icon { flex-shrink: 0; width: 20px; height: 20px; margin-top: -1px; color: var(--ink-3); }
 .connect-row.is-active .connect-row-icon { color: var(--accent-bright); }
 .connect-row-text { display: flex; flex: 1 1 auto; flex-direction: column; gap: 2px; min-width: 0; }
@@ -7500,16 +7497,15 @@ button.connect-row:focus-visible { background: var(--shade); color: var(--ink); 
   white-space: nowrap;
 }
 .connect-row-hint { font-size: 12px; font-weight: 400; line-height: 1.3; color: var(--ink-3); }
-.connect-row-hint.is-action { font-weight: 560; color: var(--accent-bright); }
-html[data-theme="daylight"] .connect-row-hint.is-action { color: var(--accent); }
 .connect-badge {
   flex-shrink: 0;
-  padding: 1px 7px;
+  padding: 2px 8px;
   border-radius: 999px;
-  background: var(--glass);
-  font-size: 10.5px;
+  background: var(--glass-hover);
+  font-size: 11.5px;
   font-weight: 560;
-  color: var(--ink-3);
+  line-height: 1.3;
+  color: var(--ink-2);
 }
 .connect-check { flex-shrink: 0; width: 16px; height: 16px; margin-top: 1px; color: var(--accent-bright); }
 html[data-theme="daylight"] .connect-check { color: var(--accent); }
@@ -7552,6 +7548,15 @@ html[data-theme="daylight"] .connect-check { color: var(--accent); }
   transform: translateX(-50%);
 }
 .connect-strip[hidden] { display: none; }
+@media (min-width: 769px) {
+  body.is-controlling .toast-host,
+  body:has(#connect-autoplay:not([hidden])) .toast-host {
+    right: max(calc(var(--dock-gap) + 8px), calc((100vw - var(--sidebar-cur-w) - min(var(--dock-w), 100vw - var(--sidebar-cur-w) - 48px)) / 2));
+    bottom: calc(var(--dock-gap) + var(--dock-h) + 62px);
+  }
+  body.is-controlling:has(#connect-autoplay:not([hidden])) .toast-host { bottom: calc(var(--dock-gap) + var(--dock-h) + 112px); }
+  body.queue-open.is-controlling .toast-host { right: min(436px, calc(100vw - 20px)); }
+}
 .connect-strip.is-ask { bottom: calc(var(--dock-gap) + var(--dock-h) + 60px); }
 #connect-banner[hidden] + .connect-strip.is-ask { bottom: calc(var(--dock-gap) + var(--dock-h) + 10px); }
 .connect-strip-open {
@@ -7564,13 +7569,13 @@ html[data-theme="daylight"] .connect-check { color: var(--accent); }
   border: 0;
   border-radius: 10px;
   background: transparent;
-  color: var(--accent-bright);
+  color: var(--ink);
   font-size: 13px;
   font-weight: 620;
   cursor: pointer;
 }
-html[data-theme="daylight"] .connect-strip-open { color: var(--accent); }
-.connect-strip-open .ic { flex-shrink: 0; width: 18px; height: 18px; }
+.connect-strip-open .ic { flex-shrink: 0; width: 18px; height: 18px; color: var(--accent-bright); }
+html[data-theme="daylight"] .connect-strip-open .ic { color: var(--accent); }
 .connect-strip-open span { min-width: 0; line-height: 1.3; text-align: left; overflow-wrap: anywhere; }
 .connect-strip-open { height: auto; min-height: 32px; padding-block: 4px; }
 .connect-strip-open:hover,
