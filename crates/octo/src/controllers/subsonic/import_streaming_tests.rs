@@ -141,12 +141,17 @@ async fn rig_with_duration(known: bool) -> Rig {
     };
     let imported = state
         .imports
-        .add_file("alice", "Road trip.csv", csv.as_bytes())
+        .add_file(
+            "alice",
+            "Road trip.csv",
+            csv.as_bytes(),
+            octo_core::i18n::Lang::En,
+        )
         .await;
-    assert!(imported.ok, "{}", imported.message);
+    assert!(imported.ok, "{}", imported.message(octo_core::i18n::Lang::En));
     let import_id = imported.list_id.unwrap();
     assert!(state.imports.set_streaming("alice", &import_id, true).ok);
-    let playlist_id = state.imports.overview("alice").lists[0]
+    let playlist_id = state.imports.overview("alice", octo_core::i18n::Lang::En).lists[0]
         .streaming_playlist_id
         .clone()
         .unwrap();
@@ -223,7 +228,14 @@ async fn import_streaming_standard_clients_get_all_entries_in_order_as_json_and_
     .await;
     assert_eq!(posted.envelope()["playlist"]["songCount"], 3);
     assert!(r.state.acquisition_tracker.all().is_empty());
-    assert_eq!(r.state.imports.overview("alice").trickle.queued, 0);
+    assert_eq!(
+        r.state
+            .imports
+            .overview("alice", octo_core::i18n::Lang::En)
+            .trickle
+            .queued,
+        0
+    );
     assert!(
         r.streams.stream_calls().is_empty(),
         "listing never resolves a stream"
@@ -389,7 +401,14 @@ async fn import_streaming_unknown_duration_is_left_out_for_other_clients() {
     let stream = get(&r.app, &format!("/rest/stream.view?{auth}&id={}", r.preview)).await;
     assert_eq!(stream.body.as_ref(), b"preview audio");
     assert!(r.state.acquisition_tracker.all().is_empty());
-    assert_eq!(r.state.imports.overview("alice").trickle.queued, 0);
+    assert_eq!(
+        r.state
+            .imports
+            .overview("alice", octo_core::i18n::Lang::En)
+            .trickle
+            .queued,
+        0
+    );
 }
 
 #[tokio::test]
@@ -885,4 +904,65 @@ async fn import_streaming_a_list_kept_in_navidrome_too_is_listed_once() {
         .text();
     assert!(xml.contains(&r.playlist_id), "{xml}");
     assert!(!xml.contains(r#"id="nd-list""#), "{xml}");
+}
+
+/// Fails without the change: the `oi` playlist's description was English in every language and
+/// its answer named no language (PLAN §4.14b B4, §4.14f "Route test").
+#[tokio::test]
+async fn an_oi_playlist_says_its_description_in_the_language_asked_for() {
+    let r = rig().await;
+    let uri = format!("/rest/getPlaylist?{AUTH}&f=json&id={}", r.playlist_id);
+    let english = send(
+        &r.app,
+        Method::GET,
+        &uri,
+        &[("x-octo-language", "en")],
+        Body::empty(),
+    )
+    .await;
+    let english_comment = english.envelope()["playlist"]["comment"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(english.header("content-language"), Some("en"));
+    let russian = send(
+        &r.app,
+        Method::GET,
+        &uri,
+        &[("x-octo-language", "ru")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(russian.header("content-language"), Some("ru"));
+    assert!(
+        russian
+            .header("vary")
+            .is_some_and(|vary| vary.to_ascii_lowercase().contains("x-octo-language"))
+    );
+    let comment = russian.envelope()["playlist"]["comment"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        comment.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)),
+        "{comment}"
+    );
+    assert_eq!(
+        octo_core::i18n::latin_left(&comment, &octo_core::i18n::brands()),
+        None,
+        "{comment}"
+    );
+    let pseudo = send(
+        &r.app,
+        Method::GET,
+        &uri,
+        &[("x-octo-language", "qps")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(pseudo.header("content-language"), Some("qps"));
+    assert_ne!(
+        pseudo.envelope()["playlist"]["comment"].as_str().unwrap(),
+        english_comment
+    );
 }

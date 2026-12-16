@@ -472,9 +472,10 @@ async fn a_failed_flac_request_asked_again_as_mp3_is_tried_again() {
             decided: None,
             note: String::new(),
             library_song_id: None,
-            failure: Some("No real FLAC copy found".into()),
+            failure: Some(octo_core::family::failure::FailureKind::NoRealFlac.into()),
             outcome: None,
             fix: None,
+            title_facts: None,
         },
         Utc::now(),
     );
@@ -726,6 +727,7 @@ async fn a_removed_members_waiting_requests_are_canceled_and_cannot_be_approved(
             failure: None,
             outcome: None,
             fix: None,
+            title_facts: None,
         },
         Utc::now(),
     );
@@ -839,12 +841,14 @@ async fn turning_family_on_probes_links_and_both_pages_show_them() {
     let members = w.state.family_pool_service.members_root();
     assert_eq!(
         message,
-        crate::services::family::members_place::link_hint(&members).message
+        crate::services::family::members_place::link_hint(&members).message(octo_core::i18n::Lang::En)
     );
     assert!(message.ends_with("Family works either way."), "{message}");
     assert_eq!(
         session["linksFix"],
-        crate::services::family::members_place::link_hint(&members).fix
+        crate::services::family::members_place::link_hint(&members)
+            .fix
+            .render(octo_core::i18n::Lang::En)
     );
     let summary = w
         .send(Method::GET, "/api/admin/family", Some(&admin), None)

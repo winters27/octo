@@ -16,12 +16,15 @@ use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{get, post};
+use octo_core::i18n::words::Words;
+use octo_core::key;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Web, body_as, family_error, no_content, ok, refusal, require_on};
+use super::{Web, no_content, ok, require_on};
 use crate::app::AppState;
 use crate::http::routes::RouteSet;
+use crate::middleware::language::RequestLanguage;
 use crate::services::family::handover::MAX_BOX;
 use crate::services::family::public_address::{self, LinkBases};
 
@@ -62,7 +65,7 @@ pub fn start_json(state: &AppState, user: &str, origin: &str) -> Value {
 
 /// `POST /api/family/signin/start`.
 pub async fn start(State(state): State<AppState>, web: Web) -> Response {
-    if let Err(res) = require_on(&state) {
+    if let Err(res) = require_on(&state, web.lang) {
         return res;
     }
     let signed = match web.signed(&state).await {
@@ -82,15 +85,18 @@ pub struct RedeemBody {
 
 /// `POST /api/family/signin/redeem`: open. Answers `{id}`.
 pub async fn redeem(State(state): State<AppState>, web: Web, body: Bytes) -> Response {
-    if let Err(res) = require_on(&state) {
+    if let Err(res) = require_on(&state, web.lang) {
         return res;
     }
-    let request: RedeemBody = match body_as(&body) {
+    let request: RedeemBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
     if request.token.trim().is_empty() {
-        return refusal(StatusCode::BAD_REQUEST, "Scan the code again.");
+        return web.refuse(
+            StatusCode::BAD_REQUEST,
+            Words::new(key!("family.page.handover.scan_again")),
+        );
     }
     match state.family.handover.redeem(
         &web.peer.to_string(),
@@ -99,13 +105,17 @@ pub async fn redeem(State(state): State<AppState>, web: Web, body: Bytes) -> Res
         &request.platform,
     ) {
         Ok(id) => ok(&json!({ "id": id })),
-        Err(e) => family_error(&e),
+        Err(e) => web.failure(&e),
     }
 }
 
 /// `GET /api/family/signin/redeem/{id}`: open. `{state, box?}`; the box is handed out once.
-pub async fn fetch(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    if let Err(res) = require_on(&state) {
+pub async fn fetch(
+    State(state): State<AppState>,
+    asked: RequestLanguage,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(res) = require_on(&state, asked.lang) {
         return res;
     }
     ok(&json!(state.family.handover.fetch(&id)))
@@ -113,7 +123,7 @@ pub async fn fetch(State(state): State<AppState>, Path(id): Path<String>) -> Res
 
 /// `GET /api/family/signin/{token}/pending`: the new device waiting for an answer, or 204.
 pub async fn pending(State(state): State<AppState>, web: Web, Path(token): Path<String>) -> Response {
-    if let Err(res) = require_on(&state) {
+    if let Err(res) = require_on(&state, web.lang) {
         return res;
     }
     let signed = match web.signed(&state).await {
@@ -123,7 +133,7 @@ pub async fn pending(State(state): State<AppState>, web: Web, Path(token): Path<
     match state.family.handover.pending(signed.user(), &token) {
         Ok(Some(pending)) => ok(&json!(pending)),
         Ok(None) => no_content(),
-        Err(e) => family_error(&e),
+        Err(e) => web.failure(&e),
     }
 }
 
@@ -140,23 +150,26 @@ pub async fn decide(
     Path(token): Path<String>,
     body: Bytes,
 ) -> Response {
-    if let Err(res) = require_on(&state) {
+    if let Err(res) = require_on(&state, web.lang) {
         return res;
     }
     let signed = match web.signed(&state).await {
         Ok(signed) => signed,
         Err(res) => return res,
     };
-    let request: DecideBody = match body_as(&body) {
+    let request: DecideBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
     let Some(allow) = request.allow else {
-        return refusal(StatusCode::BAD_REQUEST, "Say allow true or false.");
+        return web.refuse(
+            StatusCode::BAD_REQUEST,
+            Words::new(key!("family.page.handover.say_allow")),
+        );
     };
     match state.family.handover.decide(signed.user(), &token, allow) {
         Ok(decided) => ok(&json!({ "state": decided })),
-        Err(e) => family_error(&e),
+        Err(e) => web.failure(&e),
     }
 }
 
@@ -174,14 +187,14 @@ pub async fn put_box(
     Path(token): Path<String>,
     body: Bytes,
 ) -> Response {
-    if let Err(res) = require_on(&state) {
+    if let Err(res) = require_on(&state, web.lang) {
         return res;
     }
     let signed = match web.signed(&state).await {
         Ok(signed) => signed,
         Err(res) => return res,
     };
-    let request: BoxBody = match body_as(&body) {
+    let request: BoxBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
@@ -191,6 +204,6 @@ pub async fn put_box(
         .put_box(signed.user(), &token, &request.sealed)
     {
         Ok(()) => no_content(),
-        Err(e) => family_error(&e),
+        Err(e) => web.failure(&e),
     }
 }

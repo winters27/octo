@@ -20,6 +20,9 @@ use octo_core::common::dotnet::eq_ignore_case;
 use octo_core::family::abilities::RequestQuality;
 use octo_core::family::device::{ClientOrigin, NetworkPlace, client_origin};
 use octo_core::family::request::RequestKind;
+use octo_core::i18n::Lang;
+use octo_core::i18n::words::Words;
+use octo_core::key;
 use octo_subsonic::subsonic_response_builder::{
     SUBSONIC_NAMESPACE, SUBSONIC_VERSION, SubsonicReply, json_shape_to_xml,
 };
@@ -34,6 +37,7 @@ use crate::http::routes::RouteSet;
 use crate::middleware::client_address::forwarded_for;
 use crate::middleware::family_gate::{GateReading, Unverified};
 use crate::middleware::forwarded::RequestScheme;
+use crate::middleware::language::{RequestLanguage, with_content_language};
 use crate::services::family::family_service::{Actor, FamilyError, NewRequest, quality_json};
 use crate::services::family::{FamilyCaller, FamilyService};
 
@@ -206,26 +210,49 @@ pub fn octo_reply(state: &AppState, format: &str, key: Option<(&str, &Value)>) -
     SubsonicReply::xml(&envelope).into_response()
 }
 
-fn error(state: &AppState, format: &str, code: i32, message: &str) -> Response {
-    state
+/// [`octo_reply`] whose value carries words in `lang`.
+pub fn octo_reply_in(state: &AppState, format: &str, key: Option<(&str, &Value)>, lang: Lang) -> Response {
+    with_content_language(octo_reply(state, format, key), lang)
+}
+
+/// A Subsonic error whose message is `words` in `lang`.
+fn error(state: &AppState, format: &str, code: i32, words: Words, lang: Lang) -> Response {
+    let reply = state
         .subsonic_response_builder
-        .create_error(format, code, message)
-        .into_response()
+        .create_error(format, code, &words.render(lang))
+        .into_response();
+    with_content_language(reply, lang)
 }
 
-fn family_failure(state: &AppState, format: &str, e: &FamilyError) -> Response {
-    error(state, format, e.subsonic_code(), e.message())
+fn family_failure(state: &AppState, format: &str, e: &FamilyError, lang: Lang) -> Response {
+    error(state, format, e.subsonic_code(), e.words().clone(), lang)
 }
 
-/// One `octoFamily` call: its parameters, its caller and the format to answer in.
+/// One `octoFamily` call: its parameters, its caller, the format and the language to answer in.
 struct FamilyCall {
     call: SubsonicCall,
     caller: FamilyCaller,
     format: String,
     origin: String,
+    lang: Lang,
 }
 
 impl FamilyCall {
+    /// A Subsonic error whose message is `words` in the call's language.
+    fn error(&self, state: &AppState, code: i32, words: Words) -> Response {
+        error(state, &self.format, code, words, self.lang)
+    }
+
+    /// A family error as a Subsonic error, in the call's language.
+    fn failure(&self, state: &AppState, e: &FamilyError) -> Response {
+        family_failure(state, &self.format, e, self.lang)
+    }
+
+    /// An ok answer carrying words in the call's language.
+    fn reply_in(&self, state: &AppState, key: Option<(&str, &Value)>) -> Response {
+        octo_reply_in(state, &self.format, key, self.lang)
+    }
+
     fn actor(&self) -> Actor {
         Actor {
             user: self.caller.user.clone(),
@@ -267,6 +294,8 @@ async fn begin(state: &AppState, req: Request) -> Result<FamilyCall, Response> {
     }
     let reading = GateReading::of(req.extensions()).cloned();
     let origin = origin_of(&req);
+    let language = RequestLanguage::of(req.extensions());
+    let lang = language.lang;
     let call = SubsonicCall::read(state, req).await?;
     let format = format_of(&call);
     // Only the gate checks who is asking, with exactly the sign-in it read: a member's against
@@ -278,25 +307,42 @@ async fn begin(state: &AppState, req: Request) -> Result<FamilyCall, Response> {
     let caller = match verified {
         Ok(verified) => verified.caller().clone(),
         Err(Unverified::Missing) => {
-            return Err(error(state, &format, 10, "Required parameter is missing: u"));
+            return Err(error(
+                state,
+                &format,
+                10,
+                Words::new(key!("family.subsonic.missing_param")).arg("param", "u"),
+                lang,
+            ));
         }
         Err(Unverified::Refused) => {
-            return Err(error(state, &format, 40, "Wrong username or password"));
+            return Err(error(
+                state,
+                &format,
+                40,
+                Words::new(key!("family.web.wrong_sign_in")),
+                lang,
+            ));
         }
         Err(Unverified::Unreachable) => {
             return Err(error(
                 state,
                 &format,
                 0,
-                "Octo can't reach Navidrome to check who is asking",
+                Words::new(key!("family.subsonic.navidrome_unreachable")),
+                lang,
             ));
         }
     };
+    if language.explicit {
+        state.family_store.remember_language(&caller.user, lang);
+    }
     Ok(FamilyCall {
         call,
         caller,
         format,
         origin,
+        lang,
     })
 }
 
@@ -307,6 +353,11 @@ macro_rules! started {
             Err(res) => return res,
         }
     };
+}
+
+/// A required parameter that was left out, by its name.
+fn missing(param: &'static str) -> Words {
+    Words::new(key!("family.subsonic.missing_param")).arg("param", param)
 }
 
 /// Whether the caller manages the family from where they are now.
@@ -333,12 +384,12 @@ pub async fn get_family(State(state): State<AppState>, req: Request) -> Response
     );
     let mut family = json!({ "me": me });
     if manages_here(&state, &call)
-        && let Some(manager) = state.family.manager_json(&state, &call.actor())
+        && let Some(manager) = state.family.manager_json(&state, &call.actor(), call.lang)
         && let Value::Object(map) = &mut family
     {
         map.insert("manager".into(), manager);
     }
-    octo_reply(&state, &call.format, Some(("family", &family)))
+    call.reply_in(&state, Some(("family", &family)))
 }
 
 /// `setFamilyQuality`: the account's home and away quality (either may be left out).
@@ -349,7 +400,7 @@ pub async fn set_family_quality(State(state): State<AppState>, req: Request) -> 
         quality_choice(call.call.param_opt("away")),
     ) {
         (Ok(home), Ok(away)) => (home, away),
-        (Err(words), _) | (_, Err(words)) => return error(&state, &call.format, 10, words),
+        (Err(words), _) | (_, Err(words)) => return call.error(&state, 10, words),
     };
     let preference = set_preference(&state, &call.caller.user, home, away);
     let quality = quality_json(
@@ -364,10 +415,10 @@ pub async fn set_family_device_quality(State(state): State<AppState>, req: Reque
     let call = started!(state, req);
     let id = call.param("id");
     if id.is_empty() {
-        return error(&state, &call.format, 10, "Required parameter is missing: id");
+        return call.error(&state, 10, missing("id"));
     }
     let Some(mode) = quality_mode(call.param("mode")) else {
-        return error(&state, &call.format, 10, "Choose mode Account or App.");
+        return call.error(&state, 10, Words::new(key!("family.app.choose_mode")));
     };
     match state
         .family
@@ -379,7 +430,7 @@ pub async fn set_family_device_quality(State(state): State<AppState>, req: Reque
                 .device_json(&state, &device, call.caller.device_id.as_deref());
             octo_reply(&state, &call.format, Some(("device", &device)))
         }
-        Err(e) => family_failure(&state, &call.format, &e),
+        Err(e) => call.failure(&state, &e),
     }
 }
 
@@ -388,30 +439,21 @@ pub async fn get_family_requests(State(state): State<AppState>, req: Request) ->
     let call = started!(state, req);
     let all = call.flag("all");
     if all && !approves_here(&state, &call) {
-        return error(
-            &state,
-            &call.format,
-            50,
-            "Only people who approve requests can see everyone's.",
-        );
+        return call.error(&state, 50, Words::new(key!("family.app.approvers_see_all")));
     }
     let filter = match call.param("state") {
         "" => None,
         text => match request_state(text) {
             Some(found) => Some(found),
-            None => return error(&state, &call.format, 10, "Unknown request state."),
+            None => return call.error(&state, 10, Words::new(key!("family.app.unknown_state"))),
         },
     };
     let user = (!all).then(|| call.caller.user.clone());
     let list: Vec<Value> = FamilyService::requests(&state, user.as_deref(), filter)
         .iter()
-        .map(|r| FamilyService::request_json(&state, r))
+        .map(|r| FamilyService::request_json(&state, r, call.lang))
         .collect();
-    octo_reply(
-        &state,
-        &call.format,
-        Some(("familyRequests", &json!({ "request": list }))),
-    )
+    call.reply_in(&state, Some(("familyRequests", &json!({ "request": list }))))
 }
 
 /// Reads a request kind by name, any case.
@@ -429,24 +471,24 @@ fn request_kind(text: &str) -> Option<RequestKind> {
 pub async fn request_copy(State(state): State<AppState>, req: Request) -> Response {
     let call = started!(state, req);
     if !call.caller.managed {
-        return error(&state, &call.format, 50, "Requests are for family members.");
+        return call.error(&state, 50, Words::new(key!("family.app.requests_members_only")));
     }
     let id = call.param("id");
     if id.is_empty() {
-        return error(&state, &call.format, 10, "Required parameter is missing: id");
+        return call.error(&state, 10, missing("id"));
     }
     let quality = match call.param("quality") {
         "" => RequestQuality::Best,
         text => match RequestQuality::parse(text) {
             Some(quality) => quality,
-            None => return error(&state, &call.format, 10, "Choose quality Best, Flac or Mp3."),
+            None => return call.error(&state, 10, Words::new(key!("family.app.choose_quality"))),
         },
     };
     let kind = match call.param("kind") {
         "" => None,
         text => match request_kind(text) {
             Some(kind) => Some(kind),
-            None => return error(&state, &call.format, 10, "Unknown request kind."),
+            None => return call.error(&state, 10, Words::new(key!("family.app.unknown_kind"))),
         },
     };
     let hooks = state.family.hooks(&state);
@@ -461,10 +503,10 @@ pub async fn request_copy(State(state): State<AppState>, req: Request) -> Respon
         .await
     {
         Ok(made) => {
-            let value = FamilyService::request_json(&state, &made);
-            octo_reply(&state, &call.format, Some(("familyRequest", &value)))
+            let value = FamilyService::request_json(&state, &made, call.lang);
+            call.reply_in(&state, Some(("familyRequest", &value)))
         }
-        Err(e) => family_failure(&state, &call.format, &e),
+        Err(e) => call.failure(&state, &e),
     }
 }
 
@@ -473,7 +515,7 @@ pub async fn cancel_family_request(State(state): State<AppState>, req: Request) 
     let call = started!(state, req);
     let id = call.param("id");
     if id.is_empty() {
-        return error(&state, &call.format, 10, "Required parameter is missing: id");
+        return call.error(&state, 10, missing("id"));
     }
     match state
         .family
@@ -483,10 +525,10 @@ pub async fn cancel_family_request(State(state): State<AppState>, req: Request) 
         .await
     {
         Ok(request) => {
-            let value = FamilyService::request_json(&state, &request);
-            octo_reply(&state, &call.format, Some(("familyRequest", &value)))
+            let value = FamilyService::request_json(&state, &request, call.lang);
+            call.reply_in(&state, Some(("familyRequest", &value)))
         }
-        Err(e) => family_failure(&state, &call.format, &e),
+        Err(e) => call.failure(&state, &e),
     }
 }
 
@@ -494,21 +536,11 @@ pub async fn cancel_family_request(State(state): State<AppState>, req: Request) 
 pub async fn decide_family_request(State(state): State<AppState>, req: Request) -> Response {
     let call = started!(state, req);
     if !approves_here(&state, &call) {
-        return error(
-            &state,
-            &call.format,
-            50,
-            "Only people who approve requests can do that.",
-        );
+        return call.error(&state, 50, Words::new(key!("family.web.not_an_approver")));
     }
     let id = call.param("id");
     if id.is_empty() || call.param("approve").is_empty() {
-        return error(
-            &state,
-            &call.format,
-            10,
-            "Required parameter is missing: id or approve",
-        );
+        return call.error(&state, 10, Words::new(key!("family.app.missing_id_or_approve")));
     }
     let approve = call.flag("approve");
     match state
@@ -519,10 +551,10 @@ pub async fn decide_family_request(State(state): State<AppState>, req: Request) 
         .await
     {
         Ok(request) => {
-            let value = FamilyService::request_json(&state, &request);
-            octo_reply(&state, &call.format, Some(("familyRequest", &value)))
+            let value = FamilyService::request_json(&state, &request, call.lang);
+            call.reply_in(&state, Some(("familyRequest", &value)))
         }
-        Err(e) => family_failure(&state, &call.format, &e),
+        Err(e) => call.failure(&state, &e),
     }
 }
 
@@ -531,12 +563,7 @@ pub async fn get_family_devices(State(state): State<AppState>, req: Request) -> 
     let call = started!(state, req);
     let all = call.flag("all");
     if all && !manages_here(&state, &call) {
-        return error(
-            &state,
-            &call.format,
-            50,
-            "Only people who manage the family can see everyone's devices.",
-        );
+        return call.error(&state, 50, Words::new(key!("family.app.managers_see_devices")));
     }
     let devices = if all {
         FamilyService::all_devices(&state)
@@ -564,12 +591,12 @@ pub async fn forget_family_device(State(state): State<AppState>, req: Request) -
     let call = started!(state, req);
     let id = call.param("id");
     if id.is_empty() {
-        return error(&state, &call.format, 10, "Required parameter is missing: id");
+        return call.error(&state, 10, missing("id"));
     }
     let manager = manages_here(&state, &call);
     match state.family.forget_device(&state, &call.actor(), id, manager) {
         Ok(()) => octo_reply(&state, &call.format, None),
-        Err(e) => family_failure(&state, &call.format, &e),
+        Err(e) => call.failure(&state, &e),
     }
 }
 
@@ -592,12 +619,7 @@ pub async fn change_family_password(State(state): State<AppState>, req: Request)
     let from = origin_of_client(&state, &req);
     let call = started!(state, req);
     if !call.caller.managed {
-        return error(
-            &state,
-            &call.format,
-            50,
-            "Change this account's password in Navidrome.",
-        );
+        return call.error(&state, 50, Words::new(key!("family.app.password_in_navidrome")));
     }
     let keys = state.family_bridge.try_keys(
         &from.address,
@@ -617,7 +639,7 @@ pub async fn change_family_password(State(state): State<AppState>, req: Request)
         .await
     {
         Ok(()) => octo_reply(&state, &call.format, None),
-        Err(e) => family_failure(&state, &call.format, &e),
+        Err(e) => call.failure(&state, &e),
     }
 }
 
@@ -625,16 +647,11 @@ pub async fn change_family_password(State(state): State<AppState>, req: Request)
 pub async fn remove_from_my_library(State(state): State<AppState>, req: Request) -> Response {
     let call = started!(state, req);
     if !call.caller.managed {
-        return error(
-            &state,
-            &call.format,
-            50,
-            "Only family members have a library of their own.",
-        );
+        return call.error(&state, 50, Words::new(key!("family.library.members_only")));
     }
     let id = call.param("id");
     if id.is_empty() {
-        return error(&state, &call.format, 10, "Required parameter is missing: id");
+        return call.error(&state, 10, missing("id"));
     }
     match state
         .family
@@ -644,7 +661,7 @@ pub async fn remove_from_my_library(State(state): State<AppState>, req: Request)
         .await
     {
         Ok(()) => octo_reply(&state, &call.format, None),
-        Err(e) => family_failure(&state, &call.format, &e),
+        Err(e) => call.failure(&state, &e),
     }
 }
 
@@ -653,24 +670,18 @@ pub async fn create_family_playlist(State(state): State<AppState>, req: Request)
     let call = started!(state, req);
     let name = call.param("name");
     if name.is_empty() {
-        return error(&state, &call.format, 10, "Required parameter is missing: name");
+        return call.error(&state, 10, missing("name"));
     }
     if !FamilyService::abilities_of(&state, &call.caller.user).family_playlists_edit {
-        return error(
+        return call.error(
             &state,
-            &call.format,
             50,
-            "Family playlists cannot be changed from this account.",
+            Words::new(key!("family.app.playlists_not_from_account")),
         );
     }
     let approve = call.flag("approveAdditions");
     if approve && !manages_here(&state, &call) {
-        return error(
-            &state,
-            &call.format,
-            50,
-            "Only people who manage the family can ask for approval of additions.",
-        );
+        return call.error(&state, 50, Words::new(key!("family.app.managers_ask_approval")));
     }
     match state
         .family
@@ -694,7 +705,7 @@ pub async fn create_family_playlist(State(state): State<AppState>, req: Request)
             });
             octo_reply(&state, &call.format, Some(("playlist", &node)))
         }
-        Err(e) => family_failure(&state, &call.format, &e),
+        Err(e) => call.failure(&state, &e),
     }
 }
 
@@ -737,7 +748,7 @@ pub async fn get_family_sign_in_pending(State(state): State<AppState>, req: Requ
             &call.format,
             Some(("familySignInPending", &json!(pending))),
         ),
-        Err(e) => family_failure(&state, &call.format, &e),
+        Err(e) => call.failure(&state, &e),
     }
 }
 
@@ -755,7 +766,7 @@ pub async fn decide_family_sign_in(State(state): State<AppState>, req: Request) 
             &call.format,
             Some(("familySignInDecided", &json!({ "state": decided }))),
         ),
-        Err(e) => family_failure(&state, &call.format, &e),
+        Err(e) => call.failure(&state, &e),
     }
 }
 
@@ -768,7 +779,7 @@ pub async fn put_family_sign_in_box(State(state): State<AppState>, req: Request)
         .put_box(&call.caller.user, call.param("token"), call.call.param("box"))
     {
         Ok(()) => octo_reply(&state, &call.format, None),
-        Err(e) => family_failure(&state, &call.format, &e),
+        Err(e) => call.failure(&state, &e),
     }
 }
 
@@ -779,6 +790,7 @@ pub async fn redeem_family_sign_in(State(state): State<AppState>, req: Request) 
         return crate::http::catch_all::catch_all(State(state.clone()), req).await;
     }
     let from = origin_of_client(&state, &req);
+    let lang = RequestLanguage::of(req.extensions()).lang;
     let call = match SubsonicCall::read(&state, req).await {
         Ok(call) => call,
         Err(res) => return res,
@@ -786,7 +798,7 @@ pub async fn redeem_family_sign_in(State(state): State<AppState>, req: Request) 
     let format = format_of(&call);
     let token = call.param("token").trim();
     if token.is_empty() {
-        return error(&state, &format, 10, "Required parameter is missing: token");
+        return error(&state, &format, 10, missing("token"), lang);
     }
     match state.family.handover.redeem(
         &from.peer.to_string(),
@@ -799,8 +811,8 @@ pub async fn redeem_family_sign_in(State(state): State<AppState>, req: Request) 
             &format,
             Some(("familySignInRedeemed", &json!({ "id": id }))),
         ),
-        Err(FamilyError::Refused(message)) => error(&state, &format, 40, &message),
-        Err(e) => family_failure(&state, &format, &e),
+        Err(FamilyError::Refused(words)) => error(&state, &format, 40, words, lang),
+        Err(e) => family_failure(&state, &format, &e, lang),
     }
 }
 
@@ -859,8 +871,9 @@ mod tests {
                 mismatch: None,
                 song_id: Some("song-7".into()),
             }),
+            title_facts: None,
         };
-        let value = req.api_json("Alex");
+        let value = req.api_json("Alex", Lang::En);
         assert_eq!(value["kind"], "Fix");
         assert_eq!(value["fix"]["issue"], "instrumental");
         assert_eq!(value["fix"]["songId"], "song-7");

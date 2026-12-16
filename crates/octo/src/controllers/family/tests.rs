@@ -17,6 +17,9 @@ use http_body_util::BodyExt;
 use octo_core::family::abilities::{Preset, RequestQuality};
 use octo_core::family::device::{Device, NetworkPlace};
 use octo_core::family::request::{FamilyRequest, RequestKind, RequestState};
+use octo_core::i18n::Lang;
+use octo_core::i18n::words::Words;
+use octo_core::key;
 use octo_core::settings::{AppSettings, FamilySettings, SubsonicSettings};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -58,6 +61,12 @@ mod family_flow_tests;
 
 #[path = "brand_marks_tests.rs"]
 mod brand_marks_tests;
+
+#[path = "language_tests.rs"]
+mod language_tests;
+
+#[path = "route_words_tests.rs"]
+mod route_words_tests;
 
 const HOME: &str = "192.168.1.20";
 const AWAY: &str = "203.0.113.9";
@@ -162,7 +171,7 @@ struct FakeFolders {
 
 #[async_trait]
 impl PersonalFolders for FakeFolders {
-    async fn create(&self, username: &str) -> Result<String, String> {
+    async fn create(&self, username: &str) -> Result<String, Words> {
         self.calls.lock().push(format!("create {username}"));
         Ok(format!("/members/{username}"))
     }
@@ -197,9 +206,7 @@ struct FakeRequests {
 impl RequestService for FakeRequests {
     async fn create(&self, ask: NewRequest) -> Result<FamilyRequest, FamilyError> {
         if ask.target == "ext-refused" {
-            return Err(FamilyError::Refused(
-                "You have used all 10 of your requests this week.".into(),
-            ));
+            return Err(FamilyError::refused(key!("family.app.requests_members_only")));
         }
         Ok(self
             .store
@@ -211,11 +218,9 @@ impl RequestService for FakeRequests {
             .store
             .get(id)
             .filter(|r| r.username.eq_ignore_ascii_case(by))
-            .ok_or_else(|| FamilyError::NotFound("There is no such request.".into()))?;
+            .ok_or_else(no_such_request)?;
         if found.state != RequestState::Pending {
-            return Err(FamilyError::Refused(
-                "Only a waiting request can be canceled.".into(),
-            ));
+            return Err(FamilyError::refused(key!("family.request.only_waiting")));
         }
         Ok(self
             .store
@@ -241,7 +246,7 @@ impl RequestService for FakeRequests {
                 r.decided = Some(Utc::now());
                 r.note = note.to_string();
             })
-            .ok_or_else(|| FamilyError::NotFound("There is no such request.".into()))
+            .ok_or_else(no_such_request)
     }
 
     async fn retry_as_mp3(&self, id: &str, by: &str) -> Result<FamilyRequest, FamilyError> {
@@ -249,11 +254,15 @@ impl RequestService for FakeRequests {
             .store
             .get(id)
             .filter(|r| r.username.eq_ignore_ascii_case(by))
-            .ok_or_else(|| FamilyError::NotFound("There is no such request.".into()))?;
+            .ok_or_else(no_such_request)?;
         Ok(self
             .store
             .create(request(by, &failed.target, RequestQuality::Mp3), Utc::now()))
     }
+}
+
+fn no_such_request() -> FamilyError {
+    FamilyError::NotFound(Words::new(key!("family.request.no_such")))
 }
 
 fn request(user: &str, target: &str, quality: RequestQuality) -> FamilyRequest {
@@ -276,6 +285,7 @@ fn request(user: &str, target: &str, quality: RequestQuality) -> FamilyRequest {
         failure: None,
         outcome: None,
         fix: None,
+        title_facts: None,
     }
 }
 
@@ -312,9 +322,7 @@ impl RemoveFromMyLibrary for FakeLibrary {
 
     async fn remove(&self, _username: &str, song_id: &str) -> Result<(), FamilyError> {
         if song_id == "shared-1" {
-            return Err(FamilyError::Refused(
-                "That song is in the family library, not yours.".into(),
-            ));
+            return Err(FamilyError::refused(key!("family.library.shared_song")));
         }
         self.removed.lock().push(song_id.to_string());
         Ok(())
@@ -363,8 +371,8 @@ impl UnratedCount for FakeUnrated {
         Some(12)
     }
 
-    async fn mark_now(&self, _by: &str) -> Result<String, FamilyError> {
-        Ok("Octo is looking the songs up now.".into())
+    async fn mark_now(&self, _by: &str) -> Result<Words, FamilyError> {
+        Ok(Words::new(key!("family.kids.marking_started")))
     }
 }
 
@@ -691,8 +699,24 @@ impl Fam {
         body: Option<Value>,
         from: &str,
     ) -> Reply {
+        self.call_in(None, method, uri, cookie, body, from).await
+    }
+
+    /// The same, asking for answers in `language` when one is given.
+    async fn call_in(
+        &self,
+        language: Option<&str>,
+        method: Method,
+        uri: &str,
+        cookie: Option<&str>,
+        body: Option<Value>,
+        from: &str,
+    ) -> Reply {
         let write = !matches!(method, Method::GET | Method::HEAD);
         let mut headers: Vec<(&str, String)> = Vec::new();
+        if let Some(language) = language {
+            headers.push(("x-octo-language", language.to_string()));
+        }
         if let Some(cookie) = cookie {
             headers.push(("cookie", cookie.to_string()));
         }
@@ -1132,10 +1156,7 @@ async fn my_requests_lists_asks_and_cancels() {
         )
         .await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
-    assert_eq!(
-        refused.error(),
-        "You have used all 10 of your requests this week."
-    );
+    assert_eq!(refused.error(), "Requests are for family members.");
 
     let canceled = f
         .delete(&format!("/api/family/me/requests/{id}"), Some(&f.alex()), None)
@@ -2016,7 +2037,7 @@ async fn the_family_lists_and_tells_a_member_where_their_music_goes() {
     assert_eq!(sam["abilities"]["musicGoesTo"], json!("Own"));
 
     let alex = f.state.family_store.member("alex").expect("alex");
-    let full = f.state.family.member_full_json(&f.state, &alex);
+    let full = f.state.family.member_full_json(&f.state, &alex, Lang::En);
     assert_eq!(full["musicGoesTo"], json!("Shared"));
     assert_eq!(full["storageLimitGb"], json!(0));
     // The edit sheet still reads the limit kept for when their music goes back to their own.
@@ -2464,7 +2485,10 @@ async fn unrated_card_counts_and_starts_marking() {
     let mark = f
         .post("/api/family/unrated/mark", Some(&f.owner_cookie()), json!({}))
         .await;
-    assert_eq!(mark.json()["message"], "Octo is looking the songs up now.");
+    assert_eq!(
+        mark.json()["message"],
+        "Octo is looking the songs up now. When it is done, open Tags and genres in the dashboard and write the marks it found."
+    );
     assert_eq!(
         f.get("/api/family/unrated", Some(&f.alex())).await.status,
         StatusCode::FORBIDDEN
@@ -2863,7 +2887,7 @@ async fn remove_from_my_library_refuses_shared_songs() {
     assert_eq!(shared["error"]["code"], 50);
     assert_eq!(
         shared["error"]["message"],
-        "That song is in the family library, not yours."
+        "This song is in the shared library, so it cannot be removed from yours."
     );
     let owner = f.rest_as_owner("removeFromMyLibrary", "id=s1").await.subsonic();
     assert_eq!(owner["error"]["code"], 50);
@@ -4357,7 +4381,14 @@ async fn a_member_imports_a_file_and_a_pasted_list_from_the_family_page() {
         "{names:?}"
     );
     // The lists are Alex's own: Sam sees none of them.
-    assert_eq!(f.state.imports.overview("sam").lists.len(), 0);
+    assert_eq!(
+        f.state
+            .imports
+            .overview("sam", octo_core::i18n::Lang::En)
+            .lists
+            .len(),
+        0
+    );
 }
 
 #[tokio::test]
@@ -4382,7 +4413,13 @@ async fn the_family_page_refuses_imports_without_the_ability_or_outside_the_fami
         assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
         assert_eq!(reply.error(), "Importing playlists is off for this account.");
     }
-    assert!(f.state.imports.overview("alex").lists.is_empty());
+    assert!(
+        f.state
+            .imports
+            .overview("alex", octo_core::i18n::Lang::En)
+            .lists
+            .is_empty()
+    );
 
     // The owner imports from the dashboard, not here.
     let owner = f.get("/api/family/me/imports", Some(&f.owner_cookie())).await;
@@ -4404,7 +4441,13 @@ async fn the_family_page_refuses_imports_without_the_ability_or_outside_the_fami
     )
     .await;
     assert_eq!(bare.status, StatusCode::FORBIDDEN);
-    assert!(f.state.imports.overview("sam").lists.is_empty());
+    assert!(
+        f.state
+            .imports
+            .overview("sam", octo_core::i18n::Lang::En)
+            .lists
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -4790,9 +4833,7 @@ async fn only_a_family_member_may_leave_and_others_are_told_by_code() {
         .await;
     assert_eq!(
         direct,
-        Err(FamilyError::Refused(
-            "Only family members can leave. The owner can turn Family off on the server dashboard.".into()
-        ))
+        Err(FamilyError::refused(key!("family.members.leave_members_only")))
     );
     assert!(f.files.released.lock().is_empty());
     assert!(f.accounts.calls().is_empty());
@@ -5025,7 +5066,7 @@ async fn me_counts_the_lists_and_the_songs_that_cannot_play_yet() {
 struct HeldFiles {
     open: tokio::sync::Semaphore,
     released: Mutex<Vec<(String, FilesChoice)>>,
-    failure: Mutex<Option<String>>,
+    failure: Mutex<Option<Words>>,
 }
 
 impl HeldFiles {
@@ -5046,7 +5087,7 @@ impl MemberFiles for HeldFiles {
             .open
             .acquire()
             .await
-            .map_err(|_| FamilyError::Unavailable("closed".into()))?;
+            .map_err(|_| FamilyError::Unavailable(Words::new(key!("family.members.files_not_moved"))))?;
         match self.failure.lock().clone() {
             Some(words) => Err(FamilyError::Unavailable(words)),
             None => Ok(()),
@@ -5129,7 +5170,7 @@ async fn a_slow_removal_answers_working_and_finishes_in_the_background() {
 async fn a_removal_that_stops_keeps_the_member_says_why_and_can_be_tried_again() {
     let f = fam().await;
     let files = HeldFiles::new(true);
-    *files.failure.lock() = Some("Octo could not move their files: the disk is full".into());
+    *files.failure.lock() = Some(Words::new(key!("family.members.files_not_moved")));
     f.state.family.wire(&f.state, |hooks| hooks.files = files.clone());
     let body = json!({ "confirm": "alex", "files": "keep" });
 
@@ -5146,17 +5187,11 @@ async fn a_removal_that_stops_keeps_the_member_says_why_and_can_be_tried_again()
         "{}",
         stopped.body
     );
-    assert_eq!(
-        stopped.error(),
-        "Octo could not move their files: the disk is full"
-    );
+    assert_eq!(stopped.error(), "Octo could not move their files.");
     assert!(f.state.family_store.member("alex").is_some());
     let alex = listed(&f, "alex").await.expect("still in the family");
     assert_eq!(alex["removing"], false);
-    assert_eq!(
-        alex["removeProblem"],
-        "Octo could not move their files: the disk is full"
-    );
+    assert_eq!(alex["removeProblem"], "Octo could not move their files.");
 
     *files.failure.lock() = None;
     let retried = f

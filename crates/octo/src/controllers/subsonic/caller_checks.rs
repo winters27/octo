@@ -16,6 +16,7 @@ use octo_subsonic::xml::XElement;
 use super::media_convert::OutsideAsk;
 use crate::app::AppState;
 use crate::http::error::AppError;
+use crate::middleware::language::RequestLanguage;
 use crate::services::common::StarOnArrival;
 use crate::services::prefetch::convert_rules::OwnAsk;
 use crate::services::subsonic::{CredentialVerdict, IncomingRequest, RelayError, SubsonicProxyService};
@@ -37,6 +38,8 @@ pub(crate) struct SubsonicCall {
     /// The address the request came from as Octo worked it out (the person behind the trusted
     /// proxies, else the peer): the one the player keys use.
     pub address: Option<std::net::IpAddr>,
+    /// The language the client asked in (`X-Octo-Language`), as the language layer read it.
+    pub language: RequestLanguage,
 }
 
 impl SubsonicCall {
@@ -66,6 +69,7 @@ impl SubsonicCall {
             own_ask: parts.extensions.get::<OwnAsk>().cloned(),
             outside: OnceLock::new(),
             address,
+            language: RequestLanguage::of(&parts.extensions),
         }
     }
 
