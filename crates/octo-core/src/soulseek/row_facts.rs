@@ -58,9 +58,10 @@ pub enum ServeShape {
     /// Every field, and a `duration` on every song row Octo makes, 0 when no length is known:
     /// for an app that cannot start a song without a number there (Psysonic).
     NumericLength,
-    /// Every field, and an outside song's row carries a `path` and a `created` as every library
-    /// song's row does: for an app that files each song it lists under those two and stops when
-    /// one is missing (play:Sub, issue #219).
+    /// Every field, and Octo's own rows carry the keys a library row does even when they have
+    /// nothing to say: an outside song a `path` and a `created`, a song or album a `genre` (`""`
+    /// when none is known). For an app that files rows under those keys and stops when one is
+    /// missing (play:Sub, issue #219).
     FileFacts,
 }
 

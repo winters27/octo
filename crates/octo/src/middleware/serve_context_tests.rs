@@ -328,9 +328,10 @@ fn shapes_follow_navidromes_client_rules() {
     assert_eq!(context("play:Sub").song_shape(), ServeShape::FileFacts);
     assert_eq!(
         context("playSub_iPhone12Pro").album_shape(),
-        ServeShape::Full,
-        "file facts are songs only"
+        ServeShape::FileFacts,
+        "albums keep their keys too"
     );
+    assert_eq!(context("DSub").album_shape(), ServeShape::Legacy);
     assert_eq!(context("Amperfy").song_shape(), ServeShape::Full);
 }
 
@@ -338,6 +339,10 @@ fn shapes_follow_navidromes_client_rules() {
 fn play_sub_is_known_by_its_client_or_its_user_agent() {
     assert!(needs_file_facts("playSub_iPhone12Pro", ""));
     assert!(needs_file_facts("PLAY:SUB", ""));
+    assert!(
+        needs_file_facts("test,playSub_iPhone12Pro", ""),
+        "a repeated c reads as its values joined"
+    );
     assert!(needs_file_facts(
         "",
         "playSub/4087 CFNetwork/3896.200.61 Darwin/27.2.0"

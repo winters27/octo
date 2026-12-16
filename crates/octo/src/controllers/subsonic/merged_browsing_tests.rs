@@ -781,7 +781,7 @@ async fn get_album_marks_the_songs_the_library_does_not_hold() {
     );
     assert_eq!(rows["Two"].attribute("isExternal"), Some("true"));
     let path = rows["Two"].attribute("path").expect("a path");
-    assert!(path.contains("/Two.") && !path.contains("//"), "{path}");
+    assert!(path.contains(" Two.") && !path.contains("//"), "{path}");
     assert!(rows["Two"].attribute("created").is_some_and(|c| c.ends_with('Z')));
     let opened = fixture
         .json(&format!(
@@ -790,7 +790,7 @@ async fn get_album_marks_the_songs_the_library_does_not_hold() {
         .await;
     let song = &opened["subsonic-response"]["song"];
     assert!(
-        song["path"].as_str().is_some_and(|p| p.contains("/Two.")),
+        song["path"].as_str().is_some_and(|p| p.contains(" Two.")),
         "{song}"
     );
     assert!(song["created"].is_string(), "{song}");

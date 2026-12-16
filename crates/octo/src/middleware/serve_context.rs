@@ -127,10 +127,13 @@ impl ServeContext {
     }
 
     /// The shape album and artist rows take: legacy when the client's name is inside the legacy
-    /// list (a request naming no client counts), as Navidrome reads it.
+    /// list (a request naming no client counts), as Navidrome reads it; file facts for an app
+    /// that files albums by their genre too.
     pub fn album_shape(&self) -> ServeShape {
         if LEGACY_CLIENTS.contains(self.client.as_str()) {
             ServeShape::Legacy
+        } else if needs_file_facts(&self.client, &self.user_agent) {
+            ServeShape::FileFacts
         } else {
             ServeShape::Full
         }
@@ -161,14 +164,18 @@ pub(crate) fn needs_numeric_length(client: &str, user_agent: &str) -> bool {
 /// `playSub/` (issue #219).
 const FILE_FACTS_CLIENTS: &[&str] = &["play:sub", "playsub"];
 
-/// Whether the caller is one of [`FILE_FACTS_CLIENTS`]: its `c` starts with the name, or its
-/// User-Agent does, ignoring case.
+/// Whether the caller is one of [`FILE_FACTS_CLIENTS`]: one of its `c` values (a repeated key
+/// reads as its values joined with commas) starts with the name, or its User-Agent does,
+/// ignoring case.
 pub(crate) fn needs_file_facts(client: &str, user_agent: &str) -> bool {
-    let client = client.trim().to_lowercase();
     let user_agent = user_agent.trim().to_lowercase();
+    let clients: Vec<String> = client
+        .split(',')
+        .map(|value| value.trim().to_lowercase())
+        .collect();
     FILE_FACTS_CLIENTS
         .iter()
-        .any(|name| client.starts_with(name) || user_agent.starts_with(name))
+        .any(|name| user_agent.starts_with(name) || clients.iter().any(|value| value.starts_with(name)))
 }
 
 /// The request's serve context, when it has one.

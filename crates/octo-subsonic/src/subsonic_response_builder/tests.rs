@@ -2221,3 +2221,104 @@ fn station_songs_carry_the_station_and_its_entries_in_both_formats() {
     assert_eq!(entries[0].attribute("id"), Some("local-1"));
     assert_eq!(entries[0].attribute("title"), Some("Title"));
 }
+
+/// [`TestIds`] for a client of the file facts shape (play:Sub).
+struct FileFactsIds;
+
+impl IdRegistry for FileFactsIds {
+    fn register(&self, routing: SoulseekRouting) -> String {
+        TestIds.register(routing)
+    }
+
+    fn row_facts(&self, _song_id: &str) -> RowFacts {
+        RowFacts::default()
+    }
+
+    fn facts_wanted(&self, _song_id: &str, _wanted: FactsWanted) {}
+
+    fn outside_listed(&self, _song_id: &str) {}
+
+    fn serve_shape(&self) -> ServeShape {
+        ServeShape::FileFacts
+    }
+
+    fn album_shape(&self) -> ServeShape {
+        ServeShape::FileFacts
+    }
+}
+
+fn file_facts_builder() -> SubsonicResponseBuilder {
+    SubsonicResponseBuilder::new(Arc::new(FileFactsIds), &SubsonicSettings::default())
+}
+
+fn outside_track(id: &str, title: &str, track: i32, disc: Option<i32>) -> Song {
+    Song {
+        id: id.into(),
+        title: title.into(),
+        artist: "AC/DC".into(),
+        album: "Live/Loud".into(),
+        track: Some(track),
+        disc_number: disc,
+        is_local: false,
+        ..Default::default()
+    }
+}
+
+/// play:Sub files every row under its path, date added and genre (issue #219): an outside song
+/// carries a path no other song of its album shares, with no slash inside a name, and the same
+/// date added on every answer, in JSON and XML; a genre the catalog does not know is `""`.
+#[test]
+fn a_file_facts_client_gets_a_unique_clean_path_a_stable_date_and_a_genre_on_outside_songs() {
+    let builder = file_facts_builder();
+    let first = builder.convert_song_to_json(&outside_track("ext-1", "Interlude", 3, None));
+    let second = builder.convert_song_to_json(&outside_track("ext-2", "Interlude", 7, Some(2)));
+    assert_eq!(first["path"], "AC_DC/Live_Loud/03 Interlude.m4a");
+    assert_eq!(second["path"], "AC_DC/Live_Loud/2-07 Interlude.m4a");
+    assert_eq!(first["created"], "1970-01-01T00:00:00.000Z");
+    assert_eq!(first["genre"], "");
+    assert_eq!(first["isExternal"], true);
+
+    let mut dated = outside_track("ext-3", "../Hidden", 1, None);
+    dated.year = Some(2019);
+    let dated = builder.convert_song_to_json(&dated);
+    assert_eq!(dated["path"], "AC_DC/Live_Loud/01 _Hidden.m4a");
+    assert_eq!(dated["created"], "2019-01-01T00:00:00.000Z");
+    assert_eq!(
+        builder.convert_song_to_json(&outside_track("ext-1", "Interlude", 3, None))["created"],
+        first["created"],
+        "the same on every answer"
+    );
+
+    let root = xml_of(&builder.create_song_response("xml", &outside_track("ext-1", "Interlude", 3, None)));
+    let song = child(&root, "song");
+    assert_eq!(song.attribute("path"), Some("AC_DC/Live_Loud/03 Interlude.m4a"));
+    assert_eq!(song.attribute("created"), Some("1970-01-01T00:00:00.000Z"));
+    assert_eq!(song.attribute("genre"), Some(""));
+
+    let plain = builder().convert_song_to_json(&outside_track("ext-1", "Interlude", 3, None));
+    for key in ["path", "created", "genre"] {
+        assert!(
+            plain.get(key).is_none(),
+            "{key} stays off other clients' rows: {plain:?}"
+        );
+    }
+}
+
+/// An outside album a play:Sub artist page lists keeps its genre key (`""` when unknown) in
+/// JSON and XML; any other client's album row leaves an empty genre out, as Navidrome does.
+#[test]
+fn a_file_facts_client_gets_a_genre_key_on_outside_albums() {
+    let album = Album {
+        id: "ext-album".into(),
+        title: "Singles".into(),
+        artist: "Justice".into(),
+        is_local: false,
+        ..Default::default()
+    };
+    let row = file_facts_builder().convert_album_to_json(&album);
+    assert_eq!(row["genre"], "");
+    let xml = file_facts_builder().convert_album_to_xml(&album, NS);
+    assert_eq!(xml.attribute("genre"), Some(""));
+    let plain = builder().convert_album_to_json(&album);
+    assert!(plain.get("genre").is_none(), "{plain:?}");
+}

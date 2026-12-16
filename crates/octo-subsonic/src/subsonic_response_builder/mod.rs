@@ -1710,25 +1710,42 @@ impl SubsonicResponseBuilder {
     }
 
     /// An outside row's `path` and `created` for a [`ServeShape::FileFacts`] client, placed where
-    /// Navidrome writes them: the path as a library song's reads (artist, album, title and the
-    /// declared suffix, no empty part), `created` now, as an outside album's.
+    /// Navidrome writes them. The path reads as a library file's: artist and album folders, then
+    /// the disc (past the first), the two-digit track and the title, each part with no slash and
+    /// none empty, so two songs of one album never share it. `created` is the same on every
+    /// answer: the first day of the song's year, else the Unix epoch, so an outside song never
+    /// lists as newer than the songs really added.
     fn write_file_facts(&self, fields: &mut Fields) {
         let part = |key: &str, fallback: &str| {
-            fields
+            let text = fields
                 .get(key)
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .unwrap_or(fallback)
-                .to_string()
+                .map(|text| text.replace(['/', '\\'], "_"))
+                .unwrap_or_default();
+            let text = text.trim().trim_start_matches('.').trim();
+            if text.is_empty() {
+                fallback.to_string()
+            } else {
+                text.to_string()
+            }
         };
+        let number = |key: &str| fields.get(key).and_then(Value::as_i64).filter(|n| *n > 0);
+        let disc = number("discNumber")
+            .filter(|disc| *disc > 1)
+            .map(|disc| format!("{disc}-"))
+            .unwrap_or_default();
+        let track = number("track").unwrap_or(1);
         let path = format!(
-            "{}/{}/{}.{}",
+            "{}/{}/{disc}{track:02} {}.{}",
             part("artist", "Unknown Artist"),
             part("album", "Unknown Album"),
             part("title", "Unknown Title"),
             part("suffix", "m4a"),
         );
+        let created = match number("year").filter(|year| (1..=9999).contains(year)) {
+            Some(year) => format!("{year:04}-01-01T00:00:00.000Z"),
+            None => "1970-01-01T00:00:00.000Z".to_string(),
+        };
         let after = ["bitRate", "duration", "suffix"]
             .into_iter()
             .find(|key| fields.contains_key(*key))
@@ -1739,7 +1756,7 @@ impl SubsonicResponseBuilder {
         } else {
             "path"
         };
-        put_after(fields, after, "created", millis(&self.clock.now()).into());
+        put_after(fields, after, "created", created.into());
     }
 
     /// An album as an AlbumID3 row (getArtist, search3, the ID3 lists), for this answer's client.

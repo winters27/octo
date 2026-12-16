@@ -282,6 +282,7 @@ pub fn json_row(kind: RowKind, fields: &Fields, shape: ServeShape) -> Fields {
         .filter(|(name, value)| {
             kept(kind, name, shape)
                 && (numeric_length && name.as_str() == "duration"
+                    || keeps_empty(shape, name)
                     || !rule(kind, name).is_some_and(|rule| rule.json_omit && empty(value)))
         })
         .map(|(name, value)| (name.clone(), value.clone()))
@@ -296,6 +297,15 @@ pub fn json_row(kind: RowKind, fields: &Fields, shape: ServeShape) -> Fields {
 /// song row for an app that needs a number there, 0 when no length is known.
 fn numeric_length(kind: RowKind, shape: ServeShape) -> bool {
     kind == RowKind::Song && shape == ServeShape::NumericLength
+}
+
+/// The fields a [`ServeShape::FileFacts`] client gets even when empty, because it files rows
+/// under them: a song's or album's `genre`, `""` when the catalog names none.
+const FILE_FACTS_KEPT_EMPTY: &[&str] = &["genre"];
+
+/// Whether `name` is written even when empty for a client of `shape`.
+fn keeps_empty(shape: ServeShape, name: &str) -> bool {
+    shape == ServeShape::FileFacts && FILE_FACTS_KEPT_EMPTY.contains(&name)
 }
 
 /// A row with only the client's shape applied: what a row Navidrome made becomes.
@@ -330,7 +340,10 @@ pub fn xml_row(ns: Option<&str>, name: &str, kind: RowKind, fields: &Fields, sha
         }
         match rule(kind, key).map(|rule| (rule.form, rule.xml_omit)) {
             Some((Form::Attr, omit)) => {
-                if !(omit && empty(value)) || numeric_length(kind, shape) && key == "duration" {
+                if !(omit && empty(value))
+                    || numeric_length(kind, shape) && key == "duration"
+                    || keeps_empty(shape, key)
+                {
                     element.set_attr(key.as_str(), scalar(value));
                 }
             }
