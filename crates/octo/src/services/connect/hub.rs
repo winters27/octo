@@ -341,7 +341,9 @@ impl Bucket {
             self.active_revision += 1;
         }
         self.sent_queue.remove(id);
-        self.pending.retain(|(from, _), p| p.target != id && from != id);
+        self.pending.retain(|(from, _), p| {
+            p.target != id && (from != id || matches!(p.kind, PendingKind::Transfer(_)))
+        });
         self.mark_dirty(effects);
     }
 
@@ -457,19 +459,27 @@ impl Bucket {
         now: Instant,
         effects: &mut Effects,
     ) -> TransferResult {
-        self.active = Some(commit.to_id.clone());
+        let playing_now = self
+            .active
+            .replace(commit.to_id.clone())
+            .filter(|id| *id != commit.to_id && *id != commit.from_id);
         self.active_revision += 1;
         let to_name = self.name_of(&commit.to_id);
         let mut paused = false;
-        if let Some(from) = self.devices.get_mut(&commit.from_id) {
-            *next_id += 1;
-            let event = system_command(
-                format!("s{:x}-{:x}", now_ms(), *next_id),
-                &commit.to_id,
-                &to_name,
-                json!({ "type": "pauseSystem", "reason": "transferred", "byDeviceName": to_name }),
-            );
-            paused = matches!(deliver(from, Frame::Event(event), now), Delivery::Sent);
+        for id in std::iter::once(&commit.from_id).chain(playing_now.as_ref()) {
+            if let Some(device) = self.devices.get_mut(id) {
+                *next_id += 1;
+                let event = system_command(
+                    format!("s{:x}-{:x}", now_ms(), *next_id),
+                    &commit.to_id,
+                    &to_name,
+                    json!({ "type": "pauseSystem", "reason": "transferred", "byDeviceName": to_name }),
+                );
+                let sent = matches!(deliver(device, Frame::Event(event), now), Delivery::Sent);
+                if *id == commit.from_id {
+                    paused = sent;
+                }
+            }
         }
         self.mark_dirty(effects);
         TransferResult {
@@ -596,16 +606,14 @@ impl ConnectHub {
     /// event is a `snapshot` of every device.
     pub fn open(&self, session: &ConnectSession, name: &str) -> Result<Subscription, OpenRefusal> {
         let now = Instant::now();
-        let mut effects = Effects::default();
-        let subscription = {
-            let mut guard = self.inner.state.lock();
+        self.locked(&session.username, |state, effects| {
             let HubState {
                 buckets,
                 streams,
                 next_id,
-            } = &mut *guard;
+            } = state;
             let bucket = buckets.entry(session.username.clone()).or_default();
-            bucket.prune(now, streams, &mut effects);
+            bucket.prune(now, streams, effects);
             let replacing = bucket
                 .devices
                 .get(&session.device_id)
@@ -653,8 +661,8 @@ impl ConnectHub {
             if let Some(device) = bucket.devices.get_mut(&session.device_id) {
                 deliver(device, Frame::Event(sse("snapshot", &snapshot)), now);
             }
-            bucket.mark_dirty(&mut effects);
-            Subscription {
+            bucket.mark_dirty(effects);
+            Ok(Subscription {
                 rx,
                 guard: StreamGuard {
                     hub: self.clone(),
@@ -662,10 +670,8 @@ impl ConnectHub {
                     device_id: session.device_id.clone(),
                     stream_id,
                 },
-            }
-        };
-        self.apply(&session.username, effects);
-        Ok(subscription)
+            })
+        })
     }
 
     /// Every device of `username`, with every queue.
@@ -692,18 +698,16 @@ impl ConnectHub {
     /// play (`explicitPlay`) makes it the device that plays and pauses the one before.
     pub fn publish(&self, session: &ConnectSession, request: ReportRequest) -> Result<u64, ConnectError> {
         let now = Instant::now();
-        let mut effects = Effects::default();
-        let revision = {
-            let mut guard = self.inner.state.lock();
+        self.locked(&session.username, |state, effects| {
             let HubState {
                 buckets,
                 streams,
                 next_id,
-            } = &mut *guard;
+            } = state;
             let bucket = buckets
                 .get_mut(&session.username)
                 .ok_or(ConnectError::NotConnected)?;
-            bucket.prune(now, streams, &mut effects);
+            bucket.prune(now, streams, effects);
             let device = bucket
                 .devices
                 .get_mut(&session.device_id)
@@ -715,10 +719,7 @@ impl ConnectHub {
             let before = &device.report;
             next.queue_revision = request.queue_revision.unwrap_or(before.queue_revision);
             next.queue_count = request.queue_count.unwrap_or(before.queue_count);
-            next.queue_window_offset =
-                request
-                    .queue_window_offset
-                    .unwrap_or(if carries { 0 } else { before.queue_window_offset });
+            next.queue_window_offset = request.queue_window_offset.unwrap_or(before.queue_window_offset);
             next.capabilities = request
                 .capabilities
                 .unwrap_or_else(|| before.capabilities.clone());
@@ -768,11 +769,9 @@ impl ConnectHub {
                     deliver(other, Frame::Event(event), now);
                 }
             }
-            bucket.mark_dirty(&mut effects);
-            revision
-        };
-        self.apply(&session.username, effects);
-        Ok(revision)
+            bucket.mark_dirty(effects);
+            Ok(revision)
+        })
     }
 
     /// Sends `request.action` from `session`'s device to another of the same person's devices.
@@ -792,14 +791,12 @@ impl ConnectHub {
             return Err(ConnectError::BadCommandId);
         }
         let now = Instant::now();
-        let mut effects = Effects::default();
-        let reply = {
-            let mut guard = self.inner.state.lock();
-            let HubState { buckets, streams, .. } = &mut *guard;
+        self.locked(&session.username, |state, effects| {
+            let HubState { buckets, streams, .. } = state;
             let bucket = buckets
                 .get_mut(&session.username)
                 .ok_or(ConnectError::NotConnected)?;
-            bucket.prune(now, streams, &mut effects);
+            bucket.prune(now, streams, effects);
             if let Some(earlier) = bucket
                 .recent
                 .iter()
@@ -839,7 +836,7 @@ impl ConnectHub {
                 .get(&request.target_device_id)
                 .is_some_and(|d| d.stalled(now))
             {
-                bucket.end_stream(&request.target_device_id, streams, now, &mut effects);
+                bucket.end_stream(&request.target_device_id, streams, now, effects);
             }
             let reply = CommandReply {
                 accepted,
@@ -865,10 +862,8 @@ impl ConnectHub {
                     reply: reply.clone(),
                 });
             }
-            reply
-        };
-        self.apply(&session.username, effects);
-        Ok(reply)
+            Ok(reply)
+        })
     }
 
     /// The device a command went to says how it went. Only that device may answer it; the
@@ -876,18 +871,16 @@ impl ConnectHub {
     /// the move out here, whether or not the request that asked for it is still waiting.
     pub fn ack(&self, session: &ConnectSession, ack: &AckRequest) -> AckOutcome {
         let now = Instant::now();
-        let mut effects = Effects::default();
-        let outcome = {
-            let mut guard = self.inner.state.lock();
+        self.locked(&session.username, |state, effects| {
             let HubState {
                 buckets,
                 streams,
                 next_id,
-            } = &mut *guard;
+            } = state;
             let Some(bucket) = buckets.get_mut(&session.username) else {
                 return AckOutcome::Unknown;
             };
-            bucket.prune(now, streams, &mut effects);
+            bucket.prune(now, streams, effects);
             let Some(key) = bucket
                 .pending
                 .iter()
@@ -924,7 +917,12 @@ impl ConnectHub {
                         None,
                         now,
                     );
-                    if ack.ok {
+                    let wanted_there = bucket.active.as_deref() == Some(session.device_id.as_str())
+                        || bucket.pending.values().any(|p| {
+                            p.target == session.device_id
+                                && matches!(&p.kind, PendingKind::Transfer(c) if !c.expired && now <= c.deadline)
+                        });
+                    if ack.ok && !wanted_there {
                         let from_name = bucket.name_of(&commit.from_id);
                         if let Some(late) = bucket.devices.get_mut(&session.device_id) {
                             *next_id += 1;
@@ -941,7 +939,7 @@ impl ConnectHub {
                 }
                 PendingKind::Transfer(mut commit) => {
                     let result = if ack.ok {
-                        bucket.commit_transfer(&commit, next_id, now, &mut effects)
+                        bucket.commit_transfer(&commit, next_id, now, effects)
                     } else {
                         TransferResult {
                             ok: false,
@@ -971,9 +969,7 @@ impl ConnectHub {
                     AckOutcome::Relayed
                 }
             }
-        };
-        self.apply(&session.username, effects);
-        outcome
+        })
     }
 
     /// Moves playback from one device to another of the same person's. Nothing is paused until
@@ -991,18 +987,17 @@ impl ConnectHub {
         request: &TransferRequest,
     ) -> Result<TransferResult, ConnectError> {
         let now = Instant::now();
-        let mut effects = Effects::default();
-        let (mut rx, key) = {
-            let mut guard = self.inner.state.lock();
+        let refused = |code: &str| Ok(Err(TransferResult::refused(code)));
+        let started = self.locked(&session.username, |state, effects| {
             let HubState {
                 buckets,
                 streams,
                 next_id,
-            } = &mut *guard;
+            } = state;
             let bucket = buckets
                 .get_mut(&session.username)
                 .ok_or(ConnectError::NotConnected)?;
-            bucket.prune(now, streams, &mut effects);
+            bucket.prune(now, streams, effects);
             let caller = bucket
                 .devices
                 .get_mut(&session.device_id)
@@ -1011,25 +1006,25 @@ impl ConnectHub {
                 return Err(ConnectError::RateLimited);
             }
             let Some(from_id) = request.from_device_id.clone().or_else(|| bucket.active.clone()) else {
-                return Ok(TransferResult::refused("nothing_playing"));
+                return refused("nothing_playing");
             };
             if from_id == request.to_device_id {
-                return Ok(TransferResult::refused("already_there"));
+                return refused("already_there");
             }
             let Some(from) = bucket.devices.get(&from_id) else {
-                return Ok(TransferResult::refused("source_offline"));
+                return refused("source_offline");
             };
             if !from.reported {
-                return Ok(TransferResult::refused("nothing_playing"));
+                return refused("nothing_playing");
             }
             let Some(to) = bucket.devices.get(&request.to_device_id) else {
-                return Ok(TransferResult::refused("target_offline"));
+                return refused("target_offline");
             };
             if to.live.is_none() {
-                return Ok(TransferResult::refused("target_offline"));
+                return refused("target_offline");
             }
             if !to.report.capabilities.can_receive_playback {
-                return Ok(TransferResult::refused("target_cannot_play"));
+                return refused("target_cannot_play");
             }
             let mut plan = match plan_transfer(
                 &from.report,
@@ -1040,7 +1035,7 @@ impl ConnectHub {
                 &from.name,
             ) {
                 Ok(plan) => plan,
-                Err(code) => return Ok(TransferResult::refused(code)),
+                Err(code) => return refused(code),
             };
             if let Some(action) = plan.action.as_object_mut() {
                 let expires_ms = now_ms() + TRANSFER_WAIT.as_millis() as i64;
@@ -1056,10 +1051,10 @@ impl ConnectHub {
                 plan.action.clone(),
             );
             let Some(target) = bucket.devices.get_mut(&request.to_device_id) else {
-                return Ok(TransferResult::refused("target_offline"));
+                return refused("target_offline");
             };
             if !matches!(deliver(target, Frame::Event(event), now), Delivery::Sent) {
-                return Ok(TransferResult::refused("target_unresponsive"));
+                return refused("target_unresponsive");
             }
             let (tx, rx) = oneshot::channel::<TransferResult>();
             let key = (session.device_id.clone(), command_id);
@@ -1082,9 +1077,12 @@ impl ConnectHub {
                     }),
                 },
             );
-            (rx, key)
+            Ok(Ok((rx, key)))
+        })?;
+        let (mut rx, key) = match started {
+            Ok(waiting) => waiting,
+            Err(refusal) => return Ok(refusal),
         };
-        self.apply(&session.username, effects);
 
         if let Ok(Ok(result)) = tokio::time::timeout(TRANSFER_WAIT, &mut rx).await {
             return Ok(result);
@@ -1311,6 +1309,15 @@ impl ConnectHub {
             }
         }
         self.apply(username, effects);
+    }
+
+    /// Runs `change` under the hub lock, then does what it left to do (a flush, a grace timer),
+    /// however `change` ended: a refusal after a pruned device still tells the others.
+    fn locked<R>(&self, username: &str, change: impl FnOnce(&mut HubState, &mut Effects) -> R) -> R {
+        let mut effects = Effects::default();
+        let result = change(&mut self.inner.state.lock(), &mut effects);
+        self.apply(username, effects);
+        result
     }
 
     fn apply(&self, username: &str, effects: Effects) {

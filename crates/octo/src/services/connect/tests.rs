@@ -172,6 +172,170 @@ async fn a_move_finishes_even_when_the_asking_device_went_away() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_move_finishes_when_the_controller_signs_off_before_the_answer() {
+    let hub = ConnectHub::new(512);
+    let mut pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
+    let mut phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
+    let _tablet = hub.open(&session("sam", "tablet"), "Tablet").expect("opens");
+    hub.publish(&session("sam", "pc"), playing(&["a"], 0).into())
+        .expect("reports");
+    hub.publish(&session("sam", "phone"), receiver().into())
+        .expect("reports");
+    let asking = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.transfer(&session("sam", "tablet"), &move_to("phone")).await })
+    };
+    let load = next_named(&mut phone, "command", SOON)
+        .await
+        .expect("the queue came");
+    hub.leave(&session("sam", "tablet"));
+    let id = load["commandId"].as_str().expect("an id").to_string();
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &ack(&id, true)),
+        AckOutcome::Relayed
+    );
+    let pause = next_named(&mut pc, "command", SOON).await.expect("the pc pauses");
+    assert_eq!(pause["action"]["reason"], "transferred");
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "phone");
+    let _ = asking.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_answer_never_stops_the_device_that_now_plays() {
+    let hub = ConnectHub::new(512);
+    let _pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
+    let mut phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
+    hub.publish(&session("sam", "pc"), playing(&["a"], 0).into())
+        .expect("reports");
+    hub.publish(&session("sam", "phone"), receiver().into())
+        .expect("reports");
+    let first = hub
+        .transfer(&session("sam", "pc"), &move_to("phone"))
+        .await
+        .expect("answered");
+    assert_eq!(first.error_code.as_deref(), Some("target_unresponsive"));
+    let late = next_named(&mut phone, "command", SOON).await.expect("first load");
+    let retry = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.transfer(&session("sam", "pc"), &move_to("phone")).await })
+    };
+    let again = next_named(&mut phone, "command", SOON)
+        .await
+        .expect("second load");
+    let again_id = again["commandId"].as_str().expect("an id").to_string();
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &ack(&again_id, true)),
+        AckOutcome::Relayed
+    );
+    assert!(retry.await.expect("ran").expect("answered").ok);
+    let late_id = late["commandId"].as_str().expect("an id").to_string();
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &ack(&late_id, true)),
+        AckOutcome::Expired
+    );
+    assert!(next_named(&mut phone, "command", SOON).await.is_none());
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "phone");
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_quick_moves_leave_only_the_last_device_playing() {
+    let hub = ConnectHub::new(512);
+    let _pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
+    let mut phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
+    let mut speaker = hub.open(&session("sam", "speaker"), "Speaker").expect("opens");
+    let _tablet = hub.open(&session("sam", "tablet"), "Tablet").expect("opens");
+    hub.publish(&session("sam", "pc"), playing(&["a"], 0).into())
+        .expect("reports");
+    for receiving in ["phone", "speaker"] {
+        hub.publish(&session("sam", receiving), receiver().into())
+            .expect("reports");
+    }
+    let from_pc = |to: &str| TransferRequest {
+        from_device_id: Some("pc".into()),
+        ..move_to(to)
+    };
+    let moves: Vec<_> = ["phone", "speaker"]
+        .into_iter()
+        .map(|to| {
+            let hub = hub.clone();
+            let request = from_pc(to);
+            tokio::spawn(async move { hub.transfer(&session("sam", "tablet"), &request).await })
+        })
+        .collect();
+    for (device, sub) in [("phone", &mut phone), ("speaker", &mut speaker)] {
+        let load = next_named(sub, "command", SOON).await.expect("a load");
+        let id = load["commandId"].as_str().expect("an id").to_string();
+        assert_eq!(
+            hub.ack(&session("sam", device), &ack(&id, true)),
+            AckOutcome::Relayed
+        );
+    }
+    let pause = next_named(&mut phone, "command", SOON)
+        .await
+        .expect("the phone is paused");
+    assert_eq!(pause["action"]["reason"], "transferred");
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "speaker");
+    for one in moves {
+        assert!(one.await.expect("ran").expect("answered").ok);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_queue_without_its_place_keeps_the_last_place() {
+    let hub = ConnectHub::new(512);
+    let _phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
+    let mut first = playing(&["a", "b", "c"], 2);
+    first.queue_window_offset = 10;
+    first.queue_index = Some(12);
+    hub.publish(&session("sam", "phone"), first.into())
+        .expect("reports");
+    let edited = ReportRequest {
+        report: playing(&["a", "b", "c", "d"], 2),
+        queue_revision: Some(2),
+        ..Default::default()
+    };
+    hub.publish(&session("sam", "phone"), edited).expect("reports");
+    let row = hub.devices("sam")["devices"][0].clone();
+    assert_eq!(row["queueWindowOffset"], 10);
+    assert_eq!(row["queueRevision"], 2);
+    assert_eq!(row["queueTrackIds"], json!(["a", "b", "c", "d"]));
+}
+
+#[test]
+fn a_report_reads_the_fields_it_keeps_and_leaves_out_what_is_missing() {
+    let full: ReportRequest = serde_json::from_value(json!({
+        "playing": true,
+        "positionMs": 5000,
+        "queueRevision": 3,
+        "queueWindowOffset": 300,
+        "queueCount": 600,
+        "capabilities": {
+            "canReceivePlayback": true,
+            "canControlVolume": false,
+            "canPlayOutside": true,
+            "canPlayRadio": false,
+            "autoplayRestricted": true
+        }
+    }))
+    .expect("reads");
+    assert!(full.report.playing);
+    assert_eq!(full.report.position_ms, 5000);
+    assert_eq!(full.queue_revision, Some(3));
+    assert_eq!(full.queue_window_offset, Some(300));
+    assert_eq!(full.queue_count, Some(600));
+    let caps = full.capabilities.expect("capabilities");
+    assert!(caps.can_receive_playback && caps.autoplay_restricted && !caps.can_play_radio);
+
+    let short: ReportRequest =
+        serde_json::from_value(json!({ "playing": false, "positionMs": 7 })).expect("reads");
+    assert_eq!(short.report.position_ms, 7);
+    assert_eq!(short.queue_revision, None);
+    assert_eq!(short.queue_window_offset, None);
+    assert_eq!(short.queue_count, None);
+    assert!(short.capabilities.is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_command_that_never_arrived_can_be_sent_again() {
     let hub = ConnectHub::new(512);
     let _phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
@@ -253,7 +417,7 @@ async fn a_backed_up_stream_still_takes_commands() {
     let hub = ConnectHub::new(512);
     let _pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
     let _phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
-    for i in 0..60 {
+    for i in 0..70 {
         let mut report = playing(&["a"], 0);
         report.position_ms = i;
         hub.publish(&session("sam", "phone"), report.into())
