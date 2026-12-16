@@ -517,8 +517,14 @@ impl LibraryServer {
             // Play queues.
             "getplayqueue" => self.handle_get_play_queue(&principal, &scope, false, &fmt).await,
             "getplayqueuebyindex" => self.handle_get_play_queue(&principal, &scope, true, &fmt).await,
-            "saveplayqueue" => self.handle_save_play_queue(&principal, params, false, &fmt).await,
-            "saveplayqueuebyindex" => self.handle_save_play_queue(&principal, params, true, &fmt).await,
+            "saveplayqueue" => {
+                self.handle_save_play_queue(&principal, params, headers, false, &fmt)
+                    .await
+            }
+            "saveplayqueuebyindex" => {
+                self.handle_save_play_queue(&principal, params, headers, true, &fmt)
+                    .await
+            }
 
             // Bookmarks.
             "getbookmarks" => self.handle_get_bookmarks(&principal, &scope, &fmt).await,
@@ -2590,6 +2596,7 @@ impl LibraryServer {
         &self,
         principal: &Principal,
         params: &[(String, String)],
+        headers: &HeaderMap,
         by_index: bool,
         fmt: &WireFormat,
     ) -> RenderedReply {
@@ -2598,7 +2605,8 @@ impl LibraryServer {
         };
         let song_ids = param_values(params, "id");
         let position_ms = parse_i64(params, "position").unwrap_or(0).max(0);
-        let changed_by = param_non_empty(params, "c").unwrap_or("Octo").to_string();
+        let changed_by = queue_saver_name(headers)
+            .unwrap_or_else(|| param_non_empty(params, "c").unwrap_or("Octo").to_string());
         let changed_utc = self.user_data.now_utc_str();
 
         let (current_id, current_index) = if by_index {
@@ -2622,11 +2630,11 @@ impl LibraryServer {
             current_index,
             position_ms,
             changed_by,
-            changed_utc,
+            changed_utc: changed_utc.clone(),
             song_ids,
         };
         match self.user_data.save_play_queue(record).await {
-            Ok(()) => response::ok_empty(fmt),
+            Ok(()) => with_octo_changed(response::ok_empty(fmt), fmt, &changed_utc),
             Err(e) => map_user_data_error(fmt, e),
         }
     }
@@ -3965,6 +3973,63 @@ fn param_raw<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
 
 fn param_non_empty<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
     param_raw(params, key).map(str::trim).filter(|v| !v.is_empty())
+}
+
+/// The device saving a play queue, by the name it sends in `X-Octo-Device-Name`, read as the
+/// Family gate reads it and shown as Octo Connect shows device names.
+fn queue_saver_name(headers: &HeaderMap) -> Option<String> {
+    let raw = String::from_utf8_lossy(headers.get("x-octo-device-name")?.as_bytes()).into_owned();
+    let name =
+        crate::services::connect::hub::clean_name(&octo_core::family::device::decode_device_name(raw.trim()));
+    (!name.is_empty()).then_some(name)
+}
+
+/// A savePlayQueue answer that also says when the queue was saved (`octoChanged`): a field in
+/// JSON, an attribute of `subsonic-response` in XML.
+fn with_octo_changed(reply: RenderedReply, fmt: &WireFormat, changed_utc: &str) -> RenderedReply {
+    let text = String::from_utf8_lossy(&reply.body).into_owned();
+    let body = match fmt {
+        WireFormat::Xml => {
+            let escaped = changed_utc
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('"', "&quot;");
+            text.replacen(
+                "<subsonic-response",
+                &format!("<subsonic-response octoChanged=\"{escaped}\""),
+                1,
+            )
+        }
+        WireFormat::Json | WireFormat::Jsonp(_) => {
+            let (head, json, tail) = match fmt {
+                WireFormat::Jsonp(callback) => {
+                    let inner = text
+                        .strip_prefix(&format!("{callback}("))
+                        .and_then(|rest| rest.strip_suffix(");"))
+                        .unwrap_or(&text);
+                    (format!("{callback}("), inner.to_string(), ");".to_string())
+                }
+                _ => (String::new(), text.clone(), String::new()),
+            };
+            let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&json) else {
+                return reply;
+            };
+            if let Some(root) = value
+                .get_mut("subsonic-response")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                root.insert(
+                    "octoChanged".into(),
+                    serde_json::Value::String(changed_utc.to_string()),
+                );
+            }
+            format!("{head}{value}{tail}")
+        }
+    };
+    RenderedReply {
+        body: Bytes::from(body),
+        content_type: reply.content_type,
+    }
 }
 
 fn param_values(params: &[(String, String)], key: &str) -> Vec<String> {

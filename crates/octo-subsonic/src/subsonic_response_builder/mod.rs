@@ -300,14 +300,16 @@ pub fn with_library_extensions(
 }
 
 /// octoConnect: a person's open devices, remote control and moving playback between them
-/// (`/rest/octoConnect*`). Listed for every caller.
+/// (`/rest/octoConnect*`). Listed for every caller. Version 2 adds each install's place
+/// (`places`) and taking the music here (`octoConnectResume`); version 1 stays listed for the
+/// apps that check it.
 pub const CONNECT_EXTENSION: &str = "octoConnect";
-pub const CONNECT_EXTENSION_VERSION: i32 = 1;
+pub const CONNECT_EXTENSION_VERSIONS: &[i32] = &[1, 2];
 
 /// A getOpenSubsonicExtensions answer with [`CONNECT_EXTENSION`] added. A failed or unreadable
 /// answer goes out as it came.
 pub fn with_connect_extension(reply: SubsonicReply, format: &str) -> SubsonicReply {
-    const OWN: &[(&str, &[i32])] = &[(CONNECT_EXTENSION, &[CONNECT_EXTENSION_VERSION])];
+    const OWN: &[(&str, &[i32])] = &[(CONNECT_EXTENSION, CONNECT_EXTENSION_VERSIONS)];
     let merged = if format.eq_ignore_ascii_case("json") {
         merge_extensions_json(&reply.body, OWN)
     } else {

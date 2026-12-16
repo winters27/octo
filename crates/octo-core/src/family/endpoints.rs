@@ -249,6 +249,7 @@ pub const REST_ENDPOINTS: &[(&str, EndpointClass)] = &[
     ("octoConnectAck", Read),
     ("octoConnectTransfer", Read),
     ("octoConnectLeave", Read),
+    ("octoConnectResume", Read),
 ];
 
 /// The `/rest` endpoint a path names (`/rest/getAlbum.view` is `getAlbum`), or None for any

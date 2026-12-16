@@ -31,7 +31,7 @@ use crate::services::subsonic::CredentialVerdict;
 /// Endpoints whose answers are never song lists, the hearts' own, which say it themselves, the
 /// imports, whose bodies are a whole file or list, and the picture routes, whose uploads are read
 /// only after their sign-in.
-const UNMARKED: &[&str] = &[
+pub(crate) const UNMARKED: &[&str] = &[
     "stream",
     "download",
     "getcoverart",
@@ -54,6 +54,7 @@ const UNMARKED: &[&str] = &[
     "octoconnectack",
     "octoconnecttransfer",
     "octoconnectleave",
+    "octoconnectresume",
 ];
 
 /// Endpoints that list songs found online beside the library's.

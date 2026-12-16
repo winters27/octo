@@ -52,6 +52,7 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("octoConnectAck", "takes a command's answer"),
     ("octoConnectTransfer", "moves playback, no song rows"),
     ("octoConnectLeave", "signs a device off"),
+    ("octoConnectResume", "takes playback here, no song rows"),
 ];
 
 /// Paths with no song rows, or a sign-in of their own.
