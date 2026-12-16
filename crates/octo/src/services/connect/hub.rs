@@ -156,6 +156,9 @@ struct Device {
     app_version: String,
     api_key_id: Option<String>,
     report: PlaybackReport,
+    /// Counts the reports that carried any part of the queue, so new rows under an unchanged
+    /// `queueRevision` still go out.
+    queue_seq: u64,
     reported: bool,
     revision: u64,
     updated_at_ms: i64,
@@ -176,6 +179,7 @@ impl Device {
             app_version: String::new(),
             api_key_id: None,
             report: PlaybackReport::default(),
+            queue_seq: 0,
             reported: false,
             revision: 0,
             updated_at_ms: now_ms(),
@@ -368,11 +372,12 @@ impl Bucket {
     }
 
     /// Every device as the others see it. A full view carries every queue; otherwise a queue
-    /// goes out only when it changed since the last `devices` event, which is then recorded.
+    /// goes out only when its device reported it since the last `devices` event, which is then
+    /// recorded.
     fn payload(&mut self, full: bool, self_id: Option<&str>) -> Value {
         let mut devices = Vec::with_capacity(self.devices.len());
         for (id, d) in &self.devices {
-            let queue_changed = self.sent_queue.get(id) != Some(&d.report.queue_revision);
+            let queue_changed = self.sent_queue.get(id) != Some(&d.queue_seq);
             let report = if full || queue_changed {
                 d.report.clone()
             } else {
@@ -392,7 +397,7 @@ impl Bucket {
         }
         if !full {
             for (id, d) in &self.devices {
-                self.sent_queue.insert(id.clone(), d.report.queue_revision);
+                self.sent_queue.insert(id.clone(), d.queue_seq);
             }
         }
         let mut value = json!({
@@ -716,6 +721,12 @@ impl ConnectHub {
             let mut next = request.report.bounded();
             next.explicit_play = false;
             let carries = next.carries_queue();
+            let touches_queue = carries
+                || next.queue_tracks.is_some()
+                || next.local_track_offsets.is_some()
+                || request.queue_revision.is_some()
+                || request.queue_window_offset.is_some()
+                || request.queue_count.is_some();
             let before = &device.report;
             next.queue_revision = request.queue_revision.unwrap_or(before.queue_revision);
             next.queue_count = request.queue_count.unwrap_or(before.queue_count);
@@ -743,6 +754,9 @@ impl ConnectHub {
                 device.app_version = version;
             }
             device.report = next;
+            if touches_queue {
+                device.queue_seq += 1;
+            }
             device.reported = true;
             device.revision += 1;
             device.updated_at_ms = now_ms();

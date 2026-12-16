@@ -867,18 +867,61 @@ async fn the_queue_goes_out_again_only_when_it_changed() {
             .expect("the phone")
     };
     assert_eq!(phone_row(&with_queue)["queueTrackIds"], json!(["a", "b"]));
-    let mut seek = playing(&["a", "b"], 0);
-    seek.queue_track_ids = None;
-    seek.position_ms = 90_000;
-    hub.publish(&session("sam", "phone"), seek.into())
-        .expect("reports");
-    let without = next_named(&mut pc, "devices", SOON).await.expect("an update");
-    assert_eq!(phone_row(&without)["positionMs"], 90_000);
-    assert!(phone_row(&without).get("queueTrackIds").is_none());
+    for position_ms in [90_000, 91_000] {
+        let mut seek = playing(&["a", "b"], 0);
+        seek.queue_track_ids = None;
+        seek.position_ms = position_ms;
+        let seek = ReportRequest {
+            report: seek,
+            ..Default::default()
+        };
+        hub.publish(&session("sam", "phone"), seek).expect("reports");
+        let without = next_named(&mut pc, "devices", SOON).await.expect("an update");
+        assert_eq!(phone_row(&without)["positionMs"], position_ms);
+        assert!(phone_row(&without).get("queueTrackIds").is_none());
+        assert!(phone_row(&without).get("queueTracks").is_none());
+    }
     assert_eq!(
         hub.devices("sam")["devices"][1]["queueTrackIds"],
         json!(["a", "b"])
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_rows_under_the_same_queue_revision_reach_the_other_devices() {
+    let hub = ConnectHub::new(512);
+    let mut pc = hub.open(&session("sam", "pc"), "PC").expect("opens");
+    let _phone = hub.open(&session("sam", "phone"), "Phone").expect("opens");
+    let row = |index: usize, id: &str| QueueTrackSummary {
+        index,
+        track_id: Some(id.to_string()),
+        title: format!("Song {id}"),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        cover_art_id: None,
+        duration_ms: 240_000,
+        kind: TrackKind::Library,
+        playable_remotely: true,
+    };
+    let phone_row = |v: &Value| {
+        v["devices"]
+            .as_array()
+            .and_then(|d| d.iter().find(|row| row["deviceId"] == "phone").cloned())
+            .expect("the phone")
+    };
+    let ids = ["a", "b", "c"];
+    for (index, rows) in [(0, vec![row(0, "a"), row(1, "b")]), (1, vec![row(1, "b"), row(2, "c")])] {
+        let mut report = playing(&ids, index);
+        report.queue_tracks = Some(rows);
+        hub.publish(&session("sam", "phone"), report.into())
+            .expect("reports");
+        let update = next_named(&mut pc, "devices", SOON).await.expect("an update");
+        let phone = phone_row(&update);
+        assert_eq!(phone["queueRevision"], 1);
+        assert_eq!(phone["queueTrackIds"], json!(ids));
+        assert_eq!(phone["queueTracks"][0]["index"], index);
+        assert_eq!(phone["queueTracks"][1]["trackId"], ids[index + 1]);
+    }
 }
 
 #[test]
