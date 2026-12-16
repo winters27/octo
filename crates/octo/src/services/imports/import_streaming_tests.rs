@@ -138,28 +138,24 @@ fn a_quiet_lookup_answers_what_a_play_would_register_and_registers_nothing() {
     }
     for track in &list.tracks {
         let id = preview_id(track);
-        assert!(registry.peek(&id).is_none(), "{} starts unregistered", track.title);
-        let quiet = registry
-            .lookup_quiet(&id)
-            .expect("the import knows the row");
+        assert!(
+            registry.peek(&id).is_none(),
+            "{} starts unregistered",
+            track.title
+        );
+        let quiet = registry.lookup_quiet(&id).expect("the import knows the row");
         assert!(registry.knows(&id));
         assert!(
             registry.peek(&id).is_none(),
             "{}: a quiet lookup registers nothing",
             track.title
         );
-        let played = registry
-            .lookup(&id)
-            .expect("a play registers the row")
-            .snapshot();
+        let played = registry.lookup(&id).expect("a play registers the row").snapshot();
         assert_eq!(quiet, played, "{}", track.title);
     }
     let undone_now = registry.lookup_quiet(&undone).expect("registered by the play");
     assert_eq!(undone_now.video_pick, SoulseekRouting::VIDEO_CHOSEN);
-    assert_eq!(
-        registry.song_video(&undone_now).as_deref(),
-        Some("octoPick001")
-    );
+    assert_eq!(registry.song_video(&undone_now).as_deref(), Some("octoPick001"));
 }
 
 #[test]
@@ -196,12 +192,20 @@ fn a_rows_album_and_artist_are_the_ones_its_served_row_would_mint_and_the_import
             album_id: None,
             ..song.clone()
         });
-        assert_eq!(registry.count(), 2, "{:?}: a row with no ids mints two", track.album);
+        assert_eq!(
+            registry.count(),
+            2,
+            "{:?}: a row with no ids mints two",
+            track.album
+        );
         assert_eq!(row, minted, "{:?}", track.album);
         let album = song.album_id.expect("an album id");
         let artist = song.artist_id.expect("an artist id");
         assert_eq!(store.preview_routing(&album), Some(preview_album_routing(track)));
-        assert_eq!(store.preview_routing(&artist), Some(preview_artist_routing(track)));
+        assert_eq!(
+            store.preview_routing(&artist),
+            Some(preview_artist_routing(track))
+        );
         let fresh = ExternalIdRegistry::in_memory();
         let hook = std::sync::Arc::clone(&store);
         fresh.set_recovery(std::sync::Arc::new(move |id| hook.preview_routing(id)));

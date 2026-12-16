@@ -1854,7 +1854,10 @@ async fn an_abandoned_song_leaves_the_queue_however_it_ends_and_is_handed_on() {
         rig.worker.drain().await;
 
         assert!(rig.queue.snapshot(None).is_empty(), "{outcome:?}: no row is left");
-        assert!(rig.finished.lock().is_empty(), "{outcome:?}: nobody hears it finished");
+        assert!(
+            rig.finished.lock().is_empty(),
+            "{outcome:?}: nobody hears it finished"
+        );
         assert_eq!(*told.lock(), ["a"], "{outcome:?}");
     }
 }

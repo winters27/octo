@@ -248,8 +248,5 @@ async fn the_family_alert_keys_are_listed_with_family_off() {
         notifications["NotifyFamilyDevices"].is_boolean(),
         "{notifications}"
     );
-    assert!(
-        notifications["NotifyFamilyLeft"].is_boolean(),
-        "{notifications}"
-    );
+    assert!(notifications["NotifyFamilyLeft"].is_boolean(), "{notifications}");
 }

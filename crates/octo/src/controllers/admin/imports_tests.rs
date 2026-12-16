@@ -1405,15 +1405,10 @@ async fn the_apps_stream_and_keep_every_list_in_one_call() {
     let kept = get(&rig.app, &action("action=fetchAll")).await.json();
     let kept = &kept["subsonic-response"]["importAction"];
     assert_eq!(kept["ok"], true, "{kept}");
-    assert_eq!(
-        kept["message"],
-        "Octo will keep 1 song here, up to 20 an hour."
-    );
+    assert_eq!(kept["message"], "Octo will keep 1 song here, up to 20 an hour.");
     assert_eq!(kept["count"], 1);
     assert_eq!(kept["etaHours"], 1);
-    let page = get(&rig.app, &format!("/rest/getImports?{AUTH}"))
-        .await
-        .json();
+    let page = get(&rig.app, &format!("/rest/getImports?{AUTH}")).await.json();
     let totals = &page["subsonic-response"]["imports"]["totals"];
     assert_eq!(
         (
@@ -1434,9 +1429,7 @@ async fn the_apps_stream_and_keep_every_list_in_one_call() {
     assert_eq!(totals["destination"], "shared");
     assert!(totals["roomFor"].is_null(), "{totals}");
 
-    let stopped = get(&rig.app, &action("action=fetchAll&on=false"))
-        .await
-        .json();
+    let stopped = get(&rig.app, &action("action=fetchAll&on=false")).await.json();
     assert_eq!(
         stopped["subsonic-response"]["importAction"]["message"],
         "Stopped. 1 waiting song was taken back."

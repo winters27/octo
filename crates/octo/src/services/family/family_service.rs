@@ -1452,7 +1452,12 @@ impl FamilyService {
     /// own library, devices, sign-ins, lists and likes go. `confirm` must be their username. A
     /// kid (a member set to clean songs only) asks the owner instead. The owner's channels hear
     /// of it once it is done.
-    pub async fn leave_family(&self, state: &AppState, actor: &Actor, confirm: &str) -> FamilyResult<Removal> {
+    pub async fn leave_family(
+        &self,
+        state: &AppState,
+        actor: &Actor,
+        confirm: &str,
+    ) -> FamilyResult<Removal> {
         let member = state
             .family_store
             .member(&actor.user)
@@ -1467,7 +1472,11 @@ impl FamilyService {
             let owner = state.family_store.owner();
             return Err(FamilyError::Refused(format!(
                 "Ask {} to remove your account.",
-                if owner.is_empty() { "the owner" } else { owner.as_str() }
+                if owner.is_empty() {
+                    "the owner"
+                } else {
+                    owner.as_str()
+                }
             )));
         }
         if !eq_ignore_case(confirm.trim(), &member.username) {

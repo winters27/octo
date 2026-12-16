@@ -12,8 +12,7 @@ fn repo(path: &str) -> PathBuf {
 }
 
 fn lf_text(path: &Path) -> String {
-    let text = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     text.strip_prefix('\u{feff}')
         .unwrap_or(&text)
         .replace("\r\n", "\n")
@@ -95,10 +94,7 @@ fn every_service_mark_in_the_sprite_is_its_brand_file() {
         let name = file.trim_end_matches(".svg");
         let want = sprite_symbol(name, svg);
         let head = format!("<symbol id=\"b-{name}\" ");
-        let found: Vec<&str> = sprite
-            .lines()
-            .filter(|line| line.starts_with(&head))
-            .collect();
+        let found: Vec<&str> = sprite.lines().filter(|line| line.starts_with(&head)).collect();
         assert_eq!(
             found,
             vec![want.as_str()],
@@ -160,5 +156,9 @@ fn every_import_service_has_its_mark_on_the_family_page_and_the_dashboard() {
             "{id}: the dashboard's IMP_BADGES leaves it out, so it shows a plain note"
         );
     }
-    assert_eq!(files.len(), services.len(), "one mark for each service: {files:?}");
+    assert_eq!(
+        files.len(),
+        services.len(),
+        "one mark for each service: {files:?}"
+    );
 }

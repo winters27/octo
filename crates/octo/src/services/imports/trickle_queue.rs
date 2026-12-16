@@ -180,7 +180,9 @@ impl TrickleQueue {
                     continue;
                 }
                 if existing.started_utc.is_some()
-                    && !replaced.iter().any(|named| eq_ignore_case(named, &existing.owner))
+                    && !replaced
+                        .iter()
+                        .any(|named| eq_ignore_case(named, &existing.owner))
                 {
                     replaced.push(existing.owner.clone());
                 }
@@ -556,7 +558,9 @@ impl TrickleQueue {
         let mut state = self.state.lock();
         let mut marked = 0;
         for job in state.jobs.values_mut().filter(|job| {
-            job.state == import_track_states::DOWNLOADING && !job.abandoned && eq_ignore_case(&job.owner, owner)
+            job.state == import_track_states::DOWNLOADING
+                && !job.abandoned
+                && eq_ignore_case(&job.owner, owner)
         }) {
             job.abandoned = true;
             marked += 1;

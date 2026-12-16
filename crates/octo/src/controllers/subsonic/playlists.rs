@@ -393,8 +393,8 @@ fn import_row(
     list: &crate::services::imports::ImportList,
 ) -> serde_json::Map<String, Value> {
     let mut fields = import_row_fields(list);
-    let shows_outside = state.settings.current().subsonic.outside_music.shows_outside()
-        && !state.imports.clean_only(owner);
+    let shows_outside =
+        state.settings.current().subsonic.outside_music.shows_outside() && !state.imports.clean_only(owner);
     let mut ids = Vec::new();
     let mut seconds = 0i64;
     let mut count = 0usize;

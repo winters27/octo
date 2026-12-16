@@ -1633,8 +1633,10 @@ async fn forgetting_a_person_leaves_nothing_of_theirs_and_fetches_nothing_more()
             "playlist_retries"
         ]
     );
-    rig.queue
-        .add("carol", [song("carol-1", "Teardrop", "Massive Attack", 330)].iter());
+    rig.queue.add(
+        "carol",
+        [song("carol-1", "Teardrop", "Massive Attack", 330)].iter(),
+    );
 
     rig.service.forget_person("ALICE").await;
     rig.service.forget_person("carol").await;
@@ -1674,8 +1676,12 @@ async fn songs_waiting_counts_each_song_that_cannot_play_yet_once() {
         stream_without_downloading: streaming,
         ..Default::default()
     };
-    rig.store
-        .save(list("alice", "file-a", vec![missing("k1"), missing("k2"), have("k3")], false));
+    rig.store.save(list(
+        "alice",
+        "file-a",
+        vec![missing("k1"), missing("k2"), have("k3")],
+        false,
+    ));
     rig.store
         .save(list("alice", "file-b", vec![missing("k1"), missing("k4")], false));
     rig.store
@@ -1694,7 +1700,11 @@ async fn songs_waiting_counts_each_song_that_cannot_play_yet_once() {
     let mut settings = (*rig.service.settings.current()).clone();
     settings.imports.songs_per_hour = 0;
     rig.service.settings.set(settings.clone());
-    assert_eq!(rig.service.songs_waiting("alice"), 2, "nothing is kept at 0 an hour");
+    assert_eq!(
+        rig.service.songs_waiting("alice"),
+        2,
+        "nothing is kept at 0 an hour"
+    );
     settings.imports.songs_per_hour = 20;
     settings.subsonic.outside_music = OutsideMusic::StreamOnly;
     rig.service.settings.set(settings.clone());
@@ -1809,7 +1819,11 @@ async fn new_lists_play_from_the_web_unless_outside_music_is_off() {
     let rig = rig().await;
     let added = rig
         .service
-        .add_text("bob", Some("Gym"), "Massive Attack - Teardrop\nNobody - Nothing\n")
+        .add_text(
+            "bob",
+            Some("Gym"),
+            "Massive Attack - Teardrop\nNobody - Nothing\n",
+        )
         .await;
     let id = added.list_id.clone().expect("an id");
     assert_eq!(added.list_ids, [id.clone()]);
@@ -1851,10 +1865,7 @@ async fn the_sent_answer_counts_each_song_once_by_where_it_plays() {
 
     let rig = rig().await;
     let csv = "Track Name,Artist Name(s)\nTeardrop,Massive Attack\nNothing,Nobody\nTeardrop,Massive Attack\n";
-    let added = rig
-        .service
-        .add_file("bob", "Road trip.csv", csv.as_bytes())
-        .await;
+    let added = rig.service.add_file("bob", "Road trip.csv", csv.as_bytes()).await;
     assert_eq!(
         added.message,
         "Added Road trip, 3 songs. 1 on this server · 1 plays from the web."
@@ -1893,7 +1904,11 @@ async fn a_kid_never_gets_songs_from_the_web_through_imports() {
     let (_world, _requests, _fetcher) = alice_in_family(&rig, Preset::Kid, &[]);
     let added = rig
         .service
-        .add_text("alice", Some("Gym"), "Massive Attack - Teardrop\nNobody - Nothing\n")
+        .add_text(
+            "alice",
+            Some("Gym"),
+            "Massive Attack - Teardrop\nNobody - Nothing\n",
+        )
         .await;
     let id = added.list_id.clone().expect("an id");
     assert_eq!(
@@ -1945,9 +1960,8 @@ async fn a_streaming_lists_rows_name_the_song_each_plays_as() {
     rig.store
         .save(matched_list("bob", "file-b", &["k1"], &["k2"], false));
     let missing = rig.store.get("bob", "file-a").expect("the list").tracks[1].clone();
-    let preview = ExternalIdRegistry::make_short_id(
-        &super::super::import_streaming::preview_routing(&missing),
-    );
+    let preview =
+        ExternalIdRegistry::make_short_id(&super::super::import_streaming::preview_routing(&missing));
     let ids: Vec<Option<String>> = rig
         .service
         .detail("bob", "file-a")
@@ -1971,12 +1985,10 @@ async fn streaming_every_list_turns_on_each_matched_list_once() {
     use octo_core::settings::OutsideMusic;
 
     let rig = rig().await;
-    rig.store
-        .save(matched_list("bob", "file-a", &[], &["k1"], false));
+    rig.store.save(matched_list("bob", "file-a", &[], &["k1"], false));
     rig.store
         .save(matched_list("bob", "file-b", &["k0"], &["k2"], false));
-    rig.store
-        .save(matched_list("bob", "file-c", &[], &["k3"], true));
+    rig.store.save(matched_list("bob", "file-c", &[], &["k3"], true));
     rig.store.save(ImportList {
         matched_utc: None,
         ..matched_list("bob", "file-d", &[], &["k4"], false)
@@ -2008,10 +2020,7 @@ async fn streaming_every_list_turns_on_each_matched_list_once() {
     rig.store
         .update("bob", "file-d", |list| list.matched_utc = Some(Utc::now()));
     let last = rig.service.stream_all("bob");
-    assert_eq!(
-        (last.count, last.list_ids),
-        (1, vec!["file-d".to_string()])
-    );
+    assert_eq!((last.count, last.list_ids), (1, vec!["file-d".to_string()]));
     assert_eq!(
         rig.service.stream_all("bob").message,
         "Every list already plays from the web."
@@ -2048,8 +2057,7 @@ async fn keeping_every_list_queues_once_and_stopping_takes_it_all_back() {
         gone: true,
         ..matched_list("bob", "file-d", &[], &["k5"], false)
     });
-    rig.store
-        .save(matched_list("bob", "file-e", &["k0"], &[], false));
+    rig.store.save(matched_list("bob", "file-e", &["k0"], &[], false));
 
     let kept = rig.service.set_get_missing_all("bob", true);
     assert!(kept.ok, "{}", kept.message);
@@ -2071,7 +2079,7 @@ async fn keeping_every_list_queues_once_and_stopping_takes_it_all_back() {
     assert!(!keeping("file-a") && !keeping("file-b"));
     assert_eq!(queued_count(&rig, "bob"), 0);
 
-    let fresh = rig().await;
+    let fresh = self::rig().await;
     fresh.store.save(ImportList {
         matched_utc: None,
         ..matched_list("bob", "file-x", &[], &["k1"], false)
@@ -2112,11 +2120,7 @@ async fn one_ask_keeps_every_list_whatever_is_left_of_the_week() {
 
     let asked = rig.service.set_get_missing_all("alice", true);
     assert!(asked.ok, "{}", asked.message);
-    assert!(
-        asked.message.starts_with("Asked for copies"),
-        "{}",
-        asked.message
-    );
+    assert!(asked.message.starts_with("Asked for copies"), "{}", asked.message);
     assert_eq!(asked.list_ids, ["file-a", "file-b", "file-c"]);
     assert_eq!(queued_count(&rig, "alice"), 0, "nothing is kept before a yes");
     let again = rig.service.set_get_missing_all("alice", true);
@@ -2144,10 +2148,7 @@ async fn one_ask_keeps_every_list_whatever_is_left_of_the_week() {
         view.approval.and_then(|approval| approval.asked_utc),
         Some(made[0].created)
     );
-    assert_eq!(
-        view.totals.eta_hours_if_all, None,
-        "an approver says yes first"
-    );
+    assert_eq!(view.totals.eta_hours_if_all, None, "an approver says yes first");
 }
 
 /// Fails without the change: a yes to every list had no meaning, and a list brought in after
@@ -2170,9 +2171,7 @@ async fn approving_every_list_keeps_what_each_misses_and_a_later_list_asks_again
     });
     assert!(rig.service.set_get_missing_all("alice", true).ok);
     let ask = requests.requests_of("alice").remove(0);
-    requests
-        .approve(&ask.id, "winters", None)
-        .expect("approved");
+    requests.approve(&ask.id, "winters", None).expect("approved");
     assert!(
         eventually(|| requests
             .get(&ask.id)
@@ -2198,11 +2197,7 @@ async fn approving_every_list_keeps_what_each_misses_and_a_later_list_asks_again
         .save(matched_list("alice", "file-d", &[], &["k4"], false));
     let later = rig.service.set_get_missing_all("alice", true);
     assert!(later.ok, "{}", later.message);
-    assert!(
-        later.message.contains("Asked for copies"),
-        "{}",
-        later.message
-    );
+    assert!(later.message.contains("Asked for copies"), "{}", later.message);
     assert!(!yes("file-d"));
     assert_eq!(requests.requests_of("alice").len(), 2);
 }
@@ -2409,10 +2404,7 @@ async fn keepable_counts_exactly_what_keeping_every_list_queues() {
     let kept = rig.service.set_get_missing_all("bob", true);
     assert_eq!(kept.count, 2, "{}", kept.message);
     let after = rig.service.overview("bob").totals;
-    assert_eq!(
-        (after.keepable, after.saving, after.no_copy),
-        (0, 3, 1)
-    );
+    assert_eq!((after.keepable, after.saving, after.no_copy), (0, 3, 1));
 }
 
 /// Fails without the change: a member set to clean songs only had the songs of their streaming
@@ -2423,11 +2415,8 @@ async fn songs_of_streaming_lists_wait_for_someone_set_to_clean_songs_only() {
     use octo_core::family::abilities::Preset;
 
     let rig = rig().await;
-    let (world, _requests, _fetcher) = alice_in_family(
-        &rig,
-        Preset::Listener,
-        &[("CleanOnly", serde_json::json!(true))],
-    );
+    let (world, _requests, _fetcher) =
+        alice_in_family(&rig, Preset::Listener, &[("CleanOnly", serde_json::json!(true))]);
     rig.store
         .save(matched_list("alice", "file-a", &["k0"], &["k1"], true));
     rig.store
@@ -2475,9 +2464,7 @@ async fn stopping_every_list_takes_back_only_what_the_lists_held_and_the_waiting
     rig.store
         .save(matched_list("bob", "file-b", &[], &["k3", "k4"], false));
     assert_eq!(
-        rig.service
-            .get_songs("bob", "file-b", &["k3".to_string()])
-            .count,
+        rig.service.get_songs("bob", "file-b", &["k3".to_string()]).count,
         1
     );
     assert_eq!(
@@ -2505,10 +2492,7 @@ async fn stopping_every_list_takes_back_only_what_the_lists_held_and_the_waiting
         withdrawn.message,
         "Stopped keeping copies. Your ask for copies was taken back."
     );
-    assert_eq!(
-        requests.requests_of("alice")[0].state,
-        RequestState::Cancelled
-    );
+    assert_eq!(requests.requests_of("alice")[0].state, RequestState::Cancelled);
     assert_eq!(
         rig.service
             .overview("alice")
@@ -2526,8 +2510,7 @@ async fn keeping_every_list_at_no_songs_an_hour_says_so_and_queues_nothing() {
 
     let rig = rig().await;
     let (_world, requests, _fetcher) = alice_in_family(&rig, Preset::Listener, &[]);
-    rig.store
-        .save(matched_list("bob", "file-a", &[], &["k1"], true));
+    rig.store.save(matched_list("bob", "file-a", &[], &["k1"], true));
     rig.store
         .save(matched_list("alice", "file-b", &[], &["k2"], true));
     let mut settings = (*rig.service.settings.current()).clone();
@@ -2547,12 +2530,7 @@ async fn keeping_every_list_at_no_songs_an_hour_says_so_and_queues_nothing() {
         "Keeping copies is off on this server, so songs play from the web only. Ask winters to turn it on."
     );
     assert_eq!(queued_count(&rig, "bob") + queued_count(&rig, "alice"), 0);
-    assert!(
-        !rig.store
-            .get("bob", "file-a")
-            .expect("the list")
-            .get_missing
-    );
+    assert!(!rig.store.get("bob", "file-a").expect("the list").get_missing);
     assert!(requests.requests_of("alice").is_empty(), "nothing to ask for");
 }
 
@@ -2564,8 +2542,7 @@ async fn keeping_one_list_at_no_songs_an_hour_answers_like_keeping_every_list() 
 
     let rig = rig().await;
     let (_world, requests, _fetcher) = alice_in_family(&rig, Preset::Listener, &[]);
-    rig.store
-        .save(matched_list("bob", "file-a", &[], &["k1"], true));
+    rig.store.save(matched_list("bob", "file-a", &[], &["k1"], true));
     rig.store
         .save(matched_list("alice", "file-b", &[], &["k2"], true));
     let mut settings = (*rig.service.settings.current()).clone();
@@ -2578,10 +2555,7 @@ async fn keeping_one_list_at_no_songs_an_hour_answers_like_keeping_every_list() 
         assert!(!one.ok, "{user}: {}", one.message);
         assert_eq!(one.message, all.message, "{user}");
         assert_eq!(queued_count(&rig, user), 0, "{user}");
-        assert!(
-            !rig.store.get(user, id).expect("the list").get_missing,
-            "{user}"
-        );
+        assert!(!rig.store.get(user, id).expect("the list").get_missing, "{user}");
     }
     assert_eq!(
         rig.service.set_get_missing("bob", "file-a", true).message,

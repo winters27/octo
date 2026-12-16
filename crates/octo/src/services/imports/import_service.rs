@@ -38,9 +38,9 @@ use super::{ImportList, ImportTrack, TrickleJob};
 use crate::services::common::acquisition_tracker::{
     AcquisitionSnapshot, AcquisitionState, AcquisitionTracker, key_of,
 };
+use crate::services::family::library_write_gate::KeepSpace;
 use crate::services::family::request_service::{RequestFacts, RequestService};
 use crate::services::family::{LibraryWriteGate, WriteDecision};
-use crate::services::family::library_write_gate::KeepSpace;
 use crate::services::manage::attention::plural;
 use crate::services::outside_music::{OUTSIDE_OFF, OutsideMusicRefused, outside_saves};
 use crate::services::own_library::card::grouped;
@@ -118,11 +118,11 @@ const ALL_ASKED: &str = "Asked for copies of the songs in your lists that aren't
 pub const ALL_LISTS: &str = "imports:all";
 
 /// Why an account set to clean songs only gets no songs from the web through its imports.
-pub const KID_WEB: &str =
-    "Songs from the web can’t be checked for clean words, so they don’t play on accounts set to clean songs only.";
+pub const KID_WEB: &str = "Songs from the web can’t be checked for clean words, so they don’t play on accounts set to clean songs only.";
 
 /// What keeping every list says while nobody has checked any of them against the library yet.
-const LISTS_NOT_CHECKED: &str = "Octo has not checked your lists against your library yet. Try again in a moment.";
+const LISTS_NOT_CHECKED: &str =
+    "Octo has not checked your lists against your library yet. Try again in a moment.";
 
 /// The start of what keeping says while this server keeps no songs an hour.
 const KEEPING_OFF: &str = "Keeping copies is off on this server";
@@ -347,11 +347,23 @@ impl ImportService {
             ("queue", !self.queue.snapshot(Some(user)).is_empty()),
             ("paused", self.queue.is_paused(user)),
             ("likes", likes),
-            ("songs", self.songs.lock().keys().any(|(name, _)| *name == listener)),
-            ("rematch", self.rematch.lock().iter().any(|name| eq_ignore_case(name, user))),
-            ("learning", self.learning.lock().iter().any(|name| eq_ignore_case(name, user))),
+            (
+                "songs",
+                self.songs.lock().keys().any(|(name, _)| *name == listener),
+            ),
+            (
+                "rematch",
+                self.rematch.lock().iter().any(|name| eq_ignore_case(name, user)),
+            ),
+            (
+                "learning",
+                self.learning.lock().iter().any(|name| eq_ignore_case(name, user)),
+            ),
             ("dirty_playlists", self.dirty_playlists.lock().iter().any(theirs)),
-            ("playlist_retries", self.playlist_retries.lock().keys().any(theirs)),
+            (
+                "playlist_retries",
+                self.playlist_retries.lock().keys().any(theirs),
+            ),
         ]
         .into_iter()
         .filter_map(|(store, holds)| holds.then_some(store))
@@ -993,16 +1005,14 @@ impl ImportService {
             });
             self.forget_unheld_answers();
             self.match_and_follow(user).await;
-            return Ok(
-                ImportActionResult::ok(format!(
-                    "Added {}, {}.",
-                    read.name,
-                    plural(count, "song", "songs")
-                ))
-                    .with_lists(vec![list_id.clone()])
-                    .with_list(Some(list_id))
-                    .with_count(count as i32),
-            );
+            return Ok(ImportActionResult::ok(format!(
+                "Added {}, {}.",
+                read.name,
+                plural(count, "song", "songs")
+            ))
+            .with_lists(vec![list_id.clone()])
+            .with_list(Some(list_id))
+            .with_count(count as i32));
         }
 
         if let Some(parsed) = YouTubeLinkReader::parse(Some(link)) {
@@ -1064,16 +1074,14 @@ impl ImportService {
             });
             self.forget_unheld_answers();
             self.match_and_follow(user).await;
-            return Ok(
-                ImportActionResult::ok(format!(
-                    "Added {}, {}.",
-                    read.name,
-                    plural(count, "song", "songs")
-                ))
-                    .with_lists(vec![list_id.clone()])
-                    .with_list(Some(list_id))
-                    .with_count(count as i32),
-            );
+            return Ok(ImportActionResult::ok(format!(
+                "Added {}, {}.",
+                read.name,
+                plural(count, "song", "songs")
+            ))
+            .with_lists(vec![list_id.clone()])
+            .with_list(Some(list_id))
+            .with_count(count as i32));
         }
 
         Ok(ImportActionResult::failed(
@@ -2303,9 +2311,7 @@ fn song_id(track: &ImportTrack, streams: bool, previews: bool) -> Option<String>
         return None;
     }
     track.library_id.clone().or_else(|| {
-        previews.then(|| {
-            ExternalIdRegistry::make_short_id(&super::import_streaming::preview_routing(track))
-        })
+        previews.then(|| ExternalIdRegistry::make_short_id(&super::import_streaming::preview_routing(track)))
     })
 }
 

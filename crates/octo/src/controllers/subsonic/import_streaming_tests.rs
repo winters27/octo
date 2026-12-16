@@ -16,8 +16,8 @@ use crate::app::{AppState, TestServices};
 use crate::http::pipeline::App;
 use crate::services::imports::import_models::import_sources;
 use crate::services::imports::import_streaming::{self, preview_id};
-use crate::services::imports::{ImportList, ImportTrack};
 use crate::services::imports::test_support::row;
+use crate::services::imports::{ImportList, ImportTrack};
 use crate::services::library::quality_upgrade_worker::LibrarySongRow;
 use crate::services::soulseek::ExternalIdRegistry;
 
@@ -780,11 +780,7 @@ async fn import_streaming_the_keep_ready_panel_and_its_queue_register_no_unplaye
         before,
         "opening the panel registers none of the rows"
     );
-    let long: Vec<_> = view
-        .lists
-        .iter()
-        .filter(|list| list.outside == 6_000)
-        .collect();
+    let long: Vec<_> = view.lists.iter().filter(|list| list.outside == 6_000).collect();
     assert_eq!(long.len(), 2, "{view:?}");
     let queued: Vec<String> = b.tracks.iter().take(500).map(preview_id).collect();
     r.state

@@ -644,7 +644,12 @@ impl PrefetchService {
     /// imported list's unplayed row: an id the registry knows is a Soulseek song under that id, as
     /// `LocalLibraryService::parse_external_id` answers for it.
     fn outside_parts(&self, id: &str) -> Option<(String, String)> {
-        if self.parts.names.as_ref().is_some_and(|registry| registry.knows(id)) {
+        if self
+            .parts
+            .names
+            .as_ref()
+            .is_some_and(|registry| registry.knows(id))
+        {
             return Some((
                 crate::services::soulseek::SoulseekMetadataService::PROVIDER_NAME.to_string(),
                 id.to_string(),

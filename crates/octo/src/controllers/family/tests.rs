@@ -4697,10 +4697,7 @@ async fn a_member_leaves_the_family_keeping_their_files_aside() {
 
     let f = fam().await;
     let cookie = f.alex();
-    let other_page = f
-        .state
-        .browse_sessions
-        .create_family("alex", SessionKind::Member);
+    let other_page = f.state.browse_sessions.create_family("alex", SessionKind::Member);
     let radio = f.state.last_fm_radio_stream_sessions.issue(
         "alex",
         "station-1",
@@ -4747,12 +4744,7 @@ async fn a_member_leaves_the_family_keeping_their_files_aside() {
             .family_session_of(Some(&other_page))
             .is_none()
     );
-    assert!(
-        f.state
-            .last_fm_radio_stream_sessions
-            .get(&radio, None)
-            .is_none()
-    );
+    assert!(f.state.last_fm_radio_stream_sessions.get(&radio, None).is_none());
     assert_eq!(f.state.imports.held_of("alex"), Vec::<&str>::new());
     assert!(!f.state.imports.held_of("sam").is_empty(), "Sam keeps theirs");
     assert!(!trickle.tick().await, "nothing of Alex's is left to fetch");
@@ -4799,8 +4791,7 @@ async fn only_a_family_member_may_leave_and_others_are_told_by_code() {
     assert_eq!(
         direct,
         Err(FamilyError::Refused(
-            "Only family members can leave. The owner can turn Family off on the server dashboard."
-                .into()
+            "Only family members can leave. The owner can turn Family off on the server dashboard.".into()
         ))
     );
     assert!(f.files.released.lock().is_empty());
@@ -4840,9 +4831,7 @@ async fn a_kid_is_told_to_ask_the_owner_instead_of_leaving() {
 async fn leaving_needs_the_username_typed() {
     let f = fam().await;
     for body in [json!({ "confirm": "alx" }), json!({})] {
-        let wrong = f
-            .post("/api/family/me/leave", Some(&f.alex()), body)
-            .await;
+        let wrong = f.post("/api/family/me/leave", Some(&f.alex()), body).await;
         assert_eq!(wrong.status, StatusCode::BAD_REQUEST, "{}", wrong.body);
         assert_eq!(wrong.error(), "Type alex to leave.");
     }
@@ -5005,12 +4994,8 @@ async fn me_counts_the_lists_and_the_songs_that_cannot_play_yet() {
         "k1 waits; k2 and k3 play from the web"
     );
 
-    let waiting = || {
-        f.state
-            .family
-            .me_json(&f.state, "alex", None, NetworkPlace::Home)["songsWaiting"]
-            .as_u64()
-    };
+    let waiting =
+        || f.state.family.me_json(&f.state, "alex", None, NetworkPlace::Home)["songsWaiting"].as_u64();
     assert!(
         f.state
             .imports
@@ -5093,7 +5078,11 @@ async fn a_slow_removal_answers_working_and_finishes_in_the_background() {
     let body = json!({ "confirm": "alex", "files": "promote" });
 
     let first = f
-        .delete("/api/family/members/alex", Some(&f.owner_cookie()), Some(body.clone()))
+        .delete(
+            "/api/family/members/alex",
+            Some(&f.owner_cookie()),
+            Some(body.clone()),
+        )
         .await;
     assert_eq!(first.status, StatusCode::ACCEPTED, "{}", first.body);
     assert_eq!(first.json(), json!({ "working": true }));
@@ -5145,9 +5134,18 @@ async fn a_removal_that_stops_keeps_the_member_says_why_and_can_be_tried_again()
     let body = json!({ "confirm": "alex", "files": "keep" });
 
     let stopped = f
-        .delete("/api/family/members/alex", Some(&f.owner_cookie()), Some(body.clone()))
+        .delete(
+            "/api/family/members/alex",
+            Some(&f.owner_cookie()),
+            Some(body.clone()),
+        )
         .await;
-    assert_eq!(stopped.status, StatusCode::SERVICE_UNAVAILABLE, "{}", stopped.body);
+    assert_eq!(
+        stopped.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        stopped.body
+    );
     assert_eq!(
         stopped.error(),
         "Octo could not move their files: the disk is full"
@@ -5219,7 +5217,9 @@ async fn a_removal_takes_back_their_waiting_songs_and_abandons_the_one_being_fet
         seams.start = Arc::new(move |job| {
             let opened = opened.clone();
             let download = format!("soulseek:{}", job.key);
-            marks.update(&job.owner, &job.key, |j| j.acquisition_key = Some(download.clone()));
+            marks.update(&job.owner, &job.key, |j| {
+                j.acquisition_key = Some(download.clone())
+            });
             Box::pin(async move {
                 let _turn = opened.acquire().await;
                 Ok(download)
@@ -5254,13 +5254,7 @@ async fn a_removal_takes_back_their_waiting_songs_and_abandons_the_one_being_fet
     }));
     assert!(trickle.tick().await, "one of Alex's songs starts");
     assert!(
-        eventually(|| {
-            queue
-                .snapshot(Some("alex"))
-                .iter()
-                .any(|job| job.attempts == 1)
-        })
-        .await,
+        eventually(|| { queue.snapshot(Some("alex")).iter().any(|job| job.attempts == 1) }).await,
         "its download began"
     );
 
@@ -5323,10 +5317,19 @@ async fn a_removal_that_panics_answers_the_stopped_words_and_a_later_one_clears_
     let body = json!({ "confirm": "alex", "files": "keep" });
 
     let stopped = f
-        .delete("/api/family/members/alex", Some(&f.owner_cookie()), Some(body.clone()))
+        .delete(
+            "/api/family/members/alex",
+            Some(&f.owner_cookie()),
+            Some(body.clone()),
+        )
         .await;
 
-    assert_eq!(stopped.status, StatusCode::SERVICE_UNAVAILABLE, "{}", stopped.body);
+    assert_eq!(
+        stopped.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        stopped.body
+    );
     assert_eq!(
         stopped.error(),
         "Octo stopped before it finished. Nothing is lost; try again."

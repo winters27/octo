@@ -1072,7 +1072,9 @@ pub fn let_go_in(pool: Arc<FamilyPool>) -> AbandonedListener {
                 .acquisition_key
                 .as_deref()
                 .and_then(|download| pool.store().find_by_outside_id(download))
-                .filter(|file| file.refs.is_empty() || file.refs.iter().any(|name| eq_ignore_case(name, &job.owner)))
+                .filter(|file| {
+                    file.refs.is_empty() || file.refs.iter().any(|name| eq_ignore_case(name, &job.owner))
+                })
             else {
                 return;
             };
