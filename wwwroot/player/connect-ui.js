@@ -22,7 +22,7 @@
     outside_music_disabled: to => `${to} can't play songs from outside your library.`,
     radio_not_transferable: to => `This station can't move to ${to}. Save it on the server first.`,
     nothing_playing: () => 'Nothing is playing to move.',
-    already_there: to => `It's already playing on ${to}.`,
+    already_there: to => `${to} already has this music. Choose Control to play or pause it there.`,
     source_offline: (to, from) => `${from} went offline.`,
     transfer_expired: to => `${to} answered too late, so the music stayed where it was.`,
     not_connected: () => 'Octo is reconnecting. Try again in a moment.',
@@ -41,7 +41,7 @@
     if (code === 'autoplay_blocked') return `${device} needs a click before it plays.`;
     if (code === 'remote_off') return `Remote control is off on ${device}.`;
     if (code === 'station_not_found' || code === 'radio_not_transferable') return `This station can't play on ${device}.`;
-    if (code === 'not_found') return `Those songs aren't on the server ${device} uses.`;
+    if (code === 'not_found') return `${device} couldn't find those songs.`;
     if (code === 'rate_limited') return 'Too many taps. Try again in a moment.';
     return `${device} couldn't do that.`;
   }
@@ -65,7 +65,7 @@
     return { kind: others.length ? 'devices' : 'alone', self, others, active };
   }
 
-  function rowChoice(device, { selfId, activeId, selfPlaying, targetId }) {
+  function rowChoice(device, { selfId, activeId, selfPlaying, selfLoaded = selfPlaying, targetId }) {
     const isSelf = device.deviceId === selfId;
     if (isSelf) {
       if (targetId) return { primary: 'moveHere', hint: 'Move playback here' };
@@ -74,8 +74,9 @@
     }
     if (device.online === false) return { primary: 'none', hint: '' };
     if (device.deviceId === targetId) return { primary: 'none', hint: 'Controlling' };
-    if (device.playing && selfPlaying) return { primary: 'choose', hint: '' };
-    if (device.playing) return { primary: 'control', hint: 'Control' };
+    const loaded = Boolean(device.playing || device.current);
+    if (loaded && selfLoaded && !targetId) return { primary: 'choose', hint: '' };
+    if (loaded) return { primary: 'control', hint: 'Control' };
     return { primary: 'moveThere', hint: `Move playback to ${device.name || 'this device'}` };
   }
 
@@ -244,7 +245,9 @@
       const local = localSnapshot();
       const head = state.kind === 'devices' || state.kind === 'alone'
         ? (state.active && state.active.deviceId !== view.selfDeviceId
-          ? `Playing on ${esc(state.active.name || 'another device')}`
+          ? `${state.active.playing ? 'Playing' : 'Paused'} ${siblings.has(state.active.deviceId)
+            ? 'in your other tab'
+            : `on ${esc(state.active.name || 'another device')}`}`
           : `Ready on this ${selfWord()}`)
         : 'Octo devices';
       const parts = [`<div class="connect-head"><span class="connect-head-title">${head}</span></div>`];
@@ -265,7 +268,13 @@
           : empty('pi-device', "You're offline", 'Reconnect to see your other Octo devices.',
             '<button type="button" class="connect-chip is-primary" data-connect-act="retry">Retry</button>'));
       } else {
-        const ctx = { selfId: view.selfDeviceId, activeId: view.activeDeviceId, selfPlaying: Boolean(local.playing), targetId };
+        const ctx = {
+          selfId: view.selfDeviceId,
+          activeId: view.activeDeviceId,
+          selfPlaying: Boolean(local.playing),
+          selfLoaded: Boolean(local.current),
+          targetId,
+        };
         parts.push('<div class="connect-list">');
         parts.push(rowHtml({ ...state.self, name: identity.name }, rowChoice(state.self, ctx), {
           self: true,
@@ -375,7 +384,9 @@
 
     async function move(toId, fromId) {
       const view = connect.getView();
-      const from = fromId || remote.targetId() || view.activeDeviceId || view.selfDeviceId;
+      const from = fromId || remote.targetId()
+        || (localSnapshot().playing ? view.selfDeviceId : view.activeDeviceId)
+        || view.selfDeviceId;
       const result = await connect.transfer(toId, { fromDeviceId: from, play: true });
       if (report(result, toId, from)) {
         if (toId === view.selfDeviceId) remote.release();
@@ -412,7 +423,8 @@
       }
       if (name === 'moveThere') {
         close();
-        move(deviceId);
+        const local = localSnapshot();
+        move(deviceId, !remote.targetId() && local.current ? connect.getView().selfDeviceId : undefined);
         return;
       }
       if (name === 'moveHere') {

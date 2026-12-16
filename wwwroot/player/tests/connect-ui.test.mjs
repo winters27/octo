@@ -23,6 +23,14 @@ test('a device already playing is controlled, an idle one takes the music, and t
   assert.equal(U.rowChoice({ deviceId: 'me' }, ctx({ activeId: 'me', selfPlaying: true })).primary, 'none');
 });
 
+test('a paused device with a song is controlled, and only an empty device takes the music', () => {
+  const paused = { deviceId: 'pc', playing: false, current: { title: 'Song' } };
+  assert.equal(U.rowChoice(paused, ctx({ activeId: 'pc' })).primary, 'control');
+  assert.equal(U.rowChoice(paused, ctx({ activeId: 'pc', selfLoaded: true })).primary, 'choose');
+  assert.equal(U.rowChoice({ deviceId: 'tv', playing: false }, ctx({ selfLoaded: true })).primary, 'moveThere');
+  assert.doesNotMatch(U.moveWords('already_there', 'PC', 'Me'), /already playing/);
+});
+
 test('two devices playing at once ask which is meant; a reconnecting device offers nothing', () => {
   assert.equal(U.rowChoice({ deviceId: 'pc', playing: true }, ctx({ selfPlaying: true })).primary, 'choose');
   assert.equal(U.rowChoice({ deviceId: 'pc', online: false, playing: true }, ctx()).primary, 'none');
