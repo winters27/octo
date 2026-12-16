@@ -922,13 +922,17 @@ impl Bucket {
                 list_serial: p.list_serial,
             })
         });
-        let serial = list_serial.map(|s| if s > now + LIST_SERIAL_AHEAD_MS { now } else { s });
+        let old_serial = prior.and_then(|m| m.list_serial);
         let raised = matches!(
-            (prior.and_then(|m| m.list_serial), serial),
-            (Some(old), Some(new)) if new > old
+            (old_serial, list_serial),
+            (Some(old), Some(new)) if new != old && (new > old || old > now + LIST_SERIAL_AHEAD_MS)
         );
         let gap = last.is_none_or(|last| play_at - last >= SESSION_GAP_MS);
-        let kept_serial = prior.and_then(|m| m.list_serial).max(serial);
+        let kept_serial = if raised {
+            list_serial
+        } else {
+            old_serial.or(list_serial)
+        };
         let fresh = prior.is_none() || gap || raised;
         let memo = match prior {
             Some(prior) if !fresh => Memo {
@@ -1255,7 +1259,10 @@ impl Bucket {
             && !was_playing
             && before_key == now_key
             && position.abs_diff(before_position) >= SEEK_WHILE_PAUSED_MS
-            && self.stored.contains_key(&base)
+            && self
+                .stored
+                .get(&base)
+                .is_some_and(|p| now_key.1.is_some() && p.current.track_id == now_key.1)
         {
             self.position_place(id, position, None, t, effects);
         }
@@ -1334,8 +1341,12 @@ impl Bucket {
         if let Some(base) = source_base {
             self.delete_place(&base, t, effects);
         }
-        if let Some(target) = self.devices.get_mut(&commit.to_id) {
+        let target_base = self.devices.get_mut(&commit.to_id).map(|target| {
             target.played_ms = Some(target.played_ms.map_or(t.ms, |p| p.max(t.ms)));
+            target.base_id.clone()
+        });
+        if let Some(base) = target_base {
+            self.memo_of(&base, t.ms);
         }
         let to_name = self.name_of(&commit.to_id);
         let mut paused = false;
@@ -1436,7 +1447,7 @@ impl Bucket {
             action.insert("expiresAtServerMs".into(), json!(expires_ms));
             action.insert(
                 "positionAtServerMs".into(),
-                if from.report.playing {
+                if plan.position_running {
                     json!(at)
                 } else {
                     Value::Null
@@ -2640,6 +2651,7 @@ pub struct TransferPlan {
     pub skipped_local_count: usize,
     pub skipped_current_title: Option<String>,
     pub sleep_timer_dropped: bool,
+    pub position_running: bool,
 }
 
 /// Works out the queue the receiving device gets: the sending device's queue in the order it
@@ -2690,6 +2702,7 @@ pub fn plan_transfer(
             skipped_local_count: 0,
             skipped_current_title: None,
             sleep_timer_dropped,
+            position_running: false,
         });
     }
 
@@ -2787,6 +2800,15 @@ pub fn plan_transfer(
     } else {
         position_at(from, updated_at_ms, now_ms)
     };
+    let position_running = !current_skipped
+        && from.playing
+        && !from.buffering
+        && from
+            .current
+            .as_ref()
+            .map(|c| c.duration_ms)
+            .filter(|d| *d > 0)
+            .is_none_or(|d| position_ms < d);
     let skipped_current_title = if current_skipped {
         from.current
             .as_ref()
@@ -2821,5 +2843,6 @@ pub fn plan_transfer(
         skipped_local_count,
         skipped_current_title,
         sleep_timer_dropped,
+        position_running,
     })
 }

@@ -1433,6 +1433,21 @@ async fn seek_while_paused_then_quit_keeps_the_new_place() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn seek_while_paused_on_another_song_leaves_the_stored_place() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    report(&hub, "pc", playing(&["a", "c"], 0));
+    report(&hub, "pc", paused(&["a", "c"], 0, 40_000));
+    report(&hub, "pc", paused(&["a", "c"], 1, 0));
+    report(&hub, "pc", paused(&["a", "c"], 1, 60_000));
+    assert_eq!(writes(&rig.store.ops(), "pc"), ["put", "put"]);
+    let place = stored(&rig, "pc").expect("the pc's place");
+    assert_eq!(place.current.track_id.as_deref(), Some("a"));
+    assert_eq!(place.position_ms, 40_000);
+}
+
+#[tokio::test(start_paused = true)]
 async fn first_write_after_delete_is_a_put() {
     let rig = Rig::new();
     let hub = rig.hub();
@@ -2003,6 +2018,21 @@ async fn list_serial_from_a_clock_far_ahead_counts_as_now() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_same_list_serial_from_a_clock_far_ahead_keeps_one_session() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    let ahead = rig.now() + 86_400_000;
+    report(&hub, "pc", listed(playing(&["a"], 0), ahead));
+    let first = session_of(&hub, "pc").await;
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(10)).await;
+        report(&hub, "pc", listed(playing(&["a"], 0), ahead));
+        assert_eq!(session_of(&hub, "pc").await, first);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn paused_stream_gets_a_keepalive_within_20s() {
     let rig = Rig::new();
     let hub = rig.hub();
@@ -2311,4 +2341,41 @@ async fn load_transfer_position_at_server_ms_matches_its_position() {
         let _ = asking.await;
         report(&hub, "pc", beat(paused(&["a"], 0, 50_000), 10_000));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_move_target_has_a_session_from_the_commit() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    report(&hub, "pc", playing(&["a", "b"], 0));
+    report(&hub, "phone", paused(&["z"], 0, 0));
+    assert!(move_music(&hub, "pc", "phone", &mut phone).await.ok);
+    assert!(session_of(&hub, "phone").await > 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn load_transfer_at_the_song_end_carries_no_running_clock() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    let near_end = PlaybackReport {
+        position_ms: 235_000,
+        ..playing(&["a", "b"], 0)
+    };
+    report(&hub, "pc", beat(near_end, 10_000));
+    report(&hub, "phone", receiver());
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let asking = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.transfer(&session("sam", "pc"), &move_to("phone")).await })
+    };
+    let load = next_named(&mut phone, "command", SOON)
+        .await
+        .expect("the queue came");
+    assert_eq!(load["action"]["positionMs"], 240_000);
+    assert_eq!(load["action"]["positionAtServerMs"], Value::Null);
+    asking.abort();
 }
