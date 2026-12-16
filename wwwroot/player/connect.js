@@ -1,7 +1,8 @@
 // Octo Connect in the web player: this browser's device identity and headers, its live event
-// stream to the server, commands to the person's other devices and their answers, the bridge
-// that reports this browser's playback and carries out what other devices ask, and the remote
-// that shows and steers another device from this one.
+// stream to the server (with every install's place), commands to the person's other devices and
+// their answers, take-here, the bridge that reports this browser's playback and carries out what
+// other devices ask (a move waits for real sound), and the remote that shows and steers another
+// device from this one and lets go with its place when that device goes away.
 (function (root) {
   'use strict';
 
@@ -13,10 +14,22 @@
   const IDLE_MS = 45000;
   const ACK_TIMEOUT_MS = 4000;
   const SEEK_SETTLE_MS = 1500;
-  const HEARTBEAT_MS = 30000;
+  const HEARTBEAT_MS = 10000;
+  const PAUSED_HEARTBEAT_MS = 60000;
   const REPORT_DEBOUNCE_MS = 250;
   const VOLUME_THROTTLE_MS = 80;
-  const START_WAIT_MS = 1500;
+  const COMMAND_WAIT_MS = 1500;
+  const START_WAIT_MS = 6000;
+  const START_MARGIN_MS = 300;
+  const REMOTE_START_WINDOW_MS = 8000;
+  const SOUND_POLL_MS = 50;
+  const SOUND_ADVANCE_MS = 100;
+  const SOUND_SLACK_MS = 500;
+  const RADIO_HOLD_MS = 300;
+  const LEFTOVER_SEEK_MS = 750;
+  const FLOOR_SAVE_MS = 15000;
+  const LOST_AFTER_MS = 5000;
+  const OWN_STOPS = new Set(['', 'left']);
   const BACKOFF_MS = [1000, 2000, 4000, 8000, 15000, 30000];
   const SEEN_MAX = 64;
   const STOP_CODES = new Set([40, 41, 43, 44, 50]);
@@ -199,6 +212,14 @@
     return err;
   }
 
+  function placesOf(rows) {
+    return rows.filter(row => row && typeof row.baseDeviceId === 'string' && row.baseDeviceId);
+  }
+
+  function timingLine(event, serverNowMs, trackId, positionMs) {
+    root.console?.info?.(`connect-timing ${event} ${Math.round(Number(serverNowMs) || 0)} ${trackId || '-'} ${Math.round(Number(positionMs) || 0)}`);
+  }
+
   function createConnect({
     client,
     identity,
@@ -209,6 +230,7 @@
     onView = null,
     onCommand = null,
     onStatus = null,
+    onUnknownTransfer = null,
   } = {}) {
     const doFetch = fetchImpl || (typeof fetch !== 'undefined' ? fetch.bind(root) : null);
     const later = timers?.setTimeout || ((fn, ms) => setTimeout(fn, ms));
@@ -227,9 +249,25 @@
     const seen = [];
     let inOrder = Promise.resolve();
     const waiting = new Map();
+    let drops = 0;
+    let serverOffset = null;
+    const onlineWaiters = new Set();
+    const selfMoves = new Set();
+    let selfMoveCount = 0;
 
     function emptyView() {
-      return { selfDeviceId: '', activeDeviceId: null, activeRevision: 0, serverNowMs: 0, devices: [], anchors: new Map(), full: false };
+      return {
+        selfDeviceId: '',
+        activeDeviceId: null,
+        activeRevision: 0,
+        serverNowMs: 0,
+        devices: [],
+        anchors: new Map(),
+        full: false,
+        selfBaseDeviceId: '',
+        places: null,
+        placesUnavailable: false,
+      };
     }
 
     function setStatus(next, reason = '') {
@@ -237,6 +275,48 @@
       status = next;
       if (reason) stopReason = reason;
       onStatus?.(status, stopReason);
+      if (status === 'online') settleWaiters(true);
+    }
+
+    function settleWaiters(online) {
+      for (const waiter of Array.from(onlineWaiters)) waiter(online);
+    }
+
+    function noteDrop() {
+      drops += 1;
+      settleWaiters(false);
+    }
+
+    function waitOnline(ms, dropsBefore = drops) {
+      if (status === 'online') return Promise.resolve(true);
+      if (drops > dropsBefore) return Promise.resolve(false);
+      return new Promise(resolve => {
+        let timer = null;
+        const waiter = online => {
+          onlineWaiters.delete(waiter);
+          if (timer !== null) cancel(timer);
+          resolve(online);
+        };
+        onlineWaiters.add(waiter);
+        timer = later(() => waiter(false), ms);
+      });
+    }
+
+    function beginSelfMove() {
+      selfMoveCount += 1;
+      selfMoves.add(selfMoveCount);
+      return selfMoveCount;
+    }
+
+    function cancelSelfMoves() {
+      selfMoves.clear();
+    }
+
+    function lateSelfMove(payload) {
+      return payload?.action?.type === 'loadTransfer'
+        && Boolean(view.selfDeviceId)
+        && payload.fromDeviceId === view.selfDeviceId
+        && selfMoves.size === 0;
     }
 
     function clearTimers() {
@@ -252,9 +332,10 @@
       clearTimers();
       controller?.abort?.();
       controller = null;
+      setStatus(nextStatus, reason);
       view = emptyView();
       onView?.(view);
-      setStatus(nextStatus, reason);
+      noteDrop();
     }
 
     function armIdle(mine) {
@@ -270,7 +351,8 @@
       idleTimer = null;
       controller = null;
       setStatus('offline');
-      if (view.devices.length) {
+      noteDrop();
+      if (view.devices.length || view.places) {
         view = emptyView();
         onView?.(view);
       }
@@ -364,21 +446,44 @@
         settle(payload);
       } else if (name === 'revoked') {
         halt('stopped', 'revoked');
+      } else if (name === 'stale') {
+        forgotten();
       }
+    }
+
+    function forgotten() {
+      if (!running) return;
+      clearTimers();
+      controller?.abort?.();
+      controller = null;
+      generation += 1;
+      setStatus('offline');
+      noteDrop();
+      if (view.devices.length || view.places) {
+        view = emptyView();
+        onView?.(view);
+      }
+      attempt = 0;
+      open();
     }
 
     function applyView(payload, full) {
       const devices = full ? (payload.devices || []) : mergeDevices(view.devices, payload.devices);
       const now = mono();
       const anchors = new Map(devices.map(d => [d.deviceId, anchorFor(d, payload.serverNowMs, now)]));
+      const serverNowMs = Number(payload.serverNowMs) || 0;
+      if (serverNowMs > 0) serverOffset = serverNowMs - Date.now();
       view = {
         selfDeviceId: payload.selfDeviceId || view.selfDeviceId,
         activeDeviceId: payload.activeDeviceId ?? null,
         activeRevision: Number(payload.activeRevision) || 0,
-        serverNowMs: Number(payload.serverNowMs) || 0,
+        serverNowMs,
         devices,
         anchors,
         full,
+        selfBaseDeviceId: payload.selfBaseDeviceId || view.selfBaseDeviceId || '',
+        places: Array.isArray(payload.places) ? placesOf(payload.places) : view.places,
+        placesUnavailable: payload.placesUnavailable === true,
       };
       onView?.(view);
     }
@@ -389,7 +494,9 @@
       seen.push(id);
       if (seen.length > SEEN_MAX) seen.shift();
       const system = payload.action?.type === 'pauseSystem';
-      const run = () => Promise.resolve().then(() => onCommand?.(payload));
+      const run = () => Promise.resolve().then(() => (lateSelfMove(payload)
+        ? { ok: false, errorCode: 'superseded' }
+        : onCommand?.(payload)));
       const done = system ? run() : (inOrder = inOrder.catch(() => {}).then(run));
       done
         .catch(err => ({ ok: false, errorCode: 'failed', message: String(err?.message || '') }))
@@ -402,6 +509,8 @@
             ok: Boolean(outcome.ok),
             errorCode: outcome.errorCode || undefined,
             message: outcome.message || undefined,
+          }).then(reply => {
+            if (reply?.errorCode === 'unknown_command' && outcome.ok && payload.action?.type === 'loadTransfer') onUnknownTransfer?.();
           }).catch(() => {});
         });
     }
@@ -458,8 +567,19 @@
     }
 
     function transfer(toDeviceId, { fromDeviceId = undefined, play = true } = {}) {
+      const token = toDeviceId && toDeviceId === view.selfDeviceId ? beginSelfMove() : null;
       return post('octoConnectTransfer', { fromDeviceId, toDeviceId, play })
-        .catch(() => ({ ok: false, errorCode: 'unreachable' }));
+        .catch(() => ({ ok: false, errorCode: 'unreachable' }))
+        .finally(() => {
+          if (token !== null) selfMoves.delete(token);
+        });
+    }
+
+    function takeHere(fromBaseDeviceId, expectTrackId, capabilities) {
+      const token = beginSelfMove();
+      return post('octoConnectResume', { fromBaseDeviceId, expectTrackId: expectTrackId ?? null, capabilities: capabilities || {} })
+        .catch(err => ({ ok: false, errorCode: STOP_CODES.has(err?.code) ? 'signed_out' : 'unreachable' }))
+        .finally(() => selfMoves.delete(token));
     }
 
     function publish(report) {
@@ -518,7 +638,13 @@
       reconnect,
       command,
       transfer,
+      takeHere,
       publish,
+      cancelSelfMoves,
+      waitOnline,
+      drops: () => drops,
+      selfMoveInFlight: () => selfMoves.size > 0,
+      serverNow: () => (serverOffset === null ? null : Date.now() + serverOffset),
       getView: () => view,
       getStatus: () => status,
       getStopReason: () => stopReason,
@@ -628,13 +754,26 @@
     resolveStation = null,
     onNotice = null,
     onBlocked = null,
+    onSound = null,
+    saveQueue = null,
     timers = null,
+    now = () => Date.now(),
     userActivated = () => true,
   } = {}) {
     const later = timers?.setTimeout || ((fn, ms) => setTimeout(fn, ms));
     const cancel = timers?.clearTimeout || (id => clearTimeout(id));
     const every = timers?.setInterval || ((fn, ms) => setInterval(fn, ms));
     const stopEvery = timers?.clearInterval || (id => clearInterval(id));
+    let heartbeatPlaying = null;
+    let claim = false;
+    let listSerial = null;
+    let playedOffline = false;
+    let playedOfflineAt = 0;
+    let serverOffset = 0;
+    let startGen = 0;
+    let run = null;
+    let localStart = false;
+    let floor = null;
     let queueSig = '';
     let queueIdsSig = '';
     let queueRevision = 0;
@@ -685,7 +824,9 @@
         platform: 'web',
         capabilities: capabilities(),
         explicitPlay: Boolean(explicit),
+        heartbeatMs: snap.playing ? HEARTBEAT_MS : PAUSED_HEARTBEAT_MS,
       };
+      if (listSerial !== null) body.listSerial = listSerial;
       if (sig !== queueSig || carryQueue) {
         if (idsSig !== queueIdsSig) queueRevision = Math.max(queueRevision + 1, Date.now());
         queueSig = sig;
@@ -702,7 +843,48 @@
       if (!settings.enabled() || !connect.isOnline()) return;
       lastPositionMs = (Number(snap.currentTime) || 0) * 1000;
       lastPositionAt = Date.now();
-      connect.publish(report(snap, explicit));
+      const claimed = claim;
+      const offline = playedOffline;
+      const offlineAt = playedOfflineAt;
+      const body = report(snap, explicit || claimed);
+      if (offline) Object.assign(body, { playedOffline: true, playedOfflineAtServerMs: Math.round(offlineAt + serverOffset) });
+      Promise.resolve(connect.publish(body)).then(reply => {
+        if (reply?.ok !== true) return;
+        if (claimed && body.playing) claim = false;
+        if (offline && playedOfflineAt === offlineAt) playedOffline = false;
+      }).catch(() => {});
+    }
+
+    function notePlayedOffline(snap) {
+      if (connect.isOnline() || !settings.enabled()) return;
+      if (!snap.playing && !lastPlaying) return;
+      playedOffline = true;
+      playedOfflineAt = Date.now();
+    }
+
+    function claimPlayback() {
+      claim = true;
+      const snap = engine.getSnapshot();
+      if (snap.playing) send(snap, false);
+    }
+
+    function listStarted() {
+      listSerial = Math.max(Date.now(), (listSerial ?? 0) + 1);
+    }
+
+    function personPlayed({ newList = false } = {}) {
+      bump('superseded');
+      clearRemoteStart();
+      if (newList) listStarted();
+    }
+
+    function syncFloor(snap = engine.getSnapshot()) {
+      const want = Boolean(snap.playing) && !connect.isOnline() && typeof saveQueue === 'function';
+      if (want && floor === null) floor = every(() => saveQueue(), FLOOR_SAVE_MS);
+      if (!want && floor !== null) {
+        stopEvery(floor);
+        floor = null;
+      }
     }
 
     function keyOf(snap) {
@@ -713,6 +895,7 @@
     }
 
     function changed(snap) {
+      notePlayedOffline(snap);
       const playing = Boolean(snap.playing);
       if (playing !== lastPlaying) {
         const explicit = playing && !remoteStart;
@@ -722,6 +905,9 @@
         lastKey = keyOf(snap);
         send(snap, explicit);
         syncHeartbeat(playing);
+        syncFloor(snap);
+        if (!playing) timing('sound-stop', snap);
+        else if (!run) timing('sound-start', snap);
         finishStarts(snap);
         return;
       }
@@ -734,18 +920,29 @@
     }
 
     function ticked(snap) {
+      notePlayedOffline(snap);
       if (!connect.isOnline() || !settings.enabled()) return;
-      const now = (Number(snap.currentTime) || 0) * 1000;
+      const position = (Number(snap.currentTime) || 0) * 1000;
       const expected = lastPositionMs + (snap.playing ? (Date.now() - lastPositionAt) * (Number(snap.playbackRate) || 1) : 0);
-      if (Math.abs(now - expected) > SEEK_JUMP_MS) send(snap);
+      if (Math.abs(position - expected) > SEEK_JUMP_MS) send(snap);
+    }
+
+    function timing(event, snap) {
+      const serverNow = connect.serverNow?.() ?? Date.now();
+      timingLine(event, serverNow, snap?.track?.id || '', (Number(snap?.currentTime) || 0) * 1000);
     }
 
     function syncHeartbeat(playing) {
-      if (playing && heartbeat === null) heartbeat = every(() => send(engine.getSnapshot()), HEARTBEAT_MS);
-      if (!playing && heartbeat !== null) {
-        stopEvery(heartbeat);
-        heartbeat = null;
-      }
+      if (heartbeat !== null && heartbeatPlaying === playing) return;
+      if (heartbeat !== null) stopEvery(heartbeat);
+      heartbeatPlaying = playing;
+      heartbeat = every(() => send(engine.getSnapshot()), playing ? HEARTBEAT_MS : PAUSED_HEARTBEAT_MS);
+    }
+
+    function stopHeartbeat() {
+      if (heartbeat !== null) stopEvery(heartbeat);
+      heartbeat = null;
+      heartbeatPlaying = null;
     }
 
     function connected() {
@@ -755,9 +952,12 @@
       const explicit = pendingExplicit && Boolean(snap.playing);
       pendingExplicit = false;
       send(snap, explicit);
+      syncHeartbeat(Boolean(snap.playing));
+      syncFloor(snap);
     }
 
     function viewed(view) {
+      if (Number(view?.serverNowMs) > 0) serverOffset = Number(view.serverNowMs) - Date.now();
       if (!view?.selfDeviceId) return;
       if (view.activeDeviceId === view.selfDeviceId) {
         selfActiveRevision = Math.max(selfActiveRevision, Number(view.activeRevision) || 0);
@@ -782,12 +982,14 @@
       clearRemoteStart();
       remoteStart = true;
       blocked = false;
-      remoteStartTimer = later(clearRemoteStart, START_WAIT_MS * 2);
+      remoteStartTimer = later(clearRemoteStart, REMOTE_START_WINDOW_MS);
     }
 
     function finishStarts(snap) {
       for (const check of Array.from(startWaiters)) check(snap);
     }
+
+    const BLOCKED = Object.freeze({ ok: false, errorCode: 'autoplay_blocked', message: 'This browser needs a click before it plays.' });
 
     function started() {
       return new Promise(resolve => {
@@ -799,24 +1001,206 @@
           resolve(result);
         };
         const check = snap => {
-          if (blocked) finish({ ok: false, errorCode: 'autoplay_blocked', message: 'This browser needs a click before it plays.' });
+          if (blocked) finish(BLOCKED);
           else if (snap.playing) finish({ ok: true });
         };
         startWaiters.add(check);
-        timer = later(() => finish(blocked
-          ? { ok: false, errorCode: 'autoplay_blocked', message: 'This browser needs a click before it plays.' }
-          : { ok: true }), START_WAIT_MS);
+        timer = later(() => finish(blocked ? BLOCKED : { ok: true }), COMMAND_WAIT_MS);
         check(engine.getSnapshot());
       });
     }
 
     function playBlocked() {
-      if (!remoteStart) return false;
+      if (!remoteStart && !localStart) return false;
+      const fromHere = localStart && !remoteStart;
       blocked = true;
       clearRemoteStart();
+      localStart = false;
       finishStarts(engine.getSnapshot());
-      onBlocked?.();
+      if (!fromHere) onBlocked?.();
       return true;
+    }
+
+    function stopStart() {
+      if (typeof engine.dropQueue === 'function') engine.dropQueue();
+      else engine.pause();
+    }
+
+    function bump(why) {
+      const mine = run;
+      startGen += 1;
+      run = null;
+      if (!mine || mine.done) return;
+      if (why === 'superseded') {
+        mine.finish({ ok: false, errorCode: 'superseded' });
+        return;
+      }
+      if (mine.started) stopStart();
+      mine.finish({ ok: false, errorCode: 'target_slow' });
+    }
+
+    function abandonStart() {
+      if (run) bump('abandoned');
+    }
+
+    function startWaitMs(action, serverNow) {
+      const expires = Number(action.expiresAtServerMs) || 0;
+      if (!expires || !serverNow) return START_WAIT_MS;
+      return Math.max(0, Math.min(START_WAIT_MS, expires - serverNow() - START_MARGIN_MS));
+    }
+
+    function placeMs(action, serverNow) {
+      const base = Number(action.positionMs) || 0;
+      const at = action.positionAtServerMs;
+      if (at === null || at === undefined || !serverNow) return base;
+      return base + Math.max(0, serverNow() - Number(at)) * (Number(action.playbackRate) || 1);
+    }
+
+    function probeOf(snap) {
+      if (typeof engine.soundProbe === 'function') return engine.soundProbe();
+      return {
+        playing: Boolean(snap.playing),
+        loading: Boolean(snap.loading),
+        radio: Boolean(snap.activeRadio),
+        positionMs: (Number(snap.currentTime) || 0) * 1000,
+        durationMs: (Number(snap.duration) || 0) * 1000,
+      };
+    }
+
+    function startLoad(action, { command = null, arrivedAt = now(), serverNow = null } = {}) {
+      bump('superseded');
+      const local = !command;
+      const play = action.play !== false;
+      const mine = { gen: startGen, commandId: String(command?.commandId || ''), done: false, started: false, finish: null };
+      run = mine;
+      const wanted = () => mine.gen === startGen;
+      blocked = false;
+      let poll = null;
+      let deadline = null;
+      let check = null;
+      return new Promise(resolve => {
+        mine.finish = result => {
+          if (mine.done) return;
+          mine.done = true;
+          if (poll !== null) stopEvery(poll);
+          if (deadline !== null) cancel(deadline);
+          if (check) startWaiters.delete(check);
+          if (run === mine) run = null;
+          if (!result.ok) {
+            clearRemoteStart();
+            localStart = false;
+          }
+          resolve(result);
+        };
+        deadline = later(() => {
+          deadline = null;
+          if (wanted()) bump('timeout');
+        }, Math.max(0, arrivedAt + startWaitMs(action, serverNow) - now()));
+        if (local) {
+          localStart = play;
+          claimPlayback();
+        }
+        const listen = () => {
+          let base = null;
+          let heldSince = 0;
+          check = snap => {
+            if (mine.done) return;
+            if (blocked) {
+              mine.finish(BLOCKED);
+              return;
+            }
+            const probe = probeOf(snap);
+            const at = now();
+            const steady = probe.playing && !probe.loading;
+            if (probe.radio) {
+              if (!steady) {
+                heldSince = 0;
+                return;
+              }
+              if (!heldSince) heldSince = at;
+              if (at - heldSince >= RADIO_HOLD_MS) sounded(probe);
+              return;
+            }
+            if (!steady) return;
+            if (!base) {
+              base = { positionMs: probe.positionMs, at };
+              return;
+            }
+            const advance = probe.positionMs - base.positionMs;
+            if (advance >= SOUND_ADVANCE_MS && advance <= (at - base.at) + SOUND_SLACK_MS) sounded(probe);
+            else if (advance < 0 || advance > (at - base.at) + SOUND_SLACK_MS) base = { positionMs: probe.positionMs, at };
+          };
+          startWaiters.add(check);
+          poll = every(() => check(engine.getSnapshot()), SOUND_POLL_MS);
+          check(engine.getSnapshot());
+        };
+        const sounded = probe => {
+          localStart = false;
+          const at = action.positionAtServerMs;
+          if (at !== null && at !== undefined && serverNow && !probe.radio) {
+            const want = placeMs(action, serverNow);
+            const fits = !(probe.durationMs > 0) || want < probe.durationMs;
+            if (fits && Math.abs(want - probe.positionMs) > LEFTOVER_SEEK_MS) engine.seek(want / 1000);
+          }
+          const snap = engine.getSnapshot();
+          timing('sound-start', snap);
+          onSound?.(snap);
+          mine.finish({ ok: true });
+        };
+        const quit = () => {
+          if (!mine.done) mine.finish({ ok: false, errorCode: 'superseded' });
+        };
+        (async () => {
+          if (action.radioStationId || action.radioStationUuid) {
+            const station = await resolveStation?.({ stationId: action.radioStationId, stationUuid: action.radioStationUuid });
+            if (!wanted()) return quit();
+            if (!station) {
+              mine.finish({ ok: false, errorCode: 'station_not_found', message: "This station isn't saved on the server." });
+              return null;
+            }
+            if (play && !local) markRemoteStart();
+            mine.started = true;
+            engine.playRadio(station);
+            if (!play) {
+              engine.pause();
+              mine.finish({ ok: true });
+              return null;
+            }
+            listen();
+            return null;
+          }
+          const tracks = tracksFromTransfer(action);
+          if (!tracks.length) {
+            mine.finish({ ok: false, errorCode: 'nothing_to_play' });
+            return null;
+          }
+          if (play && !local) markRemoteStart();
+          mine.started = true;
+          engine.adoptQueue(tracks, Number(action.startIndex) || 0, {
+            startAt: placeMs(action, serverNow) / 1000,
+            play,
+            shuffle: Boolean(action.shuffle),
+            repeat: action.repeat || 'off',
+          });
+          if (!local && action.sleepTimer?.kind === 'end_of_track') engine.setSleepTimer('endOfTrack');
+          else if (!local && action.sleepTimer?.kind === 'time') engine.setSleepTimerUntil(Number(action.sleepTimer.endsAtServerMs) || 0);
+          fillPending(tracks, wanted);
+          const skipped = Number(action.skippedLocalCount) || 0;
+          if (skipped > 0) {
+            onNotice?.(skipped === 1
+              ? `1 song stayed on ${action.fromDeviceName || 'the other device'}: it's only on that device.`
+              : `${skipped} songs stayed on ${action.fromDeviceName || 'the other device'}: they're only on that device.`, { kind: 'skipped' });
+          }
+          if (!play) {
+            mine.finish({ ok: true });
+            return null;
+          }
+          listen();
+          return null;
+        })().catch(() => {
+          if (!mine.done) mine.finish({ ok: false, errorCode: 'failed' });
+        });
+      });
     }
 
     async function resolveTracks(ids) {
@@ -836,7 +1220,7 @@
       return list.map(id => found.get(id)).filter(Boolean);
     }
 
-    function fillPending(tracks) {
+    function fillPending(tracks, wanted = () => true) {
       const ids = Array.from(new Set(tracks.filter(t => t.connectPending).map(t => t.id)));
       if (!ids.length) return;
       let next = 0;
@@ -845,7 +1229,7 @@
           const id = ids[next];
           next += 1;
           const song = await client.getSong?.(id).catch(() => null);
-          if (song) engine.updateTrackMetadata(id, { ...song, connectPending: false });
+          if (song && wanted()) engine.updateTrackMetadata(id, { ...song, connectPending: false });
         }
       }
       for (let i = 0; i < Math.min(RESOLVE_AT_ONCE, ids.length); i += 1) worker();
@@ -859,7 +1243,9 @@
       const action = command.action || {};
       const by = String(action.byDeviceName || 'another device');
       if (action.reason === 'transfer_expired') {
-        engine.pause();
+        const moveId = String(action.commandId || '');
+        if (!moveId) engine.pause();
+        else if (run && run.commandId === moveId) bump('expired');
         return;
       }
       if (action.reason === 'transferred') {
@@ -874,44 +1260,21 @@
       onNotice?.(`Paused here. ${by} started playing`, { kind: 'elsewhere', byDeviceName: by });
     }
 
-    async function takeOver(command) {
+    function takeOver(command) {
       const action = command.action || {};
+      const arrivedAt = now();
+      const serverAt = Number(command.serverNowMs) || 0;
       const expires = Number(action.expiresAtServerMs) || 0;
-      if (expires && Number(command.serverNowMs) > expires) return { ok: false, errorCode: 'transfer_expired' };
-      const play = action.play !== false;
-      if (action.radioStationId || action.radioStationUuid) {
-        const station = await resolveStation?.({ stationId: action.radioStationId, stationUuid: action.radioStationUuid });
-        if (!station) return { ok: false, errorCode: 'station_not_found', message: "This station isn't saved on the server." };
-        if (play) markRemoteStart();
-        engine.playRadio(station);
-        if (!play) engine.pause();
-        return play ? started() : { ok: true };
-      }
-      const tracks = tracksFromTransfer(action);
-      if (!tracks.length) return { ok: false, errorCode: 'nothing_to_play' };
-      if (play) markRemoteStart();
-      engine.adoptQueue(tracks, Number(action.startIndex) || 0, {
-        startAt: (Number(action.positionMs) || 0) / 1000,
-        play,
-        shuffle: Boolean(action.shuffle),
-        repeat: action.repeat || 'off',
-      });
-      if (action.sleepTimer?.kind === 'end_of_track') engine.setSleepTimer('endOfTrack');
-      else if (action.sleepTimer?.kind === 'time') engine.setSleepTimerUntil(Number(action.sleepTimer.endsAtServerMs) || 0);
-      fillPending(tracks);
-      const skipped = Number(action.skippedLocalCount) || 0;
-      if (skipped > 0) {
-        onNotice?.(skipped === 1
-          ? `1 song stayed on ${action.fromDeviceName || 'the other device'}: it's only on that device.`
-          : `${skipped} songs stayed on ${action.fromDeviceName || 'the other device'}: they're only on that device.`, { kind: 'skipped' });
-      }
-      return play ? started() : { ok: true };
+      if (expires && serverAt > expires) return Promise.resolve({ ok: false, errorCode: 'transfer_expired' });
+      const serverNow = serverAt ? () => serverAt + (now() - arrivedAt) : null;
+      return startLoad(action, { command, arrivedAt, serverNow });
     }
 
     async function apply(command) {
       const action = command?.action || {};
       if (!settings.enabled() && action.type !== 'pauseSystem') return { ok: false, errorCode: 'remote_off', message: 'Remote control is off on this browser.' };
       const snap = engine.getSnapshot();
+      if (['play', 'jumpTo', 'playTracks', 'playRadio'].includes(action.type) || (action.type === 'togglePlay' && !snap.playing)) bump('superseded');
       switch (action.type) {
         case 'pauseSystem':
           pausedBy(command);
@@ -1046,10 +1409,11 @@
     }
 
     function stopped() {
-      syncHeartbeat(false);
+      stopHeartbeat();
       if (debounce !== null) cancel(debounce);
       debounce = null;
       clearRemoteStart();
+      syncFloor();
     }
 
     return {
@@ -1060,6 +1424,13 @@
       apply,
       playBlocked,
       stopped,
+      capabilities,
+      claimPlayback,
+      listStarted,
+      personPlayed,
+      abandonStart,
+      startLocal: action => startLoad(action || {}),
+      starting: () => Boolean(run),
       queueRevision: () => queueRevision,
       reportOf: (snap, explicit = false) => report(snap, explicit),
     };
@@ -1162,6 +1533,8 @@
       return held.device;
     }
 
+    let absentTimer = null;
+
     function device() {
       if (!target) return null;
       const found = view().devices.find(d => d.deviceId === target) || null;
@@ -1169,7 +1542,48 @@
         remember(found);
         return found;
       }
-      return reconnecting() ? frozen() : null;
+      return reconnecting() || absentTimer !== null ? frozen() : null;
+    }
+
+    function stopAbsence() {
+      if (absentTimer !== null) cancel(absentTimer);
+      absentTimer = null;
+    }
+
+    function rowOfBase(base) {
+      return base ? (view().places || []).find(p => p.baseDeviceId === base) || null : null;
+    }
+
+    function lose(id, base, row) {
+      const name = held?.device.name || row?.name || '';
+      const place = row && !row.live ? row : null;
+      target = null;
+      optimistic = null;
+      seekHold = null;
+      held = null;
+      stopAbsence();
+      onChange?.({
+        lost: true,
+        name,
+        change: {
+          base: base || null,
+          deviceId: id,
+          name,
+          trackId: place?.current?.trackId ?? null,
+          title: place?.current?.title ?? null,
+          positionMs: place ? Number(place.positionMs) || 0 : null,
+        },
+      });
+    }
+
+    function startAbsence(id) {
+      if (absentTimer !== null) return;
+      absentTimer = later(() => {
+        absentTimer = null;
+        if (target !== id || reconnecting() || view().devices.some(d => d.deviceId === id)) return;
+        const base = held?.device.baseDeviceId || null;
+        lose(id, base, rowOfBase(base));
+      }, LOST_AFTER_MS);
     }
 
     function anchorOf(d) {
@@ -1198,6 +1612,7 @@
       optimistic = null;
       seekHold = null;
       held = null;
+      stopAbsence();
       onChange?.();
     }
 
@@ -1208,18 +1623,27 @@
     function viewChanged() {
       if (!target) return;
       const v = view();
-      if (!v.devices.some(d => d.deviceId === target)) {
-        if (reconnecting()) {
-          onChange?.({ reconnecting: true });
+      const found = v.devices.find(d => d.deviceId === target) || null;
+      if (reconnecting()) {
+        stopAbsence();
+        if (!found) {
+          if (OWN_STOPS.has(connect.getStopReason?.() || '')) onChange?.({ reconnecting: true });
+          else release();
           return;
         }
-        const name = held?.device.name || '';
-        target = null;
-        optimistic = null;
-        seekHold = null;
-        held = null;
-        onChange?.({ lost: true, name });
-        return;
+      } else {
+        const base = found?.baseDeviceId || held?.device.baseDeviceId || null;
+        const row = rowOfBase(base);
+        if (row && !row.live) {
+          lose(target, base, row);
+          return;
+        }
+        if (!found) {
+          startAbsence(target);
+          onChange?.();
+          return;
+        }
+        stopAbsence();
       }
       if (optimistic && device()?.revision !== optimisticRevision) optimistic = null;
       onChange?.();
@@ -1360,12 +1784,19 @@
   }
 
   const ROUTED = ['togglePlay', 'play', 'pause', 'next', 'prev', 'seek', 'setVolume', 'toggleMute', 'toggleShuffle', 'cycleRepeat', 'jumpTo', 'moveTrack', 'removeAt', 'clearQueue', 'playTracks', 'playNext', 'enqueue', 'playRadio'];
+  const PERSON_STARTS = { playTracks: true, playRadio: true, startSongRadio: true, play: false, togglePlay: false, jumpTo: false };
 
-  function routeEngine(engine, remote, { onLocalOnly = null } = {}) {
+  function routeEngine(engine, remote, { onLocalOnly = null, onPersonPlay = null } = {}) {
     const routed = { ...engine };
+    const personStart = name => {
+      if (!(name in PERSON_STARTS)) return;
+      if ((name === 'play' || name === 'togglePlay') && engine.getSnapshot().playing) return;
+      onPersonPlay?.({ newList: PERSON_STARTS[name] });
+    };
     for (const name of ROUTED) {
       routed[name] = (...args) => {
         if (remote.targetId() && typeof remote.actions[name] === 'function') return remote.actions[name](...args);
+        personStart(name);
         return engine[name](...args);
       };
     }
@@ -1392,6 +1823,7 @@
         onLocalOnly?.('startSongRadio', args);
         return Promise.resolve(null);
       }
+      personStart('startSongRadio');
       return engine.startSongRadio(...args);
     };
     routed.setSleepTimer = mode => {
@@ -1414,7 +1846,15 @@
     SEEK_SETTLE_MS,
     BACKOFF_MS,
     START_WAIT_MS,
+    COMMAND_WAIT_MS,
+    HEARTBEAT_MS,
+    PAUSED_HEARTBEAT_MS,
+    REMOTE_START_WINDOW_MS,
+    SOUND_POLL_MS,
+    FLOOR_SAVE_MS,
+    LOST_AFTER_MS,
     QUEUE_IDS_MAX,
+    timingLine,
     browserName,
     cleanName,
     loadIdentity,

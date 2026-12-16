@@ -1,0 +1,442 @@
+{
+  "version": 1,
+  "about": "deriveOffer cases shared by the Kotlin, Swift and web apps. Times are ms; now is the device clock, serverNow the server clock read from the live view. Dismissal keys are base|session and saved|changedMs.",
+  "cases": [
+    {
+      "name": "a move here in flight wins over everything",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "moving": {"name": null},
+        "lost": {"base": "x_pc", "deviceId": "c_pc", "name": "Home PC", "trackId": "s1", "title": "Nightcall", "positionMs": 61000},
+        "live": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": true, "session": 1799990000000, "playedAtServerMs": 1800000002000, "positionMs": 134000, "positionAtServerMs": 1800000001000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]
+      },
+      "expect": {"kind": "moving", "name": null}
+    },
+    {
+      "name": "a move to another device names it",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "moving": {"name": "Kitchen"},
+        "live": []
+      },
+      "expect": {"kind": "moving", "name": "Kitchen"}
+    },
+    {
+      "name": "a lost controlled device wins over a playing row",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "lost": {"base": "x_pc", "deviceId": "c_pc", "name": "Home PC", "trackId": "s1", "title": "Nightcall", "positionMs": 61000},
+        "live": [
+          {"baseDeviceId": "x_tv", "deviceId": "c_tv", "name": "TV", "platform": "web", "live": true, "playing": true, "session": 1799990000000, "playedAtServerMs": 1800000002000, "positionMs": 1000, "positionAtServerMs": 1800000001000, "current": {"trackId": "s3", "title": "Genesis"}, "queueCount": 3}
+        ]
+      },
+      "expect": {"kind": "lost", "base": "x_pc", "playHere": true}
+    },
+    {
+      "name": "a lost device that kept no place offers no Play here",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "lost": {"base": "x_pc", "deviceId": "c_pc", "name": "Home PC", "trackId": null, "title": null, "positionMs": null},
+        "live": []
+      },
+      "expect": {"kind": "lost", "base": "x_pc", "playHere": false}
+    },
+    {
+      "name": "controlling another device hides every offer",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "controlling": true,
+        "live": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": true, "session": 1799990000000, "playedAtServerMs": 1800000002000, "positionMs": 134000, "positionAtServerMs": 1800000001000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]
+      },
+      "expect": {"kind": "none"}
+    },
+    {
+      "name": "another device playing now offers Move here",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "live": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": true, "session": 1799990000000, "playedAtServerMs": 1800000002000, "positionMs": 134000, "positionAtServerMs": 1800000001000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52},
+          {"baseDeviceId": "x_me", "deviceId": "c_me", "name": "This phone", "platform": "android", "live": true, "playing": false, "session": 1799980000000, "playedAtServerMs": 1799999882000, "positionMs": 20000, "positionAtServerMs": 1799999882000, "current": {"trackId": "s7", "title": "Midnight City"}, "queueCount": 10}
+        ]
+      },
+      "expect": {"kind": "playing", "base": "x_pc", "session": 1799990000000}
+    },
+    {
+      "name": "the playing offer wins over a newer saved queue",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "saved": {"trackId": "s9", "changedMs": 1800000001000, "changedBy": "Old phone"},
+        "live": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": true, "session": 1799990000000, "playedAtServerMs": 1800000002000, "positionMs": 134000, "positionAtServerMs": 1800000001000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]
+      },
+      "expect": {"kind": "playing", "base": "x_pc", "session": 1799990000000}
+    },
+    {
+      "name": "this install being the latest place offers nothing",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "live": [
+          {"baseDeviceId": "x_me", "deviceId": "c_me", "name": "This phone", "platform": "android", "live": true, "playing": false, "session": 1799980000000, "playedAtServerMs": 1799999882000, "positionMs": 20000, "positionAtServerMs": 1799999882000, "current": {"trackId": "s7", "title": "Midnight City"}, "queueCount": 10},
+          {"baseDeviceId": "x_pc", "deviceId": null, "name": "Home PC", "platform": "windows", "live": false, "playing": false, "session": 1799990000000, "playedAtServerMs": 1799996402000, "positionMs": 134000, "positionAtServerMs": 1799996402000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]
+      },
+      "expect": {"kind": "none"}
+    },
+    {
+      "name": "this device playing hides the offer",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "selfPlaying": true,
+        "live": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": true, "session": 1799990000000, "playedAtServerMs": 1800000002000, "positionMs": 134000, "positionAtServerMs": 1800000001000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]
+      },
+      "expect": {"kind": "none"}
+    },
+    {
+      "name": "a device paused within ten minutes offers Resume without an age",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "live": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": false, "session": 1799990000000, "playedAtServerMs": 1799999702000, "positionMs": 134000, "positionAtServerMs": 1799999702000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]
+      },
+      "expect": {"kind": "paused", "base": "x_pc", "session": 1799990000000, "ageMs": null}
+    },
+    {
+      "name": "a device paused an hour ago shows its age",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "live": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": false, "session": 1799990000000, "playedAtServerMs": 1799996402000, "positionMs": 134000, "positionAtServerMs": 1799996402000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]
+      },
+      "expect": {"kind": "paused", "base": "x_pc", "session": 1799990000000, "ageMs": 3600000}
+    },
+    {
+      "name": "a device paused over a week ago offers nothing",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "live": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": false, "session": 1799990000000, "playedAtServerMs": 1799308802000, "positionMs": 134000, "positionAtServerMs": 1799308802000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]
+      },
+      "expect": {"kind": "none"}
+    },
+    {
+      "name": "a stored place offers Resume with its age",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "live": [
+          {"baseDeviceId": "x_pc", "deviceId": null, "name": "Home PC", "platform": "windows", "live": false, "playing": false, "session": 1799990000000, "playedAtServerMs": 1799992802000, "positionMs": 134000, "positionAtServerMs": 1799992802000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]
+      },
+      "expect": {"kind": "last_played", "base": "x_pc", "session": 1799990000000, "ageMs": 7200000}
+    },
+    {
+      "name": "a stored place over a week old offers nothing",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "live": [
+          {"baseDeviceId": "x_pc", "deviceId": null, "name": "Home PC", "platform": "windows", "live": false, "playing": false, "session": 1799990000000, "playedAtServerMs": 1799308802000, "positionMs": 134000, "positionAtServerMs": 1799308802000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]
+      },
+      "expect": {"kind": "none"}
+    },
+    {
+      "name": "Not now hides the listening session",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "dismissed": ["x_pc|1799990000000"],
+        "live": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": true, "session": 1799990000000, "playedAtServerMs": 1800000002000, "positionMs": 134000, "positionAtServerMs": 1800000001000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]
+      },
+      "expect": {"kind": "none"}
+    },
+    {
+      "name": "Not now stays through a song change in the same session",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "dismissed": ["x_pc|1799990000000"],
+        "live": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": true, "session": 1799990000000, "playedAtServerMs": 1800000002000, "positionMs": 4000, "positionAtServerMs": 1800000001000, "current": {"trackId": "s2", "title": "Odd Look"}, "queueCount": 52}
+        ]
+      },
+      "expect": {"kind": "none"}
+    },
+    {
+      "name": "Not now stays when the dismissed session is stored and not live",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "dismissed": ["x_pc|1799990000000"],
+        "live": [
+          {"baseDeviceId": "x_pc", "deviceId": null, "name": "Home PC", "platform": "windows", "live": false, "playing": false, "session": 1799990000000, "playedAtServerMs": 1799992802000, "positionMs": 134000, "positionAtServerMs": 1799992802000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]
+      },
+      "expect": {"kind": "none"}
+    },
+    {
+      "name": "a new listening session on a dismissed device shows again",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "dismissed": ["x_pc|1799990000000"],
+        "live": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": true, "session": 1799999000000, "playedAtServerMs": 1800000002000, "positionMs": 4000, "positionAtServerMs": 1800000001000, "current": {"trackId": "s20", "title": "Turbo Killer"}, "queueCount": 12}
+        ]
+      },
+      "expect": {"kind": "playing", "base": "x_pc", "session": 1799999000000}
+    },
+    {
+      "name": "held rows inside the five second blip stay live",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "offline", "now": 1800000000000, "serverNow": 1800000002000, "notOnlineSince": 1799999998000, "selfBase": "x_me",
+        "held": {"atMs": 1799999998000, "rows": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": true, "session": 1799990000000, "playedAtServerMs": 1799999998000, "positionMs": 134000, "positionAtServerMs": 1799999998000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]}
+      },
+      "expect": {"kind": "playing", "base": "x_pc", "session": 1799990000000}
+    },
+    {
+      "name": "held rows after five seconds not online read as last played",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "connecting", "now": 1800000000000, "serverNow": 1800000002000, "notOnlineSince": 1799999994000, "selfBase": "x_me",
+        "held": {"atMs": 1799999994000, "rows": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": true, "session": 1799990000000, "playedAtServerMs": 1799999996000, "positionMs": 134000, "positionAtServerMs": 1799999996000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]}
+      },
+      "expect": {"kind": "last_played", "base": "x_pc", "session": 1799990000000, "ageMs": 6000}
+    },
+    {
+      "name": "a held view over thirty seconds old reads as last played",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "connecting", "now": 1800000000000, "serverNow": 1800000002000, "notOnlineSince": 1799999999000, "selfBase": "x_me",
+        "held": {"atMs": 1799999960000, "rows": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": true, "session": 1799990000000, "playedAtServerMs": 1799999962000, "positionMs": 134000, "positionAtServerMs": 1799999962000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]}
+      },
+      "expect": {"kind": "last_played", "base": "x_pc", "session": 1799990000000, "ageMs": 40000}
+    },
+    {
+      "name": "held rows win over the cache",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "offline", "now": 1800000000000, "serverNow": 1800000002000, "notOnlineSince": 1799999998000, "selfBase": "x_me",
+        "held": {"atMs": 1799999998000, "rows": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": true, "session": 1799990000000, "playedAtServerMs": 1799999998000, "positionMs": 134000, "positionAtServerMs": 1799999998000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]},
+        "cached": {"serverNowMs": 1799996402000, "deviceWallMs": 1799996400000, "selfBase": "x_me", "places": [
+          {"baseDeviceId": "x_tab", "deviceId": "c_tab", "name": "Tablet", "platform": "android", "live": true, "playing": true, "session": 1799970000000, "playedAtServerMs": 1799996402000, "positionMs": 9000, "positionAtServerMs": 1799996402000, "current": {"trackId": "s5", "title": "Sunset"}, "queueCount": 4}
+        ]}
+      },
+      "expect": {"kind": "playing", "base": "x_pc", "session": 1799990000000}
+    },
+    {
+      "name": "cached rows show before Connect is online, as not live, aged on the cache's clocks",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "connecting", "now": 1800000000000, "serverNow": null, "notOnlineSince": 1799999999500, "selfBase": null,
+        "cached": {"serverNowMs": 1799996402000, "deviceWallMs": 1799996400000, "selfBase": "x_me", "places": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": true, "session": 1799990000000, "playedAtServerMs": 1799996402000, "positionMs": 134000, "positionAtServerMs": 1799996401000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]}
+      },
+      "expect": {"kind": "last_played", "base": "x_pc", "session": 1799990000000, "ageMs": 3600000}
+    },
+    {
+      "name": "a cache ten seconds old inside the blip still reads live",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "connecting", "now": 1800000000000, "serverNow": null, "notOnlineSince": 1799999999500, "selfBase": null,
+        "cached": {"serverNowMs": 1799999992000, "deviceWallMs": 1799999990000, "selfBase": "x_me", "places": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": true, "session": 1799990000000, "playedAtServerMs": 1799999992000, "positionMs": 134000, "positionAtServerMs": 1799999991000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]}
+      },
+      "expect": {"kind": "playing", "base": "x_pc", "session": 1799990000000}
+    },
+    {
+      "name": "the cache names this install by its own base",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "connecting", "now": 1800000000000, "serverNow": null, "notOnlineSince": 1799999999500, "selfBase": null,
+        "cached": {"serverNowMs": 1799996402000, "deviceWallMs": 1799996400000, "selfBase": "x_me", "places": [
+          {"baseDeviceId": "x_me", "deviceId": "c_me", "name": "This phone", "platform": "android", "live": true, "playing": true, "session": 1799980000000, "playedAtServerMs": 1799996402000, "positionMs": 20000, "positionAtServerMs": 1799996402000, "current": {"trackId": "s7", "title": "Midnight City"}, "queueCount": 10}
+        ]}
+      },
+      "expect": {"kind": "none"}
+    },
+    {
+      "name": "places unavailable while online keep the held rows",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "live": null,
+        "held": {"atMs": 1799999999000, "rows": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": true, "session": 1799990000000, "playedAtServerMs": 1800000001000, "positionMs": 134000, "positionAtServerMs": 1800000001000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]}
+      },
+      "expect": {"kind": "playing", "base": "x_pc", "session": 1799990000000}
+    },
+    {
+      "name": "Connect off reads no place, only the saved queue",
+      "input": {
+        "connect": "off", "hasPlaces": true, "status": "offline", "now": 1800000000000, "serverNow": null, "selfBase": "x_me",
+        "saved": {"trackId": "s1", "changedMs": 1799999942000, "changedBy": "Home PC"},
+        "live": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": true, "session": 1799990000000, "playedAtServerMs": 1800000002000, "positionMs": 134000, "positionAtServerMs": 1800000001000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]
+      },
+      "expect": {"kind": "saved", "changedMs": 1799999942000}
+    },
+    {
+      "name": "Connect off with no saved queue offers nothing",
+      "input": {
+        "connect": "off", "hasPlaces": true, "status": "offline", "now": 1800000000000, "serverNow": null, "selfBase": "x_me",
+        "held": {"atMs": 1799999998000, "rows": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": true, "session": 1799990000000, "playedAtServerMs": 1799999998000, "positionMs": 134000, "positionAtServerMs": 1799999998000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]}
+      },
+      "expect": {"kind": "none"}
+    },
+    {
+      "name": "a server without places offers only the saved queue",
+      "input": {
+        "connect": "on", "hasPlaces": false, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "",
+        "saved": {"trackId": "s9", "changedMs": 1799999942000, "changedBy": "Octo"}
+      },
+      "expect": {"kind": "saved", "changedMs": 1799999942000}
+    },
+    {
+      "name": "a saved queue over a week old is not offered",
+      "input": {
+        "connect": "on", "hasPlaces": false, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "",
+        "saved": {"trackId": "s9", "changedMs": 1799308802000, "changedBy": "Octo"}
+      },
+      "expect": {"kind": "none"}
+    },
+    {
+      "name": "a saved queue playing the song a place has is that place's",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "dismissed": ["x_pc|1799990000000"],
+        "saved": {"trackId": "s1", "changedMs": 1799998202000, "changedBy": "Home PC"},
+        "live": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": false, "session": 1799990000000, "playedAtServerMs": 1799996402000, "positionMs": 134000, "positionAtServerMs": 1799996402000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]
+      },
+      "expect": {"kind": "none"}
+    },
+    {
+      "name": "a saved queue within a minute of a place's last play is that place's",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "dismissed": ["x_pc|1799990000000"],
+        "saved": {"trackId": "s5", "changedMs": 1799996432000, "changedBy": "Home PC"},
+        "live": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": false, "session": 1799990000000, "playedAtServerMs": 1799996402000, "positionMs": 134000, "positionAtServerMs": 1799996402000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]
+      },
+      "expect": {"kind": "none"}
+    },
+    {
+      "name": "a saved queue well after every place stands alone, saved under a device name",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "dismissed": ["x_pc|1799990000000"],
+        "saved": {"trackId": "s5", "changedMs": 1799996522000, "changedBy": "Old phone"},
+        "live": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": false, "session": 1799990000000, "playedAtServerMs": 1799996402000, "positionMs": 134000, "positionAtServerMs": 1799996402000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]
+      },
+      "expect": {"kind": "saved", "changedMs": 1799996522000}
+    },
+    {
+      "name": "a saved queue well after every place stands alone, saved under the app name",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "dismissed": ["x_pc|1799990000000"],
+        "saved": {"trackId": "s5", "changedMs": 1799996522000, "changedBy": "Octo"},
+        "live": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": false, "session": 1799990000000, "playedAtServerMs": 1799996402000, "positionMs": 134000, "positionAtServerMs": 1799996402000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]
+      },
+      "expect": {"kind": "saved", "changedMs": 1799996522000}
+    },
+    {
+      "name": "a saved queue under the app name playing a place's song is that place's",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "dismissed": ["x_pc|1799990000000"],
+        "saved": {"trackId": "s1", "changedMs": 1799998202000, "changedBy": "Octo"},
+        "live": [
+          {"baseDeviceId": "x_pc", "deviceId": "c_pc", "name": "Home PC", "platform": "windows", "live": true, "playing": false, "session": 1799990000000, "playedAtServerMs": 1799996402000, "positionMs": 134000, "positionAtServerMs": 1799996402000, "current": {"trackId": "s1", "title": "Nightcall"}, "queueCount": 52}
+        ]
+      },
+      "expect": {"kind": "none"}
+    },
+    {
+      "name": "with no other install's place the saved queue stands alone",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "saved": {"trackId": "s7", "changedMs": 1799999402000, "changedBy": "Octo"},
+        "live": [
+          {"baseDeviceId": "x_me", "deviceId": "c_me", "name": "This phone", "platform": "android", "live": true, "playing": false, "session": 1799980000000, "playedAtServerMs": 1799999882000, "positionMs": 20000, "positionAtServerMs": 1799999882000, "current": {"trackId": "s7", "title": "Midnight City"}, "queueCount": 10}
+        ]
+      },
+      "expect": {"kind": "saved", "changedMs": 1799999402000}
+    },
+    {
+      "name": "an empty list of places offers the saved queue",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "saved": {"trackId": "s9", "changedMs": 1799999942000, "changedBy": "Old phone"},
+        "live": []
+      },
+      "expect": {"kind": "saved", "changedMs": 1799999942000}
+    },
+    {
+      "name": "the saved queue waits while this device plays",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "selfPlaying": true,
+        "saved": {"trackId": "s9", "changedMs": 1799999942000, "changedBy": "Old phone"},
+        "live": []
+      },
+      "expect": {"kind": "none"}
+    },
+    {
+      "name": "this device's own save is never offered",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "saved": {"trackId": "s9", "changedMs": 1799999942000, "changedBy": "This phone", "own": true},
+        "live": []
+      },
+      "expect": {"kind": "none"}
+    },
+    {
+      "name": "a saved queue Not now hid stays hidden",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "online", "now": 1800000000000, "serverNow": 1800000002000, "selfBase": "x_me",
+        "dismissed": ["saved|1799999942000"],
+        "saved": {"trackId": "s9", "changedMs": 1799999942000, "changedBy": "Old phone"},
+        "live": []
+      },
+      "expect": {"kind": "none"}
+    },
+    {
+      "name": "the saved queue waits for Connect up to three seconds when nothing is known",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "connecting", "now": 1800000000000, "serverNow": null, "notOnlineSince": 1799999999000, "selfBase": null,
+        "saved": {"trackId": "s9", "changedMs": 1799999942000, "changedBy": "Old phone"}
+      },
+      "expect": {"kind": "none"}
+    },
+    {
+      "name": "after three seconds connecting the saved queue shows",
+      "input": {
+        "connect": "on", "hasPlaces": true, "status": "connecting", "now": 1800000000000, "serverNow": null, "notOnlineSince": 1799999996500, "selfBase": null,
+        "saved": {"trackId": "s9", "changedMs": 1799999942000, "changedBy": "Old phone"}
+      },
+      "expect": {"kind": "saved", "changedMs": 1799999942000}
+    }
+  ]
+}

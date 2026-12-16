@@ -4854,7 +4854,7 @@ html[data-theme="daylight"] .toast-mark { color: var(--accent); }
     left: 12px;
     right: 12px;
     align-items: stretch;
-    bottom: calc(var(--mobile-tab-h) + var(--dock-h) + 40px + env(safe-area-inset-bottom));
+    bottom: calc(var(--mobile-tab-h) + var(--dock-h) + var(--strip-h, 0px) + 40px + env(safe-area-inset-bottom));
   }
   body.queue-open .toast-host { right: 12px; }
   body:has(> .menu:not([hidden])) .toast-host { z-index: calc(var(--z-menu) - 1); }
@@ -7551,15 +7551,51 @@ html[data-theme="daylight"] .connect-check { color: var(--accent); }
 }
 .connect-strip[hidden] { display: none; }
 @media (min-width: 769px) {
-  body.is-controlling .toast-host,
-  body:has(#connect-autoplay:not([hidden])) .toast-host {
+  body.has-strip .toast-host {
     right: max(calc(var(--dock-gap) + 8px), calc((100vw - var(--sidebar-cur-w) - min(var(--dock-w), 100vw - var(--sidebar-cur-w) - 48px)) / 2));
-    bottom: calc(var(--dock-gap) + var(--dock-h) + 62px);
+    bottom: calc(var(--dock-gap) + var(--dock-h) + var(--strip-h, 0px) + 20px);
   }
-  body.is-controlling:has(#connect-autoplay:not([hidden])) .toast-host { bottom: calc(var(--dock-gap) + var(--dock-h) + 112px); }
-  body.queue-open.is-controlling .toast-host { right: min(436px, calc(100vw - 20px)); }
+  body.queue-open.has-strip .toast-host { right: min(436px, calc(100vw - 20px)); }
 }
-.connect-strip.is-ask { bottom: calc(var(--dock-gap) + var(--dock-h) + 60px); }
+.connect-strip.is-ask { bottom: calc(var(--dock-gap) + var(--dock-h) + var(--banner-h, 42px) + 18px); }
+.connect-strip-control { display: contents; }
+.connect-strip-control[hidden] { display: none; }
+.connect-offer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+  padding: 1px 0;
+}
+.connect-offer[hidden] { display: none; }
+.connect-offer-lead {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  overflow: hidden;
+  border-radius: var(--r-sm);
+  background: var(--shade);
+  color: var(--accent-bright);
+}
+html[data-theme="daylight"] .connect-offer-lead { color: var(--accent); }
+.connect-offer-lead img { width: 100%; height: 100%; object-fit: cover; }
+.connect-offer-lead .ic { width: 20px; height: 20px; }
+.connect-offer-text { display: flex; flex: 1 1 180px; flex-direction: column; gap: 1px; min-width: 0; }
+.connect-offer-head { font-size: 13px; font-weight: 620; line-height: 1.3; color: var(--ink); overflow-wrap: anywhere; }
+.connect-offer-age { font-weight: 560; color: var(--ink-2); }
+.connect-offer-age::before { content: "\00a0·\00a0"; }
+.connect-offer-head > [hidden] { display: none; }
+.connect-offer-sub { font-size: 12.5px; font-weight: 520; line-height: 1.35; color: var(--ink-2); overflow-wrap: anywhere; }
+.connect-offer-notice { font-size: 12.5px; font-weight: 560; line-height: 1.35; color: var(--bad-ink); overflow-wrap: anywhere; }
+.connect-offer-sub[hidden],
+.connect-offer-notice[hidden],
+.connect-offer-actions[hidden] { display: none; }
+.connect-offer-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.connect-earlier-title { margin: 0; padding: 6px 10px 2px; font-size: 12px; font-weight: 620; letter-spacing: 0.01em; color: var(--ink-3); }
 #connect-banner[hidden] + .connect-strip.is-ask { bottom: calc(var(--dock-gap) + var(--dock-h) + 10px); }
 .connect-strip-open {
   display: inline-flex;
@@ -7665,6 +7701,11 @@ html[data-theme="daylight"] .settings-text { background: #ffffff; }
   .connect-strip-close { order: 1; }
   .connect-strip-action { order: 2; margin-left: 36px; }
   .connect-strip.is-ask .connect-strip-action { margin-left: 32px; }
+  .connect-offer { flex: 1 1 100%; }
+  .connect-offer .connect-strip-close { order: 1; margin-left: auto; }
+  .connect-offer-text { flex: 1 1 calc(100% - 90px); }
+  .connect-offer-actions { order: 2; flex: 1 1 100%; padding-left: 50px; }
+  .connect-offer .connect-strip-action { order: 0; margin-left: 0; }
   .settings-row-nested { padding-left: 28px; }
   .settings-row:has(.settings-text) { flex-direction: column; align-items: stretch; gap: 10px; }
   .settings-text { width: 100%; min-width: 0; }

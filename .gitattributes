@@ -12,3 +12,5 @@ crates/octo-core/src/common/details_scrub/*.txt text eol=lf
 crates/octo-library/testdata/** -text
 # The Navidrome test databases are compressed SQLite files.
 crates/octo/testdata/navidrome/*.gz binary
+# The web player's shared Connect cases and words copy are the same bytes as the apps repo's (pinned by sha256).
+wwwroot/player/tests/fixtures/** text eol=lf

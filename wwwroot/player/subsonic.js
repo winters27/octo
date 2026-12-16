@@ -369,6 +369,7 @@
       customSession = null,
       signal = null,
       timeoutMs = 0,
+      keepalive = false,
     } = {}) {
       const active = customSession || session;
       if (!active) {
@@ -379,6 +380,7 @@
       const prefix = baseOrigin ? String(baseOrigin).replace(/\/+$/, '') : '';
       const url = formPost ? `${prefix}/rest/${endpoint}` : buildRestUrl(baseOrigin, endpoint, active, query);
       const init = { credentials: 'same-origin' };
+      if (keepalive) init.keepalive = true;
       if (method !== 'GET') init.method = method;
       if (body !== null) init.body = body;
       const device = typeof deviceHeaders === 'function' ? deviceHeaders() : null;
@@ -456,6 +458,7 @@
         customSession,
         signal: opts.signal || null,
         timeoutMs: opts.timeoutMs || 0,
+        keepalive: Boolean(opts.keepalive),
       });
     }
 
@@ -758,18 +761,18 @@
         call('scrobble', { id, submission: submission ? 'true' : 'false', time: Date.now() }),
       getPlayQueue: () => call('getPlayQueue').then(e => e.playQueue || null),
       getPlayQueueByIndex: () => call('getPlayQueueByIndex').then(e => e.playQueueByIndex || null),
-      savePlayQueue: (ids, currentId, positionMs = 0) =>
+      savePlayQueue: (ids, currentId, positionMs = 0, opts = {}) =>
         call('savePlayQueue', {
           id: ids,
           current: currentId || '',
           position: Math.max(0, Math.floor(positionMs || 0)),
-        }),
-      savePlayQueueByIndex: (ids, currentIndex = 0, positionMs = 0) =>
+        }, null, opts).then(e => (typeof e?.octoChanged === 'string' ? e.octoChanged : null)),
+      savePlayQueueByIndex: (ids, currentIndex = 0, positionMs = 0, opts = {}) =>
         call('savePlayQueueByIndex', {
           id: ids,
           currentIndex: Math.max(0, Math.floor(currentIndex || 0)),
           position: Math.max(0, Math.floor(positionMs || 0)),
-        }),
+        }, null, opts).then(e => (typeof e?.octoChanged === 'string' ? e.octoChanged : null)),
       createShare: (ids, description = '', expiresMs = null, downloadable = null) =>
         call('createShare', {
           id: ids,

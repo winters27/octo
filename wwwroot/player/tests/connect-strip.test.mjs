@@ -1,0 +1,340 @@
+// What the web player does around Connect's strip (engine.js, connect-ui.js, app.js, index.html,
+// player.css): the queue saves it owes and sends on leaving, the saved-queue preload that never
+// overwrites a newer local start, the sound unlock inside a strip tap, the strip's words and
+// height, and the toasts kept above it:
+//   node --test wwwroot/player/tests/connect-strip.test.mjs
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import vm from 'node:vm';
+
+const read = rel => readFileSync(new URL(rel, import.meta.url), 'utf8');
+const appSrc = read('../app.js');
+const indexHtml = read('../index.html');
+const playerCss = read('../player.css');
+
+const sandbox = { window: {}, setTimeout, clearTimeout, setInterval, clearInterval, URLSearchParams, TextEncoder };
+vm.createContext(sandbox);
+vm.runInContext('globalThis.__clock = 0; const realNow = Date.now; Date.now = () => (globalThis.__clock || realNow());', sandbox);
+for (const file of ['../prefs.js', '../dsp.js', '../subsonic.js', '../radio_mix.js', '../engine.js', '../connect-ui.js']) {
+  vm.runInContext(read(file), sandbox);
+}
+const Eng = sandbox.window.OctoPlayerEngine;
+const U = sandbox.window.OctoConnectUi;
+const setClock = ms => vm.runInContext(`globalThis.__clock = ${ms};`, sandbox);
+
+async function flush() {
+  for (let i = 0; i < 10; i += 1) await new Promise(resolve => setImmediate(resolve));
+}
+
+function fakeAudio() {
+  const listeners = new Map();
+  const el = {
+    src: '',
+    paused: true,
+    currentTime: 0,
+    duration: 200,
+    volume: 1,
+    muted: false,
+    plays: 0,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener() {},
+    emit(type) { for (const fn of listeners.get(type) || []) fn(); },
+    removeAttribute(name) { if (name === 'src') this.src = ''; },
+    load() {},
+    play() {
+      this.plays += 1;
+      this.paused = false;
+      return Promise.resolve();
+    },
+    pause() { this.paused = true; },
+  };
+  return el;
+}
+
+function savingClient({ save = null, saved = null } = {}) {
+  const saves = [];
+  const reads = [];
+  const client = {
+    saves,
+    reads,
+    isSignedIn: () => true,
+    getQuality: () => ({ key: 'original', shortLabel: 'Original' }),
+    streamUrl: id => `/rest/stream?id=${id}`,
+    coverArtUrl: id => `/rest/getCoverArt?id=${id}`,
+    scrobble: () => Promise.resolve(),
+    savePlayQueueByIndex: (ids, index, positionMs, opts = {}) => {
+      saves.push({ ids: Array.from(ids), index, positionMs, keepalive: Boolean(opts.keepalive) });
+      return save ? save(saves.length) : Promise.resolve(null);
+    },
+    getPlayQueueByIndex: () => {
+      reads.push(1);
+      return Promise.resolve(typeof saved === 'function' ? saved() : saved);
+    },
+  };
+  return client;
+}
+
+const tracks = ids => ids.map(id => ({ id, title: `Song ${id}`, duration: 200 }));
+
+test('leaving saves the queue only when this browser played or changed it since its last save', async () => {
+  const client = savingClient({ saved: { entry: tracks(['a', 'b']), currentIndex: 1, position: 5000, changed: '2026-12-16T18:00:00.000Z' } });
+  const eng = Eng.createEngine({ audio: fakeAudio(), client });
+  await eng.restoreSavedQueue();
+  assert.equal(eng.owesSave(), false, 'the preloaded queue is not owed');
+  await eng.flushOwedSave();
+  assert.equal(client.saves.length, 0);
+  eng.playTracks(tracks(['c', 'd']), 0);
+  assert.equal(eng.owesSave(), true);
+  await eng.flushOwedSave();
+  assert.equal(client.saves.length, 1);
+  assert.equal(client.saves[0].keepalive, true);
+  assert.deepEqual(client.saves[0].ids, ['c', 'd']);
+  await eng.flushOwedSave();
+  assert.equal(client.saves.length, 1, 'nothing owed after the save');
+});
+
+test('a failed save is retried, but never over a newer queue saved by another device', async () => {
+  let fail = false;
+  let serverChanged = '2026-12-16T18:00:00.000Z';
+  const client = savingClient({
+    save: () => (fail ? Promise.reject(new Error('offline')) : Promise.resolve('2026-12-16T18:00:00.000Z')),
+    saved: () => ({ entry: tracks(['z']), currentIndex: 0, changed: serverChanged }),
+  });
+  const eng = Eng.createEngine({ audio: fakeAudio(), client });
+  eng.playTracks(tracks(['a']), 0);
+  await eng.saveQueueNow();
+  eng.playTracks(tracks(['b']), 0);
+  fail = true;
+  assert.equal(await eng.saveQueueNow(), false);
+  fail = false;
+  assert.equal(await eng.retryOwedSave(), 'sent', 'the retry goes out while the server has nothing newer');
+  assert.equal(client.saves.length, 3);
+
+  eng.playTracks(tracks(['c']), 0);
+  fail = true;
+  await eng.saveQueueNow();
+  fail = false;
+  serverChanged = '2026-12-16T18:05:00.000Z';
+  assert.equal(await eng.retryOwedSave(), 'skip');
+  assert.equal(client.saves.length, 4);
+  assert.equal(eng.owesSave(), false);
+});
+
+test('a failed save is dropped after an hour', async () => {
+  setClock(1800000000000);
+  let fail = true;
+  const client = savingClient({
+    save: () => (fail ? Promise.reject(new Error('offline')) : Promise.resolve(null)),
+    saved: () => null,
+  });
+  const eng = Eng.createEngine({ audio: fakeAudio(), client });
+  eng.playTracks(tracks(['a']), 0);
+  await eng.saveQueueNow();
+  setClock(1800000000000 + 30 * 60 * 1000);
+  fail = false;
+  assert.equal(await eng.retryOwedSave(), 'sent', 'within the hour the retry goes out');
+
+  fail = true;
+  eng.playTracks(tracks(['b']), 0);
+  await eng.saveQueueNow();
+  const sent = client.saves.length;
+  setClock(1800000000000 + 30 * 60 * 1000 + 61 * 60 * 1000);
+  fail = false;
+  assert.equal(await eng.retryOwedSave(), 'drop');
+  assert.equal(client.saves.length, sent);
+  setClock(0);
+});
+
+test('a save on a server without octoChanged needs no fetch of the queue after it', async () => {
+  const client = savingClient({ save: () => Promise.resolve(null) });
+  const eng = Eng.createEngine({ audio: fakeAudio(), client });
+  eng.playTracks(tracks(['a']), 0);
+  assert.equal(await eng.saveQueueNow(), true);
+  assert.equal(client.reads.length, 0);
+});
+
+test('the saved-queue preload gives way to anything loaded here while it was being fetched', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const client = savingClient();
+  client.getPlayQueueByIndex = () => gate;
+  const eng = Eng.createEngine({ audio: fakeAudio(), client });
+  const restoring = eng.restoreSavedQueue();
+  eng.playTracks(tracks(['mine']), 0);
+  release({ entry: tracks(['old1', 'old2']), currentIndex: 1, position: 9000 });
+  await restoring;
+  assert.equal(eng.getSnapshot().track.id, 'mine');
+});
+
+test('a strip tap unlocks sound on every idle element without telling anyone it played', () => {
+  const deckA = fakeAudio();
+  const deckB = fakeAudio();
+  const radio = fakeAudio();
+  const changes = [];
+  const eng = Eng.createEngine({ audio: deckA, audioB: deckB, radioAudio: radio, client: savingClient(), onChange: snap => changes.push(snap.playing) });
+  deckA.play = function () {
+    this.plays += 1;
+    this.paused = false;
+    this.emit('play');
+    return Promise.resolve();
+  };
+  deckA.pause = function () {
+    this.paused = true;
+    this.emit('pause');
+  };
+  eng.unlockAudio();
+  assert.equal(deckA.plays, 1);
+  assert.equal(deckB.plays, 1);
+  assert.equal(radio.plays, 1);
+  assert.equal(deckA.src, '');
+  assert.equal(changes.includes(true), false);
+  eng.playTracks(tracks(['a']), 0);
+  assert.equal(eng.getSnapshot().playing, true, 'a real play after the unlock still counts');
+});
+
+test('the sound probe reads the deck\'s own clock, past the transcode offset', () => {
+  const deck = fakeAudio();
+  const eng = Eng.createEngine({ audio: deck, client: savingClient() });
+  eng.playTracks(tracks(['a']), 0);
+  deck.currentTime = 12.5;
+  const probe = eng.soundProbe();
+  assert.equal(probe.positionMs, 12500);
+  assert.equal(probe.radio, false);
+  assert.equal(probe.durationMs, 200000);
+});
+
+test('a media key Play is a play the person started here', () => {
+  const handlers = {};
+  const hooks = [];
+  const eng = Eng.createEngine({
+    audio: fakeAudio(),
+    client: savingClient(),
+    navigatorObj: { mediaSession: { setActionHandler: (name, fn) => { handlers[name] = fn; } } },
+    onPersonPlay: info => hooks.push(info.newList),
+  });
+  eng.playTracks(tracks(['a']), 0);
+  eng.pause();
+  handlers.play();
+  assert.deepEqual(hooks, [false]);
+});
+
+test('leaving the page saves what is owed before Connect signs off, and coming back retries a failed save', () => {
+  assert.match(appSrc, /window\.addEventListener\('pagehide', \(\) => \{[\s\S]*?localEngine\.flushOwedSave\(\);\s*remote\.release\(\);\s*connect\.leave\(\);/);
+  assert.match(appSrc, /if \(doc\.hidden\) \{[\s\S]*?localEngine\.flushOwedSave\(\);[\s\S]*?localEngine\.retryOwedSave\(\);/);
+  assert.match(appSrc, /window\.addEventListener\('online', \(\) => \{[\s\S]*?localEngine\.retryOwedSave\(\);/);
+  assert.match(appSrc, /ui\.supportsConnectPlaces = hasExt\('octoConnect', 2\);/);
+});
+
+test('the strip\'s age sits outside its live region, and toasts sit above the strips by their measured height', () => {
+  assert.match(indexHtml, /<span id="connect-offer-words" role="status"><\/span><span class="connect-offer-age" id="connect-offer-age" hidden><\/span>/);
+  assert.doesNotMatch(indexHtml, /id="connect-banner" role="status"/);
+  assert.match(playerCss, /body\.has-strip \.toast-host \{[^}]*bottom: calc\(var\(--dock-gap\) \+ var\(--dock-h\) \+ var\(--strip-h, 0px\) \+ 20px\);/);
+  assert.match(playerCss, /bottom: calc\(var\(--mobile-tab-h\) \+ var\(--dock-h\) \+ var\(--strip-h, 0px\) \+ 40px \+ env\(safe-area-inset-bottom\)\);/);
+  const offerCss = playerCss.slice(playerCss.indexOf('.connect-offer {'), playerCss.indexOf('.connect-earlier-title'));
+  assert.doesNotMatch(offerCss, /#[0-9a-f]{3,8}\b/i, 'the strip uses the player\'s tokens');
+});
+
+function fakeElement(id, height = 0) {
+  return {
+    id,
+    hidden: true,
+    textContent: '',
+    innerHTML: '',
+    dataset: {},
+    attrs: {},
+    classList: { toggle() {} },
+    getBoundingClientRect: () => ({ height }),
+    setAttribute(name, value) { this.attrs[name] = value; },
+    addEventListener() {},
+  };
+}
+
+function stripHarness(offer, notice = null) {
+  const els = new Map();
+  for (const [id, h] of [['connect-banner', 64], ['connect-autoplay', 44], ['connect-banner-control', 0], ['connect-offer', 0],
+    ['connect-offer-words', 0], ['connect-offer-age', 0], ['connect-offer-sub', 0], ['connect-offer-notice', 0],
+    ['connect-offer-lead', 0], ['connect-offer-actions', 0], ['connect-offer-close', 0], ['dock-devices-btn', 0]]) {
+    els.set(id, fakeElement(id, h));
+  }
+  const props = {};
+  const classes = new Set();
+  const doc = {
+    hidden: false,
+    activeElement: null,
+    body: {
+      style: { setProperty: (k, v) => { props[k] = v; } },
+      classList: { toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)) },
+    },
+    getElementById: id => els.get(id) || null,
+    addEventListener() {},
+  };
+  const view = { selfDeviceId: 'me', selfBaseDeviceId: 'x_me', activeDeviceId: 'pc', devices: [{ deviceId: 'me' }, { deviceId: 'pc', name: 'Home PC', playing: true }], places: [] };
+  const offers = {
+    offer: () => offer,
+    notice: () => notice,
+    earlier: () => [],
+    input: () => ({ serverNow: 0 }),
+    setControlling() {},
+  };
+  const ui = U.createConnectUi({
+    doc,
+    connect: { getView: () => view, getStatus: () => 'online', getStopReason: () => '' },
+    remote: { targetId: () => null, device: () => null },
+    identity: { name: 'Me' },
+    getSettings: () => ({ enabled: true }),
+    localSnapshot: () => ({ playing: false }),
+    supported: () => true,
+    signedIn: () => true,
+    esc: s => String(s),
+    offers,
+    timers: { setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {} },
+  });
+  return { ui, els, props, classes };
+}
+
+const place = {
+  baseDeviceId: 'x_pc',
+  deviceId: 'c_pc',
+  name: 'Home PC',
+  platform: 'windows',
+  live: false,
+  playing: false,
+  session: 1,
+  positionMs: 134000,
+  current: { trackId: 's1', title: 'Nightcall', artist: 'Kavinsky' },
+};
+
+test('the strip says where the music was with its place and age, and its height lifts the toasts', () => {
+  const h = stripHarness({ kind: 'last_played', place, ageMs: 2 * 3600000 });
+  h.ui.sync();
+  assert.equal(h.els.get('connect-banner').hidden, false);
+  assert.equal(h.els.get('connect-offer-words').textContent, 'Last played on Home PC');
+  assert.equal(h.els.get('connect-offer-age').textContent, '2 hr ago');
+  assert.equal(h.els.get('connect-offer-sub').textContent, 'Nightcall · 2:14 in');
+  assert.match(h.els.get('connect-offer-actions').innerHTML, /data-offer-act="take"[^>]*>Resume</);
+  assert.equal(h.props['--strip-h'], '64px');
+  assert.ok(h.classes.has('has-strip'));
+  assert.match(h.els.get('dock-devices-btn').attrs['aria-label'], /Playing on Home PC/);
+});
+
+test('the strip for a device playing now offers Move here and Control, and a lost device without a place only says so', () => {
+  const playing = stripHarness({ kind: 'playing', place: { ...place, live: true, playing: true } });
+  playing.ui.sync();
+  assert.equal(playing.els.get('connect-offer-words').textContent, 'Playing on Home PC');
+  assert.equal(playing.els.get('connect-offer-sub').textContent, 'Nightcall · Kavinsky');
+  assert.match(playing.els.get('connect-offer-actions').innerHTML, /Move playback here[\s\S]*Control/);
+
+  const lost = stripHarness({ kind: 'lost', playHere: false, lost: { base: 'x_pc', name: 'Home PC', trackId: null } });
+  lost.ui.sync();
+  assert.equal(lost.els.get('connect-offer-words').textContent, 'Home PC went offline');
+  assert.equal(lost.els.get('connect-offer-actions').hidden, true);
+
+  const none = stripHarness({ kind: 'none' }, { code: 'cant_reach', device: 'Home PC' });
+  none.ui.sync();
+  assert.equal(none.els.get('connect-offer-notice').textContent, "Can't reach your server. Try again in a moment.");
+});

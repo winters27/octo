@@ -406,15 +406,29 @@
 
   <!-- ══ THE LENS: one glass capsule for playback; on phones a slab with the tabs ══ -->
   <div class="slab" id="player-slab">
-  <div class="connect-strip glaze frosted" id="connect-banner" role="status" hidden>
-    <button type="button" class="connect-strip-open" id="connect-banner-open" aria-label="Devices">
-      <svg class="ic" aria-hidden="true"><use href="#pi-device"/></svg>
-      <span id="connect-banner-label">Controlling</span>
-    </button>
-    <button type="button" class="connect-strip-action" id="connect-banner-here">Move playback here</button>
-    <button type="button" class="icon-btn-sm connect-strip-close" id="connect-banner-release" aria-label="Stop controlling" title="Stop controlling">
-      <svg class="ic" aria-hidden="true"><use href="#pi-close"/></svg>
-    </button>
+  <div class="connect-strip glaze frosted" id="connect-banner" hidden>
+    <div class="connect-strip-control" id="connect-banner-control" role="status" hidden>
+      <button type="button" class="connect-strip-open" id="connect-banner-open" aria-label="Devices">
+        <svg class="ic" aria-hidden="true"><use href="#pi-device"/></svg>
+        <span id="connect-banner-label">Controlling</span>
+      </button>
+      <button type="button" class="connect-strip-action" id="connect-banner-here">Move playback here</button>
+      <button type="button" class="icon-btn-sm connect-strip-close" id="connect-banner-release" aria-label="Stop controlling" title="Stop controlling">
+        <svg class="ic" aria-hidden="true"><use href="#pi-close"/></svg>
+      </button>
+    </div>
+    <div class="connect-offer" id="connect-offer" hidden>
+      <span class="connect-offer-lead" id="connect-offer-lead" aria-hidden="true"></span>
+      <span class="connect-offer-text">
+        <span class="connect-offer-head"><span id="connect-offer-words" role="status"></span><span class="connect-offer-age" id="connect-offer-age" hidden></span></span>
+        <span class="connect-offer-sub" id="connect-offer-sub" hidden></span>
+        <span class="connect-offer-notice" id="connect-offer-notice" role="alert" hidden></span>
+      </span>
+      <span class="connect-offer-actions" id="connect-offer-actions" hidden></span>
+      <button type="button" class="icon-btn-sm connect-strip-close" id="connect-offer-close" data-offer-act="dismiss" aria-label="Not now" title="Not now">
+        <svg class="ic" aria-hidden="true"><use href="#pi-close"/></svg>
+      </button>
+    </div>
   </div>
   <div class="connect-strip is-ask glaze frosted" id="connect-autoplay" role="alert" hidden>
     <span class="connect-strip-text"><svg class="ic" aria-hidden="true"><use href="#pi-device"/></svg><span id="connect-autoplay-label">Playback moved here.</span></span>

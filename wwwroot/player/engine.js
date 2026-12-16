@@ -4,6 +4,8 @@
   'use strict';
 
   const VOLUME_KEY = 'octo.webplayer.volume.v1';
+  const OWED_SAVE_MAX_AGE_MS = 60 * 60 * 1000;
+  const SILENT_SRC = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=';
 
   function parseLrc(text) {
     if (!text) return [];
@@ -155,6 +157,7 @@
     radioConnectMs = 20000,
     onPlayBlocked = null,
     mediaRouter = null,
+    onPersonPlay = null,
   } = {}) {
     let radioAttempt = 0;
     let radioHeard = false;
@@ -249,6 +252,13 @@
     };
 
     let saveQueueTimer = null;
+    let owedSince = 0;
+    let owedSerial = 0;
+    let ownStampMs = null;
+    let lastSent = null;
+    let saveFailed = false;
+    let loads = 0;
+    const silenced = new Map();
     let sleepTickTimer = null;
     let pendingMeta = null; // { deck, fn }
     let pendingAfterCrossfade = [];
@@ -517,22 +527,83 @@
       }
     }
 
+    function markOwed() {
+      if (!owedSince) owedSince = Date.now();
+      owedSerial += 1;
+    }
+
     function scheduleQueueSave() {
       if (!client?.isSignedIn?.() || state.activeRadio) return;
+      markOwed();
       if (saveQueueTimer) clearTimeout(saveQueueTimer);
       saveQueueTimer = setTimeout(() => {
-        const ids = state.queue.map(t => t.id).filter(Boolean).slice(0, 500);
-        const posMs = Math.floor(state.currentTime * 1000);
-        if (typeof client.savePlayQueueByIndex === 'function') {
-          client.savePlayQueueByIndex(ids, Math.max(0, state.index), posMs).catch(() => {
-            const cur = currentTrack()?.id || '';
-            client.savePlayQueue?.(ids, cur, posMs)?.catch?.(() => {});
-          });
-        } else if (typeof client.savePlayQueue === 'function') {
-          const cur = currentTrack()?.id || '';
-          client.savePlayQueue(ids, cur, posMs).catch(() => {});
-        }
+        saveQueueTimer = null;
+        saveQueueNow();
       }, 900);
+    }
+
+    function saveQueueNow({ keepalive = false } = {}) {
+      const byIndex = typeof client?.savePlayQueueByIndex === 'function';
+      const byId = typeof client?.savePlayQueue === 'function';
+      if (!client?.isSignedIn?.() || state.activeRadio || (!byIndex && !byId)) return Promise.resolve(false);
+      if (saveQueueTimer) clearTimeout(saveQueueTimer);
+      saveQueueTimer = null;
+      const serial = owedSerial;
+      const ids = state.queue.map(t => t.id).filter(Boolean).slice(0, 500);
+      const index = Math.max(0, state.index);
+      const posMs = Math.floor(state.currentTime * 1000);
+      const cur = currentTrack()?.id || '';
+      const opts = keepalive ? { keepalive: true } : {};
+      const sent = byIndex
+        ? client.savePlayQueueByIndex(ids, index, posMs, opts).catch(err => (byId ? client.savePlayQueue(ids, cur, posMs, opts) : Promise.reject(err)))
+        : client.savePlayQueue(ids, cur, posMs, opts);
+      return Promise.resolve(sent).then(changed => {
+        const stamp = typeof changed === 'string' ? Date.parse(changed) : NaN;
+        ownStampMs = Number.isFinite(stamp) ? stamp : null;
+        lastSent = { ids, index };
+        saveFailed = false;
+        if (owedSerial === serial) owedSince = 0;
+        return true;
+      }, () => {
+        saveFailed = true;
+        return false;
+      });
+    }
+
+    function flushOwedSave() {
+      if (!owedSince) return Promise.resolve(false);
+      return saveQueueNow({ keepalive: true });
+    }
+
+    async function readSavedQueue() {
+      let saved = null;
+      if (typeof client?.getPlayQueueByIndex === 'function') saved = await client.getPlayQueueByIndex().catch(() => null);
+      if (!saved && typeof client?.getPlayQueue === 'function') saved = await client.getPlayQueue().catch(() => null);
+      return saved;
+    }
+
+    function savedIsOwn(saved) {
+      if (!saved || !lastSent) return false;
+      const ids = (saved.entry || []).map(e => e?.id).filter(Boolean);
+      const index = typeof saved.currentIndex === 'number' ? saved.currentIndex : ids.indexOf(saved.current);
+      return index === lastSent.index && ids.length === lastSent.ids.length && ids.every((id, i) => id === lastSent.ids[i]);
+    }
+
+    async function retryOwedSave() {
+      if (!owedSince || !saveFailed || state.activeRadio) return 'none';
+      if (Date.now() - owedSince > OWED_SAVE_MAX_AGE_MS) {
+        owedSince = 0;
+        saveFailed = false;
+        return 'drop';
+      }
+      const saved = await readSavedQueue();
+      const changedMs = Date.parse(saved?.changed || '');
+      if (!savedIsOwn(saved) && Number.isFinite(changedMs) && changedMs > (ownStampMs ?? -Infinity)) {
+        owedSince = 0;
+        saveFailed = false;
+        return 'skip';
+      }
+      return (await saveQueueNow()) ? 'sent' : 'failed';
     }
 
     function syncMediaSession() {
@@ -833,10 +904,12 @@
     }
 
     function loadCurrent(autoplay = true, { startAt = 0, forceFallback = false, preserveScrobble = false } = {}) {
+      loads += 1;
       clearPendingMeta();
       precisionTimer.stop();
       clearStagedDeck();
       const deck = activeDeck();
+      silenced.delete(deck);
       const track = currentTrack();
       if (!track || !deck) {
         state.playing = false;
@@ -1373,7 +1446,7 @@
       notify();
     }
 
-    function clearQueue() {
+    function emptyQueue() {
       clearRadioSession();
       state.queue = [];
       state.originalQueue = [];
@@ -1386,7 +1459,19 @@
       state.streamBaseOffset = 0;
       state.pendingResumeTime = 0;
       detachAllAudio();
+    }
+
+    function clearQueue() {
+      emptyQueue();
       scheduleQueueSave();
+      notify();
+    }
+
+    function dropQueue() {
+      if (saveQueueTimer) clearTimeout(saveQueueTimer);
+      saveQueueTimer = null;
+      owedSince = 0;
+      emptyQueue();
       notify();
     }
 
@@ -1705,6 +1790,8 @@
 
     function playRadio(station) {
       if (!station?.streamUrl || !radioEl) return;
+      loads += 1;
+      silenced.delete(radioEl);
       clearRadioSession();
       clearPendingMeta();
       precisionTimer.stop();
@@ -1791,15 +1878,47 @@
       return touched;
     }
 
+    function soundProbe() {
+      const radio = Boolean(state.activeRadio);
+      const el = radio ? radioEl : activeDeck();
+      const raw = Number(el?.currentTime) || 0;
+      return {
+        playing: state.playing,
+        loading: state.loading,
+        radio,
+        positionMs: radio ? 0 : (state.streamBaseOffset + raw) * 1000,
+        durationMs: (state.duration || currentTrack()?.duration || 0) * 1000,
+      };
+    }
+
+    function unlockAudio() {
+      dsp?.ensureResumed?.();
+      const els = Array.from(new Set([...decks, radioEl].filter(Boolean)));
+      for (const el of els) {
+        if (!el.paused || el.src || typeof el.play !== 'function') continue;
+        silenced.set(el, { play: 1, pause: 1 });
+        el.src = SILENT_SRC;
+        el.play()?.catch?.(() => {});
+        el.pause?.();
+        el.removeAttribute?.('src');
+        el.src = '';
+        el.load?.();
+      }
+    }
+
+    function swallowed(el, type) {
+      const left = silenced.get(el);
+      if (!left || !left[type]) return false;
+      left[type] -= 1;
+      if (!left.play && !left.pause) silenced.delete(el);
+      return true;
+    }
+
     async function restoreSavedQueue() {
       if (getUserPrefs().resumeOnReload === false) return;
-      let saved = null;
-      if (typeof client?.getPlayQueueByIndex === 'function') {
-        saved = await client.getPlayQueueByIndex().catch(() => null);
-      }
-      if (!saved && typeof client?.getPlayQueue === 'function') {
-        saved = await client.getPlayQueue().catch(() => null);
-      }
+      const began = loads;
+      const saved = await readSavedQueue();
+      if (loads !== began || state.queue.length > 0 || state.activeRadio) return;
       const entries = saved?.entry || [];
       if (!Array.isArray(entries) || entries.length === 0) return;
       clearRadioSession();
@@ -1826,16 +1945,17 @@
       const isPrimary = () => !state.activeRadio && state.activeDeckIdx === deckIdx;
 
       el.addEventListener('play', () => {
-        if (!isPrimary()) return;
+        if (swallowed(el, 'play') || !isPrimary()) return;
         state.playing = true;
         state.loading = false;
         syncMediaSession();
         notify();
       });
       el.addEventListener('pause', () => {
-        if (!isPrimary()) return;
+        if (swallowed(el, 'pause') || !isPrimary()) return;
         state.playing = false;
         state.loading = false;
+        if (owedSince) scheduleQueueSave();
         syncMediaSession();
         notify();
       });
@@ -1866,6 +1986,7 @@
         }
         state.lastTickTime = pos;
         state.currentTime = pos;
+        if (state.playing && client?.isSignedIn?.()) markOwed();
         const dur = (!state.isTranscoded && Number.isFinite(el.duration) && el.duration > 0)
           ? el.duration
           : (Number(currentTrack()?.duration) || 0);
@@ -1909,14 +2030,14 @@
 
     if (radioEl && !decks.includes(radioEl) && typeof radioEl.addEventListener === 'function') {
       radioEl.addEventListener('play', () => {
-        if (!state.activeRadio || state.radioFailed) return;
+        if (swallowed(radioEl, 'play') || !state.activeRadio || state.radioFailed) return;
         state.playing = true;
         state.loading = radioEl.readyState === undefined ? false : radioEl.readyState < 3;
         syncMediaSession();
         notify();
       });
       radioEl.addEventListener('pause', () => {
-        if (!state.activeRadio) return;
+        if (swallowed(radioEl, 'pause') || !state.activeRadio) return;
         clearTimeout(radioTimer);
         state.playing = false;
         state.loading = false;
@@ -1973,7 +2094,10 @@
         if (name === 'next') return next(false);
         return ({ play, pause, prev, seek })[name](...args);
       };
-      bind('play', () => go('play'));
+      bind('play', () => {
+        if (!routed() && !state.playing) onPersonPlay?.({ newList: false });
+        go('play');
+      });
       bind('pause', () => go('pause'));
       bind('previoustrack', () => go('prev'));
       bind('nexttrack', () => go('next'));
@@ -2024,6 +2148,13 @@
       reloadCurrent,
       updateTrackMetadata,
       restoreSavedQueue,
+      saveQueueNow,
+      flushOwedSave,
+      retryOwedSave,
+      owesSave: () => Boolean(owedSince),
+      dropQueue,
+      soundProbe,
+      unlockAudio,
       refreshDsp,
       _setCrossfadingForTest(active) {
         state.crossfading = Boolean(active);

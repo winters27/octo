@@ -1,7 +1,10 @@
-// Octo Connect's surfaces in the web player: the Devices button and popover, the banner shown
-// while this browser controls another device, the banner that asks for a click when the
-// browser blocked sound, the Remote control settings rows, and the plain words for every
-// answer a move or a command can bring back.
+// Octo Connect's surfaces in the web player: the Devices button and popover (with the Earlier
+// places), the strip above the player that says where the person's music is or was with one tap
+// that takes it here (or, while this browser controls another device, the controlling strip),
+// the banner that asks for a click when the browser blocked sound, the Remote control settings
+// rows, and the plain words for every answer a move or a command can bring back. The strip's
+// offer comes from a pure deriveOffer() shared case for case with the apps
+// (tests/fixtures/connect-offers.json) and a ConnectOffers state owner beside it.
 (function (root) {
   'use strict';
 
@@ -12,6 +15,601 @@
   const TICK_MS = 250;
   const TRIGGERS = ['dock-devices-btn', 'topbar-devices', 'imm-devices'];
   const DEVICE_NOTE = Object.freeze({ showArt: false, mark: 'device' });
+  const DAY_MS = 24 * 60 * 60 * 1000;
+
+  const OFFER_RULES = Object.freeze({
+    PAUSED_AGE_SHOWN_MS: 10 * 60 * 1000,
+    RESUME_MAX_AGE_MS: 7 * DAY_MS,
+    EARLIER_MAX_AGE_MS: 30 * DAY_MS,
+    BLIP_MS: 5000,
+    HELD_OLD_MS: 30000,
+    SAVED_WAIT_MS: 3000,
+    SAVED_AFTER_PLACE_MS: 60000,
+    TAP_WAIT_MS: 5000,
+    MOVING_GIVE_UP_MS: 8000,
+    LOST_CLEAR_MS: 10 * 60 * 1000,
+    DISMISSALS_KEPT: 32,
+    TICK_MS: 1000,
+    TICK_IDLE_MS: 60000,
+  });
+
+  const WORDS = Object.freeze({
+    'connect.playing_on': 'Playing on {device}',
+    'connect.paused_on': 'Paused on {device}',
+    'connect.last_played_on': 'Last played on {device}',
+    'connect.last_played_elsewhere': 'Last played on another device',
+    'connect.song_at': '{song} · {place} in',
+    'connect.resume': 'Resume',
+    'connect.not_now': 'Not now',
+    'connect.resume_here': 'Resume here',
+    'connect.earlier': 'Earlier',
+    'connect.moving_here': 'Moving playback here...',
+    'connect.moving_to': 'Moving playback to {device}...',
+    'connect.device_offline': '{device} went offline',
+    'connect.play_here_from': 'Play here from {place}',
+    'connect.play_here': 'Play here',
+    'connect.move_here': 'Move playback here',
+    'connect.control': 'Control',
+    'connect.cant_reach': "Can't reach your server. Try again in a moment.",
+    'connect.err_no_place': "The place on {device} isn't saved anymore.",
+    'connect.err_target_slow': '{device} took too long to start, so the music stayed where it was.',
+    'connect.err_target_slow_here': 'This device took too long to start, so the music stayed where it was.',
+    'time.just_now': 'Just now',
+    'time.min_ago': '{count} min ago',
+    'time.hr_ago': '{count} hr ago',
+    'time.yesterday': 'Yesterday',
+    'time.days_ago': '{count} days ago',
+  });
+
+  function words(key, vars = {}) {
+    return String(WORDS[key] ?? key).replace(/\{(\w+)\}/g, (whole, name) => (name in vars ? String(vars[name]) : whole));
+  }
+
+  function placeText(ms) {
+    const total = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = String(total % 60).padStart(2, '0');
+    return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${s}` : `${m}:${s}`;
+  }
+
+  function ageText(ms) {
+    const age = Math.max(0, Number(ms) || 0);
+    if (age < 60000) return words('time.just_now');
+    if (age < 3600000) return words('time.min_ago', { count: Math.floor(age / 60000) });
+    if (age < DAY_MS) return words('time.hr_ago', { count: Math.floor(age / 3600000) });
+    if (age < 2 * DAY_MS) return words('time.yesterday');
+    return words('time.days_ago', { count: Math.floor(age / DAY_MS) });
+  }
+
+  function placeTrackId(place) {
+    return place?.current?.trackId ?? null;
+  }
+
+  function placeKey(place) {
+    return `${place.baseDeviceId}|${place.session}`;
+  }
+
+  function savedKey(changedMs) {
+    return `saved|${changedMs}`;
+  }
+
+  function offerNoticeKey(code) {
+    if (code === 'no_place') return 'connect.err_no_place';
+    if (code === 'target_slow') return 'connect.err_target_slow_here';
+    if (code === 'unreachable' || code === 'not_connected' || code === 'cant_reach') return 'connect.cant_reach';
+    return null;
+  }
+
+  function utf8(text) {
+    const out = [];
+    for (const ch of String(text)) {
+      const c = ch.codePointAt(0);
+      if (c < 0x80) out.push(c);
+      else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63));
+      else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+      else out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+    }
+    return out;
+  }
+
+  function fnv1a(text) {
+    let hash = 0x811c9dc5;
+    for (const byte of utf8(text)) hash = Math.imul((hash ^ byte) >>> 0, 0x01000193) >>> 0;
+    return hash.toString(16).padStart(8, '0');
+  }
+
+  function savedQueueStandsAlone(trackId, changedMs, others) {
+    if (!others.length) return true;
+    if (trackId && others.some(row => placeTrackId(row) === trackId)) return false;
+    const newest = Math.max(...others.map(row => Number(row.playedAtServerMs) || 0));
+    return changedMs > newest + OFFER_RULES.SAVED_AFTER_PLACE_MS;
+  }
+
+  function sourceOf(input) {
+    if (input.connect !== 'on' || !input.hasPlaces) return null;
+    const serverNow = input.serverNow ?? input.now;
+    if (input.status === 'online' && Array.isArray(input.live)) return { rows: input.live, live: true, serverNow };
+    const notOnlineFor = input.notOnlineSince === null || input.notOnlineSince === undefined ? 0 : input.now - input.notOnlineSince;
+    const stillLive = atMs => notOnlineFor < OFFER_RULES.BLIP_MS && input.now - atMs <= OFFER_RULES.HELD_OLD_MS;
+    if (input.held) return { rows: input.held.rows || [], live: stillLive(input.held.atMs), serverNow };
+    if (input.cached) {
+      const c = input.cached;
+      return { rows: c.places || [], live: stillLive(c.deviceWallMs), serverNow: c.serverNowMs + (input.now - c.deviceWallMs) };
+    }
+    return null;
+  }
+
+  function selfBaseOf(input) {
+    return input.selfBase || input.cached?.selfBase || null;
+  }
+
+  const NO_OFFER = Object.freeze({ kind: 'none' });
+
+  function deriveOffer(input) {
+    if (input.moving) return { kind: 'moving', name: input.moving.name ?? null };
+    if (input.lost) return { kind: 'lost', lost: input.lost, playHere: Boolean(input.lost.base && input.lost.trackId) };
+    if (input.controlling) return NO_OFFER;
+    const source = sourceOf(input);
+    const self = selfBaseOf(input);
+    const dismissed = new Set(input.dismissed || []);
+    const latest = source?.rows?.[0];
+    if (latest && latest.baseDeviceId !== self && !input.selfPlaying && !dismissed.has(placeKey(latest))) {
+      const age = Math.max(0, source.serverNow - (Number(latest.playedAtServerMs) || 0));
+      const live = source.live && Boolean(latest.live);
+      if (live && latest.playing) return { kind: 'playing', place: latest };
+      if (age <= OFFER_RULES.RESUME_MAX_AGE_MS) {
+        if (live) return { kind: 'paused', place: latest, ageMs: age > OFFER_RULES.PAUSED_AGE_SHOWN_MS ? age : null };
+        return { kind: 'last_played', place: latest, ageMs: age };
+      }
+    }
+    return savedOffer(input, source, self, dismissed) || NO_OFFER;
+  }
+
+  function savedOffer(input, source, self, dismissed) {
+    const saved = input.saved;
+    if (!saved || saved.own || input.selfPlaying || dismissed.has(savedKey(saved.changedMs))) return null;
+    const serverNow = source?.serverNow ?? input.serverNow ?? input.now;
+    if (serverNow - saved.changedMs > OFFER_RULES.RESUME_MAX_AGE_MS) return null;
+    if (input.connect === 'on' && input.hasPlaces) {
+      const others = (source?.rows || []).filter(row => row.baseDeviceId !== self);
+      if (!savedQueueStandsAlone(saved.trackId ?? null, saved.changedMs, others)) return null;
+      const since = input.notOnlineSince ?? input.now;
+      const waiting = input.status !== 'online' && !input.held && !input.cached && input.now - since < OFFER_RULES.SAVED_WAIT_MS;
+      if (waiting) return null;
+    }
+    return { kind: 'saved', saved };
+  }
+
+  function earlierPlaces(input) {
+    const source = sourceOf(input);
+    if (!source) return [];
+    const self = selfBaseOf(input);
+    return source.rows.filter(row => row.baseDeviceId !== self
+      && !(source.live && row.live)
+      && source.serverNow - (Number(row.playedAtServerMs) || 0) <= OFFER_RULES.EARLIER_MAX_AGE_MS);
+  }
+
+  function samePlaces(a, b) {
+    if (!a || !b) return a === b;
+    const still = row => JSON.stringify(row.live ? { ...row, positionMs: 0, positionAtServerMs: 0, playedAtServerMs: 0 } : row);
+    return a.length === b.length && a.every((row, i) => still(row) === still(b[i]));
+  }
+
+  function readJson(local, key) {
+    try {
+      const text = local?.getItem(key);
+      return text ? JSON.parse(text) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function createOfferStore(local, server, username) {
+    const name = fnv1a(`${server}|${username}`);
+    const cacheKey = `connect-places-${name}`;
+    const dismissedKey = `connect-dismissed-${name}`;
+    const write = (key, value) => {
+      try {
+        local?.setItem(key, JSON.stringify(value));
+      } catch { /* ignore */ }
+    };
+    const drop = key => {
+      try {
+        local?.removeItem(key);
+      } catch { /* ignore */ }
+    };
+    return {
+      name,
+      cacheKey,
+      dismissedKey,
+      readCache() {
+        const cache = readJson(local, cacheKey);
+        return cache && Array.isArray(cache.places) && cache.places.length ? cache : null;
+      },
+      writeCache: cache => write(cacheKey, cache),
+      deleteCache: () => drop(cacheKey),
+      readDismissed() {
+        const keys = readJson(local, dismissedKey);
+        return Array.isArray(keys) ? keys.map(String) : [];
+      },
+      writeDismissed: keys => write(dismissedKey, keys),
+      forget() {
+        drop(cacheKey);
+        drop(dismissedKey);
+      },
+    };
+  }
+
+  function createOffers({
+    connect,
+    now = () => Date.now(),
+    timers = null,
+    capabilities = () => ({}),
+    startLocal = async () => ({ ok: false, errorCode: 'failed' }),
+    abandonStart = () => {},
+    onChange = null,
+  } = {}) {
+    const later = timers?.setTimeout || ((fn, ms) => setTimeout(fn, ms));
+    const cancel = timers?.clearTimeout || (id => clearTimeout(id));
+    const HERE = Object.freeze({ name: null });
+    let on = false;
+    let hasPlaces = false;
+    let status = 'offline';
+    let notOnlineSince = now();
+    let serverOffset = null;
+    let selfBase = null;
+    let live = null;
+    let held = null;
+    let cached = null;
+    let selfPlaying = false;
+    let controlling = false;
+    let moving = null;
+    let lost = null;
+    let saved = null;
+    let dismissed = [];
+    let store = null;
+    let generation = 0;
+    let pending = false;
+    let giveUp = null;
+    let lostClear = null;
+    let tick = null;
+    let notice = null;
+    let offer = NO_OFFER;
+    let earlier = [];
+
+    function input() {
+      const at = now();
+      return {
+        connect: on ? 'on' : 'off',
+        hasPlaces,
+        status,
+        now: at,
+        serverNow: serverOffset === null ? null : at + serverOffset,
+        notOnlineSince,
+        selfBase,
+        live,
+        held,
+        cached,
+        selfPlaying,
+        controlling,
+        moving,
+        lost,
+        saved,
+        dismissed: dismissed.slice(),
+      };
+    }
+
+    function refresh() {
+      const i = input();
+      offer = deriveOffer(i);
+      earlier = earlierPlaces(i);
+      if (tick !== null) cancel(tick);
+      const busy = status !== 'online' || moving || pending;
+      tick = later(refresh, busy ? OFFER_RULES.TICK_MS : OFFER_RULES.TICK_IDLE_MS);
+      onChange?.(offer);
+    }
+
+    function remember(key) {
+      dismissed = dismissed.filter(k => k !== key);
+      dismissed.push(key);
+      while (dismissed.length > OFFER_RULES.DISMISSALS_KEPT) dismissed.shift();
+    }
+
+    function dismiss(key) {
+      remember(key);
+      if (!key.startsWith('saved|') && saved) remember(savedKey(saved.changedMs));
+      store?.writeDismissed(dismissed.slice());
+    }
+
+    function clearLost() {
+      lost = null;
+      if (lostClear !== null) cancel(lostClear);
+      lostClear = null;
+    }
+
+    function cancelPending() {
+      generation += 1;
+      pending = false;
+      if (giveUp !== null) cancel(giveUp);
+      giveUp = null;
+      if (moving === HERE) moving = null;
+    }
+
+    function finishMove() {
+      if (giveUp !== null) cancel(giveUp);
+      giveUp = null;
+      moving = null;
+      pending = false;
+      refresh();
+    }
+
+    function refuse(code, name) {
+      notice = { code, device: name || null };
+      finishMove();
+    }
+
+    function giveUpMove() {
+      giveUp = null;
+      cancelPending();
+      connect.cancelSelfMoves?.();
+      abandonStart();
+      notice = { code: 'target_slow', device: null };
+      refresh();
+    }
+
+    function startProblem(code) {
+      if (moving !== HERE) return;
+      notice = code === 'autoplay_blocked' ? null : { code, device: null };
+      finishMove();
+    }
+
+    async function awaitOnline() {
+      const before = connect.drops?.() ?? 0;
+      connect.reconnect();
+      return connect.waitOnline ? connect.waitOnline(OFFER_RULES.TAP_WAIT_MS, before) : false;
+    }
+
+    async function send(gen, base, trackId, liveDeviceId, name) {
+      moving = HERE;
+      pending = true;
+      refresh();
+      if (giveUp !== null) cancel(giveUp);
+      giveUp = later(() => {
+        giveUp = null;
+        if (gen === generation && moving === HERE) giveUpMove();
+      }, OFFER_RULES.MOVING_GIVE_UP_MS);
+      if (!hasPlaces) {
+        const self = connect.getView().selfDeviceId;
+        if (!liveDeviceId || !self) {
+          finishMove();
+          return false;
+        }
+        const moved = await connect.transfer(self, { fromDeviceId: liveDeviceId, play: true });
+        if (gen !== generation) return false;
+        if (moved?.ok) {
+          finishMove();
+          return true;
+        }
+        refuse(moved?.errorCode || 'failed', name);
+        return false;
+      }
+      const reply = await connect.takeHere(base, trackId, capabilities());
+      if (gen !== generation) return false;
+      if (reply?.ok && reply.mode === 'moved') {
+        finishMove();
+        return true;
+      }
+      if (reply?.ok && reply.mode === 'local' && reply.action) {
+        const result = await startLocal(reply.action);
+        if (gen !== generation) return false;
+        if (result?.ok) {
+          finishMove();
+          return true;
+        }
+        startProblem(result?.errorCode || 'failed');
+        return false;
+      }
+      if (reply?.errorCode === 'changed') {
+        finishMove();
+        return false;
+      }
+      refuse(reply?.errorCode || 'failed', name);
+      return false;
+    }
+
+    async function take(gen, base, session, shownTrackId, liveDeviceId, name) {
+      let trackId = shownTrackId;
+      let deviceId = liveDeviceId;
+      if (status !== 'online') {
+        if (!on) return false;
+        moving = HERE;
+        pending = true;
+        refresh();
+        const online = await awaitOnline();
+        if (gen !== generation) return false;
+        moving = null;
+        pending = false;
+        if (!online) {
+          notice = { code: 'cant_reach', device: name || null };
+          refresh();
+          return false;
+        }
+        refresh();
+        if (session !== null) {
+          const fresh = offer.kind === 'playing' || offer.kind === 'paused' || offer.kind === 'last_played' ? offer.place : null;
+          if (!fresh || fresh.baseDeviceId !== base || fresh.session !== session) return false;
+          trackId = placeTrackId(fresh);
+          deviceId = fresh.live ? fresh.deviceId : null;
+        }
+      }
+      return send(gen, base, trackId, deviceId, name);
+    }
+
+    function launchTake(base, session, trackId, liveDeviceId, name) {
+      cancelPending();
+      notice = null;
+      pending = true;
+      const gen = generation;
+      return take(gen, base, session, trackId, liveDeviceId, name).finally(() => {
+        if (gen === generation) pending = false;
+      });
+    }
+
+    function tap() {
+      const shown = offer;
+      if (shown.kind === 'playing' || shown.kind === 'paused' || shown.kind === 'last_played') {
+        const p = shown.place;
+        return launchTake(p.baseDeviceId, p.session, placeTrackId(p), p.deviceId || null, p.name);
+      }
+      if (shown.kind === 'lost' && shown.playHere) {
+        const l = shown.lost;
+        clearLost();
+        return launchTake(l.base, null, l.trackId, null, l.name);
+      }
+      return null;
+    }
+
+    function takeEarlier(place) {
+      return launchTake(place.baseDeviceId, null, placeTrackId(place), null, place.name);
+    }
+
+    function notNow() {
+      const shown = offer;
+      if (shown.kind === 'playing' || shown.kind === 'paused' || shown.kind === 'last_played') dismiss(placeKey(shown.place));
+      else if (shown.kind === 'saved') dismiss(savedKey(shown.saved.changedMs));
+      else if (shown.kind === 'lost') clearLost();
+      notice = null;
+      refresh();
+    }
+
+    function statusChanged(next) {
+      const mapped = next === 'online' ? 'online' : next === 'connecting' ? 'connecting' : 'offline';
+      if (mapped === status) return;
+      const at = now();
+      if (status === 'online') {
+        if (live) held = { rows: live, atMs: at };
+        live = null;
+        notOnlineSince = at;
+      }
+      if (mapped === 'online') notOnlineSince = null;
+      status = mapped;
+      refresh();
+    }
+
+    function setAccount(next) {
+      if (next === store) return;
+      cancelPending();
+      clearLost();
+      moving = null;
+      held = null;
+      live = null;
+      cached = null;
+      selfBase = null;
+      dismissed = [];
+      notice = null;
+      store = next || null;
+      connect.cancelSelfMoves?.();
+      if (store) {
+        const cache = store.readCache();
+        if (cache && on && !hasPlaces) store.deleteCache();
+        else cached = cache;
+        store.readDismissed().forEach(remember);
+      }
+      refresh();
+    }
+
+    function viewed(view) {
+      statusChanged(connect.getStatus());
+      if (status !== 'online') return;
+      const at = now();
+      const serverNowMs = Number(view?.serverNowMs) || 0;
+      if (serverNowMs > 0) serverOffset = serverNowMs - at;
+      if (view?.selfBaseDeviceId) selfBase = view.selfBaseDeviceId;
+      const places = Array.isArray(view?.places) ? view.places : null;
+      if (places) {
+        live = places;
+        held = null;
+        if (lost?.base && places.some(p => p.baseDeviceId === lost.base && p.live)) clearLost();
+        if (hasPlaces && store && !samePlaces(cached?.places, places)) {
+          cached = { serverNowMs, deviceWallMs: at, selfBase: selfBase || '', places };
+          store.writeCache(cached);
+        }
+      }
+      refresh();
+    }
+
+    return {
+      input,
+      offer: () => offer,
+      earlier: () => earlier,
+      notice: () => notice,
+      clearNotice() {
+        notice = null;
+        refresh();
+      },
+      setConnect(nextOn, nextHasPlaces) {
+        on = Boolean(nextOn);
+        hasPlaces = Boolean(nextHasPlaces);
+        if (on && !hasPlaces) {
+          cached = null;
+          store?.deleteCache();
+        }
+        refresh();
+      },
+      setAccount,
+      account: () => store,
+      forget(account) {
+        if (account === store) setAccount(null);
+        account?.forget();
+      },
+      setSelfPlaying(playing) {
+        if (selfPlaying === Boolean(playing)) return;
+        selfPlaying = Boolean(playing);
+        refresh();
+      },
+      setControlling(next) {
+        if (controlling === Boolean(next)) return;
+        controlling = Boolean(next);
+        refresh();
+      },
+      setSaved(next) {
+        saved = next || null;
+        refresh();
+      },
+      lost(change) {
+        lost = change;
+        if (lostClear !== null) cancel(lostClear);
+        lostClear = later(() => {
+          lostClear = null;
+          lost = null;
+          refresh();
+        }, OFFER_RULES.LOST_CLEAR_MS);
+        refresh();
+      },
+      movingTo(name) {
+        moving = name ? { name } : null;
+        refresh();
+      },
+      movingHere: () => moving === HERE,
+      soundStarted() {
+        if (moving === HERE) finishMove();
+      },
+      startProblem,
+      personPlayed() {
+        cancelPending();
+        connect.cancelSelfMoves?.();
+        clearLost();
+        refresh();
+      },
+      notNow,
+      tap,
+      takeEarlier,
+      viewed,
+      statusChanged,
+      refresh,
+    };
+  }
 
   const MOVE_WORDS = {
     target_unresponsive: to => `${to} didn't respond. It may be asleep or offline.`,
@@ -126,6 +724,9 @@
     backLayers = null,
     onRenamed = null,
     pauseDevice = null,
+    offers = null,
+    unlockAudio = null,
+    coverUrl = null,
     timers = null,
     now = () => Date.now(),
   } = {}) {
@@ -195,18 +796,32 @@
       return d?.name || 'the other device';
     }
 
+    function elsewhereWords() {
+      const shown = offers?.offer();
+      if (shown?.kind === 'moving' && shown.name) return { lit: true, text: words('connect.moving_to', { device: shown.name }) };
+      const view = connect.getView();
+      const base = view.selfBaseDeviceId || '';
+      const fromPlaces = (view.places || []).find(p => p.live && p.playing && p.baseDeviceId !== base);
+      const fromDevices = view.devices.find(d => d.deviceId !== view.selfDeviceId && d.online !== false && d.playing);
+      const playing = fromPlaces || fromDevices;
+      if (playing) return { lit: true, text: words('connect.playing_on', { device: playing.name || 'another device' }) };
+      const active = view.devices.find(d => d.deviceId === view.activeDeviceId && d.deviceId !== view.selfDeviceId);
+      if (active && active.current) return { lit: false, text: words('connect.paused_on', { device: active.name || 'another device' }) };
+      return { lit: false, text: '' };
+    }
+
     function syncButtons() {
       const show = supported() && signedIn();
-      const view = connect.getView();
       const targetId = remote.targetId();
-      const elsewhere = Boolean(view.activeDeviceId && view.activeDeviceId !== view.selfDeviceId);
-      const label = targetId ? `Devices. Controlling ${deviceName(targetId)}` : 'Devices';
+      const elsewhere = elsewhereWords();
+      const label = targetId ? `Devices. Controlling ${deviceName(targetId)}` : (elsewhere.text ? `Devices. ${elsewhere.text}` : 'Devices');
       for (const id of TRIGGERS) {
         const btn = $(id);
         if (!btn) continue;
         btn.hidden = !show;
-        btn.classList.toggle('is-active', Boolean(targetId || elsewhere));
+        btn.classList.toggle('is-active', Boolean(targetId || elsewhere.lit));
         btn.setAttribute('aria-label', label);
+        btn.setAttribute('title', elsewhere.text && !targetId ? elsewhere.text : 'Devices');
         btn.setAttribute('aria-expanded', String(isOpen() && trigger === btn));
       }
     }
@@ -215,8 +830,12 @@
       const banner = $('connect-banner');
       if (!banner) return;
       const targetId = remote.targetId();
-      banner.hidden = !targetId;
       doc.body.classList.toggle('is-controlling', Boolean(targetId));
+      const control = $('connect-banner-control');
+      if (control) control.hidden = !targetId;
+      const shown = targetId ? null : syncOffer();
+      banner.hidden = !targetId && !shown;
+      measureStrips();
       if (!targetId) return;
       const name = remote.device()?.name || deviceName(targetId);
       const label = $('connect-banner-label');
@@ -224,6 +843,144 @@
       if (label) label.textContent = away ? `Controlling ${name} · Reconnecting…` : `Controlling ${name}`;
       const title = $('queue-drawer-title');
       if (title) title.textContent = `Up Next on ${name}`;
+    }
+
+    function offerLines(shown) {
+      const place = shown.place;
+      const song = place?.current?.title || '';
+      if (shown.kind === 'moving') {
+        return { head: shown.name ? words('connect.moving_to', { device: shown.name }) : words('connect.moving_here'), age: '', sub: '' };
+      }
+      if (shown.kind === 'lost') {
+        const l = shown.lost;
+        const sub = l.title ? (shown.playHere ? words('connect.song_at', { song: l.title, place: placeText(l.positionMs) }) : l.title) : '';
+        return { head: words('connect.device_offline', { device: l.name || 'Another device' }), age: '', sub };
+      }
+      if (shown.kind === 'playing') {
+        const artist = place.current?.artist || '';
+        return { head: words('connect.playing_on', { device: place.name }), age: '', sub: artist ? `${song} · ${artist}` : song };
+      }
+      const sub = song ? words('connect.song_at', { song, place: placeText(place.positionMs) }) : '';
+      const head = shown.kind === 'paused'
+        ? words('connect.paused_on', { device: place.name })
+        : (place.name ? words('connect.last_played_on', { device: place.name }) : words('connect.last_played_elsewhere'));
+      return { head, age: shown.ageMs === null || shown.ageMs === undefined ? '' : ageText(shown.ageMs), sub };
+    }
+
+    function offerActions(shown) {
+      const act = (name, label, primary = false) => `<button type="button" class="connect-strip-action${primary ? ' is-primary' : ''}" data-offer-act="${name}">${esc(label)}</button>`;
+      if (shown.kind === 'playing') return [act('take', words('connect.move_here'), true), act('control', words('connect.control'))];
+      if (shown.kind === 'paused' || shown.kind === 'last_played') return [act('take', words('connect.resume'), true)];
+      if (shown.kind === 'lost' && shown.playHere) return [act('take', words('connect.play_here_from', { place: placeText(shown.lost.positionMs) }), true)];
+      return [];
+    }
+
+    function noticeText(note) {
+      if (!note) return '';
+      const key = offerNoticeKey(note.code);
+      if (key) return words(key, { device: note.device || 'the other device' });
+      return moveWords(note.code, `this ${selfWord()}`, note.device || 'the other device');
+    }
+
+    let shownKind = '';
+
+    function syncOffer() {
+      const strip = $('connect-offer');
+      if (!strip || !offers) return false;
+      const shown = offers.offer();
+      const note = offers.notice();
+      const visible = shown.kind !== 'none' && shown.kind !== 'saved';
+      if (!visible && !note) {
+        strip.hidden = true;
+        shownKind = '';
+        return false;
+      }
+      strip.hidden = false;
+      const lines = visible ? offerLines(shown) : { head: '', age: '', sub: '' };
+      const set = (id, text) => {
+        const el = $(id);
+        if (el && el.textContent !== text) el.textContent = text;
+        if (el) el.hidden = !text;
+      };
+      set('connect-offer-words', lines.head);
+      set('connect-offer-age', lines.age);
+      set('connect-offer-sub', lines.sub);
+      set('connect-offer-notice', noticeText(note));
+      const lead = $('connect-offer-lead');
+      if (lead) {
+        const place = shown.kind === 'playing' || shown.kind === 'paused' || shown.kind === 'last_played' ? shown.place : null;
+        const art = place?.current?.coverArtId && typeof coverUrl === 'function' ? coverUrl(place.current.coverArtId) : '';
+        const html = art
+          ? `<img src="${esc(art)}" alt="" loading="lazy" decoding="async">`
+          : `<svg class="ic" aria-hidden="true"><use href="#${platformIcon(place?.platform || shown.lost?.platform || '')}"/></svg>`;
+        if (lead.dataset.html !== html) {
+          lead.dataset.html = html;
+          lead.innerHTML = html;
+        }
+      }
+      const actions = $('connect-offer-actions');
+      if (actions) {
+        const html = visible ? offerActions(shown).join('') : '';
+        if (actions.dataset.html !== html) {
+          actions.dataset.html = html;
+          actions.innerHTML = html;
+        }
+        actions.hidden = !html;
+      }
+      const close = $('connect-offer-close');
+      if (close) close.hidden = shown.kind === 'moving' && !note;
+      const kind = visible ? shown.kind : 'notice';
+      if (kind !== shownKind) {
+        shownKind = kind;
+        const place = shown.place || null;
+        root.OctoConnect?.timingLine?.(`strip-shown ${kind}`, connect.serverNow?.() ?? now(), placeTrackId(place) || shown.lost?.trackId || '', place?.positionMs ?? shown.lost?.positionMs ?? 0);
+      }
+      return true;
+    }
+
+    function measureStrips() {
+      const style = doc.body?.style;
+      if (!style?.setProperty) return;
+      const height = id => {
+        const el = $(id);
+        return el && !el.hidden ? Math.ceil(el.getBoundingClientRect?.().height || el.offsetHeight || 0) : 0;
+      };
+      const banner = height('connect-banner');
+      const total = banner + height('connect-autoplay');
+      style.setProperty('--banner-h', `${banner}px`);
+      style.setProperty('--strip-h', `${total}px`);
+      doc.body.classList.toggle('has-strip', total > 0);
+    }
+
+    function tapOffer() {
+      unlockAudio?.();
+      return offers?.tap() || null;
+    }
+
+    function offerTakesBarPlay(trackId) {
+      const shown = offers?.offer();
+      if (!trackId || !shown || !['playing', 'paused', 'last_played'].includes(shown.kind)) return false;
+      return String(placeTrackId(shown.place) || '') === String(trackId);
+    }
+
+    function onOfferClick(ev) {
+      const btn = ev.target.closest?.('[data-offer-act]');
+      if (!btn || !offers) return;
+      ev.preventDefault();
+      const name = btn.dataset.offerAct;
+      if (name === 'take') {
+        tapOffer();
+        return;
+      }
+      if (name === 'control') {
+        const shown = offers.offer();
+        if (shown.kind === 'playing' && shown.place.deviceId) remote.control(shown.place.deviceId);
+        return;
+      }
+      if (name === 'dismiss') {
+        if (offers.offer().kind === 'none') offers.clearNotice();
+        else offers.notNow();
+      }
     }
 
     function syncQueueTitle() {
@@ -243,6 +1000,7 @@
         pause.hidden = !blockedFromId;
         pause.textContent = blockedFromId ? `Pause ${blockedFrom}` : '';
       }
+      measureStrips();
     }
 
     function rowHtml(device, choice, { self = false, active = false } = {}) {
@@ -322,6 +1080,26 @@
         if (state.kind === 'alone') {
           parts.push('<p class="connect-note">No other devices online. Open Octo on another device signed into the same server and account.</p>');
         }
+      }
+      const earlier = state.kind === 'disabled' ? [] : (offers?.earlier() || []);
+      if (earlier.length) {
+        const serverNow = offers.input().serverNow ?? now();
+        parts.push(`<div class="menu-sep" role="separator"></div><p class="connect-earlier-title">${esc(words('connect.earlier'))}</p><div class="connect-list">`);
+        for (const place of earlier) {
+          const song = place.current?.title || '';
+          const age = ageText(serverNow - (Number(place.playedAtServerMs) || 0));
+          const sub = [song, placeText(place.positionMs), age].filter(Boolean).join(' · ');
+          parts.push(`
+            <div class="connect-row" role="group" aria-label="${esc(place.name || 'Device')}">
+              <svg class="ic connect-row-icon" aria-hidden="true"><use href="#${platformIcon(place.platform)}"/></svg>
+              <span class="connect-row-text">
+                <span class="connect-row-name">${esc(place.name || 'Device')}</span>
+                <span class="connect-row-sub">${esc(sub)}</span>
+                <span class="connect-row-actions"><button type="button" class="connect-chip" role="menuitem" data-connect-act="resumeEarlier" data-device="${esc(place.baseDeviceId)}">${esc(words('connect.resume_here'))}</button></span>
+              </span>
+            </div>`);
+        }
+        parts.push('</div>');
       }
       if (targetId) {
         parts.push(`
@@ -431,13 +1209,17 @@
         || (localSnapshot().playing ? view.selfDeviceId : view.activeDeviceId)
         || view.selfDeviceId;
       moving = true;
-      const slow = later(() => toast(`Moving playback to ${deviceName(toId)}…`, 'info', DEVICE_NOTE), 700);
+      const here = toId === view.selfDeviceId;
+      const slow = offers ? null : later(() => toast(`Moving playback to ${deviceName(toId)}…`, 'info', DEVICE_NOTE), 700);
+      if (here) unlockAudio?.();
+      else offers?.movingTo(deviceName(toId));
       let result;
       try {
         result = await connect.transfer(toId, { fromDeviceId: from, play: true });
       } finally {
         moving = false;
-        stopLater(slow);
+        if (slow !== null) stopLater(slow);
+        if (!here) offers?.movingTo(null);
       }
       if (report(result, toId, from)) {
         if (toId === view.selfDeviceId) remote.release();
@@ -480,6 +1262,14 @@
       if (name === 'moveHere') {
         close();
         moveHere();
+        return;
+      }
+      if (name === 'resumeEarlier') {
+        const place = (offers?.earlier() || []).find(p => p.baseDeviceId === deviceId);
+        close();
+        if (!place) return;
+        unlockAudio?.();
+        offers.takeEarlier(place);
       }
     }
 
@@ -612,7 +1402,11 @@
     }
 
     function remoteChanged(info = {}) {
-      if (info.lost) {
+      offers?.setControlling(Boolean(remote.targetId()));
+      if (info.lost && offers && info.change) {
+        offers.lost(info.change);
+        root.OctoConnect?.timingLine?.('lost', connect.serverNow?.() ?? now(), info.change.trackId || '', info.change.positionMs ?? 0);
+      } else if (info.lost) {
         toast(info.name
           ? `${info.name} went offline. Controls are back on this ${selfWord()}.`
           : `Switched back to this ${selfWord()}`, 'info', DEVICE_NOTE);
@@ -728,6 +1522,14 @@
       doc.addEventListener('keydown', onDocKey, true);
       $('connect-banner-here')?.addEventListener('click', () => moveHere());
       $('connect-banner-release')?.addEventListener('click', () => remote.release());
+      $('connect-offer')?.addEventListener('click', onOfferClick);
+      if (typeof root.ResizeObserver === 'function') {
+        const watch = new root.ResizeObserver(() => measureStrips());
+        for (const id of ['connect-banner', 'connect-autoplay']) {
+          const el = $(id);
+          if (el) watch.observe(el);
+        }
+      }
       $('connect-banner-open')?.addEventListener('click', ev => {
         ev.stopPropagation();
         toggle($('connect-banner-open'));
@@ -782,12 +1584,30 @@
       settingsHtml,
       bindSettings,
       deviceName,
+      tapOffer,
+      offerTakesBarPlay,
+      measureStrips,
     };
   }
 
   root.OctoConnectUi = {
     IDLE_UNLATCH_MS,
     AWAY_UNLATCH_MS,
+    OFFER_RULES,
+    WORDS,
+    words,
+    placeText,
+    ageText,
+    placeKey,
+    savedKey,
+    offerNoticeKey,
+    fnv1a,
+    savedQueueStandsAlone,
+    deriveOffer,
+    earlierPlaces,
+    samePlaces,
+    createOfferStore,
+    createOffers,
     moveWords,
     commandWords,
     volumeWords,
