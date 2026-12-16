@@ -2965,7 +2965,10 @@
         connectUi?.sync();
       },
       onCommand: command => {
-        if (command.action?.type === 'loadTransfer') ui.connectFrom = command.action.fromDeviceName || command.fromDeviceName || '';
+        if (command.action?.type === 'loadTransfer') {
+          ui.connectFrom = command.action.fromDeviceName || command.fromDeviceName || '';
+          ui.connectFromId = command.action.fromDeviceId || command.fromDeviceId || '';
+        }
         return connectBridge.apply(command);
       },
       onStatus: status => {
@@ -3012,7 +3015,7 @@
         showArt: false,
         ...(info?.kind === 'moved' ? { actionLabel: 'Devices', onAction: () => connectUi?.open() } : {}),
       }),
-      onBlocked: () => connectUi?.playBlocked(ui.connectFrom),
+      onBlocked: () => connectUi?.playBlocked(ui.connectFrom, ui.connectFromId),
       userActivated: () => window.navigator?.userActivation?.hasBeenActive !== false,
     });
 
@@ -10505,6 +10508,8 @@
       connect,
       remote,
       identity: connectIdentity,
+      onRenamed: () => connectBridge?.connected(),
+      pauseDevice: id => connect.command(id, { type: 'pause' }),
       getSettings: () => connectSettings,
       setSettings: setConnectSettings,
       supported: () => Boolean(ui.supportsConnect),

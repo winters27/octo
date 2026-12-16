@@ -97,6 +97,8 @@
     esc,
     clampPopover,
     backLayers = null,
+    onRenamed = null,
+    pauseDevice = null,
     timers = null,
     now = () => Date.now(),
   } = {}) {
@@ -104,12 +106,15 @@
     const later = timers?.setTimeout || ((fn, ms) => setTimeout(fn, ms));
     const every = timers?.setInterval || ((fn, ms) => setInterval(fn, ms));
     const stopEvery = timers?.clearInterval || (id => clearInterval(id));
+    const stopLater = timers?.clearTimeout || (id => clearTimeout(id));
+    let moving = false;
     let trigger = null;
     let tick = null;
     let unlatch = null;
     let pausedSince = 0;
     let hiddenSince = 0;
     let blockedFrom = '';
+    let blockedFromId = '';
     let announcedId = '';
     const siblings = new Set();
     const tabs = typeof root.BroadcastChannel === 'function' ? new root.BroadcastChannel('octo-connect-tabs') : null;
@@ -201,7 +206,12 @@
       if (!bar) return;
       bar.hidden = !blockedFrom;
       const label = $('connect-autoplay-label');
-      if (label && blockedFrom) label.textContent = `${blockedFrom} moved playback here.`;
+      if (label && blockedFrom) label.textContent = `Music from ${blockedFrom} is ready here.`;
+      const pause = $('connect-autoplay-pause');
+      if (pause) {
+        pause.hidden = !blockedFromId;
+        pause.textContent = blockedFromId ? `Pause ${blockedFrom}` : '';
+      }
     }
 
     function rowHtml(device, choice, { self = false, active = false } = {}) {
@@ -384,11 +394,20 @@
     }
 
     async function move(toId, fromId) {
+      if (moving) return null;
       const view = connect.getView();
       const from = fromId || remote.targetId()
         || (localSnapshot().playing ? view.selfDeviceId : view.activeDeviceId)
         || view.selfDeviceId;
-      const result = await connect.transfer(toId, { fromDeviceId: from, play: true });
+      moving = true;
+      const slow = later(() => toast(`Moving playback to ${deviceName(toId)}…`, 'info', { showArt: false }), 700);
+      let result;
+      try {
+        result = await connect.transfer(toId, { fromDeviceId: from, play: true });
+      } finally {
+        moving = false;
+        stopLater(slow);
+      }
       if (report(result, toId, from)) {
         if (toId === view.selfDeviceId) remote.release();
         else remote.control(toId);
@@ -536,13 +555,14 @@
     function remoteFailed(device, action, result) {
       toast(commandWords(result.errorCode, device.name || 'The other device'), 'error', {
         showArt: false,
-        actionLabel: result.errorCode === 'timeout' ? 'Retry' : undefined,
-        onAction: result.errorCode === 'timeout' ? () => connect.command(device.deviceId, action) : undefined,
+        actionLabel: result.retry && result.errorCode === 'timeout' ? 'Retry' : undefined,
+        onAction: result.retry && result.errorCode === 'timeout' ? () => result.retry() : undefined,
       });
     }
 
-    function playBlocked(fromName) {
+    function playBlocked(fromName, fromId = '') {
       blockedFrom = fromName || 'Another device';
+      blockedFromId = fromId && typeof pauseDevice === 'function' ? fromId : '';
       syncAutoplay();
     }
 
@@ -595,6 +615,7 @@
             identity.setName(input.value);
             input.value = identity.customName;
             connect.resume();
+            onRenamed?.();
             sync();
           });
           return;
@@ -636,6 +657,14 @@
         playHere();
       });
       $('connect-autoplay-dismiss')?.addEventListener('click', () => clearBlocked());
+      $('connect-autoplay-pause')?.addEventListener('click', () => {
+        const id = blockedFromId;
+        const name = blockedFrom;
+        clearBlocked();
+        Promise.resolve(pauseDevice?.(id)).then(result => {
+          if (result && !result.ok) toast(commandWords(result.errorCode, name), 'error', { showArt: false });
+        });
+      });
       doc.addEventListener('visibilitychange', () => {
         hiddenSince = doc.hidden ? now() : 0;
       });

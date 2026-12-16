@@ -435,10 +435,11 @@
       return env.octoConnect || {};
     }
 
-    function command(targetDeviceId, action) {
+    function command(targetDeviceId, action, { commandId: reuse = '' } = {}) {
       commandCount += 1;
-      const commandId = `w${Date.now().toString(36)}-${commandCount}-${randomHex(3)}`;
-      return new Promise(resolve => {
+      const commandId = reuse || `w${Date.now().toString(36)}-${commandCount}-${randomHex(3)}`;
+      return new Promise(done => {
+        const resolve = result => done({ ...result, commandId });
         const entry = { resolve, timer: null };
         waiting.set(commandId, entry);
         const fail = errorCode => {
@@ -1125,6 +1126,8 @@
     let seekHold = null;
     let volumeTimer = null;
     let volumeNext = null;
+    let seekTimer = null;
+    let seekNext = 0;
 
     function view() {
       return connect.getView();
@@ -1214,7 +1217,7 @@
       onChange?.();
     }
 
-    async function send(action, guess = null) {
+    async function send(action, guess = null, commandId = '') {
       const d = device();
       if (!d) return { ok: false, errorCode: 'target_offline' };
       if (reconnecting()) {
@@ -1226,11 +1229,15 @@
         optimistic = { ...(optimistic || {}), ...guess };
         onChange?.();
       }
-      const result = await connect.command(d.deviceId, action);
+      const result = await connect.command(d.deviceId, action, { commandId });
       if (!result.ok) {
         optimistic = null;
         seekHold = null;
         onChange?.();
+        const settled = action.type === 'togglePlay' && guess
+          ? { type: guess.playing ? 'play' : 'pause' }
+          : action;
+        result.retry = () => send(settled, guess, settled === action ? result.commandId : '');
         onFailed?.(d, action, result);
       }
       return result;
@@ -1242,7 +1249,13 @@
       const positionMs = Math.max(0, Math.round((Number(seconds) || 0) * 1000));
       seekHold = { positionMs, at: connect.monoNow(), revision: d.revision };
       onChange?.();
+      seekNext = positionMs;
+      if (seekTimer !== null) return;
       send({ type: 'seek', positionMs });
+      seekTimer = later(() => {
+        seekTimer = null;
+        if (seekNext !== positionMs) send({ type: 'seek', positionMs: seekNext });
+      }, VOLUME_THROTTLE_MS);
     }
 
     function setVolume(volume) {

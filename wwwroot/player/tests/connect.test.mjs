@@ -318,7 +318,9 @@ test('a command waits for its answer, and gives up after four seconds', async ()
   await flush();
   const sent = h.posts.find(p => p.endpoint === 'octoConnectCommand');
   h.streams[0].send('commandAck', { commandId: sent.body.commandId, ok: true });
-  assert.deepEqual({ ...(await answered) }, { ok: true, errorCode: '', message: '' });
+  const answer = await answered;
+  assert.deepEqual({ ...answer, commandId: undefined }, { ok: true, errorCode: '', message: '', commandId: undefined });
+  assert.equal(answer.commandId, sent.body.commandId);
   const silent = h.connect.command('pc', { type: 'next' });
   await h.clock.advance(C.ACK_TIMEOUT_MS + 1);
   assert.equal((await silent).errorCode, 'timeout');
@@ -766,4 +768,42 @@ test('after a drop, a device that took over while this one kept playing pauses i
   const c = bridgeHarness({ engine: fakeEngine({ playing: true }) });
   c.bridge.viewed(took);
   assert.equal(c.engine.getSnapshot().playing, true, 'a tab never active this session is left alone');
+});
+
+test('a late command is retried under the same id, a late toggle as the play or pause meant, and held seeks go out together', async () => {
+  const clock = fakeClock();
+  const sent = [];
+  let answer = { ok: false, errorCode: 'timeout' };
+  const view = {
+    selfDeviceId: 'me',
+    devices: [{ deviceId: 'pc', name: 'PC', playing: false, revision: 1, current: { trackId: 't', durationMs: 300000 } }],
+    anchors: new Map([['pc', { positionMs: 0, monoMs: 0 }]]),
+  };
+  const failed = [];
+  const remote = C.createRemote({
+    connect: {
+      getView: () => view,
+      monoNow: clock.now,
+      command: async (target, action, opts = {}) => {
+        const commandId = opts.commandId || `id${sent.length}`;
+        sent.push([action.type, commandId]);
+        return { ...answer, commandId };
+      },
+    },
+    timers: clock,
+    onFailed: (d, action, result) => failed.push(result),
+  });
+  remote.control('pc');
+  await remote.actions.next();
+  await failed.at(-1).retry();
+  await remote.actions.togglePlay();
+  answer = { ok: true };
+  await failed.at(-1).retry();
+  assert.deepEqual(sent, [['next', 'id0'], ['next', 'id0'], ['togglePlay', 'id2'], ['play', 'id3']]);
+
+  sent.length = 0;
+  for (let s = 1; s <= 10; s += 1) remote.actions.seek(s * 5);
+  await clock.advance(200);
+  await flush();
+  assert.deepEqual(sent.map(x => x[0]), ['seek', 'seek']);
 });
