@@ -226,3 +226,38 @@ for (const [label, viewport, trigger] of [
     }
   });
 }
+
+test('media keys while controlling act on the other tab and never start music here', async () => {
+  const { context, page: a } = await signedInContext();
+  try {
+    await startAlbum(a);
+    const b = await context.newPage();
+    await b.addInitScript(() => {
+      const handlers = {};
+      const session = navigator.mediaSession;
+      const real = session.setActionHandler.bind(session);
+      session.setActionHandler = (action, fn) => { handlers[action] = fn; return real(action, fn); };
+      window.__mediaHandlers = handlers;
+    });
+    await b.goto(`${BASE}/player/#/home`);
+    await devicesShown(b);
+    assert.match(await devicesTextUntil(b, /Control/), /Control/);
+    await act(b, 'control');
+    await b.waitForSelector('#connect-banner:not([hidden])');
+    await b.evaluate(() => window.__mediaHandlers.pause());
+    await a.waitForFunction(() => {
+      const x = document.getElementById('audio-el');
+      const y = document.getElementById('audio-deck-b');
+      return x.paused && y.paused;
+    }, null, { timeout: 8000 });
+    await b.evaluate(() => window.__mediaHandlers.play());
+    await a.waitForFunction(() => {
+      const x = document.getElementById('audio-el');
+      const y = document.getElementById('audio-deck-b');
+      return !(x.paused && y.paused);
+    }, null, { timeout: 8000 });
+    assert.equal(await playing(b), false, 'nothing plays in the controlling tab');
+  } finally {
+    await context.close();
+  }
+});
