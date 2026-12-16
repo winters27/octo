@@ -240,6 +240,15 @@ pub const REST_ENDPOINTS: &[(&str, EndpointClass)] = &[
     ("linkListenBrainz", Read),
     ("unlinkListenBrainz", Read),
     ("getDashboardAddress", Admin),
+    // Octo Connect (`octoConnect`): only the caller's own devices; any song a command starts
+    // still streams through the audio gate on the device that plays it.
+    ("octoConnectEvents", Read),
+    ("octoConnectDevices", Read),
+    ("octoConnectState", Read),
+    ("octoConnectCommand", Read),
+    ("octoConnectAck", Read),
+    ("octoConnectTransfer", Read),
+    ("octoConnectLeave", Read),
 ];
 
 /// The `/rest` endpoint a path names (`/rest/getAlbum.view` is `getAlbum`), or None for any

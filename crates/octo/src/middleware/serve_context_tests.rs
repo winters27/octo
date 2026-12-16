@@ -393,6 +393,13 @@ fn the_exclusion_list_is_the_reviewed_one() {
             "setArtistImage",
             "getArtistImage",
             "getCoverCandidate",
+            "octoConnectEvents",
+            "octoConnectDevices",
+            "octoConnectState",
+            "octoConnectCommand",
+            "octoConnectAck",
+            "octoConnectTransfer",
+            "octoConnectLeave",
         ]
     );
     assert_eq!(
