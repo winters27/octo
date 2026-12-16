@@ -756,6 +756,32 @@ async fn import_streaming_opening_two_long_lists_registers_no_previews_and_keeps
 }
 
 #[tokio::test]
+async fn import_streaming_listing_every_playlist_registers_no_rows_of_long_lists() {
+    let r = rig().await;
+    let registry = &r.state.external_id_registry;
+    let (a, b) = (long_list("a"), long_list("b"));
+    r.state.imports.store().save(a.clone());
+    r.state.imports.store().save(b.clone());
+    let before = registry.count();
+    let reply = get(&r.app, &format!("/rest/getPlaylists?{AUTH}&f=json"))
+        .await
+        .envelope();
+    let ids: Vec<&str> = reply["playlists"]["playlist"]
+        .as_array()
+        .expect("the lists")
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    assert!(ids.contains(&import_streaming::playlist_id(&a).as_str()));
+    assert!(ids.contains(&import_streaming::playlist_id(&b).as_str()));
+    assert_eq!(
+        registry.count(),
+        before,
+        "listing the playlists registers none of their rows"
+    );
+}
+
+#[tokio::test]
 async fn import_streaming_the_keep_ready_panel_and_its_queue_register_no_unplayed_rows() {
     let r = rig().await;
     let registry = &r.state.external_id_registry;

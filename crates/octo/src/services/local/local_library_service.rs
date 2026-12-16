@@ -2121,7 +2121,7 @@ impl ILocalLibraryService for LocalLibraryService {
         // First check the registry: IDs we generated for YouTube/Soulseek
         // entries are pure base62 (no prefix) so they look identical to local
         // Navidrome IDs to clients but we still know they're ours.
-        if self.core.id_registry.lookup(id).is_some() {
+        if self.core.id_registry.knows(id) {
             return (
                 true,
                 Some("soulseek".into()),
