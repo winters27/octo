@@ -1316,7 +1316,12 @@ async fn youtube_playlist_link_imports_pins_videos_and_refreshes_on_schedule() {
     let topic_routing = crate::services::imports::import_streaming::preview_routing(&saved.tracks[1]);
     assert_eq!(topic_routing.duration, Some(125));
     let short_id = crate::services::soulseek::ExternalIdRegistry::make_short_id(&fan_routing);
-    assert_eq!(rig.service.preview_routing(&short_id), Some(fan_routing));
+    assert_eq!(
+        rig.service.preview_routing(&short_id),
+        Some(crate::services::imports::import_streaming::listed_routing(
+            &saved.tracks[0]
+        ))
+    );
 
     let read_before = saved.read_utc;
     *rig.now.lock() += TimeDelta::days(7);

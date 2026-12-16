@@ -47,6 +47,10 @@ pub struct ImportStore {
     lists: Mutex<Vec<ImportList>>,
     /// Rebuilt lazily after a change, so a registry miss is O(1) even for a large import.
     previews: Mutex<Option<HashMap<String, SoulseekRouting>>>,
+    /// Every song's place in `lists` by its loose title, built on the first ask after lists are
+    /// added, removed or have songs retitled, so a finished download finds the lists that miss it
+    /// without reading every song.
+    titles: Mutex<Option<TitleIndex>>,
 }
 
 impl Default for ImportStore {
@@ -66,6 +70,7 @@ impl ImportStore {
             path,
             lists: Mutex::new(lists),
             previews: Mutex::new(None),
+            titles: Mutex::new(None),
         }
     }
 
@@ -125,30 +130,42 @@ impl ImportStore {
             return Vec::new();
         };
         let artist = artist.map(loose).unwrap_or_default();
+        let lists = self.lists.lock();
+        let mut titles = self.titles.lock();
+        let titles = titles.get_or_insert_with(|| title_index(&lists));
         let mut owners: Vec<String> = Vec::new();
-        for list in self
-            .lists
-            .lock()
-            .iter()
-            .filter(|list| list.stream_without_downloading || list.likes)
-        {
-            let misses = list.tracks.iter().any(|track| {
-                track.library_id.is_none()
-                    && loose(&track.title) == title
-                    && (artist.is_empty() || {
-                        let named = loose(&track.artist);
-                        named.contains(&artist) || artist.contains(&named)
-                    })
-            });
-            if misses && !owners.iter().any(|owner| eq_ignore_case(owner, &list.owner)) {
-                owners.push(list.owner.clone());
+        let mut found_in: Option<usize> = None;
+        for &(at, row) in titles.get(&title).map(Vec::as_slice).unwrap_or_default() {
+            if found_in == Some(at) {
+                continue;
+            }
+            let Some(list) = lists
+                .get(at)
+                .filter(|list| list.stream_without_downloading || list.likes)
+            else {
+                continue;
+            };
+            let Some(track) = list.tracks.get(row) else {
+                continue;
+            };
+            let misses = track.library_id.is_none()
+                && (artist.is_empty() || {
+                    let named = loose(&track.artist);
+                    named.contains(&artist) || artist.contains(&named)
+                });
+            if misses {
+                found_in = Some(at);
+                if !owners.iter().any(|owner| eq_ignore_case(owner, &list.owner)) {
+                    owners.push(list.owner.clone());
+                }
             }
         }
         owners
     }
 
-    /// Reconstruct an imported song evicted from the registry's bounded LRU. The import
-    /// itself is durable, including after a preview becomes local or Octo restarts.
+    /// Reconstruct an imported song evicted from the registry's bounded LRU or not played yet, and
+    /// the album and artist its row is filed under. The import itself is durable, including after
+    /// a preview becomes local or Octo restarts.
     pub fn preview_routing(&self, id: &str) -> Option<SoulseekRouting> {
         // All mutations take lists before previews too.
         let lists = self.lists.lock();
@@ -158,8 +175,14 @@ impl ImportStore {
                 .iter()
                 .filter(|list| list.stream_without_downloading)
                 .flat_map(|list| &list.tracks)
-                .map(|track| {
-                    let routing = super::import_streaming::preview_routing(track);
+                .flat_map(|track| {
+                    [
+                        super::import_streaming::listed_routing(track),
+                        super::import_streaming::preview_album_routing(track),
+                        super::import_streaming::preview_artist_routing(track),
+                    ]
+                })
+                .map(|routing| {
                     (
                         crate::services::soulseek::ExternalIdRegistry::make_short_id(&routing),
                         routing,
@@ -204,6 +227,7 @@ impl ImportStore {
             }
         }
         lists.push(read.clone());
+        self.reshaped();
         self.write(&lists);
         read
     }
@@ -214,7 +238,11 @@ impl ImportStore {
         let Some(at) = find(&lists, owner, id) else {
             return false;
         };
+        let before = titles_of(&lists[at]);
         change(&mut lists[at]);
+        if !same_titles(&lists[at], &before) {
+            self.reshaped();
+        }
         self.write(&lists);
         true
     }
@@ -222,8 +250,14 @@ impl ImportStore {
     /// Changes every list one person has, in one write.
     pub fn update_all(&self, owner: &str, mut change: impl FnMut(&mut ImportList)) {
         let mut lists = self.lists.lock();
+        let mut retitled = false;
         for list in lists.iter_mut().filter(|list| eq_ignore_case(&list.owner, owner)) {
+            let before = titles_of(list);
             change(list);
+            retitled |= !same_titles(list, &before);
+        }
+        if retitled {
+            self.reshaped();
         }
         self.write(&lists);
     }
@@ -234,6 +268,7 @@ impl ImportStore {
             return false;
         };
         lists.remove(at);
+        self.reshaped();
         self.write(&lists);
         true
     }
@@ -273,9 +308,14 @@ impl ImportStore {
         lists.retain(|list| !eq_ignore_case(&list.owner, owner));
         let removed = before - lists.len();
         if removed > 0 {
+            self.reshaped();
             self.write(&lists);
         }
         removed
+    }
+
+    fn reshaped(&self) {
+        *self.titles.lock() = None;
     }
 
     // Called with the lock held.
@@ -313,6 +353,34 @@ fn loose(text: &str) -> String {
         .flat_map(char::to_lowercase)
         .filter(|c| c.is_alphanumeric())
         .collect()
+}
+
+type TitleIndex = HashMap<String, Vec<(usize, usize)>>;
+
+fn title_index(lists: &[ImportList]) -> TitleIndex {
+    let mut index = TitleIndex::new();
+    for (at, list) in lists.iter().enumerate() {
+        for (row, track) in list.tracks.iter().enumerate() {
+            let title = loose(&track.title);
+            if !title.is_empty() {
+                index.entry(title).or_default().push((at, row));
+            }
+        }
+    }
+    index
+}
+
+fn titles_of(list: &ImportList) -> Vec<String> {
+    list.tracks.iter().map(|track| track.title.clone()).collect()
+}
+
+fn same_titles(list: &ImportList, before: &[String]) -> bool {
+    list.tracks.len() == before.len()
+        && list
+            .tracks
+            .iter()
+            .zip(before)
+            .all(|(track, title)| track.title == *title)
 }
 
 #[cfg(test)]
@@ -363,6 +431,181 @@ mod tests {
             source: source.into(),
             ..Default::default()
         }
+    }
+
+    fn song(title: &str, artist: &str, library_id: Option<&str>) -> super::super::ImportTrack {
+        super::super::ImportTrack {
+            key: format!("{artist}|{title}"),
+            title: title.into(),
+            artist: artist.into(),
+            library_id: library_id.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    fn streaming(mut list: ImportList, tracks: Vec<super::super::ImportTrack>) -> ImportList {
+        list.stream_without_downloading = true;
+        list.tracks = tracks;
+        list
+    }
+
+    fn owners_by_scan(lists: &[ImportList], artist: Option<&str>, title: Option<&str>) -> Vec<String> {
+        let Some(title) = title.map(loose).filter(|title| !title.is_empty()) else {
+            return Vec::new();
+        };
+        let artist = artist.map(loose).unwrap_or_default();
+        let mut owners: Vec<String> = Vec::new();
+        for list in lists
+            .iter()
+            .filter(|list| list.stream_without_downloading || list.likes)
+        {
+            let misses = list.tracks.iter().any(|track| {
+                track.library_id.is_none()
+                    && loose(&track.title) == title
+                    && (artist.is_empty() || {
+                        let named = loose(&track.artist);
+                        named.contains(&artist) || artist.contains(&named)
+                    })
+            });
+            if misses && !owners.iter().any(|owner| eq_ignore_case(owner, &list.owner)) {
+                owners.push(list.owner.clone());
+            }
+        }
+        owners
+    }
+
+    const ASKED: [(Option<&str>, Option<&str>); 12] = [
+        (Some("Adele"), Some("Hello")),
+        (None, Some("hello!")),
+        (Some("Lionel"), Some("HELLO")),
+        (Some("Portishead"), Some("Roads")),
+        (Some("Zaz"), Some("cafe")),
+        (Some("zaz"), Some("Café")),
+        (None, None),
+        (Some("Adele"), Some("")),
+        (Some(""), Some("Angel")),
+        (Some("Massive Attack"), Some("Angel")),
+        (None, Some("Teardrop")),
+        (Some("Friends"), Some("Ｈｅｌｌｏ")),
+    ];
+
+    fn same_owners_as_a_scan(store: &ImportStore, after: &str) {
+        let lists = store.all();
+        for (artist, title) in ASKED {
+            assert_eq!(
+                store.streaming_owners_missing(artist, title),
+                owners_by_scan(&lists, artist, title),
+                "{after}: {artist:?} - {title:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_title_index_finds_the_same_owners_as_reading_every_song() {
+        let store = ImportStore::default();
+        store.save(streaming(
+            list("alice", "s1", "S1", import_sources::FILE),
+            vec![
+                song("Hello", "Adele", None),
+                song("Ｈｅｌｌｏ！", "ADELE", Some("nd-1")),
+                song("Café", "Zaz", None),
+            ],
+        ));
+        let mut liked = list("Alice", "s2", "Liked Songs", import_sources::SPOTIFY_LIKED);
+        liked.likes = true;
+        liked.tracks = vec![song("hello", "Lionel Richie", None)];
+        store.save(liked);
+        store.save(streaming(
+            list("bob", "b1", "B1", import_sources::FILE),
+            vec![
+                song("Hello", "Adele & Friends", None),
+                song("Roads", "Portishead", None),
+            ],
+        ));
+        let mut kept = list("carol", "c1", "C1", import_sources::FILE);
+        kept.tracks = vec![song("Hello", "Adele", None)];
+        store.save(kept);
+        store.save(streaming(
+            list("BOB", "b2", "B2", import_sources::FILE),
+            vec![song("Roads", "Portishead", Some("nd-2"))],
+        ));
+        store.save(streaming(
+            list("dave", "d1", "D1", import_sources::FILE),
+            vec![song("", "Nobody", None), song("Angel", "", None)],
+        ));
+        same_owners_as_a_scan(&store, "saved");
+        assert_eq!(
+            store.streaming_owners_missing(Some("Adele"), Some("hello")),
+            ["alice", "bob"]
+        );
+        store.update("alice", "s1", |list| {
+            list.tracks[0].library_id = Some("nd-3".into());
+        });
+        same_owners_as_a_scan(&store, "a match landed");
+        store.update("bob", "b1", |list| {
+            list.tracks[1].title = "Teardrop".into();
+        });
+        same_owners_as_a_scan(&store, "a song retitled");
+        store.update_all("ALICE", |list| {
+            list.stream_without_downloading = !list.stream_without_downloading;
+        });
+        same_owners_as_a_scan(&store, "switches flipped");
+        store.update_all("dave", |list| list.tracks.push(song("Hello", "Adele", None)));
+        same_owners_as_a_scan(&store, "a song added in place");
+        store.save(streaming(
+            list("alice", "s1", "S1 again", import_sources::FILE),
+            vec![song("Roads", "Portishead", None)],
+        ));
+        same_owners_as_a_scan(&store, "read again");
+        assert!(store.remove("bob", "b1"));
+        same_owners_as_a_scan(&store, "a list removed");
+        assert_eq!(store.remove_all_of("alice"), 2);
+        same_owners_as_a_scan(&store, "a person removed");
+        store.save(streaming(
+            list("erin", "e1", "E1", import_sources::FILE),
+            vec![song("Hello", "Adele", None)],
+        ));
+        same_owners_as_a_scan(&store, "a new person");
+    }
+
+    #[test]
+    fn a_finished_download_finds_its_lists_quickly_at_thirty_thousand_songs() {
+        let store = ImportStore::default();
+        for owner in ["alice", "bob", "carol"] {
+            for n in 0..10 {
+                let tracks = (0..1_000)
+                    .map(|i| song(&format!("Song {owner} {n} {i}"), &format!("Artist {i}"), None))
+                    .collect();
+                store.save(streaming(
+                    list(owner, &format!("{owner}-{n}"), "List", import_sources::FILE),
+                    tracks,
+                ));
+            }
+        }
+        assert_eq!(
+            store.streaming_owners_missing(Some("Artist 999"), Some("Song carol 9 999")),
+            ["carol"]
+        );
+        let calls: u32 = 50;
+        let started = std::time::Instant::now();
+        for _ in 0..calls {
+            assert!(
+                store
+                    .streaming_owners_missing(Some("Nobody"), Some("Not imported"))
+                    .is_empty()
+            );
+            assert_eq!(
+                store.streaming_owners_missing(Some("Artist 999"), Some("Song carol 9 999")),
+                ["carol"]
+            );
+        }
+        let each = started.elapsed() / (2 * calls);
+        let budget = if cfg!(debug_assertions) {
+            std::time::Duration::from_micros(4_700)
+        } else {
+            std::time::Duration::from_millis(1)
+        };
+        assert!(each < budget, "{each:?} a call, over {budget:?}");
     }
 
     #[test]

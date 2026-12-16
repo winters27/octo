@@ -1484,6 +1484,65 @@ async fn a_cover_the_badge_failed_on_is_not_kept() {
     );
 }
 
+#[tokio::test]
+async fn the_covers_of_an_imported_lists_rows_register_nothing() {
+    let navidrome = MockServer::start().await;
+    let state = state_with(settings(&navidrome.uri()), |inner| {
+        inner.cover_art_aggregator = Arc::new(crate::services::cover_art::CoverArtAggregator::new(vec![
+            Arc::new(OnePicture),
+        ]));
+    });
+    let tracks: Vec<crate::services::imports::ImportTrack> = (0..12)
+        .map(|i| crate::services::imports::ImportTrack {
+            key: format!("cover-{i}"),
+            title: format!("Song {i}"),
+            artist: format!("Artist {}", i % 3),
+            album: (i % 2 == 0).then(|| format!("Album {i}")),
+            seconds: Some(200),
+            ..Default::default()
+        })
+        .collect();
+    state.imports.store().save(crate::services::imports::ImportList {
+        id: "file-covers".into(),
+        owner: "alice".into(),
+        name: "Covers".into(),
+        source: crate::services::imports::import_models::import_sources::FILE.into(),
+        stream_without_downloading: true,
+        tracks: tracks.clone(),
+        ..Default::default()
+    });
+    let rows: Vec<octo_core::models::domain::Song> = tracks
+        .iter()
+        .map(crate::services::imports::import_streaming::preview_song)
+        .collect();
+    let ids: Vec<String> = rows
+        .iter()
+        .flat_map(|row| [Some(row.id.clone()), row.album_id.clone(), row.artist_id.clone()])
+        .flatten()
+        .collect();
+    let registry = &state.external_id_registry;
+    let before = registry.count();
+    let app = app(&state);
+    for id in &ids {
+        for asked in [id.clone(), format!("al-{id}")] {
+            let cover = get(&app, &format!("/rest/getCoverArt?id={asked}&size=300&c=Octo")).await;
+            assert_eq!(cover.status, StatusCode::OK, "{asked}");
+        }
+    }
+    assert_eq!(
+        registry.count(),
+        before,
+        "drawing covers registers none of the rows"
+    );
+    assert!(
+        registry
+            .lookup(rows[0].album_id.as_deref().expect("an album id"))
+            .is_some(),
+        "opening a row's album still finds it through the import"
+    );
+    assert_eq!(registry.count(), before + 1);
+}
+
 /// The badged-cover state: the shipped logo and one picture for every outside cover.
 fn badging_state(settings: AppSettings) -> octo_gate_ticket::Guarded<crate::app::AppState> {
     state_with(settings, |inner| {

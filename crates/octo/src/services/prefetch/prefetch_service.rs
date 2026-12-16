@@ -612,7 +612,7 @@ impl PrefetchService {
                 continue;
             }
             for id in ids {
-                let (true, Some(provider), Some(external_id)) = self.parts.library.parse_song_id(&id) else {
+                let Some((provider, external_id)) = self.outside_parts(&id) else {
                     continue;
                 };
                 if self.wanted(&provider, &external_id).await {
@@ -640,9 +640,25 @@ impl PrefetchService {
         self.wake.notify_one();
     }
 
+    /// An outside song's provider and id, as `parse_song_id` answers them, without registering an
+    /// imported list's unplayed row: an id the registry knows is a Soulseek song under that id, as
+    /// `LocalLibraryService::parse_external_id` answers for it.
+    fn outside_parts(&self, id: &str) -> Option<(String, String)> {
+        if self.parts.names.as_ref().is_some_and(|registry| registry.knows(id)) {
+            return Some((
+                crate::services::soulseek::SoulseekMetadataService::PROVIDER_NAME.to_string(),
+                id.to_string(),
+            ));
+        }
+        let (true, Some(provider), Some(external_id)) = self.parts.library.parse_song_id(id) else {
+            return None;
+        };
+        Some((provider, external_id))
+    }
+
     /// Whether an outside song has its FLAC here: fetched ahead, or in the library.
     pub async fn flac_ready(&self, id: &str) -> bool {
-        let (true, Some(provider), Some(external_id)) = self.parts.library.parse_song_id(id) else {
+        let Some((provider, external_id)) = self.outside_parts(id) else {
             return false;
         };
         self.parts.store.is_ready(&provider, &external_id)

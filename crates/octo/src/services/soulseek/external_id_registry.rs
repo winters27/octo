@@ -877,6 +877,49 @@ impl ExternalIdRegistry {
         Some(self.register_handle(routing).1)
     }
 
+    /// [`Self::lookup`] as a copy, for reads over whole lists: the same answer and the same marks (a
+    /// registered id is marked used, a recovery source's id is restored), except that a song only the
+    /// recovery hook knows (an imported list's row nobody has played) is settled as
+    /// [`Self::register_handle`] settles a newcomer and not registered, so reading a long list never
+    /// pushes played ids out.
+    pub fn lookup_quiet(&self, short_id: &str) -> Option<SoulseekRouting> {
+        if let Some(routing) = self.get(short_id) {
+            return Some(routing.snapshot());
+        }
+        let sources = self.sources.lock().clone();
+        for source in sources {
+            if let Some(routing) = source(short_id) {
+                return Some(self.restore_as(short_id, routing).snapshot());
+            }
+        }
+        let recover = self.recovery.lock().clone()?;
+        let mut routing = recover(short_id)?;
+        if Self::make_short_id(&routing) != short_id {
+            return None;
+        }
+        self.settle_newcomer(&mut routing);
+        Some(routing)
+    }
+
+    /// Whether [`Self::lookup`] would find a song under `id`, asked through [`Self::lookup_quiet`],
+    /// so an imported list's unplayed row is not registered by asking.
+    pub fn knows(&self, id: &str) -> bool {
+        self.lookup_quiet(id).is_some()
+    }
+
+    /// What [`Self::register_handle`] does to a routing arriving under an id the registry does not
+    /// hold, on a copy: a video it arrives with counts as named, the song's refusals apply, and an
+    /// imported pin a person undid yields to Octo's pick.
+    fn settle_newcomer(&self, r: &mut SoulseekRouting) {
+        if r.has_you_tube() && r.video_pick == 0 {
+            r.video_pick = SoulseekRouting::VIDEO_NAMED;
+        }
+        self.apply_refusals(r);
+        if r.video_pick == SoulseekRouting::VIDEO_IMPORTED && self.imported_pin_undone(r) {
+            r.video_pick = SoulseekRouting::VIDEO_CHOSEN;
+        }
+    }
+
     /// The routing under `id` in either map, marked used: a kept id's stamp moves as an LRU
     /// entry's does, and its line is written again with the new stamp.
     fn get(&self, id: &str) -> Option<SharedRouting> {

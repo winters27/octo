@@ -2207,7 +2207,7 @@ pub async fn get_cover_art(State(state): State<AppState>, req: Request) -> AppRe
     let plain = wants_plain_cover(&call);
     let unbadged = plain || !state.settings.current().subsonic.cover_badge;
     let badged_key = state.cover_art_service.badged_key(&id);
-    if state.external_id_registry.lookup(&id).is_none()
+    if state.external_id_registry.lookup_quiet(&id).is_none()
         && let Ok(Some(ext)) = state.user_data.get_external_track(&id).await
         && ext.bound_song_id.is_none()
     {
@@ -2225,11 +2225,10 @@ pub async fn get_cover_art(State(state): State<AppState>, req: Request) -> AppRe
             crate::services::outside_music::OUTSIDE_OFF,
         ));
     }
-    if let Some(routing) = state.external_id_registry.lookup(&id) {
+    if let Some(routing) = state.external_id_registry.lookup_quiet(&id) {
         if !unbadged && let Some(kept) = state.cover_art_service.kept_badged(&badged_key) {
             return Ok(file(kept, "image/jpeg"));
         }
-        let routing = routing.snapshot();
         let raw = state.cover_art_aggregator.get_cover(&routing, false).await;
         let Some(raw) = raw else {
             debug!(
@@ -2366,7 +2365,7 @@ fn without_navidrome_kind(state: &AppState, id: &str) -> String {
         .iter()
         .find_map(|kind| id.strip_prefix(kind))
         .filter(|bare| {
-            state.external_id_registry.lookup(bare).is_some()
+            state.external_id_registry.knows(bare)
                 || playlist_id_helper::is_external_playlist(Some(bare))
                 || dotnet::starts_with_ignore_case(bare, "ext-")
         })

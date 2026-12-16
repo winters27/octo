@@ -74,6 +74,204 @@ fn the_queue_writes_its_file_as_it_read_it() {
     );
 }
 
+fn picks_as_before(queue: &TrickleQueue, may_go: &dyn Fn(&TrickleJob) -> bool) -> Option<String> {
+    let state = queue.state.lock();
+    let last_by_owner = |owner: &str| -> DateTime<Utc> {
+        state
+            .jobs
+            .values()
+            .filter(|job| eq_ignore_case(&job.owner, owner))
+            .filter_map(|job| job.started_utc)
+            .max()
+            .unwrap_or_else(datetime::min_value)
+    };
+    let mut queued: Vec<(DateTime<Utc>, DateTime<Utc>, String)> = state
+        .jobs
+        .iter()
+        .filter(|(_, job)| {
+            job.state == import_track_states::QUEUED
+                && !state.paused.contains_key(&ordinal_ignore_case_key(&job.owner))
+                && may_go(job)
+        })
+        .map(|(key, job)| (last_by_owner(&job.owner), job.queued_utc, key.clone()))
+        .collect();
+    queued.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    queued.into_iter().next().map(|(_, _, key)| key)
+}
+
+fn turns_hold(queue: &TrickleQueue, at: &str) {
+    let state = queue.state.lock();
+    assert_eq!(state.turns, all_turns(&state.jobs), "{at}");
+}
+
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) % n as u64) as usize
+    }
+
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
+        if items.is_empty() {
+            return None;
+        }
+        items.get(self.below(items.len()))
+    }
+}
+
+const PEOPLE: [&str; 6] = ["alice", "Alice", "bob", "BOB", "carol", "dave"];
+
+#[test]
+fn people_take_turns_in_the_same_order_as_before_whatever_happens_to_the_queue() {
+    for seed in 1..=6u64 {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = (seed == 1).then(|| dir.path().join("imports-trickle.json"));
+        let (now, clock) = moving_clock();
+        let mut queue = TrickleQueue::new(path.clone());
+        queue.set_clock(clock.clone());
+        let mut dice = Dice(seed);
+        let mut picks = 0;
+        for step in 0..1_500 {
+            let at = format!("seed {seed} step {step}");
+            let person = PEOPLE[dice.below(PEOPLE.len())];
+            let jobs = queue.snapshot(None);
+            match dice.below(12) {
+                0..=2 => {
+                    let count = 1 + dice.below(5);
+                    let songs: Vec<ImportTrack> = (0..count)
+                        .map(|_| song(&format!("k{}", dice.below(24))))
+                        .collect();
+                    queue.add(person, songs.iter());
+                }
+                3..=5 => {
+                    let filter = dice.below(3);
+                    let may_go = move |job: &TrickleJob| match filter {
+                        0 => true,
+                        1 => job.key.len() % 2 == 0,
+                        _ => !eq_ignore_case(&job.owner, "bob"),
+                    };
+                    let expected = picks_as_before(&queue, &may_go);
+                    let taken = queue
+                        .take_next_where(&may_go)
+                        .map(|job| key_of(&job.owner, &job.key));
+                    assert_eq!(taken, expected, "{at}");
+                    picks += 1;
+                }
+                6 => queue.set_paused(person, dice.below(2) == 0),
+                7 => {
+                    if let Some(job) = dice.pick(&jobs) {
+                        let finish = [
+                            import_track_states::DONE,
+                            import_track_states::NOT_FOUND,
+                            import_track_states::SKIPPED,
+                        ][dice.below(3)];
+                        let shift = TimeDelta::seconds(dice.below(7) as i64 - 3);
+                        let restart = dice.below(4) == 0;
+                        queue.update(&job.owner, &job.key, |running| {
+                            running.state = finish.to_string();
+                            if restart {
+                                running.started_utc = running.started_utc.map(|started| started + shift);
+                            }
+                        });
+                    }
+                }
+                8 => {
+                    let running: Vec<TrickleJob> = jobs
+                        .iter()
+                        .filter(|job| job.state == import_track_states::DOWNLOADING)
+                        .cloned()
+                        .collect();
+                    if let Some(job) = dice.pick(&running) {
+                        queue.put_back(&job.owner, &job.key, "Waits", dice.below(2) == 0);
+                    }
+                }
+                9 => {
+                    queue.clear_finished(person);
+                }
+                10 => {
+                    let keys: Vec<String> = jobs
+                        .iter()
+                        .filter(|_| dice.below(2) == 0)
+                        .map(|job| job.key.clone())
+                        .collect();
+                    let only = dice.below(2) == 0;
+                    queue.cancel_queued(person, only.then_some(keys.as_slice()));
+                }
+                _ => {
+                    let keys: Vec<String> = jobs.iter().map(|job| job.key.clone()).collect();
+                    queue.retry(person, &keys);
+                }
+            }
+            *now.lock() += match dice.below(20) {
+                0 => TimeDelta::days(15),
+                1 => TimeDelta::days(3),
+                n => TimeDelta::seconds((n % 3) as i64),
+            };
+            turns_hold(&queue, &at);
+            if let Some(path) = &path
+                && step % 500 == 499
+            {
+                queue = TrickleQueue::new(Some(path.clone()));
+                queue.set_clock(clock.clone());
+                turns_hold(&queue, &at);
+            }
+        }
+        assert!(picks > 200, "seed {seed}: {picks} picks");
+    }
+}
+
+#[test]
+fn a_pick_among_six_thousand_songs_of_three_people_is_quick() {
+    let queue = TrickleQueue::default();
+    let (now, clock) = moving_clock();
+    queue.set_clock(clock);
+    for person in ["alice", "bob", "carol"] {
+        let songs: Vec<ImportTrack> = (0..2_000).map(|i| song(&format!("{person}-{i}"))).collect();
+        assert_eq!(queue.add(person, songs.iter()), 2_000);
+        *now.lock() += TimeDelta::seconds(1);
+    }
+    let picks: u32 = 30;
+    let started = std::time::Instant::now();
+    for _ in 0..picks {
+        assert!(queue.take_next().is_some());
+    }
+    let each = started.elapsed() / picks;
+    let budget = if cfg!(debug_assertions) {
+        std::time::Duration::from_millis(27)
+    } else {
+        std::time::Duration::from_millis(5)
+    };
+    assert!(each < budget, "{each:?} a pick, over {budget:?}");
+}
+
+#[test]
+fn a_dropped_abandoned_song_gives_its_person_their_turn_back() {
+    let queue = TrickleQueue::default();
+    let (now, clock) = moving_clock();
+    queue.set_clock(clock);
+    queue.add("bob", &[song("b1"), song("b2")]);
+    queue.add("alice", &[song("a1"), song("a2")]);
+    assert_eq!(queue.take_next().expect("a song").key, "b1");
+    *now.lock() += TimeDelta::seconds(1);
+    assert_eq!(queue.take_next().expect("a song").key, "a1");
+    *now.lock() += TimeDelta::seconds(1);
+    assert_eq!(queue.abandon_running("alice"), 1);
+    assert_eq!(
+        queue.drop_abandoned("Alice", "a1").map(|job| job.key).as_deref(),
+        Some("a1")
+    );
+    turns_hold(&queue, "after drop_abandoned");
+    assert_eq!(
+        queue.take_next().expect("a song").key,
+        "a2",
+        "no song of Alice's has started now, so her turn comes before Bob's"
+    );
+}
+
 #[test]
 fn a_song_is_queued_once_per_person_however_many_lists_hold_it() {
     let queue = TrickleQueue::default();

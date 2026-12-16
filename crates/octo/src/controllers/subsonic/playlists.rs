@@ -1225,10 +1225,7 @@ async fn get_playlist_inner(state: &AppState, req: Request, aborted: &RequestAbo
                         return Node::from_value(&song);
                     }
                 }
-                let mut song = crate::services::imports::import_streaming::preview_song(
-                    &state.external_id_registry,
-                    &track,
-                );
+                let mut song = crate::services::imports::import_streaming::preview_song(&track);
                 // The import's source row names the track's length: the catalog's, as the import
                 // trickle keeps it.
                 state.external_id_registry.remember_catalog(
