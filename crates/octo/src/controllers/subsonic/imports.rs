@@ -10,6 +10,9 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use octo_core::common::dotnet::{eq_ignore_case, is_blank, to_lower_invariant};
+use octo_core::i18n::Lang;
+use octo_core::i18n::words::Words;
+use octo_core::key;
 use octo_subsonic::subsonic_response_builder::SubsonicReply;
 use serde_json::{Value, json};
 use tracing::info;
@@ -20,6 +23,7 @@ use crate::controllers::admin::imports::app_error;
 use crate::http::body_budget::{self, Unread};
 use crate::http::error::{AppError, AppResult, SUBSONIC_VERSION};
 use crate::http::routes::RouteSet;
+use crate::middleware::language::{RequestLanguage, with_content_language};
 use crate::services::imports::ImportActionResult;
 use crate::services::imports::import_file_reader::ImportFileReader;
 
@@ -53,6 +57,11 @@ fn octo_answer(state: &AppState, key: &str, value: Value) -> SubsonicReply {
     }))
 }
 
+/// [`octo_answer`] whose words are in `lang`: it says so in `Content-Language`.
+fn octo_answer_in(state: &AppState, lang: Lang, key: &str, value: Value) -> Response {
+    with_content_language(octo_answer(state, key, value).into_response(), lang)
+}
+
 fn error(state: &AppState, code: i32, message: &str) -> Response {
     state
         .subsonic_response_builder
@@ -60,16 +69,28 @@ fn error(state: &AppState, code: i32, message: &str) -> Response {
         .into_response()
 }
 
+/// An error whose message is Octo's own words, in `lang`.
+fn refused(state: &AppState, lang: Lang, code: i32, words: Words) -> Response {
+    with_content_language(error(state, code, &words.render(lang)), lang)
+}
+
+/// The language the app asked in.
+fn lang_of(call: &SubsonicCall) -> Lang {
+    call.language.lang
+}
+
 /// The caller's username once Navidrome accepts their sign-in, or the error to answer with.
 #[allow(clippy::result_large_err)] // the error is the answer itself, sent at once
 async fn caller(state: &AppState, call: &SubsonicCall) -> Result<String, Response> {
+    let lang = lang_of(call);
     let mut auth = call.parameters.clone();
     auth.insert("f".into(), "json".into());
     let Some(check) = call.proxy.relay_safe("rest/ping", &auth).await else {
-        return Err(error(
+        return Err(refused(
             state,
+            lang,
             0,
-            "Octo can't reach Navidrome to check who is asking",
+            Words::new(key!("imports.app.navidrome_unreachable")),
         ));
     };
     if !is_successful_subsonic_response(&check.body, "json") {
@@ -78,10 +99,11 @@ async fn caller(state: &AppState, call: &SubsonicCall) -> Result<String, Respons
     // Lists belong to someone: `u`, else the API key's owner.
     let user = listener_name(state, call).await;
     if is_blank(&user) {
-        return Err(error(
+        return Err(refused(
             state,
+            lang,
             0,
-            "Octo could not tell who is asking; sign in with a username or a valid API key.",
+            Words::new(key!("imports.app.who_is_asking")),
         ));
     }
     Ok(user.trim().to_string())
@@ -100,8 +122,9 @@ pub async fn get_imports(State(state): State<AppState>, req: Request) -> AppResu
         Ok(user) => user,
         Err(refused) => return Ok(refused),
     };
-    let overview = to_value(&state.imports.overview(&user))?;
-    Ok(octo_answer(&state, "imports", overview).into_response())
+    let lang = lang_of(&call);
+    let overview = to_value(&state.imports.overview(&user, lang))?;
+    Ok(octo_answer_in(&state, lang, "imports", overview))
 }
 
 pub async fn get_import(State(state): State<AppState>, req: Request) -> AppResult {
@@ -117,9 +140,10 @@ pub async fn get_import(State(state): State<AppState>, req: Request) -> AppResul
     if id.is_empty() {
         return Ok(error(&state, 10, "Required parameter is missing: id"));
     }
-    Ok(match state.imports.detail(&user, &id) {
-        Some(detail) => octo_answer(&state, "import", to_value(&detail)?).into_response(),
-        None => error(&state, 70, "There is no such list."),
+    let lang = lang_of(&call);
+    Ok(match state.imports.detail(&user, &id, lang) {
+        Some(detail) => octo_answer_in(&state, lang, "import", to_value(&detail)?),
+        None => refused(&state, lang, 70, Words::new(key!("imports.no_such_list"))),
     })
 }
 
@@ -132,8 +156,9 @@ pub async fn get_import_services(State(state): State<AppState>, req: Request) ->
     if let Err(refused) = caller(&state, &call).await {
         return Ok(refused);
     }
-    let services = to_value(&state.imports.services())?;
-    Ok(octo_answer(&state, "importServices", services).into_response())
+    let lang = lang_of(&call);
+    let services = to_value(&state.imports.services(lang))?;
+    Ok(octo_answer_in(&state, lang, "importServices", services))
 }
 
 /// A pasted list, one song a line (octoImports 2): `text`, and `name`, "Pasted list" when not
@@ -151,12 +176,13 @@ pub async fn import_text(State(state): State<AppState>, req: Request) -> AppResu
         return Ok(error(&state, 10, "Required parameter is missing: text"));
     };
     let name = call.param_opt("name").map(str::to_string);
+    let lang = lang_of(&call);
     let imports = state.imports.clone();
     // Not tied to the request: an app that gives up must not leave a list half matched.
-    let result = tokio::spawn(async move { imports.add_text(&user, name.as_deref(), &text).await })
+    let result = tokio::spawn(async move { imports.add_text(&user, name.as_deref(), &text, lang).await })
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
-    answer_action(&state, "importText", &result)
+    answer_action(&state, lang, "importText", &result)
 }
 
 /// An exported file (octoImports 2): a multipart form with the file in `file`, up to 64 MB,
@@ -164,13 +190,15 @@ pub async fn import_text(State(state): State<AppState>, req: Request) -> AppResu
 /// name.
 pub async fn import_file(State(state): State<AppState>, req: Request) -> AppResult {
     let (parts, body) = req.into_parts();
+    let lang = RequestLanguage::of(&parts.extensions).lang;
     let body = match body_budget::read(body, IMPORT_FILE_BODY).await {
         Ok(body) => body,
         Err(Unread::TooLarge) => {
-            return Ok(error(
+            return Ok(refused(
                 &state,
+                lang,
                 0,
-                "That file is larger than 64 MB. Split it into smaller files.",
+                Words::new(key!("imports.app.file_too_large")),
             ));
         }
         Err(Unread::Busy) => return Ok(error(&state, 0, crate::http::rest_body::BUSY)),
@@ -188,8 +216,9 @@ pub async fn import_file(State(state): State<AppState>, req: Request) -> AppResu
     let choose = |state: &AppState| {
         answer_action(
             state,
+            lang,
             "importFile",
-            &ImportActionResult::failed("Choose a file first."),
+            &ImportActionResult::failed(Words::new(key!("imports.web.choose_file"))),
         )
     };
     let multipart = parts
@@ -236,20 +265,20 @@ pub async fn import_file(State(state): State<AppState>, req: Request) -> AppResu
     };
     let name = file_name
         .or(given_name)
-        .unwrap_or_else(|| "Imported list".to_string());
+        .unwrap_or_else(|| Words::new(key!("imports.web.imported_list")).render(lang));
     let imports = state.imports.clone();
-    let result = tokio::spawn(async move { imports.add_file(&user, &name, &bytes).await })
+    let result = tokio::spawn(async move { imports.add_file(&user, &name, &bytes, lang).await })
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
-    answer_action(&state, "importFile", &result)
+    answer_action(&state, lang, "importFile", &result)
 }
 
-/// An import's result under `importAction`, as every import call answers.
-fn answer_action(state: &AppState, call: &str, result: &ImportActionResult) -> AppResult {
+/// An import's result under `importAction`, as every import call answers, its words in `lang`.
+fn answer_action(state: &AppState, lang: Lang, call: &str, result: &ImportActionResult) -> AppResult {
     if !result.ok {
-        info!("{call}: {}", result.message);
+        info!("{call}: {}", result.message(Lang::En));
     }
-    Ok(octo_answer(state, "importAction", to_value(result)?).into_response())
+    Ok(octo_answer_in(state, lang, "importAction", result.json(lang)))
 }
 
 /// One thing to do: addLink (url), playlist/stream/autoRefresh/fetch (id, on), streamAll (every
@@ -291,14 +320,17 @@ pub async fn import_action(State(state): State<AppState>, req: Request) -> AppRe
             "retry" => imports.retry(&user, Some(&keys)),
             "skip" => imports.skip(&user, &keys),
             "clear" => imports.clear_finished(&user),
-            _ => ImportActionResult::failed(format!("Unknown action \"{what}\".")),
+            _ => {
+                ImportActionResult::failed(Words::new(key!("imports.app.unknown_action")).arg("action", what))
+            }
         })
     })
     .await
     .map_err(|e| AppError::Internal(e.into()))?
     .map_err(app_error)?;
     if !result.ok {
-        info!("Import action {action} for {user}: {}", result.message);
+        info!("Import action {action} for {user}: {}", result.message(Lang::En));
     }
-    Ok(octo_answer(&state, "importAction", to_value(&result)?).into_response())
+    let lang = lang_of(&call);
+    Ok(octo_answer_in(&state, lang, "importAction", result.json(lang)))
 }

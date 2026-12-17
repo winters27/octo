@@ -157,7 +157,7 @@ async fn get_activity(State(state): State<AppState>, request: Request) -> Respon
         items.extend(lyrics(&lyrics_worker.current(), lyrics_worker.is_running(), now));
         items.extend(upgrades(&state.upgrade_queue.snapshot(), now));
         if let Some(user) = sessions.user_of(browse) {
-            let overview = state.imports.overview(&user);
+            let overview = state.imports.overview(&user, octo_core::i18n::Lang::En);
             items.extend(imports(&ImportsActivity::from(&overview)));
         }
         if let Some(admin) = sessions.navidrome_user_of(browse) {

@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import { words } from './lib/family_words.mjs';
 import { parseHtml } from './lib/html_tree.mjs';
 
 const adminDir = fileURLToPath(new URL('..', import.meta.url));
@@ -16,6 +17,9 @@ const familyDir = fileURLToPath(new URL('../../family', import.meta.url));
 const commonSrc = readFileSync(join(familyDir, 'common.js'), 'utf8');
 const appsSrc = readFileSync(join(familyDir, '..', 'apps.js'), 'utf8');
 const signinSrc = readFileSync(join(familyDir, 'signin.js'), 'utf8');
+const familyWords = readFileSync(join(familyDir, '..', 'i18n', 'family', 'en.json'), 'utf8');
+const { i18n: EN } = await words('en');
+const settle = () => new Promise(resolve => setImmediate(resolve));
 
 function makeNode(tag, ns = null) {
   const attrs = Object.create(null);
@@ -114,6 +118,7 @@ function runFamilyEnv({ userAgent, hash = '', storage = new Map() }) {
   };
   const replaced = [];
   const context = {
+    OctoI18n: EN,
     URL,
     URLSearchParams,
     JSON,
@@ -144,6 +149,7 @@ function runFamilyEnv({ userAgent, hash = '', storage = new Map() }) {
     },
     document: {
       getElementById: id => byId[id] || null,
+      querySelector: () => null,
       createElement: tag => makeNode(tag),
       createElementNS: (ns, tag) => makeNode(tag, ns),
       createTextNode: text => ({ tagName: '#TEXT', textContent: String(text), children: [] }),
@@ -155,7 +161,7 @@ function runFamilyEnv({ userAgent, hash = '', storage = new Map() }) {
   return { context, byId, location, replaced, storage };
 }
 
-test('signin.js offers Open in Octo on Android, iPhone (iOS), and Desktop with zero "no app" dead-end', () => {
+test('signin.js offers Open in Octo on Android, iPhone (iOS), and Desktop with zero "no app" dead-end', async () => {
   const platforms = [
     {
       name: 'android',
@@ -179,6 +185,8 @@ test('signin.js offers Open in Octo on Android, iPhone (iOS), and Desktop with z
     const storage = new Map();
     const env = runFamilyEnv({ userAgent: p.ua, hash, storage });
     vm.runInNewContext(signinSrc, env.context, { filename: 'family/signin.js' });
+    await settle();
+    await settle();
 
     const text = env.byId.signin.textContent;
     assert.ok(!/no app for this device yet/i.test(text), `${p.name} must not claim Octo has no app`);
@@ -288,11 +296,11 @@ test('common.js keeps #toast live inside the modal across sheet-to-sheet swaps a
 test('family.js ListenBrainz off-state copy is honest and never promises plays will wait', () => {
   const familySrc = readFileSync(join(familyDir, 'family.js'), 'utf8');
   assert.ok(
-    !/plays will wait/i.test(familySrc),
+    !/plays will wait/i.test(familySrc + familyWords),
     'family.js must never tell members that plays will wait when ListenBrainz sending is off',
   );
   assert.ok(
-    /plays are not being sent/i.test(familySrc),
+    /plays are not being sent/i.test(familyWords),
     'family.js must honestly explain that plays are not being sent when off',
   );
   assert.ok(

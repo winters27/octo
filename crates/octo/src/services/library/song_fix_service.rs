@@ -1085,7 +1085,7 @@ impl SongFixService {
         let made = self
             .family_request_service
             .create_fix_request(&member.user, song_id, spec, facts, note)
-            .map_err(|err| SongFixError::new(err.code, err.message))?;
+            .map_err(|err| SongFixError::new(err.code, err.to_string()))?;
 
         let snapshot = SongFixSnapshotWire {
             fix_id: made.id.clone(),
@@ -1633,6 +1633,7 @@ impl SongFixService {
                 artist: facts.artist,
                 album: facts.album,
                 cover_art: song_id.to_string(),
+                title_facts: None,
             };
         }
         if let Some(resolved) = self.resolver.resolve(song_id).await {
@@ -1641,6 +1642,7 @@ impl SongFixService {
                 artist: resolved.artist,
                 album: resolved.album,
                 cover_art: song_id.to_string(),
+                title_facts: None,
             };
         }
         RequestFacts {
@@ -1648,6 +1650,7 @@ impl SongFixService {
             artist: String::new(),
             album: String::new(),
             cover_art: song_id.to_string(),
+            title_facts: None,
         }
     }
 

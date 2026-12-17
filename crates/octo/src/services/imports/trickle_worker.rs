@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use super::TrickleJob;
+use super::import_facts::{DetailFacts, DetailKind};
 use super::import_models::import_track_states;
 use super::trickle_queue::TrickleQueue;
 use crate::services::common::acquisition_tracker::{
@@ -30,6 +31,7 @@ use crate::services::library::LibraryOwnership;
 use crate::services::outside_music::outside_saves;
 use crate::services::soulseek::{ExternalIdRegistry, ISoulseekLink, SoulseekMetadataService};
 use crate::services::spotiflac::SpotiflacClient;
+use octo_core::family::facts::FactKind;
 
 /// A song the trickle may not fetch for this person now (a family member whose library is full,
 /// or who only saves songs), with the words they read. The job is skipped rather than failed.
@@ -58,7 +60,8 @@ impl CheckLaterReason {
 pub const MAX_IMPORT_MB_WAITS: u32 = 3;
 
 /// A job whose song could not be checked yet (the music database did not answer, or the
-/// library could not be read): put back with these words, to be checked again on a later turn.
+/// library could not be read): put back to be checked again on a later turn. `detail` is the
+/// wait in English, for the log and for a wait with no words of its own.
 #[derive(Debug, thiserror::Error)]
 #[error("{detail}")]
 pub struct TrickleCheckLater {
@@ -69,13 +72,24 @@ pub struct TrickleCheckLater {
     pub reason: CheckLaterReason,
 }
 
-/// What a job says while its song is checked against the music database.
-const CHECKING: &str = "Checking against the music database";
+impl TrickleCheckLater {
+    /// What the song says while it waits: the wait's own words when it gives the usual ones for
+    /// its reason, else its English kept as a hold.
+    pub fn kind(&self) -> DetailKind {
+        match self.reason {
+            CheckLaterReason::MusicBrainz if self.detail == WAITING_FOR_ANSWER => {
+                DetailKind::WaitingForAnswer
+            }
+            CheckLaterReason::LibraryUnread if self.detail == DetailKind::ReadingLibrary.english() => {
+                DetailKind::ReadingLibrary
+            }
+            _ => DetailKind::WaitingHold(self.detail.clone()),
+        }
+    }
+}
 
-/// What a job says while the library cannot be read for its last look.
-const READING_LIBRARY: &str = "Waiting to read your library";
-
-/// What a job says while MusicBrainz, which has to check its song, is not answering.
+/// What a job's wait for MusicBrainz reads as in the log, as [`DetailKind::WaitingForAnswer`]
+/// says it in English.
 pub(crate) const WAITING_FOR_ANSWER: &str = "Waiting for MusicBrainz to answer";
 
 /// What the trickle is doing, in a word the dashboard and the apps know, and when it starts its
@@ -89,6 +103,9 @@ pub struct TrickleStatus {
 
 /// The trickle's words for [`TrickleStatus::state`]. A contract with the dashboard and the apps.
 pub mod trickle_states {
+    use octo_core::i18n::words::Words;
+    use octo_core::key;
+
     /// Nothing queued.
     pub const IDLE: &str = "idle";
     /// Working, or waiting for its next turn.
@@ -116,22 +133,22 @@ pub mod trickle_states {
 
     /// The trickle's state in the words a person reads, the dashboard and the apps alike.
     /// Running reads "Fetching" while a song downloads.
-    pub fn label(state: &str, downloading: bool) -> &'static str {
-        match state {
-            IDLE => "Nothing to fetch",
-            RUNNING if downloading => "Fetching",
-            RUNNING => "Waiting for the next turn",
-            PAUSED => "Paused",
-            OFF => "Off",
-            YIELDING => "Waiting for other downloads",
-            WAITING_FOR_SOULSEEK => "Waiting for Soulseek",
-            WAITING_FOR_MORNYE_CHECK => "Waiting for Mornye's check",
-            WAITING_FOR_MORNYE => "Waiting for Mornye",
-            WAITING_FOR_MUSIC_DATABASE => "Waiting for MusicBrainz",
-            WAITING_FOR_MUSIC_FOLDER => "Waiting for the music folder",
-            SAVES_OFF => crate::services::outside_music::SAVES_OFF_WAITING,
-            _ => "Working on it",
-        }
+    pub fn label(state: &str, downloading: bool) -> Words {
+        Words::new(match state {
+            IDLE => key!("imports.trickle.idle"),
+            RUNNING if downloading => key!("imports.trickle.fetching"),
+            RUNNING => key!("imports.trickle.next_turn"),
+            PAUSED => key!("imports.trickle.paused"),
+            OFF => key!("imports.trickle.off"),
+            YIELDING => key!("imports.trickle.yielding"),
+            WAITING_FOR_SOULSEEK => key!("imports.trickle.waiting_for_soulseek"),
+            WAITING_FOR_MORNYE_CHECK => key!("imports.trickle.waiting_for_mornye_check"),
+            WAITING_FOR_MORNYE => key!("imports.trickle.waiting_for_mornye"),
+            WAITING_FOR_MUSIC_DATABASE => key!("imports.trickle.waiting_for_music_database"),
+            WAITING_FOR_MUSIC_FOLDER => key!("imports.trickle.waiting_for_music_folder"),
+            SAVES_OFF => return crate::services::outside_music::saves_off_waiting(),
+            _ => key!("imports.trickle.working"),
+        })
     }
 }
 
@@ -387,7 +404,7 @@ impl TrickleWorker {
                             matcher.has_pending_isrcs(std::slice::from_ref(&job.as_track()))
                         })
                     {
-                        queue.say_while_running(&job.owner, &job.key, CHECKING);
+                        queue.say_while_running(&job.owner, &job.key, DetailKind::Checking);
                     }
                     last_look(by_name, matcher.as_deref(), &job).await
                 })
@@ -453,7 +470,7 @@ impl TrickleWorker {
                     let allow_catalog_fallback = job.music_db_waits >= MAX_IMPORT_MB_WAITS
                         || queue.consecutive_music_db_waits() >= MAX_IMPORT_MB_WAITS;
                     if allow_catalog_fallback {
-                        queue.say_while_running(&job.owner, &job.key, "Searching by track name");
+                        queue.say_while_running(&job.owner, &job.key, DetailKind::SearchingByName);
                     }
                     // An import whose identity MusicBrainz could not answer comes back as
                     // TrickleCheckLater, and is put back for its next turn.
@@ -741,7 +758,7 @@ impl TrickleWorker {
                 break job;
             }
             self.queue
-                .put_back(&job.owner, &job.key, WAITING_FOR_ANSWER, true);
+                .put_back(&job.owner, &job.key, DetailKind::WaitingForAnswer, true);
             passed.insert(id);
         };
         *self.current.lock() = Some((job.owner.clone(), job.key.clone()));
@@ -770,9 +787,11 @@ impl TrickleWorker {
         let mut held = HashSet::new();
         let seen: HashSet<String> = queued.iter().map(|job| held_id(&job.owner, &job.key)).collect();
         let mut owners: Vec<String> = Vec::new();
-        let mut words: Vec<(String, String, Option<String>)> = Vec::new();
+        let mut words: Vec<(String, String, Option<DetailKind>)> = Vec::new();
         for (at, job) in queued.iter().enumerate() {
-            let says = job.detail.as_deref() == Some(WAITING_FOR_ANSWER);
+            let detail = job.detail.as_ref();
+            let says = detail.and_then(DetailFacts::kind) == Some(&DetailKind::WaitingForAnswer);
+            let said = detail.is_some_and(|detail| detail.english() == WAITING_FOR_ANSWER);
             if places.contains(&at) {
                 held.insert(held_id(&job.owner, &job.key));
                 if !owners.iter().any(|owner| eq_ignore_case(owner, &job.owner)) {
@@ -782,10 +801,10 @@ impl TrickleWorker {
                     words.push((
                         job.owner.clone(),
                         job.key.clone(),
-                        Some(WAITING_FOR_ANSWER.to_string()),
+                        Some(DetailKind::WaitingForAnswer),
                     ));
                 }
-            } else if says {
+            } else if said {
                 words.push((job.owner.clone(), job.key.clone(), None));
             }
         }
@@ -816,7 +835,7 @@ impl TrickleWorker {
                 self.finish(
                     &job,
                     import_track_states::DONE,
-                    Some("Already in your library"),
+                    Some(DetailKind::AlreadyInLibrary),
                     owned.0,
                 );
                 return Ok(());
@@ -843,13 +862,13 @@ impl TrickleWorker {
                     self.queue.put_back_music_db(
                         &job.owner,
                         &job.key,
-                        &later.detail,
+                        later.kind(),
                         later.turn_back,
                         TrickleQueue::MUSIC_DB_BACKOFF,
                     );
                 } else {
                     self.queue
-                        .put_back(&job.owner, &job.key, &later.detail, later.turn_back);
+                        .put_back(&job.owner, &job.key, later.kind(), later.turn_back);
                 }
                 info!(
                     "Trickle: '{} - {}' for {} waits ({}); back in the queue.",
@@ -863,7 +882,12 @@ impl TrickleWorker {
                     "Trickle for '{} - {}' ({}) skipped: {held}",
                     job.artist, job.title, job.owner
                 );
-                self.finish(&job, import_track_states::SKIPPED, Some(&held.0), None);
+                self.finish(
+                    &job,
+                    import_track_states::SKIPPED,
+                    Some(DetailKind::Held(held.0.clone())),
+                    None,
+                );
                 *self.current.lock() = None;
                 return;
             }
@@ -872,7 +896,12 @@ impl TrickleWorker {
                 job.artist, job.title, job.owner
             );
             let detail = user_safe(Some(&e.to_string())).unwrap_or_else(|| "Could not get it.".to_string());
-            self.finish(&job, import_track_states::NOT_FOUND, Some(&detail), None);
+            self.finish(
+                &job,
+                import_track_states::NOT_FOUND,
+                Some(DetailKind::Other(detail)),
+                None,
+            );
         }
         *self.current.lock() = None;
     }
@@ -930,24 +959,23 @@ impl TrickleWorker {
         match row.as_ref().map(|r| r.state) {
             Some(AcquisitionState::Done) => {
                 let row = row.as_ref().expect("a row");
-                let detail = match &row.source {
-                    Some(source) => format!("Fetched from {source}"),
-                    None => "Fetched".to_string(),
+                let detail = DetailKind::Fetched {
+                    source: row.source.clone(),
                 };
                 self.finish(
                     &job,
                     import_track_states::DONE,
-                    Some(&detail),
+                    Some(detail),
                     row.library_id.clone(),
                 );
             }
             Some(AcquisitionState::Failed) => {
                 let row = row.as_ref().expect("a row");
-                let detail = row
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "No download source could get this song.".to_string());
-                self.finish(&job, import_track_states::NOT_FOUND, Some(&detail), None);
+                let detail = match row.error.clone().filter(|error| !error.trim().is_empty()) {
+                    Some(error) => DetailKind::Other(error),
+                    None => DetailKind::NoSource,
+                };
+                self.finish(&job, import_track_states::NOT_FOUND, Some(detail), None);
             }
             None => {
                 // No row: it aged out of the tracker, or never opened. The library check at the
@@ -957,13 +985,13 @@ impl TrickleWorker {
                     self.finish(
                         &job,
                         import_track_states::NOT_FOUND,
-                        Some("Octo lost track of this download three times."),
+                        Some(DetailKind::LostTrack),
                         None,
                     );
                 } else if !self.dropped_if_abandoned(owner, track_key) {
                     self.queue.update(owner, track_key, |j| {
                         j.state = import_track_states::QUEUED.to_string();
-                        j.detail = Some("Checking again".to_string());
+                        j.detail = Some(DetailKind::CheckingAgain.into());
                     });
                 }
             }
@@ -972,7 +1000,7 @@ impl TrickleWorker {
                     self.finish(
                         &job,
                         import_track_states::NOT_FOUND,
-                        Some("Still not in the library after 12 hours."),
+                        Some(DetailKind::GaveUp),
                         None,
                     );
                 }
@@ -980,21 +1008,19 @@ impl TrickleWorker {
         }
     }
 
-    fn finish(&self, job: &TrickleJob, state: &str, detail: Option<&str>, library_id: Option<String>) {
+    fn finish(&self, job: &TrickleJob, state: &str, detail: Option<DetailKind>, library_id: Option<String>) {
         if self.dropped_if_abandoned(&job.owner, &job.key) {
             return;
         }
+        let said = detail.as_ref().map(FactKind::english).unwrap_or_default();
         self.queue.update(&job.owner, &job.key, |j| {
             j.state = state.to_string();
-            j.detail = detail.map(str::to_string);
+            j.detail = detail.clone().map(DetailFacts::from);
             j.library_id = library_id;
         });
         info!(
-            "Trickle: '{} - {}' for {}: {state} ({})",
-            job.artist,
-            job.title,
-            job.owner,
-            detail.unwrap_or("")
+            "Trickle: '{} - {}' for {}: {state} ({said})",
+            job.artist, job.title, job.owner,
         );
         if let Some(finished) = self.queue.get(&job.owner, &job.key) {
             let listeners = self.finished.lock().clone();
@@ -1050,7 +1076,7 @@ async fn last_look(
         }
         .into()),
         super::import_matcher::IsrcOwnership::LibraryUnread => Err(TrickleCheckLater {
-            detail: READING_LIBRARY.to_string(),
+            detail: DetailKind::ReadingLibrary.english(),
             turn_back: false,
             reason: CheckLaterReason::LibraryUnread,
         }

@@ -24,6 +24,8 @@
   var home = p.get('h') || '';
   var username = p.get('u') || '';
   var back = p.has('back');
+  var ready = false;
+  window.OctoI18n.start({ render: speak });
   // The key should not stay in the address bar or the history once read.
   if (fragment) history.replaceState(null, '', location.pathname);
 
@@ -58,59 +60,68 @@
   }
 
   function otherApp() {
-    var rows = [F.row('Server', server, { copy: 'Copy the server' })];
-    if (home && home !== server) rows.push(F.row('At home', home, { copy: 'Copy the home address' }));
+    var rows = [F.row(F.t('family.login.server'), server, { copy: F.t('family.login.copy_server') })];
+    if (home && home !== server) rows.push(F.row(F.t('family.handover.at_home'), home, { copy: F.t('family.login.copy_home') }));
     rows.push(username
-      ? F.row('Username', username, { copy: 'Copy the username' })
-      : F.row('Username', 'Your username', { plain: true }));
-    rows.push(F.row('Password', 'The one you chose', { plain: true }));
+      ? F.row(F.t('family.login.username'), username, { copy: F.t('family.login.copy_username') })
+      : F.row(F.t('family.login.username'), F.t('family.handover.your_username'), { plain: true }));
+    rows.push(F.row(F.t('family.login.password'), F.t('family.login.password_chosen'), { plain: true }));
     return card(
-      el('h2', { class: 'info-card-title' }, 'With another app'),
-      el('p', { class: 'fam-card-desc' }, 'This code signs in the Octo app only. In Symfonium, Feishin or any Subsonic app, type your login: the server below, your username and your password.'),
+      el('h2', { class: 'info-card-title' }, F.t('family.handover.other_app')),
+      el('p', { class: 'fam-card-desc' }, F.t('family.handover.other_app_line')),
       el('div', { class: 'fam-gap fam-pop-stack' },
         F.table.apply(null, rows),
         el('section', { class: 'fam-pop-block' },
-          el('h3', { class: 'fam-cap' }, 'Steps for your app'),
+          el('h3', { class: 'fam-cap' }, F.t('family.handover.steps')),
           F.appList(null))));
   }
 
-  function render() {
+  function render(fresh) {
     if (root) root.removeAttribute('aria-busy');
     if (!token || !key) {
       F.clear(root);
       F.append(root, [
-        heading('This code is not complete', 'Show a new code on your other device, then scan it again.'),
-        el('a', { class: 'hz-go hz-solo', href: '/family/' }, 'Open the Family page')
+        heading(F.t('family.handover.incomplete_title'), F.t('family.handover.incomplete_line')),
+        el('a', { class: 'hz-go hz-solo', href: '/family/' }, F.t('family.handover.open_page'))
       ]);
       return;
     }
     var link = openLink();
     F.clear(root);
     F.append(root, [
-      heading('Sign in on this device', 'Your other device made this code to sign this one in to ' + hostOf(server) + '.'),
-      el('a', { class: 'hz-go hz-solo', href: link }, 'Open in Octo'),
+      heading(F.t('family.handover.title'), F.t('family.handover.line', { host: hostOf(server) })),
+      el('a', { class: 'hz-go hz-solo', href: link }, F.t('family.common.open_in_octo')),
       el('p', { class: 'hz-help' }, back
-        ? [el('strong', null, 'Octo did not open,'), ' so it may not be installed on this phone. Get it below.']
-        : 'If nothing happens, Octo isn’t installed yet. Get it below.'),
+        ? F.around('family.handover.not_opened', 'lead', el('strong', null, F.t('family.handover.not_opened_lead')))
+        : F.t('family.handover.nothing_happens')),
       el('div', { class: 'hz-wide' },
         card(
-          el('h2', { class: 'info-card-title' }, 'What happens next'),
+          el('h2', { class: 'info-card-title' }, F.t('family.handover.next')),
           el('ol', { class: 'fam-steps fam-gap' },
-            el('li', null, 'Octo opens and asks your other device.'),
-            el('li', null, 'On your other device, press Allow.'),
-            el('li', null, 'This device is signed in, with nothing to type.'))),
-        card(el('h2', { class: 'info-card-title' }, 'Get Octo'), el('div', { class: 'fam-gap' }, F.getOcto())),
+            el('li', null, F.t('family.handover.next_open')),
+            el('li', null, F.t('family.handover.next_allow')),
+            el('li', null, F.t('family.handover.next_done')))),
+        card(el('h2', { class: 'info-card-title' }, F.t('family.join.get_octo')), el('div', { class: 'fam-gap' }, F.getOcto())),
         otherApp())
     ]);
     var h1 = root.querySelector('h1');
     if (h1) h1.focus({ preventScroll: true });
     // Opens the app at once on Android; without it, Android comes back here with back=1.
-    if (F.platform() === 'android' && !back) location.href = link;
+    if (fresh && F.platform() === 'android' && !back) location.href = link;
   }
 
   function hostOf(url) {
     try { return new URL(url).host; } catch (e) { return url; }
   }
 
-  render();
+  function speak() {
+    F.speakPage(F.t('family.handover.title'));
+    if (!ready) {
+      ready = true;
+      F.pageGlobe();
+      render(true);
+      return;
+    }
+    render(false);
+  }
 })();

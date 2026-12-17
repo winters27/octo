@@ -1524,7 +1524,7 @@ async fn t32_the_keeper_on_a_held_kept_playlist_keeps_streamed_entries_by_their_
             .collect(),
         ..Default::default()
     };
-    let result = keeper.sync(&list).await;
+    let result = keeper.sync(&list, octo_core::i18n::Lang::En).await;
     assert!(result.ok, "{result:?}");
     assert_eq!(w.shown("p1"), strings(&["a", s, "b", "c"]));
     assert_eq!(w.navidrome.rows("p1"), strings(&["a", "b", "c"]));

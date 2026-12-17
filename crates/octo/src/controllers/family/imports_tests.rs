@@ -60,7 +60,13 @@ async fn keeping_and_playing_from_the_family_page_needs_a_member_who_may_bring_m
         assert_eq!(reply.status, StatusCode::FORBIDDEN, "{uri}: {}", reply.body);
         assert_eq!(reply.error(), "Importing playlists is off for this account.");
     }
-    assert!(f.state.imports.overview("alex").lists.is_empty());
+    assert!(
+        f.state
+            .imports
+            .overview("alex", octo_core::i18n::Lang::En)
+            .lists
+            .is_empty()
+    );
 }
 
 /// Fails without the change: the page had no totals or trickle, keeping every list asked once

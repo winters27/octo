@@ -1,5 +1,8 @@
 //! What happened, in domain terms, for the notification sinks.
 
+use crate::family::failure::FailureFacts;
+use crate::i18n::Lang;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NotificationEventType {
     DownloadStarted,
@@ -86,6 +89,12 @@ pub struct NotificationEvent {
 
     /// An approver's note to the member.
     pub family_note: Option<String>,
+
+    /// Why a family request failed, rendered in `lang`.
+    pub failure: Option<FailureFacts>,
+
+    /// The language a family event's words are in: the language its reader last used.
+    pub lang: Lang,
 }
 
 impl NotificationEvent {
@@ -112,6 +121,8 @@ impl NotificationEvent {
             requested_by: None,
             family_member: None,
             family_note: None,
+            failure: None,
+            lang: Lang::En,
         }
     }
 }

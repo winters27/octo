@@ -7,10 +7,13 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import { words } from './lib/family_words.mjs';
 import { parseHtml } from './lib/mini_dom.mjs';
 
 const read = name => readFileSync(new URL(`../../family/${name}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const family = read('family.js');
+const { i18n: EN } = await words('en');
+const ROLE_WORDS = /\n {2}var ROLE_WORDS = \{[\s\S]*?\n {2}\};\n/.exec(family)[0];
 
 function inner(head) {
   const start = family.indexOf(head);
@@ -22,7 +25,7 @@ function inner(head) {
 async function sheet(accounts, answer = { ok: true, data: { member: {} } }) {
   const document = parseHtml('<body></body>');
   const sent = [];
-  const context = vm.createContext({ document, window: {}, fetch: () => new Promise(() => {}), navigator: {}, location: {}, session: { role: 'Owner' } });
+  const context = vm.createContext({ document, window: { OctoI18n: EN }, fetch: () => new Promise(() => {}), navigator: {}, location: {}, session: { role: 'Owner' } });
   vm.runInContext(read('common.js'), context);
   const F = context.F = context.window.OctoFamily;
   context.el = (tag, ...rest) => {
@@ -42,6 +45,7 @@ async function sheet(accounts, answer = { ok: true, data: { member: {} } }) {
     librariesPicker: async () => Object.defineProperty(F.el('div'), 'value', { value: () => 'All' }),
     presetWords: () => '', inviteDialog() {}, refreshFamily() {},
   });
+  vm.runInContext(ROLE_WORDS, context);
   vm.runInContext(['function switchControl(', 'function setRow(', 'function rowsCard(', 'function segmented(', 'function accountPicker(', 'async function addMemberSheet('].map(inner).join('\n'), context);
   await context.addMemberSheet();
   const fire = (node, type) => Promise.all([...(node._listeners.get(type) || [])].map(listener => listener.call(node, { target: node, preventDefault() {} })));

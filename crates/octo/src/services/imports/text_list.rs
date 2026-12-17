@@ -16,7 +16,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::import_file_reader::{
-    ARTIST_COLUMNS, FileList, FileReadError, ImportFileReader, TITLE_COLUMNS, track,
+    ARTIST_COLUMNS, FileList, FileProblem, FileReadError, ImportFileReader, TITLE_COLUMNS, track,
 };
 use super::{ImportKeys, ImportTrack};
 
@@ -60,8 +60,6 @@ pub struct TextList {
 
 /// How many lines [`choose_orientation`] tries each way round.
 pub const ORIENTATION_SAMPLE: usize = 50;
-
-pub const NO_SONGS: &str = "No songs found. Each line should read Artist - Title.";
 
 /// "1. ", "02) " in front of a line.
 static TRACK_NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+[.)]\s*").expect("a fixed pattern"));
@@ -134,15 +132,13 @@ pub fn read_lines(name: &str, text: &str) -> Result<Vec<TextList>, FileReadError
         }
         songs += 1;
         if songs > ImportFileReader::MAX_SONGS {
-            return Err(FileReadError::Format(
-                ImportFileReader::TOO_MANY_SONGS.to_string(),
-            ));
+            return Err(FileReadError::Format(FileProblem::TooManySongs));
         }
         lists[current].lines.push(parsed);
     }
     lists.retain(|list| !list.lines.is_empty());
     if lists.is_empty() {
-        return Err(FileReadError::Format(NO_SONGS.to_string()));
+        return Err(FileReadError::Format(FileProblem::NoSongs));
     }
     Ok(lists)
 }

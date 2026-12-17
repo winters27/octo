@@ -707,9 +707,10 @@ async fn deleting_an_account_forgets_a_family_removal_that_stopped() {
     )
     .await;
     assert_eq!(made.status, StatusCode::OK, "{}", made.text());
-    let stopped = "Octo could not move their files: the disk is full";
-    f.state.family.set_removal_stopped("alice", stopped);
-    f.state.family.set_removal_stopped("bob", stopped);
+    let stopped = "Octo could not move their files.";
+    let words = octo_core::i18n::words::Words::new(octo_core::key!("family.members.files_not_moved"));
+    f.state.family.set_removal_stopped("alice", words.clone());
+    f.state.family.set_removal_stopped("bob", words);
 
     let deleted = delete_admin(
         &f.app,

@@ -817,16 +817,29 @@ async fn an_imported_liked_songs_file_gives_its_likes_once_and_a_playlist_gives_
     let playlist =
         "Track Name,Artist Name(s),Album Name,Track Duration (ms)\nCalm,Beta Band,Second Wind,45000\n";
     let added = imports
-        .add_file("anna", "Liked_Songs.csv", liked.as_bytes())
+        .add_file(
+            "anna",
+            "Liked_Songs.csv",
+            liked.as_bytes(),
+            octo_core::i18n::Lang::En,
+        )
         .await;
     assert_eq!(
-        added.message,
+        added.message(octo_core::i18n::Lang::En),
         "Added Liked_Songs, 3 songs. 2 on this server · 1 plays from the web. The 2 in your library go into your favorites now, and the rest join them once they arrive."
     );
     let added = imports
-        .add_file("anna", "Songs Mum liked.csv", playlist.as_bytes())
+        .add_file(
+            "anna",
+            "Songs Mum liked.csv",
+            playlist.as_bytes(),
+            octo_core::i18n::Lang::En,
+        )
         .await;
-    assert_eq!(added.message, "Added Songs Mum liked, 1 song.");
+    assert_eq!(
+        added.message(octo_core::i18n::Lang::En),
+        "Added Songs Mum liked, 1 song."
+    );
     let pass = async || {
         imports.loop_once().await.expect("a pass");
         imports.drain_liker().await;
@@ -848,7 +861,12 @@ async fn an_imported_liked_songs_file_gives_its_likes_once_and_a_playlist_gives_
 
     octo.heart("anna", ItemType::Song, &opening, false).await;
     imports
-        .add_file("anna", "Liked_Songs.csv", liked.as_bytes())
+        .add_file(
+            "anna",
+            "Liked_Songs.csv",
+            liked.as_bytes(),
+            octo_core::i18n::Lang::En,
+        )
         .await;
     pass().await;
     assert!(!octo.likes("anna", ItemType::Song, &opening).await);

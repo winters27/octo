@@ -6,8 +6,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::abilities::RequestQuality;
+use super::failure::FailureFacts;
 use crate::common::dotnet::eq_ignore_case;
+use crate::i18n::Lang;
+use crate::i18n::words::Words;
 use crate::json::datetime;
+use crate::key;
 
 /// What is being asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -86,17 +90,39 @@ pub struct FamilyRequest {
     pub note: String,
     #[serde(default)]
     pub library_song_id: Option<String>,
-    #[serde(default)]
-    pub failure: Option<String>,
+    /// Why it failed: `Failure` in English for older Octos, with `FailureKind` and
+    /// `FailureArgs` beside it.
+    #[serde(flatten, default)]
+    pub failure: Option<FailureFacts>,
     #[serde(default)]
     pub outcome: Option<RequestOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix: Option<FixRequestSpec>,
+    /// The numbers behind the title of an ask for every import list, shown in words as
+    /// `titleWords`; the title itself stays as it was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_facts: Option<TitleFacts>,
+}
+
+/// How many songs from how many lists an ask for every import list covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct TitleFacts {
+    pub songs: u64,
+    pub lists: u64,
+}
+
+impl TitleFacts {
+    /// The title in words: the songs agree with the sentence, the lists follow a label.
+    pub fn words(&self) -> Words {
+        Words::plural(key!("family.request.all_lists_title"), self.songs).arg("lists", self.lists)
+    }
 }
 
 impl FamilyRequest {
-    /// The request as `getFamilyRequests` and `/api/family/*` answer it.
-    pub fn api_json(&self, display_name: &str) -> Value {
+    /// The request as `getFamilyRequests` and `/api/family/*` answer it, its words in `lang`:
+    /// `failure`, and `titleWords` for an ask for every import list. `title` is data, as written.
+    pub fn api_json(&self, display_name: &str, lang: Lang) -> Value {
         let mut value = json!({
             "id": self.id,
             "username": self.username,
@@ -113,14 +139,17 @@ impl FamilyRequest {
             "decided": self.decided.as_ref().map(datetime::format_utc),
             "decidedBy": self.decided_by,
             "note": self.note,
-            "failure": self.failure,
+            "failure": self.failure.as_ref().map(|failure| failure.render(lang)),
             "librarySongId": self.library_song_id,
             "outcome": self.outcome,
         });
-        if let Some(fix) = &self.fix
-            && let Value::Object(map) = &mut value
-        {
-            map.insert("fix".to_string(), json!(fix));
+        if let Value::Object(map) = &mut value {
+            if let Some(fix) = &self.fix {
+                map.insert("fix".to_string(), json!(fix));
+            }
+            if let Some(facts) = &self.title_facts {
+                map.insert("titleWords".to_string(), json!(facts.words().render(lang)));
+            }
         }
         value
     }
@@ -180,6 +209,7 @@ mod tests {
             failure: None,
             outcome: None,
             fix: None,
+            title_facts: None,
         }
     }
 
@@ -241,7 +271,7 @@ mod tests {
         let back: FamilyRequest = serde_json::from_value(stored).expect("reads back");
         assert_eq!(back, r);
 
-        let api = r.api_json("Alex");
+        let api = r.api_json("Alex", Lang::En);
         assert_eq!(api["displayName"], "Alex");
         assert_eq!(api["outcome"], "AddedFromFamily");
         assert_eq!(api["librarySongId"], "nd1");
@@ -308,7 +338,7 @@ mod tests {
         let back: FamilyRequest = serde_json::from_value(stored).expect("reads back");
         assert_eq!(back, r);
 
-        let api = r.api_json("Alex");
+        let api = r.api_json("Alex", Lang::En);
         assert_eq!(api["kind"], "Fix");
         assert_eq!(api["fix"]["issue"], "wrongVersion");
         assert_eq!(api["fix"]["mismatch"], "clean");

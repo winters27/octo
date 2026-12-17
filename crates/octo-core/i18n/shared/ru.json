@@ -1,5 +1,8 @@
 {
   "strings": {
+    "shared.outside.off": "Треки из сети на этом сервере выключены.",
+    "shared.outside.saves_off_waiting": "Ждет: этот сервер не сохраняет треки из сети.",
+    "shared.outside.stream_only": "Этот сервер воспроизводит треки из сети, но не сохраняет их.",
     "shared.probe.sample": "{name}: этот ответ на вашем языке."
   },
   "plurals": {

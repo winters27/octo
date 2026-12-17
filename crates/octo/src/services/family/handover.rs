@@ -19,6 +19,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use octo_core::common::Clock;
 use octo_core::common::dotnet::eq_ignore_case;
 use octo_core::family::codes::{constant_time_eq, token};
+use octo_core::i18n::words::Words;
+use octo_core::key;
 use parking_lot::Mutex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -52,9 +54,14 @@ pub const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_KEYS: usize = 10_000;
 
 /// The words a wrong, used or expired token gets.
-pub const TOKEN_REFUSED: &str =
-    "This sign-in code has run out or was already used. Show a new one on your other device.";
-const THROTTLED: &str = "Too many tries. Wait a few minutes, then show a new code.";
+/// What a new device reads when its sign-in code has run out or was already used.
+pub fn token_refused() -> Words {
+    Words::new(key!("family.handover.token_refused"))
+}
+
+fn throttled() -> Words {
+    Words::new(key!("family.handover.throttled"))
+}
 
 /// Where a hand-over stands, as the new device sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -215,7 +222,7 @@ impl Handover {
     ) -> Result<String, FamilyError> {
         let now = self.now();
         if recent(&mut self.peer_failures.lock(), peer, now) >= PEER_FAILURES {
-            return Err(FamilyError::Throttled(THROTTLED.into(), WINDOW));
+            return Err(FamilyError::Throttled(throttled(), WINDOW));
         }
         let wanted = hash(token);
         let mut records = self.records.lock();
@@ -226,13 +233,13 @@ impl Handover {
         let Some(record) = found else {
             drop(records);
             count(&mut self.peer_failures.lock(), peer, now, PEER_FAILURES * 2);
-            return Err(FamilyError::Refused(TOKEN_REFUSED.into()));
+            return Err(FamilyError::Refused(token_refused()));
         };
         let account = record.user.to_lowercase();
         {
             let mut redeems = self.account_redeems.lock();
             if recent(&mut redeems, &account, now) >= ACCOUNT_REDEEMS {
-                return Err(FamilyError::Throttled(THROTTLED.into(), WINDOW));
+                return Err(FamilyError::Throttled(throttled(), WINDOW));
             }
             count(&mut redeems, &account, now, ACCOUNT_REDEEMS * 2);
         }
@@ -266,7 +273,7 @@ impl Handover {
             .find(|r| {
                 constant_time_eq(r.token_hash.as_bytes(), wanted.as_bytes()) && eq_ignore_case(&r.user, user)
             })
-            .ok_or_else(|| FamilyError::NotFound(TOKEN_REFUSED.into()))?;
+            .ok_or_else(|| FamilyError::NotFound(token_refused()))?;
         change(record, now)
     }
 
@@ -292,7 +299,7 @@ impl Handover {
                 .redeemed
                 .as_mut()
                 .filter(|r| r.state == HandoverState::Waiting)
-                .ok_or_else(|| FamilyError::Conflict("No new device is waiting for an answer.".into()))?;
+                .ok_or_else(|| FamilyError::Conflict(Words::new(key!("family.handover.nothing_waiting"))))?;
             redeemed.state = if allow {
                 HandoverState::Allowed
             } else {
@@ -307,20 +314,19 @@ impl Handover {
     /// bytes, once.
     pub fn put_box(&self, user: &str, token: &str, sealed: &str) -> Result<(), FamilyError> {
         if sealed.len() > MAX_BOX {
-            return Err(FamilyError::Invalid(format!(
-                "The sign-in box is too large: at most {} KB.",
-                MAX_BOX / 1024
-            )));
+            return Err(FamilyError::Invalid(
+                Words::new(key!("family.handover.box_too_large")).arg("kilobytes", MAX_BOX / 1024),
+            ));
         }
         if sealed.trim().is_empty() {
-            return Err(FamilyError::Invalid("The sign-in box is empty.".into()));
+            return Err(FamilyError::invalid(key!("family.handover.box_empty")));
         }
         self.with_own(user, token, |record, now| {
             let redeemed = record
                 .redeemed
                 .as_mut()
                 .filter(|r| r.state == HandoverState::Allowed && r.sealed.is_none())
-                .ok_or_else(|| FamilyError::Conflict("Allow the new device first.".into()))?;
+                .ok_or_else(|| FamilyError::Conflict(Words::new(key!("family.handover.allow_first"))))?;
             redeemed.sealed = Some(sealed.to_string());
             redeemed.deadline = now + BOX_TTL;
             Ok(())
@@ -510,6 +516,28 @@ mod tests {
             HandoverState::Expired,
             "a box nobody fetched is gone"
         );
+    }
+
+    #[test]
+    fn hand_over_refusals_read_in_russian_with_no_english() {
+        use octo_core::i18n::{Lang, brands, latin_left};
+        let (h, _) = handover();
+        let (token, _) = h.start("alex");
+        let big = "x".repeat(MAX_BOX + 1);
+        let too_large = h.put_box("alex", &token, &big).expect_err("too large");
+        assert_eq!(
+            too_large.to_string(),
+            "The sign-in box is too large: at most 16 KB."
+        );
+        for refusal in [
+            too_large,
+            h.put_box("alex", &token, " ").expect_err("empty"),
+            FamilyError::Refused(token_refused()),
+            FamilyError::Throttled(throttled(), WINDOW),
+        ] {
+            let russian = refusal.say(Lang::Ru);
+            assert_eq!(latin_left(&russian, &brands()), None, "{russian}");
+        }
     }
 
     #[test]

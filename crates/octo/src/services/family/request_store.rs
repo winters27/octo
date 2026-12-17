@@ -273,6 +273,7 @@ mod tests {
             failure: None,
             outcome: None,
             fix: None,
+            title_facts: None,
         }
     }
 

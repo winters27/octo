@@ -15,6 +15,7 @@ use octo_core::fingerprint::heart_gate::{
     Acceptance, AcquisitionOrigin, GateVerdict, HeardReading, HeardRecord, HeardRecording, HeardSource,
     HeartGate, WaitingFor,
 };
+use octo_core::i18n::Lang;
 use octo_core::models::domain::Album;
 use octo_core::settings::{DownloadSource, HeartDownloadSource, SettingsStore};
 use octo_gate_ticket::once_channel;
@@ -1485,8 +1486,8 @@ impl HeartAcquisitionCoordinator {
             WriteDecision::Shared => Ok(AcquisitionTarget::Shared),
             WriteDecision::Member(user) => Ok(AcquisitionTarget::Member(user)),
             WriteDecision::Request { user, full: None } => Ok(family.gate.request_target(&user)),
-            WriteDecision::Request { full: Some(full), .. } => Err(full),
-            WriteDecision::Refuse { message, .. } => Err(message),
+            WriteDecision::Request { full: Some(full), .. } => Err(full.render(Lang::En)),
+            WriteDecision::Refuse { message, .. } => Err(message.render(Lang::En)),
         }
     }
 

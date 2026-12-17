@@ -4,9 +4,11 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
+use octo_core::i18n::words::Words;
+use octo_core::key;
 use serde_json::{Value, json};
 
-use super::{Web, body_as, ok, refusal};
+use super::{Web, ok};
 use crate::app::AppState;
 use crate::services::prefetch::{KeepReadyChoice, UnknownList};
 
@@ -28,7 +30,7 @@ pub async fn set_my_keep_ready(State(state): State<AppState>, web: Web, body: By
         Ok(found) => found,
         Err(refused) => return refused,
     };
-    let choice: KeepReadyChoice = match body_as(&body) {
+    let choice: KeepReadyChoice = match web.body(&body) {
         Ok(choice) => choice,
         Err(refused) => return refused,
     };
@@ -38,9 +40,9 @@ pub async fn set_my_keep_ready(State(state): State<AppState>, web: Web, body: By
         .choose(&user, choice.lists, choice.most_played)
         .await
     {
-        return refusal(
+        return web.refuse(
             StatusCode::BAD_REQUEST,
-            &format!("{id} is not one of your playlists."),
+            Words::new(key!("family.page.keep_ready.not_yours")).arg("id", id),
         );
     }
     let view = state.keep_ready.view(&user).await;

@@ -45,7 +45,12 @@ fn the_family_flow_page_test_passes_in_node() {
 
 #[test]
 fn the_import_words_are_the_ones_their_pins_name() {
-    for path in ["docs/import-guide.json", "docs/import-words.json"] {
+    for path in [
+        "docs/import-guide.json",
+        "docs/import-words.json",
+        "docs/import-guide.ru.json",
+        "docs/import-words.ru.json",
+    ] {
         let text = lf_text(path);
         serde_json::from_str::<serde_json::Value>(&text)
             .unwrap_or_else(|e| panic!("{path} is not JSON: {e}"));

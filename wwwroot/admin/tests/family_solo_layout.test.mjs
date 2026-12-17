@@ -39,11 +39,14 @@ test('the Family sign-in keeps its ids and what a password manager needs', () =>
   const signIn = familySrc.slice(familySrc.indexOf('function renderSignIn('), familySrc.indexOf('// ── You: Overview'));
   assert.match(signIn, /id: 'username', name: 'username', autocomplete: 'username'/);
   assert.match(signIn, /id: 'password', name: 'password', type: 'password', autocomplete: 'current-password'/);
-  assert.match(signIn, /the password from their invite link\. The owner uses the server admin sign-in\./);
+  const words = JSON.parse(read('../../i18n/family/en.json')).strings;
+  assert.match(signIn, /F\.t\('family\.signin\.who'\)/);
+  assert.match(words['family.signin.who'], /the password from their invite link\. The owner uses the server admin sign-in\./);
   assert.match(signIn, /if \(reply\.status === 401\) pass\.value = '';/, 'a server that did not answer keeps what was typed');
   const join = read('../../family/join.js');
   assert.equal(join.match(/autocomplete: 'new-password', minlength: 8, required: true/g).length, 2);
-  assert.match(join, /Your username and this password are your login for Octo and any other music app\./);
+  assert.match(join, /F\.t\('family\.join\.login_help'\)/);
+  assert.equal(words['family.join.login_help'], 'Your username and this password are your login for Octo and any other music app.');
 });
 
 test("a gap above a line inside a card outranks the card's own paragraph spacing", () => {

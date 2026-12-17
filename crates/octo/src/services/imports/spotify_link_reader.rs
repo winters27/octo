@@ -9,6 +9,7 @@ use serde_json::Value;
 use tracing::info;
 
 use super::ImportTrack;
+use super::import_facts::{LinkRefusal, LinkShortfall, PartialKind};
 use super::import_keys::{ImportKeys, seconds_of, str_of};
 use super::spotify_whole_list::{MAX_SONGS, PaceConfig, SpotifyPace, WholeListReader};
 
@@ -19,20 +20,22 @@ use super::spotify_whole_list::{MAX_SONGS, PaceConfig, SpotifyPace, WholeListRea
 pub struct SpotifyException {
     pub message: String,
     pub status: Option<u16>,
+    pub refusal: LinkRefusal,
 }
 
 impl SpotifyException {
-    pub fn new(message: impl Into<String>) -> Self {
+    pub fn new(refusal: LinkRefusal) -> Self {
         SpotifyException {
-            message: message.into(),
+            message: refusal.to_string(),
             status: None,
+            refusal,
         }
     }
 
-    pub fn with_status(message: impl Into<String>, status: u16) -> Self {
+    pub fn with_status(refusal: LinkRefusal, status: u16) -> Self {
         SpotifyException {
             status: Some(status),
-            ..Self::new(message)
+            ..Self::new(refusal)
         }
     }
 }
@@ -98,6 +101,24 @@ impl LinkedList {
             )),
         }
         (!notes.is_empty()).then(|| notes.join(" "))
+    }
+
+    /// What is missing, as a list keeps it, or None when nothing is.
+    pub fn partial(&self) -> Option<PartialKind> {
+        let shortfall = match self.shortfall {
+            Some(Shortfall::Stopped { total: Some(total) }) => LinkShortfall::Stopped { total },
+            Some(Shortfall::Stopped { total: None }) => LinkShortfall::MayHaveMore,
+            Some(Shortfall::OverLimit { total }) => LinkShortfall::OverLimit { total },
+            None => LinkShortfall::None,
+        };
+        (shortfall != LinkShortfall::None || self.gone > 0 || self.unnamed > 0).then_some(
+            PartialKind::SpotifyLink {
+                read: self.tracks.len(),
+                shortfall,
+                gone: self.gone,
+                unnamed: self.unnamed,
+            },
+        )
     }
 }
 
@@ -191,7 +212,7 @@ impl SpotifyLinkReader {
     /// added since are looked up.
     pub async fn read_again(&self, link: &str, known: &[ImportTrack]) -> anyhow::Result<LinkedList> {
         let Some((kind, id)) = Self::parse(Some(link)) else {
-            return Err(SpotifyException::new("That is not a link to a Spotify playlist or album.").into());
+            return Err(SpotifyException::new(LinkRefusal::NotSpotify).into());
         };
         self.pace.turn().await;
         let response = self
@@ -200,21 +221,17 @@ impl SpotifyLinkReader {
             .send()
             .await?;
         let status = response.status().as_u16();
+        let album = kind == "album";
         if status == 404 {
-            return Err(SpotifyException::with_status(
-                format!(
-                    "Spotify has no public {kind} at that link. A private playlist comes in as a file: export it with TuneMyMusic."
-                ),
-                status,
-            )
-            .into());
+            let refusal = if album {
+                LinkRefusal::SpotifyNoPublicAlbum
+            } else {
+                LinkRefusal::SpotifyNoPublicPlaylist
+            };
+            return Err(SpotifyException::with_status(refusal, status).into());
         }
         if !response.status().is_success() {
-            return Err(SpotifyException::with_status(
-                format!("Spotify answered {status} for that link."),
-                status,
-            )
-            .into());
+            return Err(SpotifyException::with_status(LinkRefusal::SpotifyStatus(status), status).into());
         }
         let page = response.text().await?;
         let state = page_state(&page);
@@ -222,9 +239,11 @@ impl SpotifyLinkReader {
             .as_ref()
             .and_then(|state| Self::shown_list(&kind, &id, state))
             .ok_or_else(|| {
-                SpotifyException::new(format!(
-                    "Octo could not read the songs on that {kind}'s page. Spotify may have changed it."
-                ))
+                SpotifyException::new(if album {
+                    LinkRefusal::SpotifyPageAlbum
+                } else {
+                    LinkRefusal::SpotifyPagePlaylist
+                })
             })?;
         let read = match state.as_ref().and_then(visitor_token) {
             Some(token) => {

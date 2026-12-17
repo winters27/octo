@@ -41,7 +41,7 @@ use crate::app::AppState;
 use crate::middleware::family_gate::{GateReading, Unverified};
 use crate::services::family::audio_gate::ExplicitMark;
 use crate::services::family::family_playlists::{
-    self, FAMILY_OWNER, NewEntry, PlaylistError, SHARED_SCOPE, Serve, ShownEntry, personal_scope,
+    self, Barred, FAMILY_OWNER, NewEntry, PlaylistError, SHARED_SCOPE, Serve, ShownEntry, personal_scope,
 };
 use crate::services::family::rules::AnswerContext;
 use crate::services::family::{FamilyCaller, FamilyPlaylist, FamilyPlaylistEntry, family_caller, kid_filter};
@@ -181,8 +181,9 @@ pub async fn get_playlists(State(state): State<AppState>, req: Request) -> Respo
         rows.push(fields);
     }
     rows.extend(family);
+    let lang = crate::middleware::language::RequestLanguage::of(&call.parts.extensions).lang;
     for list in &imports {
-        rows.push(import_row(&state, &import_owner, &username, list));
+        rows.push(import_row(&state, &import_owner, &username, list, lang));
     }
     for list in &charts {
         rows.push(chart_row(&state, &username, list));
@@ -391,8 +392,9 @@ fn import_row(
     owner: &str,
     username: &str,
     list: &crate::services::imports::ImportList,
+    lang: octo_core::i18n::Lang,
 ) -> serde_json::Map<String, Value> {
-    let mut fields = import_row_fields(list);
+    let mut fields = import_row_fields(list, lang);
     let shows_outside =
         state.settings.current().subsonic.outside_music.shows_outside() && !state.imports.clean_only(owner);
     let mut ids = Vec::new();
@@ -807,9 +809,13 @@ impl RowMarks {
     }
 }
 
-/// An imported snapshot's playlist row, marked `octoImport` so Octo's apps keep it read-only.
-fn import_row_fields(list: &crate::services::imports::ImportList) -> serde_json::Map<String, Value> {
-    let mut fields = crate::services::imports::import_streaming::playlist_fields(list);
+/// An imported snapshot's playlist row, marked `octoImport` so Octo's apps keep it read-only,
+/// its description in `lang`.
+fn import_row_fields(
+    list: &crate::services::imports::ImportList,
+    lang: octo_core::i18n::Lang,
+) -> serde_json::Map<String, Value> {
+    let mut fields = crate::services::imports::import_streaming::playlist_fields(list, lang);
     fields.insert("octoImport".into(), true.into());
     fields
 }
@@ -1239,11 +1245,15 @@ async fn get_playlist_inner(state: &AppState, req: Request, aborted: &RequestAbo
             .buffered(FAMILY_SONGS_AT_ONCE)
             .collect()
             .await;
-        let mut fields = import_row_fields(&list);
+        let lang = crate::middleware::language::RequestLanguage::of(&call.parts.extensions).lang;
+        let mut fields = import_row_fields(&list, lang);
         served_changed(state, &username, &mut fields, &outside_ids(&entries));
-        return builder
-            .create_entries_playlist_response(format, fields, &entries)
-            .into_response();
+        return crate::middleware::language::with_content_language(
+            builder
+                .create_entries_playlist_response(format, fields, &entries)
+                .into_response(),
+            lang,
+        );
     }
 
     // Liked Songs: the listener's hearts as Navidrome holds them now, newest first. Only for a
@@ -1543,12 +1553,12 @@ pub(super) async fn run_family_action(
                     .await
                 {
                     Ok(request) => info!("FAMILY {user} asked for {song} through {name} ({})", request.id),
-                    Err(e) => info!("FAMILY {user} could not ask for {song}: {}", e.message),
+                    Err(e) => info!("FAMILY {user} could not ask for {song}: {e}"),
                 }
             }
             FamilyPlaylistAction::Remove => {
                 if let Err(e) = state.personal_library.remove_from_my_library(user, song).await {
-                    info!("FAMILY {user} could not remove {song}: {}", e.message);
+                    info!("FAMILY {user} could not remove {song}: {e}");
                 }
             }
         }
@@ -1731,7 +1741,7 @@ fn playlist_error(state: &AppState, call: &SubsonicCall, error: PlaylistError) -
         PlaylistError::BlankName => 10,
         PlaylistError::Changed | PlaylistError::Refused(_) => 0,
     };
-    family_error(state, call, code, error.message())
+    family_error(state, call, code, &error.message())
 }
 
 /// Whether the request's sign-in is good, before Octo answers with something of the caller's
@@ -2008,23 +2018,13 @@ async fn family_mutate(state: &AppState, call: &SubsonicCall, id: &str, change: 
         },
         PlaylistChange::Update => {
             if !family_playlists::may_edit(caller) {
-                return playlist_error(
-                    state,
-                    call,
-                    PlaylistError::NotAllowed("This account cannot change family playlists."),
-                );
+                return playlist_error(state, call, PlaylistError::NotAllowed(Barred::Edit));
             }
             let name = call.param("name").map(str::trim).filter(|n| !n.is_empty());
             let renames = name.is_some_and(|name| name != playlist.name);
             let comments = call.param("comment").is_some_and(|c| !c.trim().is_empty());
             if (renames || comments) && !family_playlists::may_rename(caller, &playlist) {
-                return playlist_error(
-                    state,
-                    call,
-                    PlaylistError::NotAllowed(
-                        "Only the person who made this playlist or a family manager can change it.",
-                    ),
-                );
+                return playlist_error(state, call, PlaylistError::NotAllowed(Barred::Rename));
             }
             let song_removals = call.incoming.parameter_values("octoSongToRemove");
             if !song_removals.is_empty() && !call.incoming.parameter_values("songIndexToRemove").is_empty() {

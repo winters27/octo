@@ -45,6 +45,9 @@ use octo_core::common::path_helper::{PATH_BUDGET, POOL_BUDGET};
 use octo_core::common::{
     AlbumHook, Clock, Layout, LayoutKind, LayoutValues, PathHelper, RenderedName, SettleHooks, SongIdentity,
 };
+use octo_core::family::facts::FactKind;
+use octo_core::family::failure::{FailureKind, GateTarget};
+use octo_core::i18n::words::Words;
 use octo_core::models::domain::Song;
 use octo_core::settings::{FolderStructure, LibraryAction, SettingsStore};
 use parking_lot::{Mutex, RwLock};
@@ -370,16 +373,35 @@ pub enum NotMarked {
 }
 
 impl PoolError {
-    /// What a member reads about it: plain words, never a path inside the server.
-    pub fn for_member(&self) -> &str {
+    /// What a member reads about it, as the kind a request keeps: plain words, never a path
+    /// inside the server.
+    pub fn for_member(&self) -> FailureKind {
         match self {
-            PoolError::NotMember(_) => "Only family members have their own library.",
-            PoolError::NotInPool(_) => "That copy is no longer in the family library.",
-            PoolError::GateClosed { line, .. } => line.as_str(),
-            PoolError::GateCancelled => "Octo could not finish placing the song.",
-            PoolError::Io(_) => "Octo could not put the song in your library. Try again later.",
+            PoolError::NotMember(_) => FailureKind::NotMember,
+            PoolError::NotInPool(_) => FailureKind::NotInPool,
+            PoolError::GateClosed { target, .. } => FailureKind::GateClosed {
+                target: gate_target(*target),
+            },
+            PoolError::GateCancelled => FailureKind::GateCancelled,
+            PoolError::Io(_) => FailureKind::PoolIo,
         }
     }
+}
+
+/// The folder a closed gate names, as a request's failure names it.
+pub fn gate_target(target: Target) -> GateTarget {
+    match target {
+        Target::MusicRoot => GateTarget::Music,
+        Target::Pool => GateTarget::Pool,
+    }
+}
+
+/// What a person reads when a closed gate keeps something from happening.
+pub fn gate_closed_words(target: Target) -> Words {
+    FailureKind::GateClosed {
+        target: gate_target(target),
+    }
+    .words()
 }
 
 /// How many songs had a link a finished scan did not show, and a copy in its place that

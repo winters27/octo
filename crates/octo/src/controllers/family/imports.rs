@@ -6,14 +6,16 @@ use axum::body::Bytes;
 use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::Response;
+use octo_core::i18n::Lang;
+use octo_core::i18n::words::Words;
+use octo_core::key;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{Web, body_as, ok, refusal};
+use super::{Web, answer_in};
 use crate::app::AppState;
 use crate::services::family::Member;
 use crate::services::family::family_service::Actor;
-use crate::services::family::rules::IMPORTS_OFF;
 use crate::services::imports::ImportActionResult;
 use crate::services::imports::import_file_reader::ImportFileReader;
 
@@ -24,19 +26,19 @@ pub const FILE_BODY: usize = ImportFileReader::MAX_BYTES as usize + 64 * 1024;
 async fn importer(state: &AppState, web: &Web) -> Result<(Actor, Member), Response> {
     let (signed, member) = web.member(state).await?;
     if !member.abilities().import_playlists {
-        return Err(refusal(StatusCode::FORBIDDEN, IMPORTS_OFF));
+        return Err(web.refuse(StatusCode::FORBIDDEN, Words::new(key!("imports.off_for_account"))));
     }
     Ok((signed.actor, member))
 }
 
-/// An import's result: 200 when it worked, 400 with its words when it did not.
-fn result(result: &ImportActionResult) -> Response {
+/// An import's result in `lang`: 200 when it worked, 400 with its words when it did not.
+fn result(lang: Lang, result: &ImportActionResult) -> Response {
     let status = if result.ok {
         StatusCode::OK
     } else {
         StatusCode::BAD_REQUEST
     };
-    super::answer(status, &json!(result))
+    answer_in(lang, status, &result.json(lang))
 }
 
 /// `GET /api/family/me/imports`: the export services, whether downloads wait for approval,
@@ -46,9 +48,9 @@ pub async fn my_imports(State(state): State<AppState>, web: Web) -> Response {
         Ok(found) => found,
         Err(res) => return res,
     };
-    let overview = state.imports.overview(&actor.user);
-    let services = state.imports.services();
-    ok(&json!({
+    let overview = state.imports.overview(&actor.user, web.lang);
+    let services = state.imports.services(web.lang);
+    web.ok(&json!({
         "services": services.services,
         "approval": overview.approval,
         "lists": overview.lists,
@@ -71,27 +73,31 @@ pub async fn import_text(State(state): State<AppState>, web: Web, body: Bytes) -
         Ok(found) => found,
         Err(res) => return res,
     };
-    let request: TextBody = match body_as(&body) {
+    let request: TextBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
+    let lang = web.lang;
     if request.text.trim().is_empty() {
-        return result(&ImportActionResult::failed("Paste a list first."));
+        return result(
+            lang,
+            &ImportActionResult::failed(Words::new(key!("imports.web.paste_first"))),
+        );
     }
     let imports = state.imports.clone();
     let user = actor.user;
     // Not tied to the request: a closed tab must not leave a list half matched.
     match tokio::spawn(async move {
         imports
-            .add_text(&user, request.name.as_deref(), &request.text)
+            .add_text(&user, request.name.as_deref(), &request.text, lang)
             .await
     })
     .await
     {
-        Ok(done) => result(&done),
-        Err(_) => refusal(
+        Ok(done) => result(lang, &done),
+        Err(_) => web.refuse(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "Octo could not read that list.",
+            Words::new(key!("imports.web.list_unreadable")),
         ),
     }
 }
@@ -102,7 +108,19 @@ pub async fn import_file(State(state): State<AppState>, web: Web, request: Reque
         Ok(found) => found,
         Err(res) => return res,
     };
-    let choose = || result(&ImportActionResult::failed("Choose a file first."));
+    let lang = web.lang;
+    let choose = || {
+        result(
+            lang,
+            &ImportActionResult::failed(Words::new(key!("imports.web.choose_file"))),
+        )
+    };
+    let broken = || {
+        web.refuse(
+            StatusCode::BAD_REQUEST,
+            Words::new(key!("imports.web.file_broken")),
+        )
+    };
     let multipart = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -125,12 +143,7 @@ pub async fn import_file(State(state): State<AppState>, web: Web, request: Reque
         let field = match form.next_field().await {
             Ok(Some(field)) => field,
             Ok(None) => break,
-            Err(_) => {
-                return refusal(
-                    StatusCode::BAD_REQUEST,
-                    "That file did not arrive whole. Files up to 64 MB work; try again.",
-                );
-            }
+            Err(_) => return broken(),
         };
         if found.is_some() || !field.name().is_some_and(|n| n.eq_ignore_ascii_case("file")) {
             continue;
@@ -139,13 +152,12 @@ pub async fn import_file(State(state): State<AppState>, web: Web, request: Reque
             .file_name()
             .map(str::trim)
             .filter(|n| !n.is_empty())
-            .unwrap_or("Imported list")
-            .to_string();
-        let Ok(bytes) = field.bytes().await else {
-            return refusal(
-                StatusCode::BAD_REQUEST,
-                "That file did not arrive whole. Files up to 64 MB work; try again.",
+            .map_or_else(
+                || Words::new(key!("imports.web.imported_list")).render(lang),
+                str::to_string,
             );
+        let Ok(bytes) = field.bytes().await else {
+            return broken();
         };
         found = Some((name, bytes.to_vec()));
     }
@@ -154,11 +166,11 @@ pub async fn import_file(State(state): State<AppState>, web: Web, request: Reque
     };
     let imports = state.imports.clone();
     let user = actor.user;
-    match tokio::spawn(async move { imports.add_file(&user, &name, &bytes).await }).await {
-        Ok(done) => result(&done),
-        Err(_) => refusal(
+    match tokio::spawn(async move { imports.add_file(&user, &name, &bytes, lang).await }).await {
+        Ok(done) => result(lang, &done),
+        Err(_) => web.refuse(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "Octo could not read that file.",
+            Words::new(key!("imports.file.unreadable")),
         ),
     }
 }
@@ -196,11 +208,14 @@ pub async fn keep_all(State(state): State<AppState>, web: Web, body: Bytes) -> R
         Ok(found) => found,
         Err(res) => return res,
     };
-    let request: OnBody = match body_as(&body) {
+    let request: OnBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
-    result(&state.imports.set_get_missing_all(&actor.user, request.on))
+    result(
+        web.lang,
+        &state.imports.set_get_missing_all(&actor.user, request.on),
+    )
 }
 
 /// `POST /api/family/me/imports/pause {paused}`: pause or resume keeping their copies.
@@ -209,18 +224,18 @@ pub async fn pause(State(state): State<AppState>, web: Web, body: Bytes) -> Resp
         Ok(found) => found,
         Err(res) => return res,
     };
-    let request: PausedBody = match body_as(&body) {
+    let request: PausedBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
-    result(&state.imports.pause(&actor.user, request.paused))
+    result(web.lang, &state.imports.pause(&actor.user, request.paused))
 }
 
 /// `POST /api/family/me/imports/stream`: every list of theirs plays its songs not on this
 /// server from the web.
 pub async fn stream_all(State(state): State<AppState>, web: Web) -> Response {
     match importer(&state, &web).await {
-        Ok((actor, _)) => result(&state.imports.stream_all(&actor.user)),
+        Ok((actor, _)) => result(web.lang, &state.imports.stream_all(&actor.user)),
         Err(res) => res,
     }
 }
@@ -236,11 +251,14 @@ pub async fn stream_list(
         Ok(found) => found,
         Err(res) => return res,
     };
-    let request: OnBody = match body_as(&body) {
+    let request: OnBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
-    result(&state.imports.set_streaming(&actor.user, &id, request.on))
+    result(
+        web.lang,
+        &state.imports.set_streaming(&actor.user, &id, request.on),
+    )
 }
 
 /// `POST /api/family/me/imports/{id}/get-missing {on}`: keep copies of one list's songs not on
@@ -255,9 +273,12 @@ pub async fn keep_list(
         Ok(found) => found,
         Err(res) => return res,
     };
-    let request: OnBody = match body_as(&body) {
+    let request: OnBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
-    result(&state.imports.set_get_missing(&actor.user, &id, request.on))
+    result(
+        web.lang,
+        &state.imports.set_get_missing(&actor.user, &id, request.on),
+    )
 }

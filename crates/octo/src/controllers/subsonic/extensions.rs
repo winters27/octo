@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use indexmap::IndexMap;
 use octo_core::common::dotnet::{self, is_blank};
+use octo_core::i18n::Lang;
 use octo_core::settings::LibraryAction;
 use octo_subsonic::subsonic_response_builder::{
     CHECK_VERSION_ACTION, COVER_ACTION, COVER_SWAP_ACTION, EDIT_ACTIONS, JOIN_ALBUM_ACTION, LOOKUP_ACTION,
@@ -710,14 +711,18 @@ async fn member_library_action(state: &AppState, user: &str, id: &str, action: &
                     REMOVE_ACTION,
                 )
                 .into_response(),
-            Err(e) => builder.create_error(FORMAT, e.code, &e.message).into_response(),
+            Err(e) => builder
+                .create_error(FORMAT, e.code, &e.to_string())
+                .into_response(),
         };
     }
     if dotnet::eq_ignore_case(action, UPGRADE_ACTION) {
         if let crate::services::family::WriteDecision::Refuse { message, .. } =
             state.family_write_gate.decide(Some(user))
         {
-            return builder.create_error(FORMAT, 50, &message).into_response();
+            return builder
+                .create_error(FORMAT, 50, &message.render(Lang::En))
+                .into_response();
         }
         return match state
             .family_request_service
@@ -739,7 +744,9 @@ async fn member_library_action(state: &AppState, user: &str, id: &str, action: &
                     UPGRADE_ACTION,
                 )
                 .into_response(),
-            Err(e) => builder.create_error(FORMAT, e.code, &e.message).into_response(),
+            Err(e) => builder
+                .create_error(FORMAT, e.code, &e.to_string())
+                .into_response(),
         };
     }
     builder

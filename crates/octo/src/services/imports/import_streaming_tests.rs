@@ -88,7 +88,7 @@ fn row_counts_actual_imported_entries_including_duplicates_not_unread_source_tra
     let mut list = snapshot();
     list.total = 999;
     list.tracks.push(list.tracks[0].clone());
-    let fields = playlist_fields(&list);
+    let fields = playlist_fields(&list, Lang::En);
     assert_eq!(fields["songCount"], 2);
     assert_eq!(fields["duration"], 758);
     assert_eq!(fields["public"], false);
@@ -223,7 +223,27 @@ fn a_rows_album_and_artist_are_the_ones_its_served_row_would_mint_and_the_import
 #[test]
 fn the_playlist_says_in_plain_words_where_its_songs_play_from() {
     assert_eq!(
-        playlist_fields(&snapshot())["comment"],
+        playlist_fields(&snapshot(), Lang::En)["comment"],
         "Imported list. Songs not on this server play from the web."
     );
+}
+
+/// A Russian reader reads the description in Russian, with nothing else of the row changed.
+/// Fails without: `import_streaming.rs`.
+#[test]
+fn the_playlist_description_is_in_the_readers_language() {
+    let english = playlist_fields(&snapshot(), Lang::En);
+    let russian = playlist_fields(&snapshot(), Lang::Ru);
+    let comment = russian["comment"].as_str().expect("a comment").to_string();
+    assert_ne!(Value::String(comment.clone()), english["comment"]);
+    assert_eq!(
+        octo_core::i18n::latin_left(&comment, &octo_core::i18n::brands()),
+        None,
+        "{comment}"
+    );
+    let without = |mut fields: Map<String, Value>| {
+        fields.remove("comment");
+        fields
+    };
+    assert_eq!(without(russian), without(english));
 }

@@ -12,6 +12,9 @@ use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::Response;
 use axum::routing::{get, post};
 use octo_core::common::dotnet::{eq_ignore_case, to_lower_invariant};
+use octo_core::i18n::Lang;
+use octo_core::i18n::words::Words;
+use octo_core::key;
 use serde::Deserialize;
 use serde_json::json;
 use tracing::info;
@@ -124,7 +127,7 @@ fn note_import_for(admin: &str, user: &str) {
     }
 }
 
-/// `result.Ok ? Ok(result) : BadRequest(result)`.
+/// `result.Ok ? Ok(result) : BadRequest(result)`, in the dashboard's English.
 fn answer(result: &ImportActionResult) -> Response {
     object_result(
         if result.ok {
@@ -132,7 +135,7 @@ fn answer(result: &ImportActionResult) -> Response {
         } else {
             StatusCode::BAD_REQUEST
         },
-        result,
+        &result.json(Lang::En),
     )
 }
 
@@ -266,7 +269,7 @@ async fn overview(State(state): State<AppState>, headers: HeaderMap, uri: Uri) -
         Ok(people) => people,
         Err(refused) => return refused,
     };
-    let mut overview = serde_json::to_value(state.imports.overview(&user)).unwrap_or_default();
+    let mut overview = serde_json::to_value(state.imports.overview(&user, Lang::En)).unwrap_or_default();
     // An import's songs wait their turn on Octo's own AcoustID application key: the card says at
     // what pace.
     if state.acoust_id.bulk_on_built_in_key()
@@ -331,7 +334,7 @@ async fn list(
         Ok(people) => people,
         Err(refused) => return refused,
     };
-    match state.imports.detail(&user, &id) {
+    match state.imports.detail(&user, &id, Lang::En) {
         Some(detail) => ok(&detail),
         None => error_json(StatusCode::NOT_FOUND, "There is no such list."),
     }
@@ -375,7 +378,10 @@ async fn file(State(state): State<AppState>, request: Request) -> AppResult {
         Ok(people) => people,
         Err(refused) => return Ok(refused),
     };
-    let choose = || answer(&ImportActionResult::failed("Choose a file first."));
+    let choose = || {
+        let words = Words::new(key!("imports.web.choose_file"));
+        answer(&ImportActionResult::failed(words))
+    };
     if content_type.is_none() {
         return Ok(choose());
     }
@@ -408,7 +414,7 @@ async fn file(State(state): State<AppState>, request: Request) -> AppResult {
     };
     note_import_for(&admin, &user);
     let imports = state.imports.clone();
-    let result = tokio::spawn(async move { imports.add_file(&user, &name, &bytes).await })
+    let result = tokio::spawn(async move { imports.add_file(&user, &name, &bytes, Lang::En).await })
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
     Ok(answer(&result))
@@ -427,12 +433,13 @@ async fn text(State(state): State<AppState>, request: Request) -> AppResult {
     };
     let text = request.text.unwrap_or_default();
     if text.trim().is_empty() {
-        return Ok(answer(&ImportActionResult::failed("Paste a list first.")));
+        let words = Words::new(key!("imports.web.paste_first"));
+        return Ok(answer(&ImportActionResult::failed(words)));
     }
     note_import_for(&admin, &user);
     let imports = state.imports.clone();
     let name = request.name;
-    let result = tokio::spawn(async move { imports.add_text(&user, name.as_deref(), &text).await })
+    let result = tokio::spawn(async move { imports.add_text(&user, name.as_deref(), &text, Lang::En).await })
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
     Ok(answer(&result))
@@ -443,7 +450,7 @@ async fn services(State(state): State<AppState>, headers: HeaderMap, uri: Uri) -
     if let Err(refused) = whose(&state, &headers, &uri).await {
         return refused;
     }
-    ok(&state.imports.services())
+    ok(&state.imports.services(Lang::En))
 }
 
 async fn playlist(State(state): State<AppState>, Path(id): Path<String>, request: Request) -> AppResult {

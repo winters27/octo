@@ -12,12 +12,14 @@ use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use indexmap::IndexMap;
+use octo_core::i18n::words::Words;
 use octo_core::json::dom::Node;
+use octo_core::key;
 use serde::Deserialize;
 use serde_json::json;
-use tracing::info;
+use tracing::{info, warn};
 
-use super::{Web, body_as, ok, refusal};
+use super::{Web, ok};
 use crate::app::AppState;
 use crate::services::admin::SessionKind;
 use crate::services::family::public_address::{self, Reach};
@@ -34,16 +36,16 @@ pub async fn put_public_address(State(state): State<AppState>, web: Web, body: B
         Ok(signed) => signed,
         Err(res) => return res,
     };
-    let request: AddressBody = match body_as(&body) {
+    let request: AddressBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
     let url = match public_address::validate_address(request.url.as_deref().unwrap_or_default()) {
         Ok(url) => url,
-        Err(message) => return refusal(StatusCode::BAD_REQUEST, &message),
+        Err(words) => return web.refuse(StatusCode::BAD_REQUEST, words),
     };
-    if let Err(message) = save_public_url(&state, &url) {
-        return refusal(StatusCode::CONFLICT, &message);
+    if let Err(words) = save_public_url(&state, &url) {
+        return web.refuse(StatusCode::CONFLICT, words);
     }
     info!(
         "FAMILY outside address {} by {}",
@@ -54,23 +56,22 @@ pub async fn put_public_address(State(state): State<AppState>, web: Web, body: B
 }
 
 /// Writes `Server:PublicUrl` through the settings writer and makes it the running value.
-fn save_public_url(state: &AppState, url: &str) -> Result<(), String> {
+fn save_public_url(state: &AppState, url: &str) -> Result<(), Words> {
     if state.settings.settings_path().is_some() {
         let mut section = IndexMap::new();
         section.insert("PublicUrl".to_string(), Node::String(url.to_string()));
         let mut patch = IndexMap::new();
         patch.insert("Server".to_string(), Node::Object(section));
-        state
-            .settings_writer
-            .merge(&patch, &[])
-            .map_err(|e| format!("Octo could not save the address: {e}"))?;
+        state.settings_writer.merge(&patch, &[]).map_err(|e| {
+            warn!("FAMILY outside address not saved: {e}");
+            Words::new(key!("family.page.address.not_saved"))
+        })?;
         let _ = state.settings.reload_now();
         let now = public_address::public_url(state).unwrap_or_default();
         if now != url {
-            return Err(
-                "Server:PublicUrl is set in Octo's environment (SERVER__PUBLICURL), which wins over this page. Change it there."
-                    .to_string(),
-            );
+            return Err(Words::new(key!("family.page.address.set_in_environment"))
+                .arg("setting", "Server:PublicUrl")
+                .arg("variable", "SERVER__PUBLICURL"));
         }
     } else {
         // A store with no settings file (tests): the running value is all there is.
@@ -87,22 +88,30 @@ pub async fn check_public_address(State(state): State<AppState>, web: Web, body:
     if let Err(res) = web.owner(&state).await {
         return res;
     }
-    let request: AddressBody = match body_as(&body) {
+    let request: AddressBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
     let url = match request.url.as_deref().map(public_address::validate_address) {
         Some(Ok(url)) if !url.is_empty() => url,
-        Some(Err(message)) => return refusal(StatusCode::BAD_REQUEST, &message),
+        Some(Err(words)) => return web.refuse(StatusCode::BAD_REQUEST, words),
         _ => match public_address::public_url(&state) {
             Some(url) => url,
-            None => return refusal(StatusCode::BAD_REQUEST, "Save an outside address first."),
+            None => {
+                return web.refuse(
+                    StatusCode::BAD_REQUEST,
+                    Words::new(key!("family.page.address.save_first")),
+                );
+            }
         },
     };
     let reach = public_address::check(&state.http, &url, state.family.instance()).await;
-    ok(
-        &json!({ "url": url, "result": reach, "message": reach.message(), "reachable": reach == Reach::Reachable }),
-    )
+    web.ok(&json!({
+        "url": url,
+        "result": reach,
+        "message": reach.message().render(web.lang),
+        "reachable": reach == Reach::Reachable,
+    }))
 }
 
 /// `GET /family/hello`: this running Octo's id, for the reachability check. Open to anyone,
@@ -123,14 +132,14 @@ pub struct HandoffBody {
 /// `POST /api/family/handoff` `{token}`: the dashboard's admin, signed in here with the
 /// single-use token the dashboard made (`POST /api/admin/family/open`).
 pub async fn handoff(State(state): State<AppState>, web: Web, body: Bytes) -> Response {
-    let request: HandoffBody = match body_as(&body) {
+    let request: HandoffBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
     let Some(user) = state.family.take_handoff(&request.token) else {
-        return refusal(
+        return web.refuse(
             StatusCode::UNAUTHORIZED,
-            "This sign-in link has run out. Sign in here, or open Family from the dashboard again.",
+            Words::new(key!("family.page.address.handoff_expired")),
         );
     };
     let token = state

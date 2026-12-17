@@ -18,8 +18,9 @@
   // that long.
   const RANGES = [7, 30, 90];
   const YEAR = 365;
-  const rangeLabel = (n) => (n === YEAR ? '1 year' : `${n} days`);
-  const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  const rangeLabel = (n) => (n === YEAR ? say('shared.listening.range_year') : sayCount('shared.listening.range_days', n));
+  const WEEK = ['shared.listening.weekdays.mon', 'shared.listening.weekdays.tue', 'shared.listening.weekdays.wed', 'shared.listening.weekdays.thu', 'shared.listening.weekdays.fri', 'shared.listening.weekdays.sat', 'shared.listening.weekdays.sun'];
+  const weekdays = () => WEEK.map((_, i) => new Intl.DateTimeFormat(lang(), { weekday: 'short', timeZone: 'UTC' }).format(Date.UTC(2024, 0, 1 + i)));
   const GENRE_SHADES = [1, 0.78, 0.6, 0.46, 0.36, 0.28, 0.22];
   const LIGHTS = ['--amb-1', '--amb-2', '--amb-3', '--accent-rgb'];
 
@@ -39,13 +40,23 @@
 
   const reduced = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const fmt1 = (n) => n.toLocaleString('en-US', { maximumFractionDigits: 1, minimumFractionDigits: n < 100 ? 1 : 0 });
-  const fmt0 = (n) => Math.round(n).toLocaleString('en-US');
-  const plural = (n, one, many) => `${fmt0(n)} ${Math.round(n) === 1 ? one : many}`;
+  const fmt1 = (n) => n.toLocaleString(lang(), { maximumFractionDigits: 1, minimumFractionDigits: n < 100 ? 1 : 0 });
+  const fmt0 = (n) => Math.round(n).toLocaleString(lang());
+  const plays = (n) => sayCount('shared.listening.plays', Math.round(n));
   const dayOf = (iso) => new Date(`${iso}T12:00:00`);
-  const shortDate = (d) => d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-  const hourLabel = (h) => (h === 0 ? '12 AM' : h === 12 ? '12 PM' : h < 12 ? `${h} AM` : `${h - 12} PM`);
-  const minutesText = (m) => (m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`);
+  const shortDate = (d) => d.toLocaleDateString(lang(), { month: 'short', day: 'numeric' });
+  const hourAt = (h) => Date.UTC(2024, 0, 1, h);
+  const hourLabel = (h) => {
+    const hour = new Intl.DateTimeFormat(lang(), { hour: 'numeric', timeZone: 'UTC' });
+    if (/^h1[12]$/.test(hour.resolvedOptions().hourCycle)) return hour.format(hourAt(h));
+    return new Intl.DateTimeFormat(lang(), { hour: '2-digit', minute: '2-digit', timeZone: 'UTC' }).format(hourAt(h));
+  };
+  const axisHour = (h) => new Intl.DateTimeFormat(lang(), { hour: 'numeric', timeZone: 'UTC' }).formatToParts(hourAt(h))
+    .map((p) => (p.type === 'hour' ? p.value : p.type === 'dayPeriod' ? p.value.charAt(0).toLowerCase() : ''))
+    .join('');
+  const minutesText = (m) => (m >= 60
+    ? say('shared.listening.hours_minutes', { hours: Math.floor(m / 60), minutes: m % 60 })
+    : say('shared.listening.minutes', { minutes: m }));
 
   function storedRange() {
     try {
@@ -123,15 +134,138 @@
   }
 
   // What the page says when Octo gave no answer at all.
-  const NO_ANSWER_WORDS = "Octo didn't answer. Check that it's running, then try again.";
+  const NO_ANSWER_WORDS = 'shared.listening.no_answer';
+
+  const WORDS = {
+    strings: {
+      'shared.listening.title': 'Listening',
+      'shared.listening.range_year': '1 year',
+      'shared.listening.no_answer': "Octo didn't answer. Check that it's running, then try again.",
+      'shared.listening.recording_off_here': 'Recording is off on this server, so new plays are not kept.',
+      'shared.listening.recording_off': "Recording is off, so new plays aren't kept.",
+      'shared.listening.turn_on': 'Turn on recording',
+      'shared.listening.whose': 'Whose listening',
+      'shared.listening.time_range': 'Time range',
+      'shared.listening.everyone': 'Everyone',
+      'shared.listening.lede_person': "{name}'s listening on this server.",
+      'shared.listening.lede_own': 'Your listening on this server.',
+      'shared.listening.lede_all': 'What everyone on this server has been playing.',
+      'shared.listening.people': 'People',
+      'shared.listening.people_sub': 'Everyone who listens through this server. Open a person to see their own page.',
+      'shared.listening.loading': 'Loading listening',
+      'shared.listening.over_time': 'Listening over time',
+      'shared.listening.over_time_sub': 'Hours per day.',
+      'shared.listening.highlights': 'Highlights',
+      'shared.listening.highlights_sub': 'The moments that stood out.',
+      'shared.listening.when_people': 'When people listen',
+      'shared.listening.when_you': 'When you listen',
+      'shared.listening.top_artists': 'Top artists',
+      'shared.listening.top_songs': 'Top songs',
+      'shared.listening.by_plays': 'By plays.',
+      'shared.listening.hidden': 'Listening is hidden',
+      'shared.listening.sign_in': 'Sign in to see listening.',
+      'shared.listening.not_loaded': "Listening didn't load",
+      'shared.listening.try_again': 'Try again',
+      'shared.listening.still_here_person': "{name}'s listening is still here; a longer range shows it.",
+      'shared.listening.still_here_own': 'Your listening is still here; a longer range shows it.',
+      'shared.listening.still_here_all': 'Earlier listening is still here; a longer range shows it.',
+      'shared.listening.show_year': 'Show the last year',
+      'shared.listening.none_person': "{name} hasn't played anything yet",
+      'shared.listening.none_own': 'Your listening will show up here',
+      'shared.listening.none_all': 'Listening will show up here',
+      'shared.listening.fills_person': 'Once {name} plays songs through this server, this page fills in.',
+      'shared.listening.fills_own': 'Once you play songs through Octo, this page fills in with what you played and when.',
+      'shared.listening.fills_all': 'Once people play songs through this server, this page fills in with what everyone played and when.',
+      'shared.listening.list_hours': 'Hours listened',
+      'shared.listening.list_top': 'Top artists and songs',
+      'shared.listening.genres': 'Genres',
+      'shared.listening.list_week': 'Your week',
+      'shared.listening.longest_session': 'Longest session',
+      'shared.listening.apps': 'Apps and devices',
+      'shared.listening.internet_radio': 'Internet radio',
+      'shared.listening.summary': 'Summary',
+      'shared.listening.unit_hours': 'hours',
+      'shared.listening.fact_plays': 'plays',
+      'shared.listening.fact_songs': 'different songs',
+      'shared.listening.fact_artists': 'artists',
+      'shared.listening.most_played': 'Most played',
+      'shared.listening.less': 'Less',
+      'shared.listening.more': 'More',
+      'shared.listening.genres_sub': 'Share of listening time.',
+      'shared.listening.apps_sub': 'Where the music played.',
+      'shared.listening.open_person': 'Open {name}',
+      'shared.listening.mostly': 'mostly {genre}',
+      'shared.listening.hours_short': '{hours} h',
+      'shared.listening.minutes': '{minutes} min',
+      'shared.listening.hours_minutes': '{hours} h {minutes} min',
+      'shared.listening.from_library': 'from the library',
+      'shared.listening.from_your_library': 'from your library',
+      'shared.listening.since': 'Listening on record since {date}',
+      'shared.listening.on_record': 'Listening on record',
+      'shared.listening.new': 'New',
+      'shared.listening.cover': '{title} cover',
+      'shared.listening.tick': '{hours}h',
+      'shared.listening.chart_label': 'Hours listened per day, the most {hours} hours on {date}',
+      'shared.listening.no_sessions': 'No sessions yet',
+      'shared.listening.session_rule': 'Plays less than 20 minutes apart make a session',
+      'shared.listening.best_streak': 'Best streak',
+      'shared.listening.streak_now': '{now} now',
+      'shared.listening.hearted': 'Hearted while playing',
+      'shared.listening.now_your_top': 'now your top song',
+      'shared.listening.now_the_top': 'now the top song',
+      'shared.listening.hearts_own': 'Songs you heart while they play show up here',
+      'shared.listening.hearts_all': 'Songs hearted while they play show up here',
+      'shared.listening.heat_cell': '{day} {hour} · {minutes} min',
+      'shared.listening.heat_sub_utc': 'Minutes played in each hour of the week, in UTC.',
+      'shared.listening.heat_sub_zone': 'Minutes played in each hour of the week, {zone} time.',
+      'shared.listening.busiest': 'Busiest hour:',
+      'shared.listening.busiest_when': '{days} around {hour}',
+      'shared.listening.weekdays.mon': 'Mons',
+      'shared.listening.weekdays.tue': 'Tues',
+      'shared.listening.weekdays.wed': 'Weds',
+      'shared.listening.weekdays.thu': 'Thus',
+      'shared.listening.weekdays.fri': 'Fris',
+      'shared.listening.weekdays.sat': 'Sats',
+      'shared.listening.weekdays.sun': 'Suns',
+      'shared.listening.no_busiest': 'No busiest hour yet',
+      'shared.listening.outside': 'Outside',
+      'shared.listening.none_yet': 'None yet',
+      'shared.listening.share_time': '{percent}% of the time',
+      'shared.listening.untagged': "{hours} h of songs have no genre at all, from the song, its album or its artist, so they aren't counted here.",
+    },
+    plurals: {
+      'shared.listening.range_days': { one: '{count} day', other: '{count} days' },
+      'shared.listening.kept_days': { one: 'Plays are kept on this server for {count} day.', other: 'Plays are kept on this server for {count} days.' },
+      'shared.listening.nothing_days': { one: 'Nothing played in the last {count} day', other: 'Nothing played in the last {count} days' },
+      'shared.listening.show_days': { one: 'Show {count} day', other: 'Show {count} days' },
+      'shared.listening.last_days': { one: 'Last {count} day', other: 'Last {count} days' },
+      'shared.listening.vs_before': { one: 'vs the {count} day before ({hours} h)', other: 'vs the {count} days before ({hours} h)' },
+      'shared.listening.plays': { one: '{count} play', other: '{count} plays' },
+      'shared.listening.streak': { one: '{count} day', other: '{count} days in a row' },
+      'shared.listening.no_hearts': { one: 'No hearts in {count} day', other: 'No hearts in {count} days' },
+    },
+  };
+
+  const loader = () => (typeof window !== 'undefined' && window.OctoI18n) || null;
+  const lang = () => (loader() ? loader().lang : 'en');
+  const fillIn = (template, values) => String(template).replace(/\{([A-Za-z0-9_]+)\}/g, (all, name) => {
+    if (!Object.prototype.hasOwnProperty.call(values, name)) return all;
+    return typeof values[name] === 'number' ? new Intl.NumberFormat('en').format(values[name]) : String(values[name]);
+  });
+  const say = (key, args) => (loader() ? loader().t(key, args) : fillIn(WORDS.strings[key], args || {}));
+  const sayCount = (key, n, args) => {
+    if (loader()) return loader().plural(key, n, args);
+    const forms = WORDS.plurals[key];
+    return fillIn(forms[new Intl.PluralRules('en').select(n)] || forms.other, Object.assign({}, args || {}, { count: n }));
+  };
 
   // The line about recording. While it is on, how long plays are kept. While it is off, the family
   // page says so in its own words; a page that can turn recording on (the dashboard) says it
   // shortly and offers the button, with room for a sentence when the turn-on did not work.
   function recordingNote(d, canTurnOn) {
-    if (d.recording) return `<p class="ls-note">${esc(`Plays are kept on this server for ${d.keepDays || 90} days.`)}</p>`;
-    if (!canTurnOn) return '<p class="ls-note">Recording is off on this server, so new plays are not kept.</p>';
-    return `<p class="ls-note">${esc("Recording is off, so new plays aren't kept.")} <button type="button" class="btn ls-turn-on">Turn on recording</button><span class="ls-turn-on-error" role="alert"></span></p>`;
+    if (d.recording) return `<p class="ls-note">${esc(sayCount('shared.listening.kept_days', d.keepDays || 90))}</p>`;
+    if (!canTurnOn) return `<p class="ls-note">${esc(say('shared.listening.recording_off_here'))}</p>`;
+    return `<p class="ls-note">${esc(say('shared.listening.recording_off'))} <button type="button" class="btn ls-turn-on">${esc(say('shared.listening.turn_on'))}</button><span class="ls-turn-on-error" role="alert"></span></p>`;
   }
 
   // Runs the page's turn-on for a pressed button. `true` means recording is on and the page reads
@@ -141,15 +275,16 @@
     button.disabled = true;
     if (said) said.textContent = '';
     let result;
-    try { result = await run(); } catch { result = NO_ANSWER_WORDS; }
+    try { result = await run(); } catch { result = say(NO_ANSWER_WORDS); }
     if (result === true) return true;
     button.disabled = false;
-    if (said) said.textContent = typeof result === 'string' && result ? result : NO_ANSWER_WORDS;
+    if (said) said.textContent = typeof result === 'string' && result ? result : say(NO_ANSWER_WORDS);
     return false;
   }
 
   function mount(container, options) {
-    const o = Object.assign({ canSeeEveryone: false, title: 'Listening' }, options || {});
+    const NO_ANSWER_WORDS = say('shared.listening.no_answer');
+    const o = Object.assign({ canSeeEveryone: false, title: say('shared.listening.title') }, options || {});
     const uid = `ls${Math.random().toString(36).slice(2, 8)}`;
     const state = { days: RANGES.includes(o.days) || o.days === YEAR ? o.days : storedRange(), ranges: RANGES, who: o.user || null, data: null, people: [], layout: null, seq: 0, chart: 0, top: null, palette: null, paused: false };
     const shown = new Map();
@@ -163,8 +298,8 @@
         <span class="page-icon" aria-hidden="true">${svg('headphones', 'icon')}</span>
         <div class="ls-words"><h1 tabindex="-1">${esc(o.title)}</h1><p class="ls-lede"></p></div>
         <div class="ls-controls">
-          <div class="seg ls-who" role="group" aria-label="Whose listening" hidden><span class="seg-thumb"></span></div>
-          <div class="seg ls-range" role="group" aria-label="Time range"><span class="seg-thumb"></span></div>
+          <div class="seg ls-who" role="group" aria-label="${esc(say('shared.listening.whose'))}" hidden><span class="seg-thumb"></span></div>
+          <div class="seg ls-range" role="group" aria-label="${esc(say('shared.listening.time_range'))}"><span class="seg-thumb"></span></div>
         </div>
       </header>
       <div class="ls-body"></div>`;
@@ -241,7 +376,7 @@
       whoSeg.hidden = !list.length;
       if (!list.length) return;
       whoSeg.innerHTML = `<span class="seg-thumb"></span>
-        <button type="button" data-who="" aria-pressed="${!state.who}">Everyone</button>
+        <button type="button" data-who="" aria-pressed="${!state.who}">${esc(say('shared.listening.everyone'))}</button>
         ${list.map((n) => `<button type="button" data-who="${esc(n)}" aria-pressed="${state.who === n}">${esc(n)}</button>`).join('')}`;
       placeThumb(whoSeg);
     }
@@ -249,8 +384,8 @@
       const own = !o.canSeeEveryone;
       $('h1').textContent = state.who || o.title;
       $('.ls-lede').textContent = state.who
-        ? `${state.who}'s listening on this server.`
-        : own ? 'Your listening on this server.' : 'What everyone on this server has been playing.';
+        ? say('shared.listening.lede_person', { name: state.who })
+        : say(own ? 'shared.listening.lede_own' : 'shared.listening.lede_all');
     }
 
     // Numbers tween from what is shown to the new value.
@@ -279,26 +414,26 @@
       const rowsSk = `<div class="ls-rows">${Array.from({ length: 6 }, () => `<div class="ls-sk-row">${sk('16px', 12)}${sk('48px', 48, 'border-radius:9px')}<div>${sk('60%', 12)}${sk('35%', 10, 'margin-top:8px')}</div></div>`).join('')}</div>`;
       const wide = body.clientWidth || 900;
       const chartWidth = (window.innerWidth <= 900 ? wide : (wide * 8) / 12) - 44;
-      const heat = `<div class="ls-heat"><span></span>${Array.from({ length: 24 }, (_, h) => `<span class="ls-h">${h % 6 === 0 ? (h === 0 ? '12a' : h === 12 ? '12p' : h < 12 ? `${h}a` : `${h - 12}p`) : ''}</span>`).join('')}
-        ${DAYS.map((d) => `<span class="ls-d">${d}</span>${'<span class="ls-c" style="--a:.04;animation:none"></span>'.repeat(24)}`).join('')}</div>
+      const heat = `<div class="ls-heat"><span></span>${Array.from({ length: 24 }, (_, h) => `<span class="ls-h">${h % 6 === 0 ? esc(axisHour(h)) : ''}</span>`).join('')}
+        ${weekdays().map((d) => `<span class="ls-d">${esc(d)}</span>${'<span class="ls-c" style="--a:.04;animation:none"></span>'.repeat(24)}`).join('')}</div>
         <div class="ls-heat-foot">${sk('180px', 14)}</div>`;
       const people = o.canSeeEveryone && !state.who && state.people.length !== 1
-        ? `<section class="ls-panel">${head('People', 'Everyone who listens through this server. Open a person to see their own page.')}
+        ? `<section class="ls-panel">${head(say('shared.listening.people'), say('shared.listening.people_sub'))}
             <div class="ls-people">${[0, 1, 2].map(() => sk('100%', 88, 'border-radius:16px')).join('')}</div></section>`
         : '';
       body.innerHTML = `${people}
-        <section class="ls-panel ls-hero" aria-busy="true" aria-label="Loading listening">
+        <section class="ls-panel ls-hero" aria-busy="true" aria-label="${esc(say('shared.listening.loading'))}">
           <div>${sk('110px', 12)}${sk('220px', 88, 'margin:6px 0 4px;border-radius:14px')}${sk('240px', 22)}
             <div class="ls-facts">${sk('64px', 48)}${sk('80px', 48)}${sk('64px', 48)}${sk('90px', 48)}</div></div>
           <div class="ls-top">${sk('132px', 132, 'border-radius:16px')}<div>${sk('90px', 12)}${sk('120px', 22, 'margin-top:8px')}</div></div>
         </section>
         <div class="ls-grid">
-          <section class="ls-panel ls-span-8">${head('Listening over time', 'Hours per day.')}${sk('100%', chartHeight(chartWidth), 'border-radius:12px')}</section>
-          <section class="ls-panel ls-span-4">${head('Highlights', 'The moments that stood out.')}
+          <section class="ls-panel ls-span-8">${head(say('shared.listening.over_time'), say('shared.listening.over_time_sub'))}${sk('100%', chartHeight(chartWidth), 'border-radius:12px')}</section>
+          <section class="ls-panel ls-span-4">${head(say('shared.listening.highlights'), say('shared.listening.highlights_sub'))}
             <div class="ls-highlights">${[86, 66, 86].map((h) => sk('100%', h, 'border-radius:16px')).join('')}</div></section>
-          <section class="ls-panel ls-span-12">${head(o.canSeeEveryone ? 'When people listen' : 'When you listen')}${heat}</section>
-          <section class="ls-panel ls-span-6">${head('Top artists', 'By plays.')}${rowsSk}</section>
-          <section class="ls-panel ls-span-6">${head('Top songs', 'By plays.')}${rowsSk}</section>
+          <section class="ls-panel ls-span-12">${head(say(o.canSeeEveryone ? 'shared.listening.when_people' : 'shared.listening.when_you'))}${heat}</section>
+          <section class="ls-panel ls-span-6">${head(say('shared.listening.top_artists'), say('shared.listening.by_plays'))}${rowsSk}</section>
+          <section class="ls-panel ls-span-6">${head(say('shared.listening.top_songs'), say('shared.listening.by_plays'))}${rowsSk}</section>
         </div>`;
     }
 
@@ -308,7 +443,7 @@
       const t = new Date(iso);
       const date = { weekday: 'short', month: 'short', day: 'numeric' };
       const time = { hour: 'numeric', minute: '2-digit' };
-      const show = (at, timeZone) => `${at.toLocaleDateString('en-US', { ...date, timeZone })}, ${at.toLocaleTimeString('en-US', { ...time, timeZone })}`;
+      const show = (at, timeZone) => `${at.toLocaleDateString(lang(), { ...date, timeZone })}, ${at.toLocaleTimeString(lang(), { ...time, timeZone })}`;
       if (d.timeZoneName) {
         try { return show(t, d.timeZoneName); } catch { /* a zone this browser does not know */ }
       }
@@ -338,8 +473,8 @@
       body.innerHTML = `
         <section class="ls-panel ls-state ls-rise">
           <span class="ls-state-ic">${svg('headphones')}</span>
-          <h2>Listening is hidden</h2>
-          <p>${esc(message || 'Sign in to see listening.')}</p>
+          <h2>${esc(say('shared.listening.hidden'))}</h2>
+          <p>${esc(message || say('shared.listening.sign_in'))}</p>
         </section>`;
       applyPalette(null);
       state.top = null;
@@ -351,9 +486,9 @@
       body.innerHTML = `
         <section class="ls-panel ls-state ls-error ls-rise" role="alert">
           <span class="ls-state-ic">${svg('warning')}</span>
-          <h2>Listening didn't load</h2>
+          <h2>${esc(say('shared.listening.not_loaded'))}</h2>
           <p>${esc(message || NO_ANSWER_WORDS)}</p>
-          <button type="button" class="btn ls-retry">Try again</button>
+          <button type="button" class="btn ls-retry">${esc(say('shared.listening.try_again'))}</button>
         </section>`;
       body.querySelector('.ls-retry').addEventListener('click', () => load());
     }
@@ -366,17 +501,17 @@
       const onRecord = r.firstPlay != null;
       let title, text, action = '';
       if (onRecord) {
-        title = `Nothing played in the last ${r.days} days`;
-        text = `${someone ? `${someone}'s` : own ? 'Your' : 'Earlier'} listening is still here; a longer range shows it.`;
-        const longer = state.ranges.find((n) => n > r.days && !rangeSeg.querySelector(`[data-days="${n}"]`).hidden);
-        if (longer) action = `<button type="button" class="btn ls-longer" data-days="${longer}">Show ${longer === YEAR ? 'the last year' : `${longer} days`}</button>`;
-      } else {
-        title = someone ? `${someone} hasn't played anything yet` : own ? 'Your listening will show up here' : 'Listening will show up here';
+        title = sayCount('shared.listening.nothing_days', r.days);
         text = someone
-          ? `Once ${someone} plays songs through this server, this page fills in.`
-          : own
-            ? 'Once you play songs through Octo, this page fills in with what you played and when.'
-            : 'Once people play songs through this server, this page fills in with what everyone played and when.';
+          ? say('shared.listening.still_here_person', { name: someone })
+          : say(own ? 'shared.listening.still_here_own' : 'shared.listening.still_here_all');
+        const longer = state.ranges.find((n) => n > r.days && !rangeSeg.querySelector(`[data-days="${n}"]`).hidden);
+        if (longer) action = `<button type="button" class="btn ls-longer" data-days="${longer}">${esc(longer === YEAR ? say('shared.listening.show_year') : sayCount('shared.listening.show_days', longer))}</button>`;
+      } else {
+        title = someone ? say('shared.listening.none_person', { name: someone }) : say(own ? 'shared.listening.none_own' : 'shared.listening.none_all');
+        text = someone
+          ? say('shared.listening.fills_person', { name: someone })
+          : say(own ? 'shared.listening.fills_own' : 'shared.listening.fills_all');
       }
       const note = recordingNote(d, typeof o.turnOnRecording === 'function');
       body.innerHTML = `
@@ -384,7 +519,7 @@
           <span class="ls-state-ic">${svg('headphones')}</span>
           <h2>${esc(title)}</h2>
           <p>${esc(text)}</p>
-          ${onRecord ? '' : `<div class="ls-list"><span>Hours listened</span><span>Top artists and songs</span><span>Genres</span><span>Your week</span><span>Longest session</span><span>Apps and devices</span></div>`}
+          ${onRecord ? '' : `<div class="ls-list">${['shared.listening.list_hours', 'shared.listening.list_top', 'shared.listening.genres', 'shared.listening.list_week', 'shared.listening.longest_session', 'shared.listening.apps'].map((key) => `<span>${esc(say(key))}</span>`).join('')}</div>`}
           ${action}
           ${note}
         </section>`;
@@ -401,58 +536,58 @@
       state.top = null;
       body.innerHTML = `
         <section class="ls-panel ls-rise" style="--i:1" data-part="people" aria-labelledby="${uid}-people" hidden>
-          <h2 id="${uid}-people">People</h2>
-          <p class="ls-sub">Everyone who listens through this server. Open a person to see their own page.</p>
+          <h2 id="${uid}-people">${esc(say('shared.listening.people'))}</h2>
+          <p class="ls-sub">${esc(say('shared.listening.people_sub'))}</p>
           <div class="ls-people"></div>
         </section>
-        <section class="ls-panel ls-hero ls-rise" style="--i:2" aria-label="Summary">
+        <section class="ls-panel ls-hero ls-rise" style="--i:2" aria-label="${esc(say('shared.listening.summary'))}">
           <div>
             <div class="ls-eyebrow" data-part="eyebrow"></div>
-            <div class="ls-big"><span class="ls-num" data-part="hours">0</span><span class="ls-unit">hours</span></div>
+            <div class="ls-big"><span class="ls-num" data-part="hours">0</span><span class="ls-unit">${esc(say('shared.listening.unit_hours'))}</span></div>
             <div class="ls-delta" data-part="delta"></div>
             <div class="ls-facts">
-              <div class="ls-fact"><span class="ls-v" data-part="plays">0</span><span class="ls-k">plays</span></div>
-              <div class="ls-fact"><span class="ls-v" data-part="songs">0</span><span class="ls-k">different songs</span></div>
-              <div class="ls-fact"><span class="ls-v" data-part="artists">0</span><span class="ls-k">artists</span></div>
+              <div class="ls-fact"><span class="ls-v" data-part="plays">0</span><span class="ls-k">${esc(say('shared.listening.fact_plays'))}</span></div>
+              <div class="ls-fact"><span class="ls-v" data-part="songs">0</span><span class="ls-k">${esc(say('shared.listening.fact_songs'))}</span></div>
+              <div class="ls-fact"><span class="ls-v" data-part="artists">0</span><span class="ls-k">${esc(say('shared.listening.fact_artists'))}</span></div>
               <div class="ls-fact"><span class="ls-v" data-part="library">0%</span><span class="ls-k" data-part="library-k"></span></div>
             </div>
           </div>
           <div class="ls-top">
             <span class="ls-cover"><img data-part="top-img" alt=""></span>
-            <div class="ls-who"><span class="ls-k">Most played</span><span class="ls-n" data-part="top-name"></span><span class="ls-m" data-part="top-meta"></span></div>
+            <div class="ls-who"><span class="ls-k">${esc(say('shared.listening.most_played'))}</span><span class="ls-n" data-part="top-name"></span><span class="ls-m" data-part="top-meta"></span></div>
           </div>
         </section>
         <div class="ls-grid">
           <section class="ls-panel ls-span-8 ls-rise" style="--i:3" aria-labelledby="${uid}-time">
-            <h2 id="${uid}-time">Listening over time</h2>
-            <p class="ls-sub">Hours per day.</p>
+            <h2 id="${uid}-time">${esc(say('shared.listening.over_time'))}</h2>
+            <p class="ls-sub">${esc(say('shared.listening.over_time_sub'))}</p>
             <div class="ls-chart" data-part="chart"><div class="ls-tip"></div></div>
           </section>
           <section class="ls-panel ls-span-4 ls-rise" style="--i:4" aria-labelledby="${uid}-hl">
-            <h2 id="${uid}-hl">Highlights</h2>
-            <p class="ls-sub">The moments that stood out.</p>
+            <h2 id="${uid}-hl">${esc(say('shared.listening.highlights'))}</h2>
+            <p class="ls-sub">${esc(say('shared.listening.highlights_sub'))}</p>
             <div class="ls-highlights" data-part="highlights"></div>
           </section>
           <section class="ls-panel ls-span-12 ls-rise" style="--i:5" aria-labelledby="${uid}-heat">
-            <h2 id="${uid}-heat">When ${o.canSeeEveryone ? 'people listen' : 'you listen'}</h2>
+            <h2 id="${uid}-heat">${esc(say(o.canSeeEveryone ? 'shared.listening.when_people' : 'shared.listening.when_you'))}</h2>
             <p class="ls-sub" data-part="heat-sub"></p>
             <div class="ls-heat" data-part="heat"></div>
             <div class="ls-heat-foot"><span data-part="peak"></span>
-              <span class="ls-scale" aria-hidden="true">Less <i style="--a:.06"></i><i style="--a:.25"></i><i style="--a:.5"></i><i style="--a:.75"></i><i style="--a:1"></i> More</span></div>
+              <span class="ls-scale" aria-hidden="true">${esc(say('shared.listening.less'))} <i style="--a:.06"></i><i style="--a:.25"></i><i style="--a:.5"></i><i style="--a:.75"></i><i style="--a:1"></i> ${esc(say('shared.listening.more'))}</span></div>
           </section>
           <section class="ls-panel ls-span-6 ls-rise" style="--i:6" aria-labelledby="${uid}-ta">
-            <h2 id="${uid}-ta">Top artists</h2>
-            <p class="ls-sub">By plays.</p>
+            <h2 id="${uid}-ta">${esc(say('shared.listening.top_artists'))}</h2>
+            <p class="ls-sub">${esc(say('shared.listening.by_plays'))}</p>
             <div class="ls-rows" data-part="artists-list"></div>
           </section>
           <section class="ls-panel ls-span-6 ls-rise" style="--i:7" aria-labelledby="${uid}-ts">
-            <h2 id="${uid}-ts">Top songs</h2>
-            <p class="ls-sub">By plays.</p>
+            <h2 id="${uid}-ts">${esc(say('shared.listening.top_songs'))}</h2>
+            <p class="ls-sub">${esc(say('shared.listening.by_plays'))}</p>
             <div class="ls-rows" data-part="songs-list"></div>
           </section>
           <section class="ls-panel ls-span-7 ls-rise" style="--i:8" aria-labelledby="${uid}-g">
-            <h2 id="${uid}-g">Genres</h2>
-            <p class="ls-sub">Share of listening time.</p>
+            <h2 id="${uid}-g">${esc(say('shared.listening.genres'))}</h2>
+            <p class="ls-sub">${esc(say('shared.listening.genres_sub'))}</p>
             <div class="ls-genres">
               <div class="ls-ring"><svg viewBox="0 0 168 168" data-part="ring" aria-hidden="true"></svg>
                 <div class="ls-mid"><div><div class="ls-n" data-part="ring-n"></div><div class="ls-k" data-part="ring-k"></div></div></div></div>
@@ -461,8 +596,8 @@
             <div class="ls-untagged" data-part="untagged"></div>
           </section>
           <section class="ls-panel ls-span-5 ls-rise" style="--i:9" aria-labelledby="${uid}-ap">
-            <h2 id="${uid}-ap">Apps and devices</h2>
-            <p class="ls-sub">Where the music played.</p>
+            <h2 id="${uid}-ap">${esc(say('shared.listening.apps'))}</h2>
+            <p class="ls-sub">${esc(say('shared.listening.apps_sub'))}</p>
             <div class="ls-apps" data-part="apps"></div>
           </section>
         </div>
@@ -480,10 +615,10 @@
         const days = p.perDay || [];
         const max = Math.max(...days, 0.01);
         const pts = days.map((h, j) => `${((j / Math.max(1, days.length - 1)) * 100).toFixed(2)},${(20 - (h / max) * 18).toFixed(2)}`).join(' L');
-        const genre = p.topGenre ? ` · mostly ${esc(p.topGenre)}` : '';
-        return `<button type="button" class="ls-person" data-person="${i}" aria-label="Open ${esc(p.name)}">
+        const genre = p.topGenre ? ` · ${esc(say('shared.listening.mostly', { genre: p.topGenre }))}` : '';
+        return `<button type="button" class="ls-person" data-person="${i}" aria-label="${esc(say('shared.listening.open_person', { name: p.name }))}">
           <span class="ls-avatar" style="--hue:${[...(p.name || '')].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 360, 7)}" aria-hidden="true">${esc((p.name || '?').slice(0, 1).toUpperCase())}</span>
-          <span class="ls-text"><span class="ls-n">${esc(p.name)}</span><span class="ls-s">${fmt1(p.hours)} h${genre}</span>
+          <span class="ls-text"><span class="ls-n">${esc(p.name)}</span><span class="ls-s">${esc(say('shared.listening.hours_short', { hours: fmt1(p.hours) }))}${genre}</span>
           ${pts ? `<svg viewBox="0 0 100 22" preserveAspectRatio="none" aria-hidden="true"><path d="M${pts}"/></svg>` : ''}</span></button>`;
       }).join('');
       panel.querySelectorAll('[data-person]').forEach((b) => b.addEventListener('click', () => {
@@ -494,25 +629,25 @@
 
     function renderHero(d) {
       const r = d.rollup;
-      part('eyebrow').textContent = `Last ${r.days} days`;
+      part('eyebrow').textContent = sayCount('shared.listening.last_days', r.days);
       tween(part('hours'), r.hours, fmt1);
       tween(part('plays'), r.plays, fmt0);
       tween(part('songs'), r.uniqueSongs, fmt0);
       tween(part('artists'), r.artists, fmt0);
       tween(part('library'), r.libraryShare * 100, (n) => `${Math.round(n)}%`);
-      part('library-k').textContent = o.canSeeEveryone ? 'from the library' : 'from your library';
+      part('library-k').textContent = say(o.canSeeEveryone ? 'shared.listening.from_library' : 'shared.listening.from_your_library');
       // A change is only shown when the range before was on record for most of its length. A year
       // has no year before it on record (plays are kept a year at most), so it shows no change.
       const delta = part('delta');
       if (r.days >= YEAR) {
         const since = r.change.since || r.firstPlay;
-        delta.textContent = since ? `Listening on record since ${shortDate(dayOf(since))}` : '';
+        delta.textContent = since ? say('shared.listening.since', { date: shortDate(dayOf(since)) }) : '';
       } else if (r.change.kind === 'change' && r.change.percent != null) {
         const pct = r.change.percent;
-        delta.innerHTML = `<span class="ls-chip ${pct < 0 ? 'down' : ''}">${pct >= 0 ? '+' : '\u2212'}${Math.abs(pct)}%</span> vs the ${r.days} days before (${fmt1(r.hoursBefore)} h)`;
+        delta.innerHTML = `<span class="ls-chip ${pct < 0 ? 'down' : ''}">${pct >= 0 ? '+' : '\u2212'}${Math.abs(pct)}%</span> ${esc(sayCount('shared.listening.vs_before', r.days, { hours: fmt1(r.hoursBefore) }))}`;
       } else {
-        const since = r.change.since ? ` since ${shortDate(dayOf(r.change.since))}` : '';
-        delta.innerHTML = `<span class="ls-chip none">New</span> Listening on record${since}`;
+        const record = r.change.since ? say('shared.listening.since', { date: shortDate(dayOf(r.change.since)) }) : say('shared.listening.on_record');
+        delta.innerHTML = `<span class="ls-chip none">${esc(say('shared.listening.new'))}</span> ${esc(record)}`;
       }
       const top = r.topArtists[0];
       const img = part('top-img');
@@ -525,13 +660,13 @@
           img.onerror = () => { img.hidden = true; };
           img.hidden = !src;
           if (src) img.src = src; else img.removeAttribute('src');
-          img.alt = top ? `${top.name} cover` : '';
+          img.alt = top ? say('shared.listening.cover', { title: top.name }) : '';
           img.style.opacity = 1;
         }, reduced() ? 0 : 180);
         light(src);
       }
       part('top-name').textContent = top ? top.name : '';
-      part('top-meta').textContent = top ? `${plural(top.plays, 'play', 'plays')} · ${fmt0(top.minutes)} min` : '';
+      part('top-meta').textContent = top ? `${plays(top.plays)} · ${say('shared.listening.minutes', { minutes: fmt0(top.minutes) })}` : '';
     }
 
     let chartWidth = 0;
@@ -558,10 +693,10 @@
         ? `<text x="${x(i)}" y="${H - 8}" text-anchor="${i === last ? 'end' : 'middle'}">${esc(shortDate(dayOf(p.day)))}</text>` : '')).join('');
       const peak = pts.reduce((a, p, i) => (p.hours > pts[a].hours ? i : a), 0);
       const id = `${uid}-${++state.chart}`;
-      const html = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Hours listened per day, the most ${fmt1(pts[peak].hours)} hours on ${esc(shortDate(dayOf(pts[peak].day)))}">
+      const html = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(say('shared.listening.chart_label', { hours: fmt1(pts[peak].hours), date: shortDate(dayOf(pts[peak].day)) }))}">
         <defs><linearGradient id="fill-${id}" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="rgb(var(--accent-rgb))" stop-opacity=".42"/><stop offset="1" stop-color="rgb(var(--accent-rgb))" stop-opacity="0"/></linearGradient>
         <clipPath id="draw-${id}"><rect x="0" y="0" height="${H}" width="${still ? W : 0}">${still ? '' : `<animate attributeName="width" from="0" to="${W}" dur="0.9s" fill="freeze" calcMode="spline" keyTimes="0;1" keySplines=".2 .8 .2 1"/>`}</rect></clipPath></defs>
-        <g class="ls-tick">${ticks.map((t) => `<line x1="${L}" x2="${W - R}" y1="${y(t)}" y2="${y(t)}"/><text x="${L - 8}" y="${y(t) + 4}" text-anchor="end">${t % 1 ? t.toFixed(1) : t}h</text>`).join('')}${xl}</g>
+        <g class="ls-tick">${ticks.map((t) => `<line x1="${L}" x2="${W - R}" y1="${y(t)}" y2="${y(t)}"/><text x="${L - 8}" y="${y(t) + 4}" text-anchor="end">${esc(say('shared.listening.tick', { hours: t % 1 ? t.toLocaleString(lang(), { minimumFractionDigits: 1, maximumFractionDigits: 1 }) : t }))}</text>`).join('')}${xl}</g>
         <g clip-path="url(#draw-${id})"><path d="${area}" fill="url(#fill-${id})"/><path class="ls-line" d="${line}"/>
         ${pts[peak].hours > 0 ? `<circle class="ls-dot" cx="${x(peak)}" cy="${y(pts[peak].hours)}" r="4"/>` : ''}</g>
         <line class="ls-hover-line" x1="0" x2="0" y1="${T}" y2="${H - B}" opacity="0"/>
@@ -576,7 +711,7 @@
         hl.setAttribute('x1', x(i)); hl.setAttribute('x2', x(i)); hl.setAttribute('opacity', 1);
         tip.style.left = `${(x(i) / W) * 100}%`;
         tip.style.top = `${(y(pts[i].hours) / H) * box.height}px`;
-        tip.innerHTML = `${esc(dayOf(pts[i].day).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' }))} · <b>${fmt1(pts[i].hours)} h</b>`;
+        tip.innerHTML = `${esc(dayOf(pts[i].day).toLocaleDateString(lang(), { weekday: 'short', month: 'short', day: 'numeric' }))} · <b>${esc(say('shared.listening.hours_short', { hours: fmt1(pts[i].hours) }))}</b>`;
         tip.style.opacity = 1;
       };
       hit.addEventListener('pointermove', move);
@@ -596,23 +731,24 @@
       const heartCover = heart ? o.cover({ songId: heart.songId, coverId: heart.coverId }, 80) : '';
       part('highlights').innerHTML = [
         s
-          ? `<div class="ls-hl"><span class="ls-ic">${svg('clock')}</span><span><div class="ls-v">${minutesText(s.minutes)}</div><div class="ls-k">Longest session · <span class="ls-keep">${esc(when)}</span>${who}</div></span></div>`
-          : `<div class="ls-hl"><span class="ls-ic">${svg('clock')}</span><span><div class="ls-v">No sessions yet</div><div class="ls-k">Plays less than 20 minutes apart make a session</div></span></div>`,
-        `<div class="ls-hl"><span class="ls-ic">${svg('fire')}</span><span><div class="ls-v">${r.bestStreak === 1 ? '1 day' : `${r.bestStreak} days in a row`}</div><div class="ls-k">Best streak${r.currentStreak ? ` · ${r.currentStreak} now` : ''}</div></span></div>`,
+          ? `<div class="ls-hl"><span class="ls-ic">${svg('clock')}</span><span><div class="ls-v">${esc(minutesText(s.minutes))}</div><div class="ls-k">${esc(say('shared.listening.longest_session'))} · <span class="ls-keep">${esc(when)}</span>${who}</div></span></div>`
+          : `<div class="ls-hl"><span class="ls-ic">${svg('clock')}</span><span><div class="ls-v">${esc(say('shared.listening.no_sessions'))}</div><div class="ls-k">${esc(say('shared.listening.session_rule'))}</div></span></div>`,
+        `<div class="ls-hl"><span class="ls-ic">${svg('fire')}</span><span><div class="ls-v">${esc(sayCount('shared.listening.streak', r.bestStreak))}</div><div class="ls-k">${esc(say('shared.listening.best_streak'))}${r.currentStreak ? ` · ${esc(say('shared.listening.streak_now', { now: r.currentStreak }))}` : ''}</div></span></div>`,
         heart
-          ? `<div class="ls-hl"><span class="ls-ic"><img src="${esc(heartCover)}" alt="" onerror="this.remove()"></span><span><div class="ls-v">${esc(heart.title)}</div><div class="ls-k">Hearted while playing · <span class="ls-keep">${esc(heart.artist)}${isTop ? `, now ${own ? 'your' : 'the'} top song` : ''}</span></div></span></div>`
-          : `<div class="ls-hl"><span class="ls-ic">${svg('heart')}</span><span><div class="ls-v">No hearts in ${r.days} days</div><div class="ls-k">Songs ${own ? 'you heart' : 'hearted'} while they play show up here</div></span></div>`,
+          ? `<div class="ls-hl"><span class="ls-ic"><img src="${esc(heartCover)}" alt="" onerror="this.remove()"></span><span><div class="ls-v">${esc(heart.title)}</div><div class="ls-k">${esc(say('shared.listening.hearted'))} · <span class="ls-keep">${esc(heart.artist)}${isTop ? `, ${esc(say(own ? 'shared.listening.now_your_top' : 'shared.listening.now_the_top'))}` : ''}</span></div></span></div>`
+          : `<div class="ls-hl"><span class="ls-ic">${svg('heart')}</span><span><div class="ls-v">${esc(sayCount('shared.listening.no_hearts', r.days))}</div><div class="ls-k">${esc(say(own ? 'shared.listening.hearts_own' : 'shared.listening.hearts_all'))}</div></span></div>`,
       ].join('');
     }
 
     function renderHeat(d) {
       const r = d.rollup;
       const max = Math.max(...r.grid.flat(), 1);
+      const days = weekdays();
       const heat = part('heat');
       if (!heat.children.length) {
-        let html = '<span></span>' + Array.from({ length: 24 }, (_, h) => `<span class="ls-h">${h % 6 === 0 ? (h === 0 ? '12a' : h === 12 ? '12p' : h < 12 ? `${h}a` : `${h - 12}p`) : ''}</span>`).join('');
+        let html = '<span></span>' + Array.from({ length: 24 }, (_, h) => `<span class="ls-h">${h % 6 === 0 ? esc(axisHour(h)) : ''}</span>`).join('');
         r.grid.forEach((row, ri) => {
-          html += `<span class="ls-d">${DAYS[ri]}</span>` + row.map((_, h) => `<span class="ls-c" style="--r:${ri};--h:${h}" data-r="${ri}" data-h="${h}"></span>`).join('');
+          html += `<span class="ls-d">${esc(days[ri])}</span>` + row.map((_, h) => `<span class="ls-c" style="--r:${ri};--h:${h}" data-r="${ri}" data-h="${h}"></span>`).join('');
         });
         heat.innerHTML = html;
       }
@@ -621,13 +757,14 @@
         const m = r.grid[c.dataset.r][c.dataset.h];
         if (m > best[0]) best = [m, Number(c.dataset.r), Number(c.dataset.h)];
         c.style.setProperty('--a', m ? (0.12 + 0.88 * Math.sqrt(m / max)).toFixed(3) : 0.04);
-        c.title = `${DAYS[c.dataset.r]} ${hourLabel(Number(c.dataset.h))} · ${Math.round(m)} min`;
+        c.title = say('shared.listening.heat_cell', { day: days[c.dataset.r], hour: hourLabel(Number(c.dataset.h)), minutes: Math.round(m) });
       });
-      const tz = d.timeZone === 'UTC' || !d.timeZone ? 'in UTC' : `${d.timeZone} time`;
-      part('heat-sub').textContent = `Minutes played in each hour of the week, ${tz}.`;
+      part('heat-sub').textContent = d.timeZone === 'UTC' || !d.timeZone
+        ? say('shared.listening.heat_sub_utc')
+        : say('shared.listening.heat_sub_zone', { zone: d.timeZone });
       part('peak').innerHTML = best[0] > 0
-        ? `Busiest hour: <b>${DAYS[best[1]]}s around ${hourLabel(best[2])}</b>`
-        : 'No busiest hour yet';
+        ? `${esc(say('shared.listening.busiest'))} <b>${esc(say('shared.listening.busiest_when', { days: say(WEEK[best[1]]), hour: hourLabel(best[2]) }))}</b>`
+        : esc(say('shared.listening.no_busiest'));
     }
 
     function rows(el, items, render) {
@@ -641,12 +778,12 @@
     function renderTop(r) {
       const ma = r.topArtists[0] ? r.topArtists[0].plays : 1;
       rows(part('artists-list'), r.topArtists, (a, i) => `<div class="ls-row"><span class="ls-rank">${i + 1}</span>${art(a)}
-        <div class="ls-t"><div class="ls-n">${esc(a.name)}</div><div class="ls-s">${fmt0(a.minutes)} min</div><div class="ls-bar"><i data-w="${(a.plays / ma) * 100}%"></i></div></div>
-        <span class="ls-val">${plural(a.plays, 'play', 'plays')}</span></div>`);
+        <div class="ls-t"><div class="ls-n">${esc(a.name)}</div><div class="ls-s">${esc(say('shared.listening.minutes', { minutes: fmt0(a.minutes) }))}</div><div class="ls-bar"><i data-w="${(a.plays / ma) * 100}%"></i></div></div>
+        <span class="ls-val">${esc(plays(a.plays))}</span></div>`);
       const ms = r.topSongs[0] ? r.topSongs[0].plays : 1;
       rows(part('songs-list'), r.topSongs, (s, i) => `<div class="ls-row"><span class="ls-rank">${i + 1}</span>${art(s)}
-        <div class="ls-t"><div class="ls-n">${esc(s.title)}</div><div class="ls-s">${esc(s.artist)}${s.local ? '' : '<span class="ls-pill">Outside</span>'}</div><div class="ls-bar"><i data-w="${(s.plays / ms) * 100}%"></i></div></div>
-        <span class="ls-val">${plural(s.plays, 'play', 'plays')}</span></div>`);
+        <div class="ls-t"><div class="ls-n">${esc(s.title)}</div><div class="ls-s">${esc(s.artist)}${s.local ? '' : `<span class="ls-pill">${esc(say('shared.listening.outside'))}</span>`}</div><div class="ls-bar"><i data-w="${(s.plays / ms) * 100}%"></i></div></div>
+        <span class="ls-val">${esc(plays(s.plays))}</span></div>`);
     }
 
     function renderGenres(r) {
@@ -673,11 +810,11 @@
         seg.style.strokeDashoffset = `${-at}`;
       }));
       const top = r.genres[0];
-      part('ring-n').textContent = top ? top.name : 'None yet';
-      part('ring-k').textContent = top ? `${Math.round((top.hours / total) * 100)}% of the time` : '';
-      part('legend').innerHTML = r.genres.map((g, i) => `<div class="ls-li"><span class="ls-sw" style="background:rgb(var(--accent-rgb) / ${GENRE_SHADES[i]})"></span><span>${esc(g.name)}</span><span class="ls-v">${fmt1(g.hours)} h</span></div>`).join('');
+      part('ring-n').textContent = top ? top.name : say('shared.listening.none_yet');
+      part('ring-k').textContent = top ? say('shared.listening.share_time', { percent: Math.round((top.hours / total) * 100) }) : '';
+      part('legend').innerHTML = r.genres.map((g, i) => `<div class="ls-li"><span class="ls-sw" style="background:rgb(var(--accent-rgb) / ${GENRE_SHADES[i]})"></span><span>${esc(g.name)}</span><span class="ls-v">${esc(say('shared.listening.hours_short', { hours: fmt1(g.hours) }))}</span></div>`).join('');
       part('untagged').textContent = r.untaggedHours >= 0.05
-        ? `${fmt1(r.untaggedHours)} h of songs have no genre at all, from the song, its album or its artist, so they aren't counted here.`
+        ? say('shared.listening.untagged', { hours: fmt1(r.untaggedHours) })
         : '';
     }
 
@@ -694,10 +831,11 @@
     });
 
     function renderApps(r) {
-      const iconFor = (a) => (a.name === 'Internet radio' ? 'radio' : a.platform === 'iphone' ? 'phone' : a.platform === 'android' ? 'android'
+      const radio = (a) => a.name === 'Internet radio';
+      const iconFor = (a) => (radio(a) ? 'radio' : a.platform === 'iphone' ? 'phone' : a.platform === 'android' ? 'android'
         : ['windows', 'macos', 'linux'].includes(a.platform) ? 'desktop' : 'notes');
       rows(part('apps'), r.apps, (a) => `<div class="ls-app"><span class="ls-ic">${svg(iconFor(a))}</span>
-        <div><div class="ls-n">${esc(a.name)}</div><div class="ls-bar"><i data-w="${a.share * 100}%"></i></div></div>
+        <div><div class="ls-n">${esc(radio(a) ? say('shared.listening.internet_radio') : a.name)}</div><div class="ls-bar"><i data-w="${a.share * 100}%"></i></div></div>
         <span class="ls-val">${a.share < 0.01 ? '<1' : Math.round(a.share * 100)}%</span></div>`);
     }
 

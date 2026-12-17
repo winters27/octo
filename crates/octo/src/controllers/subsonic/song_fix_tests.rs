@@ -509,6 +509,7 @@ async fn options_roles_nonblocking_and_fix_request() {
             failure: None,
             outcome: None,
             fix: None,
+            title_facts: None,
         },
         Utc::now(),
     );

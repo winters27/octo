@@ -159,9 +159,10 @@ fn a_first_line_naming_the_columns_is_a_header() {
 #[test]
 fn a_list_with_no_song_line_is_refused_in_plain_words() {
     let refused = ImportFileReader::read("list.txt", b"# only a comment\n\n").expect_err("refused");
+    assert_eq!(refused, FileReadError::Format(FileProblem::NoSongs));
     assert_eq!(
-        refused,
-        FileReadError::Format("No songs found. Each line should read Artist - Title.".to_string())
+        refused.to_string(),
+        "No songs found. Each line should read Artist - Title."
     );
 }
 
@@ -196,12 +197,10 @@ fn a_real_table_with_its_header_is_still_read_as_csv() {
 #[test]
 fn a_csv_file_with_an_unknown_header_names_both_ways_to_write_it() {
     let error = ImportFileReader::read("x.csv", b"Foo,Bar\n1,2\n").expect_err("refused");
+    assert_eq!(error, FileReadError::Format(FileProblem::NoColumns));
     assert_eq!(
-        error,
-        FileReadError::Format(
-            "The file needs a title column and an artist column, named in its first row, or a plain list with one Artist - Title per line."
-                .to_string()
-        )
+        error.to_string(),
+        "The file needs a title column and an artist column, named in its first row, or a plain list with one Artist - Title per line."
     );
 }
 
@@ -213,11 +212,10 @@ fn a_list_of_more_than_50000_songs_is_refused_in_plain_words() {
     }
     for name in ["Everything.txt", "Everything"] {
         let refused = ImportFileReader::read(name, text.as_bytes()).expect_err("refused");
+        assert_eq!(refused, FileReadError::Format(FileProblem::TooManySongs));
         assert_eq!(
-            refused,
-            FileReadError::Format(
-                "It holds more than 50,000 songs. Split it into smaller files.".to_string()
-            )
+            refused.to_string(),
+            "It holds more than 50,000 songs. Split it into smaller files."
         );
     }
     // Exactly the limit is fine.

@@ -225,9 +225,9 @@ impl RequestFetcher for Fetcher {
             .then_some(Ok(()))
     }
 
-    async fn import(&self, user: &str, list_id: &str) -> Result<String, String> {
+    async fn import(&self, user: &str, list_id: &str) -> Result<(), FailureKind> {
         self.imports.lock().push((user.to_string(), list_id.to_string()));
-        Ok("Queued.".into())
+        Ok(())
     }
 }
 
@@ -434,7 +434,22 @@ async fn a_song_that_never_shows_fails_after_its_own_copy_was_tried() {
     let failed = eventually(|| state_of(&setup, &made.id) == RequestState::Failed).await;
     assert!(failed, "{:?}", setup.service.get(&made.id));
     let request = setup.service.get(&made.id).expect("kept");
-    assert_eq!(request.failure.as_deref(), Some(NOT_SHOWN_MESSAGE));
+    assert_eq!(
+        request
+            .failure
+            .as_ref()
+            .map(|failure| failure.english())
+            .as_deref(),
+        Some("The song did not show up in your library.")
+    );
+    assert_eq!(
+        request
+            .failure
+            .as_ref()
+            .map(|failure| failure.render(octo_core::i18n::Lang::Ru))
+            .as_deref(),
+        Some("Трек так и не появился в вашей медиатеке.")
+    );
     // This one link became a copy; nobody else's links change for a scan that was only slow.
     let link = format!("{}/alex/Artist/Album/4.flac", setup.world.members());
     assert!(
@@ -569,7 +584,11 @@ async fn asks_for_different_songs_at_once_never_pass_the_weekly_limit() {
     for ask in asks {
         match ask.await.expect("joins") {
             Ok(_) => made += 1,
-            Err(e) => assert!(e.message.contains("all 3 of your requests"), "{}", e.message),
+            Err(e) => assert!(
+                e.to_string().contains("all 3 of your requests"),
+                "{}",
+                e.to_string()
+            ),
         }
     }
     assert_eq!(made, 3, "three slots a week");
@@ -692,7 +711,7 @@ async fn two_approvers_at_once_start_a_request_once() {
         for approver in approvers {
             match approver.await.expect("joins") {
                 Ok(_) => approved += 1,
-                Err(e) => assert_eq!(e.message, "This request was already decided."),
+                Err(e) => assert_eq!(e.to_string(), "This request was already decided."),
             }
         }
         assert_eq!(approved, 1, "exactly one approver decides");
@@ -792,7 +811,10 @@ async fn a_failed_flac_asked_again_waits_when_its_slot_was_taken() {
         .retry_as_mp3(&made.id, "sam")
         .await
         .expect_err("no slot left");
-    assert_eq!(refused.message, "You have used all 1 of your requests this week.");
+    assert_eq!(
+        refused.to_string(),
+        "You have used all 1 of your requests this week."
+    );
 }
 
 #[tokio::test]
@@ -812,8 +834,8 @@ async fn a_member_never_reads_a_path_inside_the_server() {
         .create("alex", "ext-test-song-36", RequestQuality::Best, None)
         .await
         .expect_err("could not be linked");
-    assert!(!refused.message.contains('/'), "{}", refused.message);
-    assert!(!refused.message.contains(".pool"), "{}", refused.message);
+    assert!(!refused.to_string().contains('/'), "{}", refused.to_string());
+    assert!(!refused.to_string().contains(".pool"), "{}", refused.to_string());
 }
 
 #[tokio::test]
@@ -864,7 +886,14 @@ async fn a_flac_request_mornyes_check_kept_says_so_instead_of_no_real_flac() {
         .expect("made");
     assert!(eventually(|| state_of(&setup, &made.id) == RequestState::Failed).await);
     assert_eq!(
-        setup.service.get(&made.id).expect("kept").failure.as_deref(),
+        setup
+            .service
+            .get(&made.id)
+            .expect("kept")
+            .failure
+            .as_ref()
+            .map(|failure| failure.english())
+            .as_deref(),
         Some("Mornye could not pass its check for Example, so Octo did not ask it for this song.")
     );
 }
@@ -900,8 +929,15 @@ async fn flac_request_that_finds_no_real_flac_fails_and_can_be_asked_again_as_mp
         .expect("made");
     assert!(eventually(|| state_of(&setup, &made.id) == RequestState::Failed).await);
     assert_eq!(
-        setup.service.get(&made.id).expect("kept").failure.as_deref(),
-        Some(NO_REAL_FLAC)
+        setup
+            .service
+            .get(&made.id)
+            .expect("kept")
+            .failure
+            .as_ref()
+            .map(|failure| failure.english())
+            .as_deref(),
+        Some("No real FLAC copy found")
     );
     assert_eq!(setup.service.quota_used("alex"), 0, "a failure frees its slot");
 
@@ -1110,7 +1146,7 @@ async fn refusals_say_why() {
         .expect_err("refused");
     assert_eq!(kid_flac.code, 50);
     assert_eq!(
-        kid_flac.message,
+        kid_flac.to_string(),
         "This account can ask for YouTube copies at most."
     );
 
@@ -1122,7 +1158,7 @@ async fn refusals_say_why() {
         .create("pat", "ext-test-song-12", RequestQuality::Best, None)
         .await
         .expect_err("refused");
-    assert_eq!(pat.message, NO_REQUESTS_MESSAGE);
+    assert_eq!(pat.to_string(), NO_REQUESTS_MESSAGE);
 
     let owner = setup
         .service
@@ -1150,7 +1186,7 @@ async fn refusals_say_why() {
         .await
         .expect_err("refused");
     assert_eq!(
-        past_limit.message,
+        past_limit.to_string(),
         "You have used all 10 of your requests this week."
     );
 }
@@ -1480,11 +1516,7 @@ async fn asks_from_two_members_at_once_never_pass_either_weekly_limit() {
                     made.insert((user.to_string(), request.id));
                 }
                 Ok(_) => {}
-                Err(e) => assert!(
-                    e.message.contains("of your requests"),
-                    "round {round}: {}",
-                    e.message
-                ),
+                Err(e) => assert!(e.to_string().contains("of your requests"), "round {round}: {e}"),
             }
         }
         let of = |user: &str| made.iter().filter(|(who, _)| who == user).count();
@@ -1867,8 +1899,8 @@ async fn upgrade_request_deadline_extends_across_music_root_outage() {
         fn upgrade_result(&self, _: &str) -> Option<Result<(), String>> {
             self.ready.lock().clone()
         }
-        async fn import(&self, _: &str, _: &str) -> Result<String, String> {
-            Err("unused".into())
+        async fn import(&self, _: &str, _: &str) -> Result<(), FailureKind> {
+            Err(FailureKind::ImportsOff)
         }
     }
 
@@ -1960,17 +1992,26 @@ async fn under_stream_only_requests_are_refused_and_a_waiting_one_stays_waiting(
         .create("sam", "ext-test-song-9", RequestQuality::Best, None)
         .await
         .expect_err("refused");
-    assert_eq!((refused.code, refused.message.as_str()), (50, STREAM_ONLY_SAVES));
+    assert_eq!(
+        (refused.code, refused.to_string().as_str()),
+        (50, STREAM_ONLY_SAVES)
+    );
     let import = setup
         .service
         .create_import("sam", "list-1", RequestFacts::default())
         .expect_err("refused");
-    assert_eq!((import.code, import.message.as_str()), (50, STREAM_ONLY_SAVES));
+    assert_eq!(
+        (import.code, import.to_string().as_str()),
+        (50, STREAM_ONLY_SAVES)
+    );
     let approve = setup
         .service
         .approve(&waiting.id, "winters", None)
         .expect_err("refused");
-    assert_eq!((approve.code, approve.message.as_str()), (50, STREAM_ONLY_SAVES));
+    assert_eq!(
+        (approve.code, approve.to_string().as_str()),
+        (50, STREAM_ONLY_SAVES)
+    );
     assert_eq!(state_of(&setup, &waiting.id), RequestState::Pending);
     assert!(setup.fetcher.asked.lock().is_empty());
     assert_eq!(

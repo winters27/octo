@@ -3,6 +3,9 @@
 
 use super::i_notification_sink::NotificationMessage;
 use super::notification_event::{NotificationEvent, NotificationEventType};
+use crate::i18n::Key;
+use crate::i18n::words::{self, Arg, Words};
+use crate::key;
 use crate::settings::NotificationSettings;
 
 pub fn is_enabled(s: &NotificationSettings, r#type: NotificationEventType) -> bool {
@@ -25,78 +28,94 @@ pub fn is_enabled(s: &NotificationSettings, r#type: NotificationEventType) -> bo
     }
 }
 
-/// A family member's name for a sentence: their name, or "Someone" when it is not known.
-fn member_name(evt: &NotificationEvent) -> String {
+/// The family member's name, when it is known.
+fn member_name(evt: &NotificationEvent) -> Option<&str> {
     evt.family_member
         .as_deref()
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .unwrap_or("Someone")
-        .to_string()
 }
 
-/// "Title by Artist", or the title alone, or "a song" when neither is known.
+/// The song in the event's language: title and artist, the title alone, a song by its artist, or
+/// a song.
 fn song_words(evt: &NotificationEvent) -> String {
     let title = evt.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
     let artist = evt.artist.as_deref().map(str::trim).filter(|a| !a.is_empty());
-    match (title, artist) {
-        (Some(title), Some(artist)) => format!("{title} by {artist}"),
-        (Some(title), None) => title.to_string(),
-        (None, Some(artist)) => format!("a song by {artist}"),
-        (None, None) => "a song".to_string(),
-    }
+    let words = match (title, artist) {
+        (Some(title), Some(artist)) => Words::new(key!("family.push.song.title_artist"))
+            .arg("title", title)
+            .arg("artist", artist),
+        (Some(title), None) => Words::new(key!("family.push.song.title")).arg("title", title),
+        (None, Some(artist)) => Words::new(key!("family.push.song.artist")).arg("artist", artist),
+        (None, None) => Words::new(key!("family.push.song.none")),
+    };
+    words.render(evt.lang)
 }
 
-/// The note an approver left, as a sentence of its own after the title; empty without one.
-fn note_words(evt: &NotificationEvent) -> String {
-    match evt
-        .family_note
+/// The note an approver left, when there is one.
+fn family_note(evt: &NotificationEvent) -> Option<&str> {
+    evt.family_note
         .as_deref()
         .map(str::trim)
         .filter(|n| !n.is_empty())
-    {
-        Some(note) => format!(". {note}"),
-        None => String::new(),
+}
+
+/// Why the request failed, in the event's language.
+fn failure_words(evt: &NotificationEvent) -> String {
+    match (
+        &evt.failure,
+        evt.detail.as_deref().filter(|d| !d.trim().is_empty()),
+    ) {
+        (Some(failure), _) => failure.render(evt.lang),
+        (None, Some(detail)) => detail.to_string(),
+        (None, None) => words::t(evt.lang, key!("family.push.no_copy"), &[]),
     }
 }
 
-/// The text a family member's own push carries, in plain words. Events that are not about a
-/// member's request render as for the owner.
+/// The text a family member's own push carries, in plain words and the event's language.
+/// Events that are not about a member's request render as for the owner.
 pub fn render_for_member(evt: &NotificationEvent) -> NotificationMessage {
+    let lang = evt.lang;
     let song = song_words(evt);
-    let message = |title: String, body: &str| NotificationMessage {
+    let say = |key: Key| words::t(lang, key, &[("song", Arg::from(&song))]);
+    let message = |title: String, body: String| NotificationMessage {
         r#type: evt.r#type,
         title,
-        body: body.to_string(),
+        body,
         image_url: evt.cover_art_url.clone(),
         description: None,
         fields: None,
     };
     match evt.r#type {
-        NotificationEventType::FamilyRequestApproved => {
-            message(format!("Approved: {song}"), "It will be in your library soon.")
-        }
+        NotificationEventType::FamilyRequestApproved => message(
+            say(key!("family.push.member.approved")),
+            words::t(lang, key!("family.push.member.approved_body"), &[]),
+        ),
         NotificationEventType::FamilyRequestDeclined => message(
-            format!("Declined: {song}{}", note_words(evt)),
-            "You can still play it from where you found it.",
+            match family_note(evt) {
+                Some(note) => words::t(
+                    lang,
+                    key!("family.push.member.declined_note"),
+                    &[("song", Arg::from(&song)), ("note", Arg::from(note))],
+                ),
+                None => say(key!("family.push.member.declined")),
+            },
+            words::t(lang, key!("family.push.member.declined_body"), &[]),
         ),
         NotificationEventType::FamilyRequestAdded => message(
-            format!("Added: {song} is in your library"),
-            "Open your library to play it.",
+            say(key!("family.push.member.added")),
+            words::t(lang, key!("family.push.member.added_body"), &[]),
         ),
-        NotificationEventType::FamilyRequestFailed => message(
-            format!("Could not get {song}"),
-            evt.detail
-                .as_deref()
-                .filter(|d| !d.trim().is_empty())
-                .unwrap_or("Octo could not find a copy to download."),
-        ),
+        NotificationEventType::FamilyRequestFailed => {
+            message(say(key!("family.push.member.failed")), failure_words(evt))
+        }
         _ => render(evt),
     }
 }
 
-/// The family texts the owner's channels carry.
+/// The family texts the owner's channels carry, in the event's language.
 fn render_family(evt: &NotificationEvent) -> NotificationMessage {
+    let lang = evt.lang;
     let who = member_name(evt);
     let song = song_words(evt);
     let message = |title: String, body: String| NotificationMessage {
@@ -107,46 +126,103 @@ fn render_family(evt: &NotificationEvent) -> NotificationMessage {
         description: None,
         fields: None,
     };
-    let quality = evt
-        .format
-        .as_deref()
-        .map(str::trim)
-        .filter(|q| !q.is_empty())
-        .map(|q| format!(" ({q})"))
-        .unwrap_or_default();
-    match evt.r#type {
-        NotificationEventType::FamilyRequestNew => message(
-            format!("{who} asked for {song}{quality}"),
-            "Approve or decline it on the Family page.".to_string(),
-        ),
-        NotificationEventType::FamilyRequestApproved => {
-            message(format!("Approved for {who}: {song}"), String::new())
+    let about = |named: Key, nobody: Key, extra: &[(&str, Arg)]| {
+        let mut args: Vec<(&str, Arg)> = vec![("song", Arg::from(&song))];
+        args.extend(extra.iter().cloned());
+        match who {
+            Some(name) => {
+                args.push(("name", Arg::from(name)));
+                words::t(lang, named, &args)
+            }
+            None => words::t(lang, nobody, &args),
         }
+    };
+    let note = family_note(evt);
+    match evt.r#type {
+        NotificationEventType::FamilyRequestNew => {
+            let quality = evt.format.as_deref().map(str::trim).filter(|q| !q.is_empty());
+            let title = match quality {
+                Some(quality) => about(
+                    key!("family.push.owner.new_quality"),
+                    key!("family.push.owner.new_quality_nobody"),
+                    &[("quality", Arg::from(quality))],
+                ),
+                None => about(
+                    key!("family.push.owner.new"),
+                    key!("family.push.owner.new_nobody"),
+                    &[],
+                ),
+            };
+            message(title, words::t(lang, key!("family.push.owner.new_body"), &[]))
+        }
+        NotificationEventType::FamilyRequestApproved => message(
+            about(
+                key!("family.push.owner.approved"),
+                key!("family.push.owner.approved_nobody"),
+                &[],
+            ),
+            String::new(),
+        ),
         NotificationEventType::FamilyRequestDeclined => message(
-            format!("Declined for {who}: {song}{}", note_words(evt)),
+            match note {
+                Some(note) => about(
+                    key!("family.push.owner.declined_note"),
+                    key!("family.push.owner.declined_note_nobody"),
+                    &[("note", Arg::from(note))],
+                ),
+                None => about(
+                    key!("family.push.owner.declined"),
+                    key!("family.push.owner.declined_nobody"),
+                    &[],
+                ),
+            },
             String::new(),
         ),
         NotificationEventType::FamilyRequestAdded => message(
-            format!("Added for {who}: {song}"),
-            "It is in their library now.".to_string(),
+            about(
+                key!("family.push.owner.added"),
+                key!("family.push.owner.added_nobody"),
+                &[],
+            ),
+            words::t(lang, key!("family.push.owner.added_body"), &[]),
         ),
         NotificationEventType::FamilyRequestFailed => message(
-            format!("Could not get {song} for {who}"),
-            evt.detail
-                .clone()
-                .filter(|d| !d.trim().is_empty())
-                .unwrap_or_else(|| "Octo could not find a copy to download.".to_string()),
+            about(
+                key!("family.push.owner.failed"),
+                key!("family.push.owner.failed_nobody"),
+                &[],
+            ),
+            failure_words(evt),
         ),
         NotificationEventType::FamilyDeviceNew => {
-            let app = evt
-                .source
-                .as_deref()
-                .map(str::trim)
-                .filter(|a| !a.is_empty())
-                .unwrap_or("a new app");
-            message(format!("New device for {who}: {app}"), String::new())
+            let app = evt.source.as_deref().map(str::trim).filter(|a| !a.is_empty());
+            let title = match (who, app) {
+                (Some(name), Some(app)) => words::t(
+                    lang,
+                    key!("family.push.owner.device"),
+                    &[("name", Arg::from(name)), ("app", Arg::from(app))],
+                ),
+                (Some(name), None) => words::t(
+                    lang,
+                    key!("family.push.owner.device_no_app"),
+                    &[("name", Arg::from(name))],
+                ),
+                (None, Some(app)) => words::t(
+                    lang,
+                    key!("family.push.owner.device_nobody"),
+                    &[("app", Arg::from(app))],
+                ),
+                (None, None) => words::t(lang, key!("family.push.owner.device_nobody_no_app"), &[]),
+            };
+            message(title, String::new())
         }
-        NotificationEventType::FamilyMemberLeft => message(format!("{who} left the family"), String::new()),
+        NotificationEventType::FamilyMemberLeft => message(
+            match who {
+                Some(name) => words::t(lang, key!("family.push.owner.left"), &[("name", Arg::from(name))]),
+                None => words::t(lang, key!("family.push.owner.left_nobody"), &[]),
+            },
+            String::new(),
+        ),
         _ => message(String::new(), String::new()),
     }
 }

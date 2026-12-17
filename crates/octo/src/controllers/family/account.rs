@@ -9,19 +9,24 @@ use axum::response::Response;
 use octo_core::common::dotnet::{eq_ignore_case, is_blank};
 use octo_core::family::abilities::{RequestQuality, Role};
 use octo_core::family::quality::{DeviceQualityMode, QualityPreference, StreamQuality};
+use octo_core::i18n::Lang;
+use octo_core::i18n::words::Words;
 use octo_core::json::dom::Node;
+use octo_core::key;
 use octo_core::settings::{JsonObject, ListenDestination, ServerMode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
-use super::{Web, body_as, family_error, no_content, ok, refusal, require_on, still_working};
+use super::{Web, answer_in, no_content, ok, still_working};
 use crate::app::AppState;
 use crate::services::admin::{SessionKind, SignInThrottle};
 use crate::services::family::FamilyService;
-use crate::services::family::family_service::{NewRequest, Removal, quality_json};
+use crate::services::family::family_service::{FamilyError, NewRequest, Removal, quality_json, wait_minutes};
 use crate::services::last_fm::LastFmConnectError;
+use crate::services::listen_brainz::listen_brainz_service::SubmissionTrouble;
 use crate::services::listen_brainz::listen_server;
+use crate::services::listen_brainz::{TokenCheck, TokenValidation};
 use crate::services::notifications::notification_service::is_member_topic;
 
 #[derive(Debug, Default, Deserialize)]
@@ -110,16 +115,48 @@ fn signed_in_answer(web: &Web, token: &str, value: &Value) -> Response {
     res
 }
 
+/// Words that came from another service: an English reader reads them as that service said
+/// them, anyone else reads `words` (the raw text is logged where it arrives).
+fn english_or(lang: Lang, english: &str, words: Words) -> String {
+    if lang == Lang::En {
+        english.to_string()
+    } else {
+        words.render(lang)
+    }
+}
+
+/// A refusal whose English is another service's own sentence; see [`english_or`].
+fn relayed_refusal(web: &Web, status: StatusCode, english: &str, words: Words) -> Response {
+    answer_in(
+        web.lang,
+        status,
+        &json!({ "error": english_or(web.lang, english, words) }),
+    )
+}
+
+/// What a wrong username or password reads.
+fn wrong_password() -> Words {
+    Words::new(key!("family.page.signin.wrong"))
+}
+
+/// What a sign-in to a family that is off reads.
+fn family_off() -> Words {
+    Words::new(key!("family.web.family_off"))
+}
+
 /// `POST /api/family/auth`: a member signs in with their account password; the owner, or
 /// anyone with a Navidrome account, with their Navidrome password.
 pub async fn sign_in(State(state): State<AppState>, web: Web, body: Bytes) -> Response {
-    let request: SignInBody = match body_as(&body) {
+    let request: SignInBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
     let username = request.username.trim().to_string();
     if is_blank(&username) || request.password.is_empty() {
-        return refusal(StatusCode::UNAUTHORIZED, "Type your username and password.");
+        return web.refuse(
+            StatusCode::UNAUTHORIZED,
+            Words::new(key!("family.page.signin.type_both")),
+        );
     }
     let throttle = &state.family.sign_in_throttle;
     // Tries count per address and account (so signing in to one account never clears the
@@ -131,11 +168,8 @@ pub async fn sign_in(State(state): State<AppState>, web: Web, body: Bytes) -> Re
     let keys = keys.keys();
     let known = |user: &str| state.family_bridge.known.signed_in(&web.address, user);
     let throttled = |wait| {
-        family_error(&crate::services::family::FamilyError::Throttled(
-            format!(
-                "Too many wrong sign-ins. Try again in {}.",
-                SignInThrottle::minutes(wait)
-            ),
+        web.failure(&FamilyError::Throttled(
+            Words::plural(key!("family.page.signin.too_many"), wait_minutes(wait)),
             wait,
         ))
     };
@@ -145,15 +179,15 @@ pub async fn sign_in(State(state): State<AppState>, web: Web, body: Bytes) -> Re
     let enabled = state.settings.current().family.enabled;
     if let Some(member) = state.family_store.member(&username) {
         if !enabled {
-            return refusal(StatusCode::NOT_FOUND, "Family is off on this server.");
+            return web.refuse(StatusCode::NOT_FOUND, family_off());
         }
         if !member.has_password() {
-            return refusal(
+            return web.refuse(
                 StatusCode::UNAUTHORIZED,
                 if member.signed_up() {
-                    "Your password needs choosing again. Ask whoever runs this server for a new sign-in link."
+                    Words::new(key!("family.page.signin.choose_again"))
                 } else {
-                    "Open your invite link to set your password first."
+                    Words::new(key!("family.page.signin.open_invite"))
                 },
             );
         }
@@ -175,13 +209,10 @@ pub async fn sign_in(State(state): State<AppState>, web: Web, body: Bytes) -> Re
             return throttled(crate::services::family::member_bridge::FAILURE_WINDOW);
         }
         if !FamilyService::check_member_password(&state, &member, &request.password) {
-            return refusal(StatusCode::UNAUTHORIZED, "Wrong username or password.");
+            return web.refuse(StatusCode::UNAUTHORIZED, wrong_password());
         }
         if member.suspended {
-            return refusal(
-                StatusCode::FORBIDDEN,
-                "This account is paused by the family owner.",
-            );
+            return web.refuse(StatusCode::FORBIDDEN, Words::new(key!("family.web.paused")));
         }
         // This try was right: it is taken back everywhere, and the address's wrong tries at
         // this account are cleared.
@@ -225,7 +256,7 @@ pub async fn sign_in(State(state): State<AppState>, web: Web, body: Bytes) -> Re
                     info!("FAMILY page sign-in for {} (Octo admin)", user.username);
                     signed_in_answer(&web, &token, &json!({ "username": user.username, "role": role }))
                 } else if !enabled {
-                    refusal(StatusCode::NOT_FOUND, "Family is off on this server.")
+                    web.refuse(StatusCode::NOT_FOUND, family_off())
                 } else {
                     let token = state
                         .browse_sessions
@@ -239,34 +270,35 @@ pub async fn sign_in(State(state): State<AppState>, web: Web, body: Bytes) -> Re
             }
             _ => {
                 throttle.failed_all(keys);
-                refusal(StatusCode::UNAUTHORIZED, "Wrong username or password.")
+                web.refuse(StatusCode::UNAUTHORIZED, wrong_password())
             }
         };
     }
     match navidrome_sign_in(&state, web.peer, &username, &request.password).await {
-        NavidromeSignIn::NoAddress => refusal(
+        NavidromeSignIn::NoAddress => web.refuse(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Octo doesn't know your Navidrome address yet. Whoever runs Octo can add it on the dashboard's Music server page.",
+            Words::new(key!("family.page.signin.no_address")),
         ),
         NavidromeSignIn::Unreachable(why) => {
             warn!("FAMILY page sign-in could not reach Navidrome: {why}");
-            refusal(
+            web.refuse(
                 StatusCode::BAD_GATEWAY,
-                "Octo could not reach Navidrome to check your password. Try again in a minute.",
+                Words::new(key!("family.page.signin.unreachable")),
             )
         }
-        NavidromeSignIn::Limited => refusal(
+        NavidromeSignIn::Limited => web.refuse(
             StatusCode::TOO_MANY_REQUESTS,
-            "Navidrome is limiting sign-ins right now. Wait half a minute and try again.",
+            Words::new(key!("family.page.signin.limited")),
         ),
-        NavidromeSignIn::NotNavidrome => refusal(StatusCode::FORBIDDEN, NOT_NAVIDROME),
+        NavidromeSignIn::NotNavidrome => web.refuse(
+            StatusCode::FORBIDDEN,
+            Words::new(key!("family.page.signin.not_navidrome")),
+        ),
         NavidromeSignIn::Wrong => {
             throttle.failed_all(keys);
-            refusal(StatusCode::UNAUTHORIZED, "Wrong username or password.")
+            web.refuse(StatusCode::UNAUTHORIZED, wrong_password())
         }
-        NavidromeSignIn::NotAdmin if !enabled => {
-            refusal(StatusCode::NOT_FOUND, "Family is off on this server.")
-        }
+        NavidromeSignIn::NotAdmin if !enabled => web.refuse(StatusCode::NOT_FOUND, family_off()),
         NavidromeSignIn::NotAdmin => {
             throttle.succeeded(&keys[0].0);
             known(&username);
@@ -308,8 +340,8 @@ pub async fn session(State(state): State<AppState>, web: Web) -> Response {
     let member = state.family_store.member(signed.user());
     let manager = settings.family.enabled && FamilyService::may_manage(&state, &signed.actor);
     let approver = settings.family.enabled && FamilyService::may_approve(&state, &signed.actor);
-    let links = state.family.link_status(&state);
-    let place = crate::services::family::members_place::place(&state, None);
+    let links = state.family.link_status(&state, web.lang);
+    let place = crate::services::family::members_place::place(&state, None, web.lang);
     let members_path = place.path.clone();
     // Only the people who manage the family are told where its music lives.
     let members_place = (manager || signed.actor.is_owner()).then_some(place);
@@ -317,8 +349,8 @@ pub async fn session(State(state): State<AppState>, web: Web) -> Response {
     let proxy_warning = web
         .untrusted_proxy
         .filter(|_| manager || signed.actor.is_owner())
-        .map(|proxy| settings.family.untrusted_proxy_fix(proxy));
-    ok(&json!({
+        .map(|proxy| settings.family.untrusted_proxy_words(proxy).render(web.lang));
+    web.ok(&json!({
         "serverMode": if settings.server.mode == ServerMode::Octo { "octo" } else { "navidrome" },
         "username": member.as_ref().map_or(signed.user().to_string(), |m| m.username.clone()),
         "role": signed.actor.role,
@@ -373,17 +405,17 @@ pub struct JoinBody {
 /// `POST /api/family/join`: an invite link's holder sets their account password and is signed
 /// in.
 pub async fn join(State(state): State<AppState>, web: Web, body: Bytes) -> Response {
-    if let Err(res) = require_on(&state) {
+    if let Err(res) = super::require_on(&state, web.lang) {
         return res;
     }
-    let request: JoinBody = match body_as(&body) {
+    let request: JoinBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
     if request.token.trim().is_empty() {
-        return refusal(
+        return web.refuse(
             StatusCode::BAD_REQUEST,
-            "This link is not complete. Open it again.",
+            Words::new(key!("family.page.join.incomplete")),
         );
     }
     match state
@@ -403,7 +435,7 @@ pub async fn join(State(state): State<AppState>, web: Web, body: Bytes) -> Respo
                 .create_family(&username, SessionKind::Member);
             signed_in_answer(&web, &token, &json!({ "username": username }))
         }
-        Err(e) => family_error(&e),
+        Err(e) => web.failure(&e),
     }
 }
 
@@ -473,7 +505,7 @@ pub async fn change_my_device(
         Ok(signed) => signed,
         Err(res) => return res,
     };
-    let request: DeviceChangeBody = match body_as(&body) {
+    let request: DeviceChangeBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
@@ -481,7 +513,12 @@ pub async fn change_my_device(
         None => None,
         Some(text) => match quality_mode(text) {
             Some(mode) => Some(mode),
-            None => return refusal(StatusCode::BAD_REQUEST, "Choose Account or App."),
+            None => {
+                return web.refuse(
+                    StatusCode::BAD_REQUEST,
+                    Words::new(key!("family.page.devices.choose_mode")),
+                );
+            }
         },
     };
     match state
@@ -489,7 +526,7 @@ pub async fn change_my_device(
         .set_device(&state, signed.user(), &id, mode, request.name.as_deref())
     {
         Ok(device) => ok(&state.family.device_json(&state, &device, None)),
-        Err(e) => family_error(&e),
+        Err(e) => web.failure(&e),
     }
 }
 
@@ -502,7 +539,7 @@ pub async fn forget_my_device(State(state): State<AppState>, web: Web, Path(id):
     };
     match state.family.forget_device(&state, &signed.actor, &id, false) {
         Ok(()) => no_content(),
-        Err(e) => family_error(&e),
+        Err(e) => web.failure(&e),
     }
 }
 
@@ -514,9 +551,9 @@ pub async fn my_requests(State(state): State<AppState>, web: Web) -> Response {
     };
     let list: Vec<Value> = FamilyService::requests(&state, Some(signed.user()), None)
         .iter()
-        .map(|r| FamilyService::request_json(&state, r))
+        .map(|r| FamilyService::request_json(&state, r, web.lang))
         .collect();
-    ok(&Value::Array(list))
+    web.ok(&Value::Array(list))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -532,18 +569,26 @@ pub async fn ask(State(state): State<AppState>, web: Web, body: Bytes) -> Respon
         Ok(found) => found,
         Err(res) => return res,
     };
-    let request: AskBody = match body_as(&body) {
+    let request: AskBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
     if request.id.trim().is_empty() {
-        return refusal(StatusCode::BAD_REQUEST, "Say which song to ask for.");
+        return web.refuse(
+            StatusCode::BAD_REQUEST,
+            Words::new(key!("family.page.requests.say_song")),
+        );
     }
     let quality = match request.quality.as_deref() {
         None | Some("") => RequestQuality::Best,
         Some(text) => match RequestQuality::parse(text) {
             Some(quality) => quality,
-            None => return refusal(StatusCode::BAD_REQUEST, "Choose Best, Flac or Mp3."),
+            None => {
+                return web.refuse(
+                    StatusCode::BAD_REQUEST,
+                    Words::new(key!("family.page.requests.choose_quality")),
+                );
+            }
         },
     };
     let hooks = state.family.hooks(&state);
@@ -557,8 +602,8 @@ pub async fn ask(State(state): State<AppState>, web: Web, body: Bytes) -> Respon
         })
         .await
     {
-        Ok(made) => ok(&FamilyService::request_json(&state, &made)),
-        Err(e) => family_error(&e),
+        Ok(made) => web.ok(&FamilyService::request_json(&state, &made, web.lang)),
+        Err(e) => web.failure(&e),
     }
 }
 
@@ -575,8 +620,8 @@ pub async fn cancel_my_request(State(state): State<AppState>, web: Web, Path(id)
         .cancel(&id, signed.user())
         .await
     {
-        Ok(request) => ok(&FamilyService::request_json(&state, &request)),
-        Err(e) => family_error(&e),
+        Ok(request) => web.ok(&FamilyService::request_json(&state, &request, web.lang)),
+        Err(e) => web.failure(&e),
     }
 }
 
@@ -598,7 +643,10 @@ pub async fn forget_saved(State(state): State<AppState>, web: Web, Path(id): Pat
     if state.family.hooks(&state).saved.remove(signed.user(), &id).await {
         no_content()
     } else {
-        refusal(StatusCode::NOT_FOUND, "That is not in your saved songs.")
+        web.refuse(
+            StatusCode::NOT_FOUND,
+            Words::new(key!("family.page.saved.not_saved")),
+        )
     }
 }
 
@@ -643,7 +691,7 @@ pub async fn remove_from_my_library(
         .await
     {
         Ok(()) => no_content(),
-        Err(e) => family_error(&e),
+        Err(e) => web.failure(&e),
     }
 }
 
@@ -662,7 +710,7 @@ pub async fn change_password(State(state): State<AppState>, web: Web, body: Byte
         Ok(found) => found,
         Err(res) => return res,
     };
-    let request: PasswordBody = match body_as(&body) {
+    let request: PasswordBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
@@ -687,7 +735,7 @@ pub async fn change_password(State(state): State<AppState>, web: Web, body: Byte
             }
             res
         }
-        Err(e) => family_error(&e),
+        Err(e) => web.failure(&e),
     }
 }
 
@@ -705,7 +753,7 @@ pub async fn leave_family(State(state): State<AppState>, web: Web, body: Bytes) 
         Ok(found) => found,
         Err(res) => return res,
     };
-    let request: LeaveBody = match body_as(&body) {
+    let request: LeaveBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
@@ -724,7 +772,7 @@ pub async fn leave_family(State(state): State<AppState>, web: Web, body: Bytes) 
             }
             res
         }
-        Err(e) => family_error(&e),
+        Err(e) => web.failure(&e),
     }
 }
 
@@ -735,13 +783,14 @@ pub struct QualityBody {
     pub away: Option<String>,
 }
 
-/// Parses an audio quality choice, or None when it is left out.
-pub fn quality_choice(text: Option<&str>) -> Result<Option<StreamQuality>, &'static str> {
+/// Parses an audio quality choice, or None when it is left out; the words to answer with when
+/// it is not one.
+pub fn quality_choice(text: Option<&str>) -> Result<Option<StreamQuality>, Words> {
     match text.map(str::trim).filter(|t| !t.is_empty()) {
         None => Ok(None),
         Some(text) => StreamQuality::parse(text)
             .map(Some)
-            .ok_or("Choose Original, High, Standard or DataSaver."),
+            .ok_or_else(|| Words::new(key!("family.page.quality.choose"))),
     }
 }
 
@@ -769,7 +818,7 @@ pub async fn set_quality(State(state): State<AppState>, web: Web, body: Bytes) -
         Ok(signed) => signed,
         Err(res) => return res,
     };
-    let request: QualityBody = match body_as(&body) {
+    let request: QualityBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
@@ -778,7 +827,7 @@ pub async fn set_quality(State(state): State<AppState>, web: Web, body: Bytes) -
         quality_choice(request.away.as_deref()),
     ) {
         (Ok(home), Ok(away)) => (home, away),
-        (Err(words), _) | (_, Err(words)) => return refusal(StatusCode::BAD_REQUEST, words),
+        (Err(words), _) | (_, Err(words)) => return web.refuse(StatusCode::BAD_REQUEST, words),
     };
     let preference = set_preference(&state, signed.user(), home, away);
     ok(&quality_json(
@@ -799,15 +848,15 @@ pub async fn set_ntfy(State(state): State<AppState>, web: Web, body: Bytes) -> R
         Ok(found) => found,
         Err(res) => return res,
     };
-    let request: NtfyBody = match body_as(&body) {
+    let request: NtfyBody = match web.body(&body) {
         Ok(request) => request,
         Err(res) => return res,
     };
     let topic = request.topic.trim();
     if !topic.is_empty() && !is_member_topic(topic) {
-        return refusal(
+        return web.refuse(
             StatusCode::BAD_REQUEST,
-            "Use 1 to 64 letters, numbers, dashes or underscores for the topic.",
+            Words::new(key!("family.page.ntfy.topic_shape")),
         );
     }
     member.ntfy_topic = topic.to_string();
@@ -856,7 +905,10 @@ pub async fn cover(
         .uri(format!("/rest/getCoverArt?{encoded}"))
         .body(axum::body::Body::empty())
     else {
-        return refusal(StatusCode::BAD_REQUEST, "That is not a cover.");
+        return web.refuse(
+            StatusCode::BAD_REQUEST,
+            Words::new(key!("family.page.cover.not_a_cover")),
+        );
     };
     let mut res = match crate::controllers::subsonic::media::get_cover_art(State(state.clone()), req).await {
         Ok(res) => res,
@@ -900,16 +952,32 @@ pub async fn last_fm_action(State(state): State<AppState>, web: Web, Path(action
     match action.to_ascii_lowercase().as_str() {
         "connect" => match scrobbles.begin_connect(&user).await {
             Ok(url) => ok(&json!({ "url": url })),
-            Err(e) => refusal(StatusCode::BAD_REQUEST, &e.message),
+            Err(e) => {
+                warn!("FAMILY Last.fm connect for {user} did not start: {}", e.message);
+                relayed_refusal(
+                    &web,
+                    StatusCode::BAD_REQUEST,
+                    &e.message,
+                    Words::new(key!("family.page.lastfm.connect_failed")),
+                )
+            }
         },
         "finish" => match scrobbles.finish_connect(&user).await {
             Ok(session) => ok(&json!({ "lastFmUser": session.last_fm_user })),
-            Err(LastFmConnectError::Refused(e)) => refusal(StatusCode::CONFLICT, &e.message),
+            Err(LastFmConnectError::Refused(e)) => {
+                warn!("FAMILY Last.fm connect for {user} was refused: {}", e.message);
+                relayed_refusal(
+                    &web,
+                    StatusCode::CONFLICT,
+                    &e.message,
+                    Words::new(key!("family.page.lastfm.finish_refused")),
+                )
+            }
             Err(e) => {
                 warn!("FAMILY Last.fm connect for {user} could not be saved: {e}");
-                refusal(
+                web.refuse(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "Last.fm approved Octo, but Octo could not save it. Ask the owner to check Octo's settings file.",
+                    Words::new(key!("family.page.lastfm.not_saved")),
                 )
             }
         },
@@ -919,11 +987,19 @@ pub async fn last_fm_action(State(state): State<AppState>, web: Web, Path(action
         }
         "disconnect" => match scrobbles.disconnect(&user) {
             Ok(_) => no_content(),
-            Err(e) => refusal(StatusCode::BAD_REQUEST, &e.message),
+            Err(e) => {
+                warn!("FAMILY Last.fm disconnect for {user} failed: {}", e.message);
+                relayed_refusal(
+                    &web,
+                    StatusCode::BAD_REQUEST,
+                    &e.message,
+                    Words::new(key!("family.page.lastfm.disconnect_failed")),
+                )
+            }
         },
-        _ => refusal(
+        _ => web.refuse(
             StatusCode::NOT_FOUND,
-            "Use connect, finish, cancel or disconnect.",
+            Words::new(key!("family.page.lastfm.actions")),
         ),
     }
 }
@@ -950,12 +1026,15 @@ pub async fn my_listen_brainz(State(state): State<AppState>, web: Web) -> Respon
         .listen_brainz
         .saved_token_for_listener(signed.user(), true)
         .is_some();
-    let trouble = state.listen_brainz.trouble_for(signed.user());
+    let trouble = state
+        .listen_brainz
+        .trouble_for(signed.user())
+        .map(|trouble| trouble_json(&trouble, web.lang));
     let servers: Vec<String> = listen_server::servers_for(&settings.listen_brainz, signed.user())
         .into_iter()
         .map(|server| server.name)
         .collect();
-    ok(&json!({
+    web.ok(&json!({
         "configured": configured,
         "server": listen_server::current_server(&settings.listen_brainz, signed.user()).name,
         "servers": servers,
@@ -972,14 +1051,14 @@ pub async fn set_my_listen_brainz(State(state): State<AppState>, web: Web, body:
         Ok(found) => found,
         Err(res) => return res,
     };
-    let input: ListenBrainzTokenBody = match body_as(&body) {
+    let input: ListenBrainzTokenBody = match web.body(&body) {
         Ok(input) => input,
         Err(res) => return res,
     };
     let user = signed.user().to_string();
     let token = input.token.unwrap_or_default().trim().to_string();
     if token.is_empty() {
-        return remove_member_listen_brainz_token(&state, &user).await;
+        return remove_member_listen_brainz_token(&state, &web, &user).await;
     }
     let server = match listen_server::chosen_server(
         &state.settings.current().listen_brainz,
@@ -987,38 +1066,86 @@ pub async fn set_my_listen_brainz(State(state): State<AppState>, web: Web, body:
         input.server.as_deref(),
     ) {
         Ok(server) => server,
-        Err(words) => return refusal(StatusCode::BAD_REQUEST, &words),
+        Err(_) => return web.refuse(StatusCode::BAD_REQUEST, server_not_set()),
     };
     let destination = ListenDestination::new(&token, &server.url);
     let check = state.listen_brainz.validate(&destination).await;
     if !check.valid {
-        return refusal(StatusCode::BAD_REQUEST, &check.detail);
+        return answer_in(
+            web.lang,
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": check_detail(&check, web.lang) }),
+        );
     }
-    match save_member_listen_brainz_token(&state, &user, Some(&destination)).await {
-        Ok(true) => {}
+    let saved = match save_member_listen_brainz_token(&state, &user, Some(&destination)).await {
+        Ok(true) => true,
         Ok(false) => {
             warn!("FAMILY ListenBrainz token for {user} was not persisted");
-            return refusal(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Octo checked your token, but could not save it. Ask the owner to check Octo's settings file.",
-            );
+            false
         }
         Err(err) => {
             warn!("FAMILY ListenBrainz token for {user} could not be saved: {err}");
-            return refusal(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Octo checked your token, but could not save it. Ask the owner to check Octo's settings file.",
-            );
+            false
         }
+    };
+    if !saved {
+        return web.refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Words::new(key!("family.page.listen.not_saved")),
+        );
     }
     state.listen_brainz.clear_trouble(&user);
     info!("FAMILY {user} saved their ListenBrainz token");
-    ok(&json!({
+    web.ok(&json!({
         "configured": true,
         "valid": true,
         "userName": check.user_name,
-        "detail": check.detail,
+        "detail": check_detail(&check, web.lang),
     }))
+}
+
+/// What the member reads when the server they named is not one their admin set up.
+fn server_not_set() -> Words {
+    Words::new(key!("family.page.listen.server_not_set"))
+}
+
+/// A token check in the reader's language. English readers read the check's own sentence,
+/// which names why a server could not be reached; everyone else reads its kind.
+fn check_detail(check: &TokenValidation, lang: Lang) -> String {
+    let server = check.server.as_str();
+    let words = match check.kind {
+        TokenCheck::NoToken => Words::new(key!("family.page.listen.no_token")),
+        TokenCheck::Valid => match check
+            .user_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            Some(user) => Words::new(key!("family.page.listen.valid_named")).arg("user", user),
+            None => Words::new(key!("family.page.listen.valid")),
+        },
+        TokenCheck::Rejected => Words::new(key!("family.page.listen.rejected")).arg("server", server),
+        TokenCheck::RateLimited => Words::new(key!("family.page.listen.rate_limited")).arg("server", server),
+        TokenCheck::ServerError => Words::new(key!("family.page.listen.server_error")).arg("server", server),
+        TokenCheck::NotValid => Words::new(key!("family.page.listen.not_valid")).arg("server", server),
+        TokenCheck::Unreadable => Words::new(key!("family.page.listen.unreadable")).arg("server", server),
+        TokenCheck::Unreachable => Words::new(key!("family.page.listen.unreachable")).arg("server", server),
+    };
+    english_or(lang, &check.detail, words)
+}
+
+/// The member's submission trouble with its message in the reader's language: English readers
+/// read what the server's answer came to, everyone else reads its kind.
+fn trouble_json(trouble: &SubmissionTrouble, lang: Lang) -> Value {
+    let words = match (trouble.status, trouble.kind.as_str()) {
+        (Some(401 | 403), _) => Words::new(key!("family.page.listen.trouble_rejected")),
+        (Some(429), _) => Words::new(key!("family.page.listen.trouble_limited")),
+        (_, "lost") => Words::new(key!("family.page.listen.trouble_lost")),
+        _ => Words::new(key!("family.page.listen.trouble_other")),
+    };
+    let mut value = json!(trouble);
+    value["message"] = json!(english_or(lang, &trouble.message, words));
+    value
 }
 
 /// `DELETE /api/family/me/listenbrainz`: removes the signed-in member's own ListenBrainz token.
@@ -1027,7 +1154,7 @@ pub async fn delete_my_listen_brainz(State(state): State<AppState>, web: Web) ->
         Ok(found) => found,
         Err(res) => return res,
     };
-    remove_member_listen_brainz_token(&state, signed.user()).await
+    remove_member_listen_brainz_token(&state, &web, signed.user()).await
 }
 
 /// `POST /api/family/me/listenbrainz/validate`: validates either a typed token or the signed-in
@@ -1040,7 +1167,7 @@ pub async fn validate_my_listen_brainz(State(state): State<AppState>, web: Web, 
     let input: ListenBrainzTokenBody = if body.is_empty() {
         ListenBrainzTokenBody::default()
     } else {
-        match body_as(&body) {
+        match web.body(&body) {
             Ok(input) => input,
             Err(res) => return res,
         }
@@ -1055,44 +1182,44 @@ pub async fn validate_my_listen_brainz(State(state): State<AppState>, web: Web, 
                 input.server.as_deref(),
             ) {
                 Ok(server) => Some(ListenDestination::new(token, &server.url)),
-                Err(words) => return refusal(StatusCode::BAD_REQUEST, &words),
+                Err(_) => return web.refuse(StatusCode::BAD_REQUEST, server_not_set()),
             }
         }
         None => settings.listen_brainz.saved_destination(signed.user(), true),
     };
     let Some(candidate) = candidate else {
-        return ok(&json!({
+        return web.ok(&json!({
             "configured": false,
             "valid": false,
-            "detail": "No token configured.",
+            "detail": Words::new(key!("family.page.listen.no_token")).render(web.lang),
         }));
     };
     let check = state.listen_brainz.validate(&candidate).await;
     if check.valid && typed.is_none() {
         state.listen_brainz.clear_trouble(signed.user());
     }
-    ok(&json!({
+    web.ok(&json!({
         "configured": true,
         "valid": check.valid,
         "userName": check.user_name,
-        "detail": check.detail,
+        "detail": check_detail(&check, web.lang),
     }))
 }
 
-async fn remove_member_listen_brainz_token(state: &AppState, user: &str) -> Response {
+async fn remove_member_listen_brainz_token(state: &AppState, web: &Web, user: &str) -> Response {
     if let Err(err) = save_member_listen_brainz_token(state, user, None).await {
         warn!("FAMILY ListenBrainz token for {user} could not be removed: {err}");
-        return refusal(
+        return web.refuse(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Octo could not update its settings file. Ask the owner to check it.",
+            Words::new(key!("family.page.listen.settings_not_updated")),
         );
     }
     state.listen_brainz.clear_trouble(user);
     info!("FAMILY {user} removed their ListenBrainz token");
-    ok(&json!({
+    web.ok(&json!({
         "configured": false,
         "valid": false,
-        "detail": "Disconnected.",
+        "detail": Words::new(key!("family.page.listen.disconnected")).render(web.lang),
     }))
 }
 

@@ -91,7 +91,8 @@ test('the session port reaches Server dashboard and every Set it on Music server
   const signedOut = run(null, 'octo.lan');
   assert.equal(signedOut('/admin/'), '/admin/');
 
-  assert.match(familySrc, /href: dashboardLink\('\/admin\/'\) \}, F\.icon\('out'\), el\('span', null, 'Server dashboard'\)/);
+  assert.match(familySrc, /href: dashboardLink\('\/admin\/'\) \}, F\.icon\('out'\), el\('span', null, F\.t\('family\.frame\.dashboard'\)\)/);
+  assert.equal(JSON.parse(read('../../i18n/family/en.json')).strings['family.frame.dashboard'], 'Server dashboard');
   assert.equal(familySrc.split('href: dashboardLink(OUTSIDE_ADDRESS)').length - 1, 4);
   assert.doesNotMatch(familySrc, /href: '\/admin/);
   assert.doesNotMatch(familySrc, /href: OUTSIDE_ADDRESS\b/);

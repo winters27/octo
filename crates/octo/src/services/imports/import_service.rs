@@ -10,14 +10,19 @@ use indexmap::IndexMap;
 use octo_core::common::Clock;
 use octo_core::common::acquisition_tracker::user_safe;
 use octo_core::common::dotnet::{eq_ignore_case, ordinal_ignore_case_key, to_lower_invariant};
-use octo_core::family::request::{RequestKind, RequestState};
+use octo_core::family::facts::FactKind;
+use octo_core::family::request::{RequestKind, RequestState, TitleFacts};
+use octo_core::i18n::words::Words;
+use octo_core::i18n::{Key, Lang};
+use octo_core::key;
 use octo_core::settings::SettingsStore;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
-use super::import_file_reader::{FileList, FileRead, FileReadError, ImportFileReader};
+use super::import_facts::{DetailFacts, DetailKind, LinkRefusal, PartialFacts, PartialKind, partial_words};
+use super::import_file_reader::{FileList, FileProblem, FileRead, FileReadError, ImportFileReader};
 use super::import_likes::{ImportLikes, SavedBeside, Turn};
 use super::import_matcher::ImportMatcher;
 use super::import_models::{import_sources, import_track_states};
@@ -40,14 +45,10 @@ use crate::services::common::acquisition_tracker::{
 };
 use crate::services::family::library_write_gate::KeepSpace;
 use crate::services::family::request_service::{RequestFacts, RequestService};
-use crate::services::family::{LibraryWriteGate, WriteDecision};
+use crate::services::family::{FamilyStore, LibraryWriteGate, WriteDecision};
 use crate::services::manage::attention::plural;
-use crate::services::outside_music::{OUTSIDE_OFF, OutsideMusicRefused, outside_saves};
-use crate::services::own_library::card::grouped;
+use crate::services::outside_music::{OutsideMusicRefused, outside_off, outside_saves};
 use crate::services::soulseek::ExternalIdRegistry;
-
-/// What a list saved from a Spotify account says: it is kept and matched, never read again.
-pub const ACCOUNT_LIST_NOTE: &str = "Octo does not read Spotify accounts, so this list stays as it was. Export it with TuneMyMusic and import the file to bring it up to date, or remove it.";
 
 /// Importing from a public link, an exported file or a pasted list, for the dashboard and the
 /// Octo apps alike: reading each list, matching each song against the library, keeping a list
@@ -105,33 +106,44 @@ pub struct ImportService {
 pub struct ImportFamily {
     pub gate: Arc<LibraryWriteGate>,
     pub requests: std::sync::Weak<RequestService>,
+    /// The language each account last asked in, for what Octo writes for them unasked.
+    pub languages: Arc<FamilyStore>,
 }
-
-/// What a family member reads once their list's missing songs were asked for.
-const LIST_ASKED: &str = "Asked for a copy of each song in this list that isn't on this server. You'll hear back once it's decided.";
-
-/// What a family member reads once the songs of all their lists were asked for at once.
-const ALL_ASKED: &str = "Asked for copies of the songs in your lists that aren't on this server. You'll hear back once it's decided.";
 
 /// The target of one Import request for every list a person has: approving it keeps the songs
 /// of each matched list that misses some; a list brought in later asks again.
 pub const ALL_LISTS: &str = "imports:all";
 
+/// What a list saved from a Spotify account says: it is kept and matched, never read again.
+pub fn account_list_note() -> Words {
+    Words::new(key!("imports.partial.account_list"))
+}
+
 /// Why an account set to clean songs only gets no songs from the web through its imports.
-pub const KID_WEB: &str = "Songs from the web can’t be checked for clean words, so they don’t play on accounts set to clean songs only.";
+pub fn kid_web() -> Words {
+    Words::new(key!("imports.kid_web"))
+}
 
-/// What keeping every list says while nobody has checked any of them against the library yet.
-const LISTS_NOT_CHECKED: &str =
-    "Octo has not checked your lists against your library yet. Try again in a moment.";
+fn no_such_list() -> Words {
+    Words::new(key!("imports.no_such_list"))
+}
 
-/// The start of what keeping says while this server keeps no songs an hour.
-const KEEPING_OFF: &str = "Keeping copies is off on this server";
+/// "Added {name}, {count} songs."
+fn added_one(name: &str, songs: usize) -> Words {
+    Words::plural(key!("imports.added.one"), songs as u64).arg("name", name)
+}
+
+/// Whether a file is Spotify's own data export, which names its liked songs itself.
+fn is_spotify_export(file_name: &str) -> bool {
+    let lower = to_lower_invariant(file_name);
+    lower.ends_with(".json") || lower.ends_with(".zip")
+}
 
 /// What import lists do for this person: fetch, or a request, or a refusal.
 enum ListWrite {
     Fetch,
-    Ask(Option<String>),
-    Refuse(String),
+    Ask(Option<Words>),
+    Refuse(Words),
 }
 
 /// What the import is built over.
@@ -523,13 +535,13 @@ impl ImportService {
             .store
             .update(user, id, |list| list.stream_without_downloading = on)
         {
-            return ImportActionResult::failed("There is no such list.");
+            return ImportActionResult::failed(no_such_list());
         }
-        ImportActionResult::ok(if on {
-            "Songs from this list that aren't on this server now play from the web."
+        ImportActionResult::ok(Words::new(if on {
+            key!("imports.streaming.on")
         } else {
-            "Songs not on this server no longer play from this list."
-        })
+            key!("imports.streaming.off")
+        }))
     }
 
     /// Every matched list of this person's plays its songs not on this server from the web, in
@@ -554,7 +566,7 @@ impl ImportService {
         }
         if ids.is_empty() {
             return if unmatched == 0 {
-                ImportActionResult::ok("Every list already plays from the web.")
+                ImportActionResult::ok(Words::new(key!("imports.streaming.all_already")))
             } else {
                 ImportActionResult::failed(self.lists_not_checked())
             };
@@ -564,22 +576,19 @@ impl ImportService {
                 list.stream_without_downloading = true;
             }
         });
-        ImportActionResult::ok(format!(
-            "Songs from {} that aren't on this server now play from the web.{}",
-            plural(ids.len(), "list", "lists"),
-            still_unmatched(unmatched)
-        ))
-        .with_count(ids.len() as i32)
-        .with_lists(ids)
+        ImportActionResult::ok(Words::plural(key!("imports.streaming.all_on"), ids.len() as u64))
+            .and_all(still_unmatched(unmatched))
+            .with_count(ids.len() as i32)
+            .with_lists(ids)
     }
 
     /// Why songs from the web do not play through imports for this person, if they do not:
     /// outside music is off, or the account hears only clean songs.
-    fn web_refusal(&self, user: &str) -> Option<&'static str> {
+    fn web_refusal(&self, user: &str) -> Option<Words> {
         if !self.settings.current().subsonic.outside_music.shows_outside() {
-            return Some(OUTSIDE_OFF);
+            return Some(outside_off());
         }
-        self.clean_only(user).then_some(KID_WEB)
+        self.clean_only(user).then(kid_web)
     }
 
     /// Whether the songs of this person's lists that are not on this server play from the web
@@ -600,37 +609,29 @@ impl ImportService {
     /// nor downloading missing songs.
     pub fn set_auto_refresh(&self, user: &str, id: &str, on: bool) -> ImportActionResult {
         let Some(list) = self.store.get(user, id) else {
-            return ImportActionResult::failed("There is no such list.");
+            return ImportActionResult::failed(no_such_list());
         };
         if on && (!import_sources::can_refresh(&list.source) || list.source_ref.is_none()) {
-            return ImportActionResult::failed(
-                "Only lists imported from a public link can check for updates automatically.",
-            );
+            return ImportActionResult::failed(Words::new(key!("imports.auto.link_only")));
         }
         self.store.update(user, id, |l| l.auto_refresh = on);
         let hours = self.settings.current().imports.refresh_hours;
         if on {
             if hours <= 0 {
-                return ImportActionResult::ok(
-                    "Automatic updates are on for this list, though scheduled checks are currently turned off in Import settings.",
-                );
+                return ImportActionResult::ok(Words::new(key!("imports.auto.on_checks_off")));
             }
-            return ImportActionResult::ok(format!(
-                "Octo will check this link for updates every {hours} {}.",
-                if hours == 1 { "hour" } else { "hours" }
+            return ImportActionResult::ok(Words::plural(
+                key!("imports.auto.on"),
+                u64::try_from(hours).unwrap_or_default(),
             ));
         }
         if list.keep_playlist || list.get_missing {
             if hours <= 0 {
-                return ImportActionResult::ok(
-                    "This list no longer updates by itself, and scheduled checks are currently turned off in Import settings.",
-                );
+                return ImportActionResult::ok(Words::new(key!("imports.auto.off_checks_off")));
             }
-            return ImportActionResult::ok(
-                "This list no longer updates by itself. It still updates on the schedule while Keep as playlist or Keep copies stays on.",
-            );
+            return ImportActionResult::ok(Words::new(key!("imports.auto.off_still_kept")));
         }
-        ImportActionResult::ok("Stopped checking this link automatically.")
+        ImportActionResult::ok(Words::new(key!("imports.auto.stopped")))
     }
 
     pub fn streaming_lists(&self, user: &str) -> Vec<ImportList> {
@@ -686,16 +687,17 @@ impl ImportService {
     // Reading what there is
     // =========================================================================================
 
-    pub fn overview(&self, user: &str) -> ImportOverview {
+    /// Everything the import page shows for `user`, its words in `lang`.
+    pub fn overview(&self, user: &str, lang: Lang) -> ImportOverview {
         let lists = self.store.lists_of(user);
         let jobs = self.jobs(user);
-        let trickle = self.trickle_view(user, &jobs);
+        let trickle = self.trickle_view(user, &jobs, lang);
         let approval = self.approval_for(user);
         let totals = self.totals(user, &lists, &jobs, &trickle, approval.is_some());
         ImportOverview {
-            lists: lists.iter().map(|list| summary(list, &jobs)).collect(),
+            lists: lists.iter().map(|list| summary(list, &jobs, lang)).collect(),
             trickle,
-            library_problem: self.matcher.problem(),
+            library_problem: self.matcher.problem().map(|problem| problem.render(lang)),
             approval,
             refresh_hours: self.settings.current().imports.refresh_hours,
             totals,
@@ -839,24 +841,25 @@ impl ImportService {
         self.eta_hours(user, self.queue.open_keys_of(user).len(), status.per_hour)
     }
 
-    /// Where people can bring their music from, for the apps and pages.
-    pub fn services(&self) -> ImportServices {
-        ImportServices::new()
+    /// Where people can bring their music from, for the apps and pages, for a reader of `lang`.
+    pub fn services(&self, lang: Lang) -> ImportServices {
+        ImportServices::new(lang)
     }
 
-    pub fn detail(&self, user: &str, id: &str) -> Option<ListDetail> {
+    /// One list and its songs, its words in `lang`.
+    pub fn detail(&self, user: &str, id: &str, lang: Lang) -> Option<ListDetail> {
         let list = self.store.get(user, id)?;
         let jobs = self.jobs(user);
         let rows = self.rows();
         let previews = !self.clean_only(user);
         Some(ListDetail {
-            list: summary(&list, &jobs),
+            list: summary(&list, &jobs, lang),
             tracks: list
                 .tracks
                 .iter()
                 .map(|track| {
                     let song_id = song_id(track, list.stream_without_downloading, previews);
-                    track_view(track, &jobs, &rows, song_id)
+                    track_view(track, &jobs, &rows, song_id, lang)
                 })
                 .collect(),
         })
@@ -880,7 +883,7 @@ impl ImportService {
         rows
     }
 
-    fn trickle_view(&self, user: &str, jobs: &IndexMap<String, TrickleJob>) -> TrickleView {
+    fn trickle_view(&self, user: &str, jobs: &IndexMap<String, TrickleJob>, lang: Lang) -> TrickleView {
         let status = self.trickle.status_for(user);
         let rows = self.rows();
         let all: Vec<&TrickleJob> = jobs.values().collect();
@@ -895,7 +898,7 @@ impl ImportService {
                 current = Some(job);
             }
         }
-        let current = current.map(|job| job_view(job, &rows));
+        let current = current.map(|job| job_view(job, &rows, lang));
         let mut recent: Vec<&&TrickleJob> = all
             .iter()
             .filter(|job| !import_track_states::open(&job.state))
@@ -905,7 +908,7 @@ impl ImportService {
             .iter()
             .filter(|job| job.state == import_track_states::QUEUED)
             .take(5)
-            .map(|job| job_view(job, &rows))
+            .map(|job| job_view(job, &rows, lang))
             .collect();
         TrickleView {
             state: status.state.to_string(),
@@ -913,7 +916,7 @@ impl ImportService {
                 status.state,
                 count(import_track_states::DOWNLOADING) > 0,
             )
-            .to_string(),
+            .render(lang),
             next_utc: status.next_utc,
             per_hour: status.per_hour,
             queued: count(import_track_states::QUEUED),
@@ -925,7 +928,7 @@ impl ImportService {
             recent: recent
                 .into_iter()
                 .take(20)
-                .map(|job| job_view(job, &rows))
+                .map(|job| job_view(job, &rows, lang))
                 .collect(),
             next,
         }
@@ -961,7 +964,7 @@ impl ImportService {
                 Ok(read) => read,
                 Err(e) => {
                     return match e.downcast_ref::<SpotifyException>() {
-                        Some(refused) => Ok(ImportActionResult::failed(refused.message.clone())),
+                        Some(refused) => Ok(ImportActionResult::failed(refused.refusal.words())),
                         None => Err(e),
                     };
                 }
@@ -970,17 +973,17 @@ impl ImportService {
             let _held = gate.lock().await;
             let held = self.store.get(user, &list_id).map_or(0, |list| list.tracks.len());
             if matches!(read.shortfall, Some(Shortfall::Stopped { .. })) && read.tracks.len() < held {
-                let note = format!(
-                    "Spotify showed Octo only {} songs this time, so Octo kept the {held} it read before. Use Read again later to bring the list up to date.",
-                    read.tracks.len()
-                );
+                let note = PartialKind::KeptEarlier {
+                    shown: read.tracks.len(),
+                    held,
+                };
                 let now = self.now();
                 self.store.update(user, &list_id, |list| {
                     list.read_utc = now;
-                    list.partial = Some(note.clone());
+                    list.partial = Some(note.clone().into());
                 });
                 self.match_and_follow(user).await;
-                return Ok(ImportActionResult::ok(note)
+                return Ok(ImportActionResult::ok(note.words())
                     .with_list(Some(list_id))
                     .with_count(held as i32));
             }
@@ -988,7 +991,7 @@ impl ImportService {
                 return Ok(ImportActionResult::failed(full));
             }
             let count = read.tracks.len();
-            let partial = read.missing_note("Use Read again later");
+            let partial = read.partial().map(PartialFacts::from);
             self.store.save(ImportList {
                 id: list_id.clone(),
                 owner: user.to_string(),
@@ -1005,28 +1008,22 @@ impl ImportService {
             });
             self.forget_unheld_answers();
             self.match_and_follow(user).await;
-            return Ok(ImportActionResult::ok(format!(
-                "Added {}, {}.",
-                read.name,
-                plural(count, "song", "songs")
-            ))
-            .with_lists(vec![list_id.clone()])
-            .with_list(Some(list_id))
-            .with_count(count as i32));
+            return Ok(ImportActionResult::ok(added_one(&read.name, count))
+                .with_lists(vec![list_id.clone()])
+                .with_list(Some(list_id))
+                .with_count(count as i32));
         }
 
         if let Some(parsed) = YouTubeLinkReader::parse(Some(link)) {
             let Some(youtube) = &self.youtube_links else {
-                return Ok(ImportActionResult::failed(
-                    "The YouTube shim is not configured, so Octo cannot read YouTube playlists by link.",
-                ));
+                return Ok(ImportActionResult::failed(LinkRefusal::ShimNotConfigured.words()));
             };
             // Read from yt-dlp-shim before taking the per-user gate.
             let read = match youtube.read_with_lane(link, background).await {
                 Ok(read) => read,
                 Err(e) => {
                     return match e.downcast_ref::<YouTubeLinkException>() {
-                        Some(refused) => Ok(ImportActionResult::failed(refused.message.clone())),
+                        Some(refused) => Ok(ImportActionResult::failed(refused.refusal.words())),
                         None => Err(e),
                     };
                 }
@@ -1038,25 +1035,14 @@ impl ImportService {
                 return Ok(ImportActionResult::failed(full));
             }
             let count = read.tracks.len();
-            let mut notes = Vec::new();
-            if read.capped {
-                if read.total > count {
-                    notes.push(format!(
-                        "Read the first {count} of {} songs before reaching the limit.",
-                        read.total
-                    ));
-                } else {
-                    notes.push(format!("Read the first {count} songs before reaching the limit."));
-                }
-            }
-            if read.skipped > 0 {
-                notes.push(format!(
-                    "{} unavailable {} could not be read.",
-                    read.skipped,
-                    if read.skipped == 1 { "video" } else { "videos" }
-                ));
-            }
-            let partial = (!notes.is_empty()).then(|| notes.join(" "));
+            let partial = (read.capped || read.skipped > 0).then(|| {
+                PartialFacts::from(PartialKind::YouTube {
+                    read: count,
+                    total: read.total,
+                    capped: read.capped,
+                    skipped: read.skipped,
+                })
+            });
             self.store.save(ImportList {
                 id: list_id.clone(),
                 owner: user.to_string(),
@@ -1074,75 +1060,99 @@ impl ImportService {
             });
             self.forget_unheld_answers();
             self.match_and_follow(user).await;
-            return Ok(ImportActionResult::ok(format!(
-                "Added {}, {}.",
-                read.name,
-                plural(count, "song", "songs")
-            ))
-            .with_lists(vec![list_id.clone()])
-            .with_list(Some(list_id))
-            .with_count(count as i32));
+            return Ok(ImportActionResult::ok(added_one(&read.name, count))
+                .with_lists(vec![list_id.clone()])
+                .with_list(Some(list_id))
+                .with_count(count as i32));
         }
 
-        Ok(ImportActionResult::failed(
-            "That is not a link to a Spotify or YouTube playlist.",
-        ))
+        Ok(ImportActionResult::failed(LinkRefusal::NotALink.words()))
     }
 
     /// The lists in an exported file: CSV, Spotify's data export (JSON), its zip, or a plain list
-    /// of one song a line, read whichever way round names more of the person's library.
-    pub async fn add_file(&self, user: &str, file_name: &str, content: &[u8]) -> ImportActionResult {
+    /// of one song a line, read whichever way round names more of the person's library. `lang`
+    /// is the language the person reads the answer in; a list Octo names gets its name in it.
+    pub async fn add_file(
+        &self,
+        user: &str,
+        file_name: &str,
+        content: &[u8],
+        lang: Lang,
+    ) -> ImportActionResult {
         let lists = match ImportFileReader::read_parts(file_name, content) {
             Ok(FileRead::Lists(lists)) => lists,
             Ok(FileRead::Text(lines)) => self.oriented(user, lines).await,
-            Err(e) => {
-                // Octo's own words for a file it refuses; a parser's are cut to their first
-                // plain sentence.
-                let words = match &e {
-                    FileReadError::Format(message) => message.clone(),
-                    other => format!(
-                        "{}.",
-                        user_safe(Some(&other.to_string()))
-                            .unwrap_or_else(|| "it is not a file Octo knows".to_string())
-                    ),
-                };
-                return ImportActionResult::failed(format!("Octo could not read that file: {words}"));
+            Err(FileReadError::Format(problem)) => {
+                return ImportActionResult::failed(Words::new(key!("imports.file.could_not_read")))
+                    .and(problem.words());
+            }
+            Err(other) => {
+                warn!("Could not read {user}'s file {file_name}: {other}");
+                return ImportActionResult::failed(match user_safe(Some(&other.to_string())) {
+                    Some(said) if lang == Lang::En => {
+                        Words::new(key!("imports.file.parser_said")).arg("said", said)
+                    }
+                    Some(_) => Words::new(key!("imports.file.unreadable")),
+                    None => Words::new(key!("imports.file.unknown_kind")),
+                });
             }
         };
         let beside = SavedBeside::read(file_name, content);
         if lists.is_empty() {
-            return ImportActionResult::failed(
-                "That file held no songs Octo could read. It needs a title and an artist for each song.",
-            );
+            return ImportActionResult::failed(Words::new(key!("imports.file.empty")));
         }
         self.likes.keep(user, &beside);
         let source_ref = file_name.rsplit('/').next().unwrap_or(file_name).to_string();
+        let lists = if is_spotify_export(file_name) {
+            lists
+                .into_iter()
+                .map(|list| {
+                    if list.name == ImportFileReader::SPOTIFY_LIKES {
+                        let name = Words::new(key!("imports.liked_from"))
+                            .arg("source", "Spotify")
+                            .render(lang);
+                        return (list, Some(name));
+                    }
+                    (list, None)
+                })
+                .collect()
+        } else {
+            lists.into_iter().map(|list| (list, None)).collect()
+        };
         self.save_file_lists(user, &source_ref, lists).await
     }
 
-    /// The name a pasted list gets when it is given none.
-    pub const PASTED_LIST: &str = "Pasted list";
-
     /// A pasted list, one song a line, read whichever way round names more of the person's
-    /// library. Kept as a list named `name`, like a file of that name.
-    pub async fn add_text(&self, user: &str, name: Option<&str>, text: &str) -> ImportActionResult {
+    /// library. Kept as a list named `name`, like a file of that name; one given no name is
+    /// named in `lang`, the language the person reads the answer in.
+    pub async fn add_text(
+        &self,
+        user: &str,
+        name: Option<&str>,
+        text: &str,
+        lang: Lang,
+    ) -> ImportActionResult {
+        let pasted = Words::new(key!("imports.pasted_list")).render(lang);
         let name = name
             .map(str::trim)
             .filter(|name| !name.is_empty())
-            .unwrap_or(Self::PASTED_LIST);
+            .unwrap_or(&pasted);
         if text.len() as u64 > ImportFileReader::MAX_BYTES {
-            return ImportActionResult::failed(
-                "That is more text than Octo reads at once. Split it into smaller lists.",
-            );
+            return ImportActionResult::failed(Words::new(key!("imports.text.too_long")));
         }
         let lines = match text_list::read_lines(name, text) {
             Ok(lines) => lines,
-            Err(e) => return ImportActionResult::failed(e.to_string()),
+            Err(FileReadError::Format(problem)) => return ImportActionResult::failed(problem.words()),
+            Err(other) => {
+                warn!("Could not read {user}'s pasted list: {other}");
+                return ImportActionResult::failed(FileProblem::NoSongs.words());
+            }
         };
         let lists = self.oriented(user, lines).await;
         if lists.is_empty() {
-            return ImportActionResult::failed(text_list::NO_SONGS);
+            return ImportActionResult::failed(FileProblem::NoSongs.words());
         }
+        let lists = lists.into_iter().map(|list| (list, None)).collect();
         self.save_file_lists(user, name, lists).await
     }
 
@@ -1159,18 +1169,19 @@ impl ImportService {
         text_list::to_file_lists(lists, orientation)
     }
 
-    /// Keeps lists read from a file or pasted text, each by its name, and matches them.
+    /// Keeps lists read from a file or pasted text, each by its name, and matches them. A list
+    /// given a name beside it is shown by that name, kept under its own.
     async fn save_file_lists(
         &self,
         user: &str,
         source_ref: &str,
-        lists: Vec<FileList>,
+        lists: Vec<(FileList, Option<String>)>,
     ) -> ImportActionResult {
         let gate = self.gate(user);
         let _held = gate.lock().await;
         let incoming: Vec<(String, usize)> = lists
             .iter()
-            .map(|list| (format!("file-{}", hash(&list.name)), list.tracks.len()))
+            .map(|(list, _)| (format!("file-{}", hash(&list.name)), list.tracks.len()))
             .collect();
         if let Some(full) = self.room_for(user, &incoming) {
             return ImportActionResult::failed(full);
@@ -1178,12 +1189,12 @@ impl ImportService {
         let mut first: Option<String> = None;
         let mut ids: Vec<String> = Vec::new();
         let source_ref = source_ref.to_string();
-        let songs: usize = lists.iter().map(|list| list.tracks.len()).sum();
+        let songs: usize = lists.iter().map(|(list, _)| list.tracks.len()).sum();
         let count = lists.len();
-        let first_name = lists[0].name.clone();
+        let first_name = lists[0].1.clone().unwrap_or_else(|| lists[0].0.name.clone());
         let streams = self.plays_from_web_for(user);
         let mut liked: Vec<String> = Vec::new();
-        for list in lists {
+        for (list, shown) in lists {
             // By name, so a newer export of the same playlist updates it rather than adding a second.
             let id = format!("file-{}", hash(&list.name));
             first.get_or_insert_with(|| id.clone());
@@ -1198,7 +1209,7 @@ impl ImportService {
                 likes,
                 id,
                 owner: user.to_string(),
-                name: list.name,
+                name: shown.unwrap_or(list.name),
                 source: import_sources::FILE.to_string(),
                 source_ref: Some(source_ref.clone()),
                 total: list.tracks.len() as i32,
@@ -1210,15 +1221,16 @@ impl ImportService {
         }
         self.forget_unheld_answers();
         self.match_and_follow(user).await;
-        let song_count = plural(songs, "song", "songs");
         let added = if count == 1 {
-            format!("Added {first_name}, {song_count}.")
+            added_one(&first_name, songs)
         } else {
-            format!("Added {count} lists, {song_count}.")
+            Words::plural(key!("imports.added.many"), songs as u64).arg("lists", count)
         };
         let landed = self.landed_words(user, &ids, streams);
         let favorites = self.favorites_note(user, &liked);
-        ImportActionResult::ok(added + &landed + &favorites)
+        ImportActionResult::ok(added)
+            .and_all(landed)
+            .and_all(favorites)
             .with_list(first)
             .with_count(songs as i32)
             .with_lists(ids)
@@ -1226,7 +1238,7 @@ impl ImportService {
 
     /// What an imported Liked Songs list does for the person's favorites, after the words that it
     /// was added; nothing when it was no such list.
-    fn favorites_note(&self, user: &str, liked: &[String]) -> String {
+    fn favorites_note(&self, user: &str, liked: &[String]) -> Option<Words> {
         let lists: Vec<ImportList> = liked.iter().filter_map(|id| self.store.get(user, id)).collect();
         let songs = ImportLikes::songs_of(&lists);
         let (total, have) = (
@@ -1234,38 +1246,33 @@ impl ImportService {
             songs.iter().filter(|song| song.library_id.is_some()).count(),
         );
         if total == 0 {
-            return String::new();
+            return None;
         }
         if have == 0 {
-            return " Each one joins your favorites once it is in your library.".to_string();
+            return Some(Words::new(key!("imports.favorites.once_here")));
         }
-        let which = match have {
-            1 if total == 1 => "It".to_string(),
-            _ if have == total => "They".to_string(),
-            _ => format!("The {have} in your library"),
+        let now = self.likes.can_give(user);
+        let words = match (have == total, total == 1, now) {
+            (true, true, true) => Words::new(key!("imports.favorites.it_now")),
+            (true, true, false) => Words::new(key!("imports.favorites.it_later")).arg("username", user),
+            (true, false, true) => Words::new(key!("imports.favorites.they_now")),
+            (true, false, false) => Words::new(key!("imports.favorites.they_later")).arg("username", user),
+            (false, _, true) => Words::plural(key!("imports.favorites.some_now"), have as u64),
+            (false, _, false) => {
+                Words::plural(key!("imports.favorites.some_later"), have as u64).arg("username", user)
+            }
         };
-        let goes = if have == 1 { "goes" } else { "go" };
-        let when = if self.likes.can_give(user) {
-            " now".to_string()
-        } else {
-            format!(" the next time {user} opens a music app connected to Octo")
-        };
-        let rest = if have == total {
-            String::new()
-        } else {
-            ", and the rest join them once they arrive".to_string()
-        };
-        format!(" {which} {goes} into your favorites{when}{rest}.")
+        Some(words)
     }
 
     /// The songs of the lists just brought in, each once: how many are on this server, and how
     /// many play from the web or are not here yet (not here, and the Off words, while outside
     /// music is off, since nothing will come). Nothing while one of the lists waits for its first
-    /// match, or when every song is here.
-    fn landed_words(&self, user: &str, ids: &[String], previews: bool) -> String {
+    /// match, or when every song is here. One sentence, its parts apart by a dot.
+    fn landed_words(&self, user: &str, ids: &[String], previews: bool) -> Vec<Words> {
         let lists: Vec<ImportList> = ids.iter().filter_map(|id| self.store.get(user, id)).collect();
         if lists.iter().any(|list| list.matched_utc.is_none()) {
-            return String::new();
+            return Vec::new();
         }
         let mut here: HashSet<&str> = HashSet::new();
         let mut web: HashSet<&str> = HashSet::new();
@@ -1284,42 +1291,45 @@ impl ImportService {
         web.retain(|key| !here.contains(key));
         not_here.retain(|key| !here.contains(key) && !web.contains(key));
         if web.is_empty() && not_here.is_empty() {
-            return String::new();
+            return Vec::new();
         }
         let outside = self.settings.current().subsonic.outside_music.shows_outside();
-        let parts: Vec<String> = [
-            (here.len(), "on this server"),
+        let not_here_key = if outside {
+            key!("imports.landed.not_yet")
+        } else {
+            key!("imports.landed.not_here")
+        };
+        let parts: Vec<(usize, Key, Key)> = vec![
+            (
+                here.len(),
+                key!("imports.landed.here_more"),
+                key!("imports.landed.here"),
+            ),
             (
                 web.len(),
-                if web.len() == 1 {
-                    "plays from the web"
-                } else {
-                    "play from the web"
-                },
+                key!("imports.landed.web_more"),
+                key!("imports.landed.web"),
             ),
-            (
-                not_here.len(),
-                if outside {
-                    "not on this server yet"
-                } else {
-                    "not on this server"
-                },
-            ),
+            (not_here.len(), not_here_key, not_here_key),
         ]
         .into_iter()
-        .filter(|(songs, _)| *songs > 0)
-        .map(|(songs, words)| format!("{} {words}", grouped(songs as u64)))
+        .filter(|(songs, _, _)| *songs > 0)
         .collect();
-        if outside {
-            format!(" {}.", parts.join(" · "))
-        } else {
-            format!(" {}. {OUTSIDE_OFF}", parts.join(" · "))
+        let last = parts.len() - 1;
+        let mut said: Vec<Words> = parts
+            .into_iter()
+            .enumerate()
+            .map(|(at, (songs, more, end))| Words::plural(if at == last { end } else { more }, songs as u64))
+            .collect();
+        if !outside {
+            said.push(outside_off());
         }
+        said
     }
 
     /// Why these lists would not fit beside the person's others, or None. A list that takes the
     /// place of one with the same id counts once.
-    fn room_for(&self, user: &str, incoming: &[(String, usize)]) -> Option<String> {
+    fn room_for(&self, user: &str, incoming: &[(String, usize)]) -> Option<Words> {
         let mut ids: Vec<&str> = Vec::new();
         for (id, _) in incoming {
             if !ids.contains(&id.as_str()) {
@@ -1333,18 +1343,12 @@ impl ImportService {
             .filter(|list| !ids.contains(&list.id.as_str()))
             .collect();
         if kept.len() + ids.len() > Self::MAX_LISTS {
-            return Some(format!(
-                "That would make more than {} lists, the most Octo keeps for one person. Remove some first.",
-                Self::MAX_LISTS
-            ));
+            return Some(Words::new(key!("imports.room.lists")).arg("limit", Self::MAX_LISTS));
         }
         let songs: usize = kept.iter().map(|list| list.tracks.len()).sum::<usize>()
             + incoming.iter().map(|(_, n)| n).sum::<usize>();
         if songs > Self::MAX_SONGS {
-            return Some(
-                "That would make more than 250,000 songs across your lists, the most Octo keeps for one person. Remove some first."
-                    .to_string(),
-            );
+            return Some(Words::new(key!("imports.room.songs")).arg("limit", Self::MAX_SONGS));
         }
         None
     }
@@ -1353,7 +1357,7 @@ impl ImportService {
     /// matched against the library again.
     pub async fn refresh(self: &Arc<Self>, user: &str, id: &str) -> anyhow::Result<ImportActionResult> {
         let Some(list) = self.store.get(user, id) else {
-            return Ok(ImportActionResult::failed("There is no such list."));
+            return Ok(ImportActionResult::failed(no_such_list()));
         };
         match list.source.as_str() {
             import_sources::LINK if list.source_ref.is_some() => {
@@ -1364,7 +1368,7 @@ impl ImportService {
                 let gate = self.gate(user);
                 let _held = gate.lock().await;
                 self.match_and_follow(user).await;
-                Ok(ImportActionResult::ok("Matched against your library again."))
+                Ok(ImportActionResult::ok(Words::new(key!("imports.matched_again"))))
             }
         }
     }
@@ -1376,18 +1380,14 @@ impl ImportService {
     /// Keep the list as a Navidrome playlist, or stop. Stopping leaves the playlist where it is.
     pub async fn set_playlist(&self, user: &str, id: &str, on: bool) -> ImportActionResult {
         if !self.store.update(user, id, |list| list.keep_playlist = on) {
-            return ImportActionResult::failed("There is no such list.");
+            return ImportActionResult::failed(no_such_list());
         }
         if !on {
-            return ImportActionResult::ok(
-                "Octo no longer changes this playlist. It stays in Navidrome as it is.",
-            );
+            return ImportActionResult::ok(Words::new(key!("imports.playlist.let_go")));
         }
-        self.write_playlist(user, id).await.unwrap_or_else(|| {
-            ImportActionResult::failed(
-                "Navidrome could not be reached to make the playlist. Octo tries again shortly.",
-            )
-        })
+        self.write_playlist(user, id)
+            .await
+            .unwrap_or_else(|| ImportActionResult::failed(Words::new(key!("imports.playlist.unreachable"))))
     }
 
     /// Gives imports Family's write gate and requests. Once only.
@@ -1400,7 +1400,7 @@ impl ImportService {
     /// list, or nothing (an account that only saves songs).
     fn list_write(&self, user: &str, list: &ImportList) -> ListWrite {
         if let Err(refused) = outside_saves(&self.settings.current()) {
-            return ListWrite::Refuse(refused.words().to_string());
+            return ListWrite::Refuse(refused.said());
         }
         let Some(family) = self.family.get() else {
             return ListWrite::Fetch;
@@ -1414,23 +1414,25 @@ impl ImportService {
     }
 
     /// One request for a whole list's missing songs.
-    fn ask_for_list(&self, user: &str, list: &ImportList, full: Option<String>) -> ImportActionResult {
+    fn ask_for_list(&self, user: &str, list: &ImportList, full: Option<Words>) -> ImportActionResult {
         let Some(requests) = self.family.get().and_then(|f| f.requests.upgrade()) else {
-            return ImportActionResult::failed("Requests are not running.");
+            return ImportActionResult::failed(Words::new(key!("imports.asked.not_running")));
         };
         let facts = RequestFacts {
             title: list.name.clone(),
             artist: list.by.clone().unwrap_or_default(),
             album: String::new(),
             cover_art: list.image_url.clone().unwrap_or_default(),
+            title_facts: None,
         };
+        let asked = Words::new(key!("imports.asked.list"));
         match requests.create_import(user, &list.id, facts) {
-            Ok(_) => ImportActionResult::ok(match full {
-                Some(full) => format!("{full}. {LIST_ASKED}"),
-                None => LIST_ASKED.to_string(),
-            })
+            Ok(_) => match full {
+                Some(full) => ImportActionResult::ok(full).and(asked),
+                None => ImportActionResult::ok(asked),
+            }
             .with_list(Some(list.id.clone())),
-            Err(e) => ImportActionResult::failed(e.message),
+            Err(e) => ImportActionResult::failed(e.words),
         }
     }
 
@@ -1441,7 +1443,7 @@ impl ImportService {
             return self.approve_all_lists(user);
         }
         if self.store.get(user, id).is_none() {
-            return ImportActionResult::failed("That list is gone.");
+            return ImportActionResult::failed(Words::new(key!("imports.list_gone")));
         }
         self.store.update(user, id, |l| l.family_approved = true);
         self.set_get_missing(user, id, true)
@@ -1451,10 +1453,10 @@ impl ImportService {
     /// queued or asked while this server keeps no songs an hour, as for every list at once.
     pub fn set_get_missing(&self, user: &str, id: &str, on: bool) -> ImportActionResult {
         let Some(list) = self.store.get(user, id) else {
-            return ImportActionResult::failed("There is no such list.");
+            return ImportActionResult::failed(no_such_list());
         };
         if on && let Some(off) = self.keeping_off_now(user) {
-            return ImportActionResult::failed(off);
+            return ImportActionResult::failed(off.0).and_all(off.1);
         }
         if on {
             match self.list_write(user, &list) {
@@ -1466,9 +1468,11 @@ impl ImportService {
         // Never on a guess: a list nobody could match against the library would fetch songs
         // already there.
         if on && list.matched_utc.is_none() {
-            return ImportActionResult::failed(self.matcher.problem().unwrap_or_else(|| {
-                "Octo has not checked this list against your library yet. Try again in a moment.".to_string()
-            }));
+            return ImportActionResult::failed(
+                self.matcher
+                    .problem()
+                    .unwrap_or_else(|| Words::new(key!("imports.list_not_checked"))),
+            );
         }
         self.store.update(user, id, |l| l.get_missing = on);
         if on {
@@ -1494,11 +1498,11 @@ impl ImportService {
             .collect();
         let cancelled = self.queue.cancel_queued(user, Some(&keys));
         if cancelled == 0 {
-            ImportActionResult::ok("Stopped keeping copies for this list.")
+            ImportActionResult::ok(Words::new(key!("imports.keeping.list_stopped")))
         } else {
-            ImportActionResult::ok(format!(
-                "Stopped keeping copies for this list; {cancelled} waiting {} taken back.",
-                if cancelled == 1 { "song was" } else { "songs were" }
+            ImportActionResult::ok(Words::plural(
+                key!("imports.keeping.list_stopped_taken_back"),
+                u64::from(cancelled.unsigned_abs()),
             ))
             .with_count(cancelled)
         }
@@ -1513,7 +1517,7 @@ impl ImportService {
             return self.stop_keeping_all(user);
         }
         if let Some(off) = self.keeping_off_now(user) {
-            return ImportActionResult::failed(off);
+            return ImportActionResult::failed(off.0).and_all(off.1);
         }
         let lists: Vec<ImportList> = self
             .store
@@ -1527,7 +1531,7 @@ impl ImportService {
         }
         let mut fetch: Vec<&ImportList> = Vec::new();
         let mut ask: Vec<&ImportList> = Vec::new();
-        let mut full: Option<String> = None;
+        let mut full: Option<Words> = None;
         for list in lists.iter().filter(|list| list.matched_utc.is_some()) {
             match self.list_write(user, list) {
                 ListWrite::Fetch => fetch.push(list),
@@ -1542,7 +1546,7 @@ impl ImportService {
         if fetch.is_empty() {
             return match asked {
                 Some(answer) => answer,
-                None => ImportActionResult::ok(self.keeping_words(0) + &still_unmatched(unmatched)),
+                None => ImportActionResult::ok(self.keeping_words(0)).and_all(still_unmatched(unmatched)),
             };
         }
         let ids: Vec<String> = fetch.iter().map(|list| list.id.clone()).collect();
@@ -1558,12 +1562,18 @@ impl ImportService {
                 .flat_map(|list| list.tracks.iter())
                 .filter(|track| track.library_id.is_none()),
         );
-        let words = match asked {
-            Some(answer) if queued == 0 => answer.message,
-            Some(answer) => format!("{} {}", self.keeping_words(queued), answer.message),
-            None => self.keeping_words(queued),
-        };
-        ImportActionResult::ok(words + &still_unmatched(unmatched))
+        let mut words: Vec<Words> = Vec::new();
+        if asked.is_none() || queued != 0 {
+            words.push(self.keeping_words(queued));
+        }
+        if let Some(answer) = asked {
+            words.extend(answer.words);
+        }
+        words.extend(still_unmatched(unmatched));
+        let mut said = words.into_iter();
+        let first = said.next().unwrap_or_else(|| self.keeping_words(queued));
+        ImportActionResult::ok(first)
+            .and_all(said)
             .with_count(queued)
             .with_lists(ids)
             .with_eta(self.eta_left(user))
@@ -1590,27 +1600,25 @@ impl ImportService {
         held.sort_unstable();
         held.dedup();
         let cancelled = self.queue.cancel_queued(user, Some(&held));
-        let withdrawn = if self.withdraw_all_lists_ask(user) {
-            " Your ask for copies was taken back."
-        } else {
-            ""
-        };
+        let withdrawn = self
+            .withdraw_all_lists_ask(user)
+            .then(|| Words::new(key!("imports.keeping.ask_withdrawn")));
         if cancelled <= 0 {
-            return ImportActionResult::ok(format!("Stopped keeping copies.{withdrawn}"));
+            return ImportActionResult::ok(Words::new(key!("imports.keeping.stopped"))).and_all(withdrawn);
         }
-        ImportActionResult::ok(format!(
-            "Stopped. {} waiting {} taken back.{withdrawn}",
-            grouped(u64::from(cancelled.unsigned_abs())),
-            if cancelled == 1 { "song was" } else { "songs were" }
+        ImportActionResult::ok(Words::plural(
+            key!("imports.keeping.stopped_taken_back"),
+            u64::from(cancelled.unsigned_abs()),
         ))
+        .and_all(withdrawn)
         .with_count(cancelled)
     }
 
     /// One request for the songs not on this server in every list of `lists`: one weekly slot
     /// and one notification however many lists there are.
-    fn ask_for_all(&self, user: &str, lists: &[&ImportList], full: Option<String>) -> ImportActionResult {
+    fn ask_for_all(&self, user: &str, lists: &[&ImportList], full: Option<Words>) -> ImportActionResult {
         let Some(requests) = self.family.get().and_then(|f| f.requests.upgrade()) else {
-            return ImportActionResult::failed("Requests are not running.");
+            return ImportActionResult::failed(Words::new(key!("imports.asked.not_running")));
         };
         let songs: HashSet<&str> = lists
             .iter()
@@ -1624,15 +1632,20 @@ impl ImportService {
                 plural(songs.len(), "song", "songs"),
                 plural(lists.len(), "list", "lists")
             ),
+            title_facts: Some(TitleFacts {
+                songs: songs.len() as u64,
+                lists: lists.len() as u64,
+            }),
             ..Default::default()
         };
+        let asked = Words::new(key!("imports.asked.all"));
         match requests.create_import(user, ALL_LISTS, facts) {
-            Ok(_) => ImportActionResult::ok(match full {
-                Some(full) => format!("{full}. {ALL_ASKED}"),
-                None => ALL_ASKED.to_string(),
-            })
+            Ok(_) => match full {
+                Some(full) => ImportActionResult::ok(full).and(asked),
+                None => ImportActionResult::ok(asked),
+            }
             .with_lists(lists.iter().map(|list| list.id.clone()).collect()),
-            Err(e) => ImportActionResult::failed(e.message),
+            Err(e) => ImportActionResult::failed(e.words),
         }
     }
 
@@ -1662,21 +1675,20 @@ impl ImportService {
     }
 
     /// What keeping `queued` more songs says.
-    fn keeping_words(&self, queued: i32) -> String {
-        match usize::try_from(queued) {
-            Ok(songs) if songs > 0 => format!(
-                "Octo will keep {} here, up to {} an hour.",
-                plural(songs, "song", "songs"),
-                self.settings.current().imports.effective_songs_per_hour()
+    fn keeping_words(&self, queued: i32) -> Words {
+        match u64::try_from(queued) {
+            Ok(songs) if songs > 0 => Words::plural(key!("imports.keeping.will_keep"), songs).arg(
+                "per_hour",
+                u64::try_from(self.settings.current().imports.effective_songs_per_hour()).unwrap_or_default(),
             ),
-            _ => "Nothing new to keep: every song is on this server or already waiting.".to_string(),
+            _ => Words::new(key!("imports.keeping.nothing_new")),
         }
     }
 
     /// What keeping one list or every list answers while copies can be saved but this server
-    /// keeps no songs an hour; None while keeping can run. A server that saves no copies answers
-    /// with its own refusal elsewhere.
-    fn keeping_off_now(&self, user: &str) -> Option<String> {
+    /// keeps no songs an hour, and who can turn it on for a family member; None while keeping can
+    /// run. A server that saves no copies answers with its own refusal elsewhere.
+    fn keeping_off_now(&self, user: &str) -> Option<(Words, Option<Words>)> {
         let settings = self.settings.current();
         (outside_saves(&settings).is_ok() && settings.imports.effective_songs_per_hour() == 0)
             .then(|| self.keeping_off(user))
@@ -1684,27 +1696,27 @@ impl ImportService {
 
     /// What keeping says while this server keeps no songs an hour: the songs still play from the
     /// web where they play for this person, and a family member is told who can turn it on.
-    fn keeping_off(&self, user: &str) -> String {
-        let words = if self.plays_from_web_for(user) {
-            format!("{KEEPING_OFF}, so songs play from the web only.")
+    fn keeping_off(&self, user: &str) -> (Words, Option<Words>) {
+        let words = Words::new(if self.plays_from_web_for(user) {
+            key!("imports.keeping.off_web_only")
         } else {
-            format!("{KEEPING_OFF}.")
-        };
-        match self
+            key!("imports.keeping.off")
+        });
+        let ask = self
             .family
             .get()
             .filter(|family| family.gate.is_member(Some(user)))
-        {
-            Some(family) => format!("{words} Ask {} to turn it on.", family.gate.approver_name()),
-            None => words,
-        }
+            .map(|family| {
+                Words::new(key!("imports.keeping.ask_approver")).arg("approver", family.gate.approver_name())
+            });
+        (words, ask)
     }
 
     /// Why nothing was done for lists nobody has matched against the library yet.
-    fn lists_not_checked(&self) -> String {
+    fn lists_not_checked(&self) -> Words {
         self.matcher
             .problem()
-            .unwrap_or_else(|| LISTS_NOT_CHECKED.to_string())
+            .unwrap_or_else(|| Words::new(key!("imports.lists_not_checked")))
     }
 
     /// Takes back this person's ask for every list while it still waits; true when one was.
@@ -1726,7 +1738,7 @@ impl ImportService {
     /// Queue chosen songs of a list, whether or not the list fetches the rest.
     pub fn get_songs(&self, user: &str, id: &str, keys: &[String]) -> ImportActionResult {
         let Some(list) = self.store.get(user, id) else {
-            return ImportActionResult::failed("There is no such list.");
+            return ImportActionResult::failed(no_such_list());
         };
         match self.list_write(user, &list) {
             ListWrite::Fetch => {}
@@ -1741,17 +1753,12 @@ impl ImportService {
         let chosen: Vec<&str> = songs.iter().map(|song| song.key.as_str()).collect();
         self.queue.retry(user, &chosen);
         let queued = self.queue.add(user, songs.iter().copied());
-        ImportActionResult::ok(format!(
-            "Queued {} {}.",
-            songs.len(),
-            if songs.len() == 1 { "song" } else { "songs" }
-        ))
-        .with_count(queued)
+        ImportActionResult::ok(Words::plural(key!("imports.queued"), songs.len() as u64)).with_count(queued)
     }
 
     pub fn remove(&self, user: &str, id: &str) -> ImportActionResult {
         let Some(list) = self.store.get(user, id) else {
-            return ImportActionResult::failed("There is no such list.");
+            return ImportActionResult::failed(no_such_list());
         };
         if list.get_missing {
             self.set_get_missing(user, id, false);
@@ -1761,28 +1768,28 @@ impl ImportService {
             self.likes.stop_waiting(user);
         }
         self.forget_unheld_answers();
-        ImportActionResult::ok(if list.playlist_id.is_none() {
-            format!("Removed {}.", list.name)
-        } else {
-            format!(
-                "Removed {}. Its playlist stays in Navidrome; delete it there if you no longer want it.",
-                list.name
-            )
-        })
+        ImportActionResult::ok(
+            Words::new(if list.playlist_id.is_none() {
+                key!("imports.removed")
+            } else {
+                key!("imports.removed_playlist_stays")
+            })
+            .arg("name", list.name),
+        )
     }
 
     // ---- The trickle -------------------------------------------------------------------------
 
     pub fn pause(&self, user: &str, paused: bool) -> ImportActionResult {
         if !paused && let Err(refused) = outside_saves(&self.settings.current()) {
-            return ImportActionResult::failed(refused.words());
+            return ImportActionResult::failed(refused.said());
         }
         self.queue.set_paused(user, paused);
-        ImportActionResult::ok(if paused {
-            "Paused. A song already running finishes."
+        ImportActionResult::ok(Words::new(if paused {
+            key!("imports.trickle.paused_now")
         } else {
-            "Going again."
-        })
+            key!("imports.trickle.going_again")
+        }))
     }
 
     /// Every import song no source had, for every owner (Wanted and Needs attention list them).
@@ -1796,7 +1803,7 @@ impl ImportService {
 
     pub fn retry(&self, user: &str, keys: Option<&[String]>) -> ImportActionResult {
         if let Err(refused) = outside_saves(&self.settings.current()) {
-            return ImportActionResult::failed(refused.words());
+            return ImportActionResult::failed(refused.said());
         }
         let chosen: Vec<String> = match keys.filter(|k| !k.is_empty()) {
             Some(keys) => keys.to_vec(),
@@ -1810,11 +1817,11 @@ impl ImportService {
         };
         let count = self.queue.retry(user, &chosen);
         if count == 0 {
-            ImportActionResult::ok("Nothing to try again.")
+            ImportActionResult::ok(Words::new(key!("imports.retry.nothing")))
         } else {
-            ImportActionResult::ok(format!(
-                "Trying {count} {} again.",
-                if count == 1 { "song" } else { "songs" }
+            ImportActionResult::ok(Words::plural(
+                key!("imports.retry.trying"),
+                u64::from(count.unsigned_abs()),
             ))
             .with_count(count)
         }
@@ -1823,11 +1830,11 @@ impl ImportService {
     pub fn skip(&self, user: &str, keys: &[String]) -> ImportActionResult {
         let count = self.queue.skip(user, keys);
         if count == 0 {
-            ImportActionResult::ok("Nothing was waiting to skip.")
+            ImportActionResult::ok(Words::new(key!("imports.skip.nothing")))
         } else {
-            ImportActionResult::ok(format!(
-                "Skipped {count} {}.",
-                if count == 1 { "song" } else { "songs" }
+            ImportActionResult::ok(Words::plural(
+                key!("imports.skip.skipped"),
+                u64::from(count.unsigned_abs()),
             ))
             .with_count(count)
         }
@@ -1835,9 +1842,9 @@ impl ImportService {
 
     pub fn clear_finished(&self, user: &str) -> ImportActionResult {
         let count = self.queue.clear_finished(user);
-        ImportActionResult::ok(format!(
-            "Cleared {count} finished {}.",
-            if count == 1 { "song" } else { "songs" }
+        ImportActionResult::ok(Words::plural(
+            key!("imports.cleared"),
+            u64::from(count.unsigned_abs()),
         ))
         .with_count(count)
     }
@@ -1913,7 +1920,7 @@ impl ImportService {
 
     async fn write_playlist(&self, user: &str, id: &str) -> Option<ImportActionResult> {
         let list = self.store.get(user, id).filter(|list| list.keep_playlist)?;
-        let result = self.playlists.sync(&list).await;
+        let result = self.playlists.sync(&list, self.language_of(user)).await;
         let entry = format!("{user}\n{id}");
         if !result.ok {
             // Keep the id of a playlist the sync left in Navidrome (one it could neither fill nor
@@ -1938,16 +1945,21 @@ impl ImportService {
             }
         });
         Some(if result.deleted {
-            ImportActionResult::ok(
-                "The playlist was deleted in Navidrome, so Octo stopped keeping it. Turn it on again to make a new one.",
-            )
+            ImportActionResult::ok(Words::new(key!("imports.playlist.deleted")))
         } else {
-            ImportActionResult::ok(format!(
-                "The playlist holds the {} {} in your library. Octo adds the rest as they arrive.",
-                result.songs,
-                if result.songs == 1 { "song" } else { "songs" }
+            ImportActionResult::ok(Words::plural(
+                key!("imports.playlist.holds"),
+                u64::from(result.songs.unsigned_abs()),
             ))
         })
+    }
+
+    /// The language `user` last asked in, for what Octo writes for them unasked; English outside
+    /// a family.
+    fn language_of(&self, user: &str) -> Lang {
+        self.family
+            .get()
+            .map_or(Lang::En, |family| family.languages.language(user))
     }
 
     /// Notes one more failure of a playlist's write and when it may be tried again.
@@ -2206,18 +2218,17 @@ impl ImportService {
                 Ok(read) => {
                     // A link that no longer reads is tried again next time round, not every pass.
                     // Surface a clear note when a playlist became private or disappeared.
-                    debug!("Could not read {link} again: {}", read.message);
+                    debug!("Could not read {link} again: {}", read.message(Lang::En));
                     let now = self.now();
-                    let note = (read.message.contains("private")
-                        || read.message.contains("no public")
-                        || read.message.contains("not configured")
-                        || read.message.contains("no playable")
-                        || read.message.contains("does not support"))
-                    .then(|| read.message.clone());
+                    let note = read
+                        .words
+                        .first()
+                        .and_then(LinkRefusal::of_words)
+                        .filter(|refusal| refusal.notes_on_list());
                     self.store.update(&list.owner, &list.id, |l| {
                         l.read_utc = now;
-                        if let Some(note) = note {
-                            l.partial = Some(note);
+                        if let Some(refusal) = note {
+                            l.partial = Some(PartialKind::LinkRefused(refusal).into());
                         }
                     });
                 }
@@ -2265,7 +2276,7 @@ fn state_of(track: &ImportTrack, jobs: &IndexMap<String, TrickleJob>) -> String 
     )
 }
 
-fn summary(list: &ImportList, jobs: &IndexMap<String, TrickleJob>) -> ListSummary {
+fn summary(list: &ImportList, jobs: &IndexMap<String, TrickleJob>, lang: Lang) -> ListSummary {
     let states: Vec<String> = list.tracks.iter().map(|track| state_of(track, jobs)).collect();
     let count = |state: &str| states.iter().filter(|s| *s == state).count() as i32;
     ListSummary {
@@ -2288,12 +2299,12 @@ fn summary(list: &ImportList, jobs: &IndexMap<String, TrickleJob>) -> ListSummar
             .stream_without_downloading
             .then(|| super::import_streaming::playlist_id(list)),
         playlist_id: list.playlist_id.clone(),
-        playlist_note: list.playlist_note.clone(),
+        playlist_note: list.playlist_note.as_ref().map(|note| note.render(lang)),
         get_missing: list.get_missing,
         partial: if import_sources::from_account(&list.source) {
-            Some(ACCOUNT_LIST_NOTE.to_string())
+            Some(account_list_note().render(lang))
         } else {
-            list.partial.clone()
+            list.partial.as_ref().map(|partial| partial_words(partial, lang))
         },
         gone: list.gone,
         can_refresh: import_sources::can_refresh(&list.source),
@@ -2316,15 +2327,8 @@ fn song_id(track: &ImportTrack, streams: bool, previews: bool) -> Option<String>
 }
 
 /// What a bulk keep says about the lists it left for later because nobody has matched them yet.
-fn still_unmatched(lists: usize) -> String {
-    match lists {
-        0 => String::new(),
-        1 => " 1 list waits until Octo has checked it against your library.".to_string(),
-        n => format!(
-            " {} lists wait until Octo has checked them against your library.",
-            grouped(n as u64)
-        ),
-    }
+fn still_unmatched(lists: usize) -> Option<Words> {
+    (lists > 0).then(|| Words::plural(key!("imports.streaming.still_unmatched"), lists as u64))
 }
 
 fn track_view(
@@ -2332,13 +2336,14 @@ fn track_view(
     jobs: &IndexMap<String, TrickleJob>,
     rows: &HashMap<String, AcquisitionSnapshot>,
     song_id: Option<String>,
+    lang: Lang,
 ) -> TrackView {
     let state = state_of(track, jobs);
     let job = jobs.get(&track.key);
     let (detail, progress) = if state == import_track_states::HAVE {
         (None, None)
     } else {
-        words(job, rows)
+        words(job, rows, lang)
     };
     TrackView {
         key: track.key.clone(),
@@ -2358,8 +2363,8 @@ fn track_view(
     }
 }
 
-fn job_view(job: &TrickleJob, rows: &HashMap<String, AcquisitionSnapshot>) -> TrackView {
-    let (detail, progress) = words(Some(job), rows);
+fn job_view(job: &TrickleJob, rows: &HashMap<String, AcquisitionSnapshot>, lang: Lang) -> TrackView {
+    let (detail, progress) = words(Some(job), rows, lang);
     TrackView {
         key: job.key.clone(),
         title: job.title.clone(),
@@ -2376,41 +2381,57 @@ fn job_view(job: &TrickleJob, rows: &HashMap<String, AcquisitionSnapshot>) -> Tr
 }
 
 /// What a song is waiting for or what happened to it, from its download's own row while it
-/// runs.
+/// runs, in `lang`. A row's own note is someone else's English: an English reader reads it, a
+/// reader of another language reads that the song waits.
 fn words(
     job: Option<&TrickleJob>,
     rows: &HashMap<String, AcquisitionSnapshot>,
+    lang: Lang,
 ) -> (Option<String>, Option<f64>) {
     let Some(job) = job else {
         return (None, None);
     };
+    let kept = || job.detail.as_ref().map(|detail| detail.render(lang));
     let row = (job.state == import_track_states::DOWNLOADING)
         .then_some(job.acquisition_key.as_ref())
         .flatten()
         .and_then(|key| rows.get(&ordinal_ignore_case_key(key)));
     let Some(row) = row else {
         return (
-            job.detail.clone().or_else(|| {
-                (job.state == import_track_states::DOWNLOADING).then(|| "Checking your library".to_string())
+            kept().or_else(|| {
+                (job.state == import_track_states::DOWNLOADING)
+                    .then(|| Words::new(key!("imports.live.checking_library")).render(lang))
             }),
             None,
         );
     };
     let source = row.source.as_deref();
-    let mut words = match row.state {
-        AcquisitionState::Queued => Some("Waiting for a download slot".to_string()),
-        AcquisitionState::Searching => {
-            Some(source.map_or("Searching".to_string(), |s| format!("Searching {s}")))
+    let live = match (row.state, source) {
+        (AcquisitionState::Queued, _) => Some(Words::new(key!("imports.live.waiting_slot"))),
+        (AcquisitionState::Searching, Some(source)) => {
+            Some(Words::new(key!("imports.live.searching_in")).arg("source", source))
         }
-        AcquisitionState::Downloading => {
-            Some(source.map_or("Downloading".to_string(), |s| format!("Downloading from {s}")))
+        (AcquisitionState::Searching, None) => Some(Words::new(key!("imports.live.searching"))),
+        (AcquisitionState::Downloading, Some(source)) => {
+            Some(Words::new(key!("imports.live.downloading_from")).arg("source", source))
         }
-        AcquisitionState::Verifying => Some("Checking it is the right song".to_string()),
-        AcquisitionState::Importing => Some("Waiting for Navidrome to show it".to_string()),
-        _ => job.detail.clone(),
+        (AcquisitionState::Downloading, None) => Some(Words::new(key!("imports.live.downloading"))),
+        (AcquisitionState::Verifying, _) => Some(Words::new(key!("imports.live.verifying"))),
+        (AcquisitionState::Importing, _) => Some(Words::new(key!("imports.live.importing"))),
+        _ => None,
+    };
+    let mut words = match live {
+        Some(live) => Some(live.render(lang)),
+        None => kept(),
     };
     if let Some(note) = row.note.as_ref().filter(|n| !n.is_empty()) {
-        words = Some(format!("{}. {note}", words.unwrap_or_default()));
+        let note = DetailFacts::from(DetailKind::WaitingHold(note.clone())).render(lang);
+        words = Some(
+            Words::new(key!("imports.live.with_note"))
+                .arg("words", words.unwrap_or_default())
+                .arg("note", note)
+                .render(lang),
+        );
     }
     (
         words,

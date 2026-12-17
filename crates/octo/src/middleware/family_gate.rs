@@ -68,6 +68,7 @@ use tracing::{info, warn};
 use crate::app::AppState;
 use crate::http::error::json_relaxed_response;
 use crate::middleware::client_address::{ClientAddress, forwarded_for};
+use crate::middleware::language::RequestLanguage;
 use crate::middleware::outside_off::{self, OUTSIDE_OFF_RULE};
 use crate::middleware::{admin_guard, has_path_prefix};
 use crate::services::family::audio_gate;
@@ -1151,6 +1152,10 @@ async fn member_rest(
     let device_id = device_id.or_else(|| Some(detected_device_id(&user, &request.seen)));
     // The sign-in checked out, so tries from this address no longer count with strangers'.
     state.family_bridge.known.signed_in(&request.at.address, &user);
+    let asked = RequestLanguage::of(&request.parts.extensions);
+    if asked.explicit {
+        state.family_store.remember_language(&user, asked.lang);
+    }
     if member.suspended {
         return refuse(PAUSED);
     }

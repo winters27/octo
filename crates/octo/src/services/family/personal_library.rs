@@ -7,6 +7,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+use octo_core::i18n::Lang;
+use octo_core::i18n::words::Words;
+use octo_core::key;
 use octo_core::settings::{LibraryAction, SettingsStore};
 use tracing::info;
 
@@ -37,18 +40,25 @@ pub struct LibraryDestination {
 /// Why a song could not be taken out of a member's library, with the Subsonic error code the
 /// app gets (50 not allowed, 70 not found) and the words the member reads.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{message}")]
+#[error("{}", .words.render(Lang::En))]
 pub struct LibraryError {
     pub code: i32,
-    pub message: String,
+    pub words: Words,
 }
 
 impl LibraryError {
-    fn new(code: i32, message: &str) -> Self {
-        LibraryError {
-            code,
-            message: message.to_string(),
-        }
+    fn new(code: i32, words: Words) -> Self {
+        LibraryError { code, words }
+    }
+
+    fn not_found() -> Self {
+        LibraryError::new(70, Words::new(key!("family.library.song_not_found")))
+    }
+
+    /// A removal that failed for a reason only the log keeps.
+    fn failed(reason: impl std::fmt::Display) -> Self {
+        tracing::warn!("FAMILY a song could not be taken out of a member's library: {reason}");
+        LibraryError::new(0, Words::new(key!("family.library.not_trashed")))
     }
 }
 
@@ -192,24 +202,24 @@ impl PersonalLibrary {
         let Some(member) = self.member(user) else {
             return Err(LibraryError::new(
                 50,
-                "Only family members have a library of their own.",
+                Words::new(key!("family.library.members_only")),
             ));
         };
         let Some(song) = self.index.song(song_id) else {
-            return Err(LibraryError::new(70, "That song was not found."));
+            return Err(LibraryError::not_found());
         };
         if member.personal_library_id.is_none() || song.library_id != member.personal_library_id {
             return Err(LibraryError::new(
                 50,
-                "This song is in the shared library, so it cannot be removed from yours.",
+                Words::new(key!("family.library.shared_song")),
             ));
         }
         if let Some(pool_path) = self.pool.is_pooled_for(&member.username, &song.path) {
             match self.pool.unlink_if_present(&pool_path, &member.username).await {
                 Ok(true) => {}
-                Ok(false) => return Err(LibraryError::new(70, "That song was not found.")),
+                Ok(false) => return Err(LibraryError::not_found()),
                 Err(PoolError::GateClosed { .. }) => return Err(members_folder_unavailable()),
-                Err(e) => return Err(LibraryError::new(0, &e.to_string())),
+                Err(e) => return Err(LibraryError::failed(e)),
             }
             info!(
                 "FAMILY {} removed pooled {} from their library",
@@ -224,7 +234,7 @@ impl PersonalLibrary {
         if !is_inside(&full_song, &member_folder) {
             return Err(LibraryError::new(
                 50,
-                "This song is outside your library, so it cannot be removed from yours.",
+                Words::new(key!("family.library.outside_song")),
             ));
         }
         let quarantine = match self.quarantine.get() {
@@ -279,20 +289,21 @@ impl PersonalLibrary {
             .await;
         let moved = match outcome {
             LoopOutcome::Done(Some(moved)) => moved,
-            LoopOutcome::Done(None) => return Err(LibraryError::new(70, "That song was not found.")),
+            LoopOutcome::Done(None) => return Err(LibraryError::not_found()),
             LoopOutcome::GateClosed(_) => return Err(members_folder_unavailable()),
-            LoopOutcome::JudgedError(e) => return Err(LibraryError::new(0, &e.to_string())),
+            LoopOutcome::JudgedError(e) => return Err(LibraryError::failed(e)),
             LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
-                return Err(LibraryError::new(0, "Could not move the song to the trash."));
+                return Err(LibraryError::new(
+                    0,
+                    Words::new(key!("family.library.not_trashed")),
+                ));
             }
         };
         if !moved.moved {
-            return Err(LibraryError::new(
-                0,
-                &moved
-                    .error
-                    .unwrap_or_else(|| "Could not move the song to the trash.".to_string()),
-            ));
+            return Err(match moved.error {
+                Some(reason) => LibraryError::failed(reason),
+                None => LibraryError::new(0, Words::new(key!("family.library.not_trashed"))),
+            });
         }
         if let Some(library_id) = member.personal_library_id {
             self.pool.trigger_library_scan_of(library_id).await;
@@ -306,7 +317,7 @@ impl PersonalLibrary {
 }
 
 fn members_folder_unavailable() -> LibraryError {
-    LibraryError::new(0, "The members folder is not available right now.")
+    LibraryError::new(0, Words::new(key!("family.library.members_folder_unavailable")))
 }
 
 /// A member's own regular file on its way to the trash.
@@ -530,7 +541,13 @@ mod tests {
             .remove_from_my_library("alex", "alex-1")
             .await
             .expect_err("closed pool must refuse");
-        assert_eq!(err.message, "The members folder is not available right now.");
+        assert_eq!(err.to_string(), "The members folder is not available right now.");
+        let russian = err.words.render(Lang::Ru);
+        assert_eq!(
+            octo_core::i18n::latin_left(&russian, &octo_core::i18n::brands()),
+            None,
+            "{russian}"
+        );
         assert!(
             Path::new(&format!("{members}/alex/{SONG}")).exists(),
             "member link must remain untouched when pool gate is closed"

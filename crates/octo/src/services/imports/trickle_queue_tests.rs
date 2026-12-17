@@ -4,6 +4,17 @@ use std::sync::Arc;
 
 use super::*;
 
+/// A song's words as an English reader reads them.
+trait Said {
+    fn said(&self) -> Option<String>;
+}
+
+impl Said for Option<DetailFacts> {
+    fn said(&self) -> Option<String> {
+        self.as_ref().map(DetailFacts::english)
+    }
+}
+
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../docs/rust-migration/fixtures/state/imports-trickle.json"
@@ -52,7 +63,7 @@ fn a_running_job_is_queued_again_on_load() {
     let loaded = load(&path);
     assert_eq!(loaded.jobs[0].state, import_track_states::QUEUED);
     assert_eq!(
-        loaded.jobs[0].detail.as_deref(),
+        loaded.jobs[0].detail.said().as_deref(),
         Some("Octo restarted while this was running; it goes again.")
     );
     assert_eq!(loaded.jobs[1], file.jobs[1]);
@@ -186,7 +197,12 @@ fn people_take_turns_in_the_same_order_as_before_whatever_happens_to_the_queue()
                         .cloned()
                         .collect();
                     if let Some(job) = dice.pick(&running) {
-                        queue.put_back(&job.owner, &job.key, "Waits", dice.below(2) == 0);
+                        queue.put_back(
+                            &job.owner,
+                            &job.key,
+                            DetailKind::WaitingHold("Waits".to_string()),
+                            dice.below(2) == 0,
+                        );
                     }
                 }
                 9 => {
@@ -373,7 +389,7 @@ fn a_song_put_back_gives_its_turn_back_and_waits_behind_the_others() {
     *now.lock() += TimeDelta::seconds(1);
     assert_eq!(queue.take_next().expect("a song").key, "b");
     *now.lock() += TimeDelta::seconds(1);
-    queue.put_back("alice", "b", "Waiting for MusicBrainz to answer", true);
+    queue.put_back("alice", "b", DetailKind::WaitingForAnswer, true);
     assert_eq!(
         queue.last_start_utc(),
         before,
@@ -382,7 +398,10 @@ fn a_song_put_back_gives_its_turn_back_and_waits_behind_the_others() {
     let job = queue.get("alice", "b").expect("the job");
     assert_eq!(job.state, import_track_states::QUEUED);
     assert_eq!(job.attempts, 0);
-    assert_eq!(job.detail.as_deref(), Some("Waiting for MusicBrainz to answer"));
+    assert_eq!(
+        job.detail.said().as_deref(),
+        Some("Waiting for MusicBrainz to answer")
+    );
     assert_eq!(
         queue.take_next().expect("the next").key,
         "c",
@@ -410,21 +429,36 @@ fn only_the_song_just_taken_is_put_back_and_one_that_keeps_its_turn_stays_paced(
     let taken = queue.take_next().expect("a song");
     let slot = queue.last_start_utc();
     *now.lock() += TimeDelta::seconds(1);
-    queue.put_back("alice", "b", "Never taken", true);
+    queue.put_back(
+        "alice",
+        "b",
+        DetailKind::WaitingHold("Never taken".to_string()),
+        true,
+    );
     assert_eq!(
         queue.get("alice", "b").expect("b").detail,
         None,
         "a song that was not taken is left as it is"
     );
-    queue.put_back("alice", &taken.key, "Waiting to read your library", false);
+    queue.put_back("alice", &taken.key, DetailKind::ReadingLibrary, false);
     assert_eq!(queue.last_start_utc(), slot, "its turn stays used");
     assert_eq!(
         queue.get("alice", &taken.key).expect("a").state,
         import_track_states::QUEUED
     );
-    queue.put_back("alice", &taken.key, "Again", true);
+    queue.put_back(
+        "alice",
+        &taken.key,
+        DetailKind::WaitingHold("Again".to_string()),
+        true,
+    );
     assert_eq!(
-        queue.get("alice", &taken.key).expect("a").detail.as_deref(),
+        queue
+            .get("alice", &taken.key)
+            .expect("a")
+            .detail
+            .said()
+            .as_deref(),
         Some("Waiting to read your library"),
         "a second put-back does nothing"
     );
@@ -469,7 +503,7 @@ fn canceling_takes_back_a_song_still_being_checked_with_its_turn() {
     );
     assert_eq!(queue.last_start_utc(), a_start, "its turn is given back");
     assert!(!queue.begin_attempt("alice", "b"), "nothing may start");
-    queue.put_back("alice", "b", "Waiting for MusicBrainz to answer", true);
+    queue.put_back("alice", "b", DetailKind::WaitingForAnswer, true);
     assert!(
         queue.get("alice", "b").is_none(),
         "a put-back brings nothing back"
@@ -487,7 +521,7 @@ fn skipping_a_song_being_checked_keeps_it_from_starting() {
         import_track_states::SKIPPED
     );
     assert!(!queue.begin_attempt("alice", "a"));
-    queue.put_back("alice", "a", "Waiting for MusicBrainz to answer", true);
+    queue.put_back("alice", "a", DetailKind::WaitingForAnswer, true);
     assert_eq!(
         queue.get("alice", "a").expect("a").state,
         import_track_states::SKIPPED,
@@ -503,15 +537,15 @@ fn words_go_on_queued_songs_only_and_open_songs_name_their_isrcs() {
     queue.add("alice", &[coded, song("b")]);
     queue.take_next_where(|job| job.key == "b").expect("b");
     queue.set_queued_details(&[
+        ("alice".into(), "a".into(), Some(DetailKind::WaitingForAnswer)),
         (
             "alice".into(),
-            "a".into(),
-            Some("Waiting for MusicBrainz to answer".into()),
+            "b".into(),
+            Some(DetailKind::WaitingHold("Not for a running song".into())),
         ),
-        ("alice".into(), "b".into(), Some("Not for a running song".into())),
     ]);
     assert_eq!(
-        queue.get("alice", "a").expect("a").detail.as_deref(),
+        queue.get("alice", "a").expect("a").detail.said().as_deref(),
         Some("Waiting for MusicBrainz to answer")
     );
     assert_eq!(queue.get("alice", "b").expect("b").detail, None);
@@ -557,15 +591,15 @@ fn checking_words_go_only_on_a_song_still_running() {
     let queue = TrickleQueue::default();
     queue.add("alice", &[song("a")]);
     queue.take_next().expect("a");
-    queue.say_while_running("alice", "a", "Checking against the music database");
+    queue.say_while_running("alice", "a", DetailKind::Checking);
     assert_eq!(
-        queue.get("alice", "a").expect("a").detail.as_deref(),
+        queue.get("alice", "a").expect("a").detail.said().as_deref(),
         Some("Checking against the music database")
     );
     assert_eq!(queue.skip("alice", &["a"]), 1);
-    queue.say_while_running("alice", "a", "Checking against the music database");
+    queue.say_while_running("alice", "a", DetailKind::Checking);
     assert_eq!(
-        queue.get("alice", "a").expect("a").detail.as_deref(),
+        queue.get("alice", "a").expect("a").detail.said().as_deref(),
         Some("Skipped"),
         "a skipped song keeps its own words"
     );
@@ -599,16 +633,19 @@ fn a_song_its_chain_sends_back_after_it_began_waits_for_its_next_turn() {
     let slot = queue.last_start_utc();
     assert!(queue.begin_attempt("alice", "a"));
     *now.lock() += TimeDelta::seconds(1);
-    queue.put_back("alice", "a", "Waiting for MusicBrainz to answer", true);
+    queue.put_back("alice", "a", DetailKind::WaitingForAnswer, true);
     let job = queue.get("alice", "a").expect("a");
     assert_eq!(job.state, import_track_states::QUEUED, "it is not lost");
     assert_eq!(job.attempts, 0, "a wait is not an attempt");
-    assert_eq!(job.detail.as_deref(), Some("Waiting for MusicBrainz to answer"));
+    assert_eq!(
+        job.detail.said().as_deref(),
+        Some("Waiting for MusicBrainz to answer")
+    );
     assert_eq!(job.queued_utc, *now.lock());
     assert_eq!(queue.last_start_utc(), slot, "its turn stays used");
-    queue.put_back("alice", "a", "Again", true);
+    queue.put_back("alice", "a", DetailKind::WaitingHold("Again".to_string()), true);
     assert_eq!(
-        queue.get("alice", "a").expect("a").detail.as_deref(),
+        queue.get("alice", "a").expect("a").detail.said().as_deref(),
         Some("Waiting for MusicBrainz to answer"),
         "a second put-back does nothing"
     );
@@ -627,16 +664,16 @@ fn an_attempt_end_and_a_put_back_in_either_order_neither_lose_nor_requeue_the_so
     assert!(queue.begin_attempt("alice", "a"));
     queue.update("alice", "a", |job| {
         job.state = import_track_states::DONE.to_string();
-        job.detail = Some("Fetched".to_string());
+        job.detail = Some(DetailKind::Fetched { source: None }.into());
     });
-    queue.put_back("alice", "a", "Waiting for MusicBrainz to answer", false);
+    queue.put_back("alice", "a", DetailKind::WaitingForAnswer, false);
     let ended = queue.get("alice", "a").expect("a");
     assert_eq!(
         ended.state,
         import_track_states::DONE,
         "an ended attempt stays ended"
     );
-    assert_eq!(ended.detail.as_deref(), Some("Fetched"));
+    assert_eq!(ended.detail.said().as_deref(), Some("Fetched"));
     assert_eq!(ended.attempts, 1);
 
     assert_eq!(queue.take_next().expect("b").key, "b");
@@ -644,7 +681,7 @@ fn an_attempt_end_and_a_put_back_in_either_order_neither_lose_nor_requeue_the_so
     queue.update("alice", "b", |job| {
         job.acquisition_key = Some("soulseek:b".to_string())
     });
-    queue.put_back("alice", "b", "Waiting for MusicBrainz to answer", true);
+    queue.put_back("alice", "b", DetailKind::WaitingForAnswer, true);
     assert_eq!(
         queue.get("alice", "b").expect("b").state,
         import_track_states::QUEUED
@@ -674,7 +711,7 @@ fn put_back_music_db_uses_short_backoff_and_persists_wait_count() {
     queue.put_back_music_db(
         "alice",
         "a",
-        "Waiting for MusicBrainz to answer",
+        DetailKind::WaitingForAnswer,
         true,
         TrickleQueue::MUSIC_DB_BACKOFF,
     );

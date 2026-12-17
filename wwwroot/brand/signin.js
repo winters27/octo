@@ -8,16 +8,36 @@
 
   var S = (window.OctoSignIn = {});
 
+  var WORDS = {
+    strings: {
+      'shared.signin.show_password': 'Show password',
+      'shared.signin.hide_password': 'Hide password',
+      'shared.signin.show_api_key': 'Show API key',
+      'shared.signin.hide_api_key': 'Hide API key'
+    },
+    plurals: {}
+  };
+
+  function say(key) {
+    return window.OctoI18n ? window.OctoI18n.t(key) : WORDS.strings[key];
+  }
+
   function rowInput(eye) {
     var row = eye.closest('.hz-row');
     return row && row.querySelector('input');
+  }
+
+  function eyeLabel(eye, shown) {
+    var password = (eye.getAttribute('data-hz-eye') || 'password') === 'password';
+    if (password) return say(shown ? 'shared.signin.hide_password' : 'shared.signin.show_password');
+    return say(shown ? 'shared.signin.hide_api_key' : 'shared.signin.show_api_key');
   }
 
   function showWords(eye, input, shown) {
     var caret = input.selectionStart;
     input.type = shown ? 'text' : 'password';
     eye.setAttribute('aria-pressed', String(shown));
-    eye.setAttribute('aria-label', (shown ? 'Hide' : 'Show') + ' ' + (eye.getAttribute('data-hz-eye') || 'password'));
+    eye.setAttribute('aria-label', eyeLabel(eye, shown));
     if (document.activeElement === input && caret !== null) input.setSelectionRange(caret, caret);
   }
 
@@ -50,7 +70,7 @@
   // The words with a full stop, whoever sent them, each sentence in its own box: a line that has
   // to break breaks between sentences first. A hyphenated word never breaks across lines.
   function sentences(words) {
-    var text = String(words || '').trim().replace(/(\w)-(?=\w)/g, '$1‑');
+    var text = String(words || '').trim().replace(/(\p{L})-(?=\p{L})/gu, '$1‑');
     if (!text) return [];
     return text.replace(/[^.!?]$/, '$&.').replace(/([.!?]) +/g, '$1\n').split('\n');
   }
@@ -88,7 +108,7 @@
   function matchScreen() {
     var density = window.devicePixelRatio || 1;
     document.documentElement.style.setProperty('--hz-dpr', String(density));
-    window.matchMedia('(resolution: ' + density + 'dppx)').addEventListener('change', matchScreen, { once: true });
+    window.matchMedia(`(resolution: ${density}dppx)`).addEventListener('change', matchScreen, { once: true });
   }
   matchScreen();
 })();

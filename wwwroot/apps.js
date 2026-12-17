@@ -11,29 +11,61 @@
   var FDROID = 'https://winters27.github.io/octo/fdroid/';
   var APPS_REPO = 'https://github.com/winters27/octo-player';
 
+  var WORDS = {
+    strings: {
+      'shared.apps.iphone_tile': 'Beta on TestFlight',
+      'shared.apps.iphone_note': 'iOS 26 and newer. Free and open to everyone',
+      'shared.apps.iphone_get': 'Get the iPhone beta',
+      'shared.apps.iphone_get_sub': 'on TestFlight',
+      'shared.apps.iphone_sideload': 'Sideload the .ipa',
+      'shared.apps.android_tile': 'F\u2011Droid repo or APK',
+      'shared.apps.android_note': 'Android 10 and newer. F\u2011Droid keeps it updated',
+      'shared.apps.android_get': 'Get it for Android',
+      'shared.apps.android_get_sub': 'via our F\u2011Droid repo',
+      'shared.apps.android_apk': 'APK on GitHub',
+      'shared.apps.windows_tile': 'Installer or portable',
+      'shared.apps.windows_note': '64-bit. Installer (.msi) or portable .zip',
+      'shared.apps.mac_tile': 'For Apple silicon',
+      'shared.apps.mac_note': 'Apple silicon. Open the .dmg and drag Octo to Applications',
+      'shared.apps.linux_tile': 'AppImage, deb, rpm',
+      'shared.apps.linux_note': 'AppImage, Flatpak, .deb, .rpm and Arch',
+      'shared.apps.github': 'Get it on GitHub',
+      'shared.apps.this_device': 'This device',
+      'shared.apps.coming_soon': 'Coming soon',
+      'shared.apps.other_devices': 'Other devices',
+      'shared.apps.all_devices': 'All devices'
+    },
+    plurals: {}
+  };
+
+  function say(key) {
+    var i18n = typeof window !== 'undefined' ? window.OctoI18n : null;
+    return i18n ? i18n.t(key) : WORDS.strings[key];
+  }
+
   var APPS = {
     site: SITE,
     getApps: GET_APPS,
     rows: [
-      { id: 'iphone', name: 'iPhone', tile: 'Beta on TestFlight', icon: ['apple'],
-        note: 'iOS 26 and newer. Free and open to everyone',
+      { id: 'iphone', name: 'iPhone', tile: 'shared.apps.iphone_tile', icon: ['apple'],
+        note: 'shared.apps.iphone_note',
         actions: [
-          { kind: 'get', label: 'Get the iPhone beta', sub: 'on TestFlight', href: SITE + '/testflight/', mark: 'testflight' },
-          { label: 'Sideload the .ipa', href: SITE + '/testflight/#today', quiet: true }] },
-      { id: 'android', name: 'Android', tile: 'F\u2011Droid repo or APK', icon: ['android'],
-        note: 'Android 10 and newer. F\u2011Droid keeps it updated',
+          { kind: 'get', label: 'shared.apps.iphone_get', sub: 'shared.apps.iphone_get_sub', href: SITE + '/testflight/', mark: 'testflight' },
+          { label: 'shared.apps.iphone_sideload', href: SITE + '/testflight/#today', quiet: true }] },
+      { id: 'android', name: 'Android', tile: 'shared.apps.android_tile', icon: ['android'],
+        note: 'shared.apps.android_note',
         actions: [
-          { kind: 'get', label: 'Get it for Android', sub: 'via our F\u2011Droid repo', href: FDROID, out: true, mark: 'fdroid' },
-          { label: 'APK on GitHub', href: APPS_REPO + '/releases/latest', quiet: true, out: true }] },
-      { id: 'windows', name: 'Windows', tile: 'Installer or portable', icon: ['windows'],
-        note: '64-bit. Installer (.msi) or portable .zip',
-        actions: [{ label: 'Get it on GitHub', href: APPS_REPO + '/releases/latest', primary: true, out: true }] },
-      { id: 'mac', name: 'Mac', tile: 'For Apple silicon', icon: ['apple'],
-        note: 'Apple silicon. Open the .dmg and drag Octo to Applications',
-        actions: [{ label: 'Get it on GitHub', href: APPS_REPO + '/releases/latest', primary: true, out: true }] },
-      { id: 'linux', name: 'Linux', tile: 'AppImage, deb, rpm', icon: ['ubuntu', 'fedora', 'arch'],
-        note: 'AppImage, Flatpak, .deb, .rpm and Arch',
-        actions: [{ label: 'Get it on GitHub', href: APPS_REPO + '/releases/latest', primary: true, out: true }] }
+          { kind: 'get', label: 'shared.apps.android_get', sub: 'shared.apps.android_get_sub', href: FDROID, out: true, mark: 'fdroid' },
+          { label: 'shared.apps.android_apk', href: APPS_REPO + '/releases/latest', quiet: true, out: true }] },
+      { id: 'windows', name: 'Windows', tile: 'shared.apps.windows_tile', icon: ['windows'],
+        note: 'shared.apps.windows_note',
+        actions: [{ label: 'shared.apps.github', href: APPS_REPO + '/releases/latest', primary: true, out: true }] },
+      { id: 'mac', name: 'Mac', tile: 'shared.apps.mac_tile', icon: ['apple'],
+        note: 'shared.apps.mac_note',
+        actions: [{ label: 'shared.apps.github', href: APPS_REPO + '/releases/latest', primary: true, out: true }] },
+      { id: 'linux', name: 'Linux', tile: 'shared.apps.linux_tile', icon: ['ubuntu', 'fedora', 'arch'],
+        note: 'shared.apps.linux_note',
+        actions: [{ label: 'shared.apps.github', href: APPS_REPO + '/releases/latest', primary: true, out: true }] }
     ]
   };
 
@@ -129,7 +161,7 @@
       var tile = row.soon ? el(doc, 'div', 'app-tile soon') : link(doc, '', row.actions[0].href, 'app-tile');
       tile.appendChild(marks(doc, row.icon));
       tile.appendChild(el(doc, 'span', 'app-tile-name', row.name));
-      tile.appendChild(el(doc, 'span', 'app-tile-note', row.tile));
+      tile.appendChild(el(doc, 'span', 'app-tile-note', say(row.tile)));
       if (!row.soon) tile.appendChild(glyph(doc, 'arrow-up-right', 'app-tile-go'));
       grid.appendChild(tile);
     });
@@ -144,14 +176,14 @@
       var pill = link(doc, '', action.href, 'btn btn-get btn-ghost' + (action.mark ? ' has-mark' : ''));
       if (action.mark) pill.appendChild(pillMark(doc, action.mark));
       var text = el(doc, 'span', 'get-text');
-      text.appendChild(el(doc, 'span', 'get-label', action.label));
-      text.appendChild(el(doc, 'span', 'get-sub', action.sub));
+      text.appendChild(el(doc, 'span', 'get-label', say(action.label)));
+      text.appendChild(el(doc, 'span', 'get-sub', say(action.sub)));
       pill.appendChild(text);
       if (action.out) pill.appendChild(glyph(doc, 'arrow-up-right', 'icon out'));
       return pill;
     }
     var filled = action.primary && !action.quiet && look === 'filled';
-    var button = link(doc, action.label, action.href, filled ? 'btn btn-sm btn-primary' : 'btn btn-sm btn-ghost');
+    var button = link(doc, say(action.label), action.href, filled ? 'btn btn-sm btn-primary' : 'btn btn-sm btn-ghost');
     if (action.out) button.appendChild(glyph(doc, 'arrow-up-right', 'icon out'));
     return button;
   }
@@ -164,16 +196,16 @@
     main.appendChild(ico);
     var info = el(doc, 'div', 'set-info');
     var title = el(doc, 'div', 'set-info-t', row.name);
-    if (here) title.appendChild(el(doc, 'span', 'app-tag app-tag-here', 'This device'));
+    if (here) title.appendChild(el(doc, 'span', 'app-tag app-tag-here', say('shared.apps.this_device')));
     info.appendChild(title);
-    info.appendChild(el(doc, 'div', 'set-info-d', row.note));
+    info.appendChild(el(doc, 'div', 'set-info-d', say(row.note)));
     main.appendChild(info);
     node.appendChild(main);
     var actions = el(doc, 'div', 'app-row-actions');
     if (row.soon) {
       var soon = el(doc, 'span', 'app-tag');
       soon.appendChild(glyph(doc, 'clock', 'icon'));
-      soon.appendChild(el(doc, 'span', null, 'Coming soon'));
+      soon.appendChild(el(doc, 'span', null, say('shared.apps.coming_soon')));
       actions.appendChild(soon);
     }
     row.actions.forEach(function (action) { actions.appendChild(actionNode(doc, action, look)); });
@@ -211,7 +243,7 @@
       if (row.id === firstId) return;
       if (!others) {
         others = el(doc, 'details', 'app-others');
-        others.appendChild(el(doc, 'summary', null, first ? 'Other devices' : 'All devices'));
+        others.appendChild(el(doc, 'summary', null, say(first ? 'shared.apps.other_devices' : 'shared.apps.all_devices')));
         wrap.appendChild(others);
       }
       place(row, others);

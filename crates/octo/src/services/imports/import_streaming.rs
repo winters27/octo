@@ -2,6 +2,9 @@
 //! minting a preview never searches YouTube or starts an acquisition.
 
 use octo_core::common::dotnet::is_blank;
+use octo_core::i18n::Lang;
+use octo_core::i18n::words::Words;
+use octo_core::key;
 use octo_core::library::generated_playlist_service;
 use octo_core::models::domain::Song;
 use octo_core::soulseek::{CatalogSource, LengthSource, RoutingKind, SongLength, SoulseekRouting};
@@ -16,7 +19,8 @@ pub fn playlist_id(list: &ImportList) -> String {
     format!("oi{}", &hashed[2..])
 }
 
-pub fn playlist_fields(list: &ImportList) -> Map<String, Value> {
+/// The list as a playlist row, its description in `lang`.
+pub fn playlist_fields(list: &ImportList, lang: Lang) -> Map<String, Value> {
     json!({
         "id": playlist_id(list),
         "name": list.name,
@@ -25,7 +29,7 @@ pub fn playlist_fields(list: &ImportList) -> Map<String, Value> {
         "readonly": true,
         "songCount": list.tracks.len(),
         "duration": list.tracks.iter().map(|t| i64::from(t.seconds.unwrap_or(0).max(0))).sum::<i64>(),
-        "comment": "Imported list. Songs not on this server play from the web.",
+        "comment": Words::new(key!("imports.playlist.comment_streaming")).render(lang),
         "created": list.read_utc.to_rfc3339(),
         "changed": list.matched_utc.unwrap_or(list.read_utc).max(list.read_utc).to_rfc3339(),
     })

@@ -11,6 +11,7 @@ use octo_core::common::acquisition_tracker::user_safe;
 use octo_core::common::{Clock, dotnet};
 use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, WaitingFor};
 use octo_core::fingerprint::recording_identity::RecordingKind;
+use octo_core::i18n::Lang;
 use octo_core::lidarr::{LidarrRelease, LidarrTrackRequest};
 use octo_core::models::download::AcquisitionCandidate;
 use octo_core::settings::{
@@ -938,9 +939,14 @@ impl SongFinder {
             match gate.decide(Some(user)) {
                 WriteDecision::Shared | WriteDecision::Member(_) => {}
                 WriteDecision::Request { full, .. } => {
-                    return PickOutcome::skipped(full.unwrap_or_else(|| ASK_FIRST.to_string()));
+                    return PickOutcome::skipped(
+                        full.map(|words| words.render(Lang::En))
+                            .unwrap_or_else(|| ASK_FIRST.to_string()),
+                    );
                 }
-                WriteDecision::Refuse { message, .. } => return PickOutcome::skipped(message),
+                WriteDecision::Refuse { message, .. } => {
+                    return PickOutcome::skipped(message.render(Lang::En));
+                }
             }
         }
         let Some(job) = self

@@ -1,12 +1,59 @@
 /*
  * What the Family pages share: calls to /api/family, building elements, the dashboard's icons,
  * sheets and dialogs, the toast, copy buttons, labeled rows, sizes and times in words, QR codes,
- * a person's login with the steps for each music app, and a password strength hint.
+ * a person's login with the steps for each music app, and a password strength hint. Every word
+ * comes from the page's language through /i18n/i18n.js (F.t, F.plural, F.num, F.date, F.ago),
+ * and every call carries that language, so the server answers in it too.
  */
 (function () {
   'use strict';
 
   var F = (window.OctoFamily = {});
+
+  F.t = function (key, args) {
+    return window.OctoI18n.t(key, args);
+  };
+
+  F.plural = function (key, n, args) {
+    return window.OctoI18n.plural(key, n, args);
+  };
+
+  F.num = function (n) {
+    return window.OctoI18n.num(Number(n) || 0);
+  };
+
+  F.date = function (value, options) {
+    return window.OctoI18n.date(value, options);
+  };
+
+  F.when = function (iso) {
+    return window.OctoI18n.ago(iso);
+  };
+
+  F.ago = function (iso) {
+    if (!iso) return F.t('family.time.not_seen');
+    var words = F.when(iso);
+    return words.charAt(0).toUpperCase() + words.slice(1);
+  };
+
+  F.speakPage = function (title) {
+    document.title = title;
+    var region = document.querySelector('.activity');
+    if (region) region.setAttribute('aria-label', F.t('family.common.messages'));
+  };
+
+  F.pageGlobe = function () {
+    var page = document.querySelector('.hz');
+    if (page) page.insertBefore(F.el('div', { class: 'fam-lang fam-lang-page' }, window.OctoI18n.globe()), page.firstChild);
+  };
+
+  F.around = function (key, name, node) {
+    var marker = '{' + name + '}';
+    var values = {};
+    values[name] = marker;
+    var sides = F.t(key, values).split(marker);
+    return [sides[0], node, sides.slice(1).join(marker)];
+  };
 
   // ── Calls ────────────────────────────────────────────────────────────────────────────
   // Every write carries X-Octo-Family: 1. Answers { ok, status, data } and never throws.
@@ -20,24 +67,24 @@
       options.body = JSON.stringify(body);
     }
     try {
-      var res = await fetch('/api/family' + path, options);
+      var res = await window.OctoI18n.fetch('/api/family' + path, options);
       var data = null;
       var text = await res.text();
       if (text) {
         try { data = JSON.parse(text); } catch (e) {
           data = { error: res.status >= 500 || /^\s*</.test(text)
-            ? 'Octo didn’t answer. If it is updating, try again in a minute.'
+            ? F.t('family.common.no_answer_updating')
             : text };
         }
       }
       return { ok: res.ok, status: res.status, data: data };
     } catch (e) {
-      return { ok: false, status: 0, data: { error: 'Octo did not answer. Check your connection and try again.' } };
+      return { ok: false, status: 0, data: { error: F.t('family.common.no_answer') } };
     }
   };
 
   F.errorOf = function (reply) {
-    return (reply && reply.data && reply.data.error) || 'Something went wrong. Try again.';
+    return (reply && reply.data && reply.data.error) || F.t('family.common.went_wrong');
   };
 
   /**
@@ -277,7 +324,7 @@
   }
 
   function closeButton() {
-    return F.el('button', { class: 'btn btn-ghost btn-icon fam-close', type: 'button', 'aria-label': 'Close', onclick: F.closeSheet }, F.icon('x'));
+    return F.el('button', { class: 'btn btn-ghost btn-icon fam-close', type: 'button', 'aria-label': F.t('family.common.close'), onclick: F.closeSheet }, F.icon('x'));
   }
 
   // The scrolling part of a sheet, between its fixed header and footer. When there is more
@@ -287,7 +334,7 @@
     var more = F.el('button', { class: 'fam-more-below', type: 'button', tabindex: '-1', 'aria-hidden': 'true', onclick: function () {
       var calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
       body.scrollBy({ top: Math.max(120, body.clientHeight * 0.7), behavior: calm ? 'auto' : 'smooth' });
-    } }, 'More below', F.icon('caretDown'));
+    } }, F.t('family.common.more_below'), F.icon('caretDown'));
     var wrap = F.el('div', { class: 'fam-pop-scroll' }, body, F.el('span', { class: 'fam-fade', 'aria-hidden': 'true' }), more);
     var check = function () {
       var rest = body.scrollHeight - body.clientHeight - body.scrollTop;
@@ -405,7 +452,7 @@
       try { copied = document.execCommand('copy') === true; } catch (ignored) { copied = false; }
       area.remove();
     }
-    if (!quiet) F.toast(copied ? 'Copied' : 'Couldn’t copy. Select the text and press Ctrl+C.');
+    if (!quiet) F.toast(copied ? F.t('family.common.copied') : F.t('family.common.copy_failed'));
     return copied;
   };
 
@@ -414,16 +461,16 @@
     var timer = null;
     var glyph = F.el('span', { class: 'fam-copy-glyph' }, F.icon('copy'));
     var button = F.el('button', { class: 'fam-icon-btn fam-copy', type: 'button', 'aria-label': label, title: label },
-      glyph, F.el('span', { class: 'fam-copy-done', 'aria-hidden': 'true' }, 'Copied'));
+      glyph, F.el('span', { class: 'fam-copy-done', 'aria-hidden': 'true' }, F.t('family.common.copied')));
     button.addEventListener('click', async function () {
       if (button.disabled) return;
       if (!(await F.copy(text, true))) {
-        F.toast('Couldn’t copy. Select the text and press Ctrl+C.');
+        F.toast(F.t('family.common.copy_failed'));
         return;
       }
       button.classList.add('copied');
       F.clear(glyph).appendChild(F.icon('check'));
-      F.announce(button, 'Copied');
+      F.announce(button, F.t('family.common.copied'));
       clearTimeout(timer);
       timer = setTimeout(function () {
         button.classList.remove('copied');
@@ -434,7 +481,7 @@
   };
 
   F.copyButton = function (text, label) {
-    return F.el('button', { class: 'btn btn-sm', type: 'button', onclick: function () { F.copy(text); } }, F.icon('copy'), label || 'Copy');
+    return F.el('button', { class: 'btn btn-sm', type: 'button', onclick: function () { F.copy(text); } }, F.icon('copy'), label || F.t('family.common.copy'));
   };
 
   // ── Labeled rows ─────────────────────────────────────────────────────────────────────
@@ -458,7 +505,7 @@
 
   // A labeled value with a copy button, on its own line.
   F.secret = function (label, value) {
-    return F.table(F.row(label, value, { copy: 'Copy ' + label.toLowerCase() }));
+    return F.table(F.row(label, value, { copy: F.t('family.common.copy_named', { what: label }) }));
   };
 
   // A link on one line: an icon, the link itself (cut in the middle when it is long, whole in
@@ -468,40 +515,28 @@
     var anchor = F.el('a', { class: 'fam-linkrow-a', href: link, title: link, target: '_blank', rel: 'noopener' },
       F.el('span', { class: 'fam-linkrow-head' }, link.slice(0, link.length - tail)),
       F.el('span', { class: 'fam-linkrow-tail' }, link.slice(link.length - tail)));
-    var shareButton = share && navigator.share ? F.el('button', { class: 'fam-icon-btn', type: 'button', 'aria-label': 'Share the link', title: 'Share the link', onclick: function () {
+    var shareButton = share && navigator.share ? F.el('button', { class: 'fam-icon-btn', type: 'button', 'aria-label': F.t('family.common.share_link'), title: F.t('family.common.share_link'), onclick: function () {
       navigator.share({ title: share.title, text: share.text, url: link }).catch(function () {});
     } }, F.icon('share')) : null;
     return F.el('div', { class: 'fam-linkrow' },
       F.el('span', { class: 'fam-linkrow-ico' }, F.icon('link')),
       anchor,
       shareButton,
-      F.copyIcon(link, copyLabel || 'Copy the link'));
+      F.copyIcon(link, copyLabel || F.t('family.common.copy_link')));
   };
 
   // ── Words ────────────────────────────────────────────────────────────────────────────
+  function oneDecimal(n) {
+    return new Intl.NumberFormat(window.OctoI18n.lang, { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(n);
+  }
+
   F.bytes = function (n) {
     n = Number(n) || 0;
-    if (n === 0) return '0 GB';
-    if (n >= 1e9) return (n / 1e9).toFixed(n >= 1e10 ? 0 : 1) + ' GB';
-    if (n >= 1e6) return Math.round(n / 1e6) + ' MB';
-    if (n >= 1e3) return Math.round(n / 1e3) + ' KB';
-    return n + ' bytes';
-  };
-
-  F.ago = function (iso) {
-    if (!iso) return 'Not seen yet';
-    var then = new Date(iso).getTime();
-    if (isNaN(then)) return '';
-    var seconds = Math.max(0, Math.round((Date.now() - then) / 1000));
-    if (seconds < 60) return 'Just now';
-    var minutes = Math.round(seconds / 60);
-    if (minutes < 60) return minutes === 1 ? 'A minute ago' : minutes + ' minutes ago';
-    var hours = Math.round(minutes / 60);
-    if (hours < 24) return hours === 1 ? 'An hour ago' : hours + ' hours ago';
-    var days = Math.round(hours / 24);
-    if (days === 1) return 'Yesterday';
-    if (days < 30) return days + ' days ago';
-    return new Date(iso).toLocaleDateString();
+    if (n === 0) return F.t('family.size.gb', { size: 0 });
+    if (n >= 1e9) return F.t('family.size.gb', { size: n >= 1e10 ? Math.round(n / 1e9) : oneDecimal(n / 1e9) });
+    if (n >= 1e6) return F.t('family.size.mb', { size: Math.round(n / 1e6) });
+    if (n >= 1e3) return F.t('family.size.kb', { size: Math.round(n / 1e3) });
+    return F.plural('family.size.bytes', n);
   };
 
   F.initials = function (name) {
@@ -540,9 +575,9 @@
   F.qrCard = function (link, label) {
     var tile = F.el('div', { class: 'fam-qr-tile' });
     try {
-      tile.appendChild(window.OctoQr.svg(link, label || 'QR code for the join link'));
+      tile.appendChild(window.OctoQr.svg(link, label || F.t('family.common.qr_join')));
     } catch (e) {
-      tile.appendChild(F.el('p', { class: 'fam-small' }, 'This link is too long for a QR code.'));
+      tile.appendChild(F.el('p', { class: 'fam-small' }, F.t('family.common.qr_too_long')));
     }
     return tile;
   };
@@ -555,41 +590,17 @@
   F.appSteps = function (app) {
     switch (app) {
       case 'Octo':
-        return [
-          'Open Octo and choose Sign in.',
-          'Type the server, your username and your password.',
-          'Press Sign in.'
-        ];
+        return ['family.apps.octo_open', 'family.apps.type_login', 'family.apps.octo_press'];
       case 'Symfonium':
-        return [
-          'Open Symfonium and choose Add a media provider, then Subsonic.',
-          'Type the server, your username and your password.',
-          'Press Test, then Save.'
-        ];
+        return ['family.apps.symfonium_open', 'family.apps.type_login', 'family.apps.symfonium_save'];
       case 'Feishin':
-        return [
-          'Open Feishin and choose Add server, with Subsonic as the server type.',
-          'Type a name, then the server, your username and your password.',
-          'Press Add.'
-        ];
+        return ['family.apps.feishin_open', 'family.apps.type_name_login', 'family.apps.feishin_add'];
       case 'Amperfy':
-        return [
-          'Open Amperfy and type the server on the sign-in screen.',
-          'Type your username and your password.',
-          'Choose Subsonic if it asks which kind of server this is, then sign in.'
-        ];
+        return ['family.apps.amperfy_open', 'family.apps.type_username', 'family.apps.amperfy_kind'];
       case 'Substreamer':
-        return [
-          'Open Substreamer and choose Add server.',
-          'Type the server, your username and your password.',
-          'Save, then wait while it reads the library.'
-        ];
+        return ['family.apps.substreamer_open', 'family.apps.type_login', 'family.apps.substreamer_save'];
       default:
-        return [
-          'Open Tempo and choose Add server on the sign-in screen.',
-          'Type a name, then the server, your username and your password.',
-          'Save and sign in.'
-        ];
+        return ['family.apps.tempo_open', 'family.apps.type_name_login', 'family.apps.tempo_save'];
     }
   };
 
@@ -600,11 +611,11 @@
     var platform = F.platform();
     var canOpenOcto = platform === 'android' || platform === 'ios' || platform === 'desktop';
     var open = login && canOpenOcto
-      ? F.el('a', { class: 'btn btn-sm btn-primary', href: F.signInLink(F.loginServer(login), login.username, login.servers && login.servers.home) }, 'Open in Octo')
+      ? F.el('a', { class: 'btn btn-sm btn-primary', href: F.signInLink(F.loginServer(login), login.username, login.servers && login.servers.home) }, F.t('family.common.open_in_octo'))
       : null;
     F.APPS.forEach(function (app) {
       var steps = F.el('ol', { class: 'fam-steps' });
-      F.appSteps(app).forEach(function (line) { steps.appendChild(F.el('li', null, line)); });
+      F.appSteps(app).forEach(function (line) { steps.appendChild(F.el('li', null, F.t(line))); });
       apps.appendChild(F.el('details', { class: 'fam-app', name: 'fam-app-steps' },
         F.el('summary', null, F.el('span', null, app), F.icon('caret')),
         steps,
@@ -631,26 +642,26 @@
     var home = servers.home && servers.home !== server ? servers.home : null;
     var away = login.awayAllowed !== false;
     var serverValue = F.el('span', { class: 'fam-login-servers' },
-      F.el('span', { class: 'fam-login-line' }, F.el('span', { class: 'fam-mono' }, server), F.copyIcon(server, 'Copy the server')),
+      F.el('span', { class: 'fam-login-line' }, F.el('span', { class: 'fam-mono' }, server), F.copyIcon(server, F.t('family.login.copy_server'))),
       home ? F.el('span', { class: 'fam-login-line fam-login-home' },
-        F.el('span', null, 'At home: ', F.el('span', { class: 'fam-mono' }, home)), F.copyIcon(home, 'Copy the home address')) : null);
+        F.el('span', null, F.t('family.login.at_home'), ' ', F.el('span', { class: 'fam-mono' }, home)), F.copyIcon(home, F.t('family.login.copy_home'))) : null);
     var note = null;
     if (!away) {
-      note = F.el('p', { class: 'fam-where-uses' }, F.icon('house'), F.el('span', null, 'Your plan keeps listening to your home network, so this address works at home only.'));
+      note = F.el('p', { class: 'fam-where-uses' }, F.icon('house'), F.el('span', null, F.t('family.login.home_only')));
     } else if (!login.anywhereAvailable) {
-      note = F.el('p', { class: 'fam-where-uses' }, F.icon('house'), F.el('span', null, 'This address works on your home network. Away from home needs an outside address, which whoever runs this server sets.'));
+      note = F.el('p', { class: 'fam-where-uses' }, F.icon('house'), F.el('span', null, F.t('family.login.needs_outside')));
     }
     var passwordValue = F.el('span', { class: 'fam-login-line' },
-      F.el('span', null, options.passwordWords || 'The one you chose'),
-      options.changePassword ? F.el('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: options.changePassword }, 'Change password') : null);
+      F.el('span', null, options.passwordWords || F.t('family.login.password_chosen')),
+      options.changePassword ? F.el('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: options.changePassword }, F.t('family.login.change_password')) : null);
     return F.el('div', { class: 'fam-login' },
       F.el('dl', { class: 'fam-table' },
-        F.el('div', { class: 'fam-trow' }, F.el('dt', { class: 'fam-tlabel' }, F.el('span', null, 'Server')), F.el('dd', { class: 'fam-tvalue' }, serverValue)),
-        F.row('Username', login.username, { copy: 'Copy the username' }),
-        F.el('div', { class: 'fam-trow' }, F.el('dt', { class: 'fam-tlabel' }, F.el('span', null, 'Password')), F.el('dd', { class: 'fam-tvalue' }, passwordValue))),
+        F.el('div', { class: 'fam-trow' }, F.el('dt', { class: 'fam-tlabel' }, F.el('span', null, F.t('family.login.server'))), F.el('dd', { class: 'fam-tvalue' }, serverValue)),
+        F.row(F.t('family.login.username'), login.username, { copy: F.t('family.login.copy_username') }),
+        F.el('div', { class: 'fam-trow' }, F.el('dt', { class: 'fam-tlabel' }, F.el('span', null, F.t('family.login.password'))), F.el('dd', { class: 'fam-tvalue' }, passwordValue))),
       note,
       F.el('section', { class: 'fam-pop-block' },
-        F.el('h3', { class: 'fam-cap' }, 'Use this in any app'),
+        F.el('h3', { class: 'fam-cap' }, F.t('family.login.any_app')),
         F.appList(login)));
   };
 
@@ -668,7 +679,7 @@
       F.el('label', { for: input.id }, label),
       input,
       input.type === 'password'
-        ? F.el('button', { class: 'hz-eye', type: 'button', 'data-hz-eye': 'password', 'aria-label': 'Show password', 'aria-pressed': 'false', 'aria-controls': input.id })
+        ? F.el('button', { class: 'hz-eye', type: 'button', 'data-hz-eye': 'password', 'aria-label': F.t('shared.signin.show_password'), 'aria-pressed': 'false', 'aria-controls': input.id })
         : null);
   };
 
@@ -676,19 +687,19 @@
   // A plain-words hint on how strong a new password is, under `input`, in the classes `look`.
   F.strengthHint = function (input, look) {
     var base = look || 'fam-help fam-strength';
-    var hint = F.el('span', { class: base, 'aria-live': 'polite' }, 'At least 8 characters.');
+    var hint = F.el('span', { class: base, 'aria-live': 'polite' }, F.t('family.password.at_least'));
     var update = function () {
       var value = input.value;
       var kinds = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter(function (re) { return re.test(value); }).length;
       var words = value.trim().split(/\s+/).filter(Boolean).length;
       var level;
-      if (!value) level = ['', 'At least 8 characters.'];
-      else if (value.length < 8) level = ['weak', 'Too short: use at least 8 characters.'];
-      else if (value.length >= 16 || words >= 4 || (value.length >= 12 && kinds >= 3)) level = ['strong', 'Strong.'];
-      else if (value.length >= 12 || kinds >= 3) level = ['good', 'Good. A few more characters make it stronger.'];
-      else level = ['fair', 'Fair. Longer is stronger: try a short phrase.'];
+      if (!value) level = ['', 'family.password.at_least'];
+      else if (value.length < 8) level = ['weak', 'family.password.too_short'];
+      else if (value.length >= 16 || words >= 4 || (value.length >= 12 && kinds >= 3)) level = ['strong', 'family.password.strong'];
+      else if (value.length >= 12 || kinds >= 3) level = ['good', 'family.password.good'];
+      else level = ['fair', 'family.password.fair'];
       hint.className = base + (level[0] ? ' ' + level[0] : '');
-      hint.textContent = level[1];
+      hint.textContent = F.t(level[1]);
     };
     input.addEventListener('input', update);
     return hint;
@@ -702,8 +713,8 @@
     var apps = window.OctoApps;
     var here = apps.thisDevice(navigator.userAgent, navigator.maxTouchPoints);
     var repository = F.el('div', { class: 'app-row-extra' },
-      F.table(F.row('F-Droid repository', F.FDROID_REPO)),
-      F.el('p', { class: 'fam-help' }, 'In F-Droid, open Settings, then Repositories, and add the address above. Then search for Octo and install it.'));
+      F.table(F.row(F.t('family.getocto.repository'), F.FDROID_REPO)),
+      F.el('p', { class: 'fam-help' }, F.t('family.getocto.repository_steps')));
     return apps.deviceList(document, here, { android: repository });
   };
 })();

@@ -1937,7 +1937,13 @@ async fn imports_are_refused_when_the_import_ability_is_off() {
     }
     let r = import_file(&f, ALEX).await;
     assert_eq!(r.error_code(), Some(50), "{}", r.body);
-    assert!(f.state.imports.overview("alex").lists.is_empty());
+    assert!(
+        f.state
+            .imports
+            .overview("alex", octo_core::i18n::Lang::En)
+            .lists
+            .is_empty()
+    );
     // Reading the lists already there stays open.
     let lists = get(&f, &format!("/rest/getImports?{ALEX}"), HOME).await;
     assert_eq!(
@@ -1992,7 +1998,7 @@ async fn a_member_with_the_import_ability_imports_from_a_file_and_pasted_text() 
     let names: Vec<String> = f
         .state
         .imports
-        .overview("alex")
+        .overview("alex", octo_core::i18n::Lang::En)
         .lists
         .iter()
         .map(|l| l.name.clone())

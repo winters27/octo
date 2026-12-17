@@ -4265,6 +4265,7 @@ impl FamilyRequests {
         imports.use_family(crate::services::imports::ImportFamily {
             gate: navidrome.family_write_gate.clone(),
             requests: Arc::downgrade(&service),
+            languages: Arc::clone(&stores.family_store),
         });
         FamilyRequests { service, events }
     }

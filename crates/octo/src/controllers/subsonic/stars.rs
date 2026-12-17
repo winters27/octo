@@ -906,7 +906,7 @@ async fn ask_for_copy(state: &AppState, user: &str, id: &str, kind: RequestKind,
         .await
     {
         Ok(request) => info!("FAMILY {why}: {user} asked for a copy of {id} ({})", request.id),
-        Err(e) => info!("FAMILY {user} could not ask for a copy of {id}: {}", e.message),
+        Err(e) => info!("FAMILY {user} could not ask for a copy of {id}: {e}"),
     }
 }
 

@@ -9,6 +9,7 @@ use serde::Deserialize;
 use tracing::info;
 
 use super::ImportTrack;
+use super::import_facts::LinkRefusal;
 use super::import_keys::ImportKeys;
 
 /// A refusal when reading a YouTube playlist link, in words a person can act on.
@@ -17,20 +18,22 @@ use super::import_keys::ImportKeys;
 pub struct YouTubeLinkException {
     pub message: String,
     pub status: Option<u16>,
+    pub refusal: LinkRefusal,
 }
 
 impl YouTubeLinkException {
-    pub fn new(message: impl Into<String>) -> Self {
+    pub fn new(refusal: LinkRefusal) -> Self {
         YouTubeLinkException {
-            message: message.into(),
+            message: refusal.to_string(),
             status: None,
+            refusal,
         }
     }
 
-    pub fn with_status(message: impl Into<String>, status: u16) -> Self {
+    pub fn with_status(refusal: LinkRefusal, status: u16) -> Self {
         YouTubeLinkException {
             status: Some(status),
-            ..Self::new(message)
+            ..Self::new(refusal)
         }
     }
 }
@@ -182,31 +185,19 @@ impl YouTubeLinkReader {
     /// gate slots to interactive playback.
     pub async fn read_with_lane(&self, link: &str, background: bool) -> anyhow::Result<YouTubePlaylist> {
         let Some(parsed) = Self::parse(Some(link)) else {
-            return Err(YouTubeLinkException::new(
-                "That is not a link to a YouTube or YouTube Music playlist.",
-            )
-            .into());
+            return Err(YouTubeLinkException::new(LinkRefusal::NotYouTube).into());
         };
         if is_radio_mix_playlist_id(&parsed.id) {
-            return Err(YouTubeLinkException::new(
-                "YouTube radio mixes change every time they open and cannot be imported as a playlist.",
-            )
-            .into());
+            return Err(YouTubeLinkException::new(LinkRefusal::RadioMix).into());
         }
         if parsed.id.eq_ignore_ascii_case("LL")
             || parsed.id.eq_ignore_ascii_case("WL")
             || parsed.id.eq_ignore_ascii_case("LM")
         {
-            return Err(YouTubeLinkException::new(
-                "Your Liked Music and Watch Later playlists on YouTube are private. Make a playlist Unlisted or Public to import it by link, or export it with TuneMyMusic.",
-            )
-            .into());
+            return Err(YouTubeLinkException::new(LinkRefusal::YouTubeOwnLists).into());
         }
         if self.base.trim().is_empty() {
-            return Err(YouTubeLinkException::new(
-                "The YouTube shim is not configured, so Octo cannot read YouTube playlists by link.",
-            )
-            .into());
+            return Err(YouTubeLinkException::new(LinkRefusal::ShimNotConfigured).into());
         }
 
         let mut url = format!("{}/playlist?id={}", self.base, parsed.id);
@@ -217,12 +208,11 @@ impl YouTubeLinkReader {
             url.push_str("&bg=1");
         }
         let mut response = self.http.get(&url).send().await.map_err(|err| {
-            let msg = if err.is_timeout() {
-                "Reading that YouTube playlist took too long. Large playlists can take a few minutes; try again shortly."
+            YouTubeLinkException::new(if err.is_timeout() {
+                LinkRefusal::TooSlow
             } else {
-                "Octo could not reach the YouTube shim. Check that yt-dlp-shim is running and try again."
-            };
-            YouTubeLinkException::new(msg)
+                LinkRefusal::ShimUnreachable
+            })
         })?;
         const MAX_PLAYLIST_BODY_BYTES: usize = 32 * 1024 * 1024;
         let status = response.status().as_u16();
@@ -230,24 +220,16 @@ impl YouTubeLinkReader {
             .content_length()
             .is_some_and(|len| len > MAX_PLAYLIST_BODY_BYTES as u64)
         {
-            return Err(YouTubeLinkException::with_status(
-                "That YouTube playlist response was too large to read safely.",
-                status,
-            )
-            .into());
+            return Err(YouTubeLinkException::with_status(LinkRefusal::TooLarge, status).into());
         }
         let mut buf = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| {
-            YouTubeLinkException::new(
-                "The connection to the YouTube shim dropped while reading that playlist. Try again in a moment.",
-            )
-        })? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| YouTubeLinkException::new(LinkRefusal::Dropped))?
+        {
             if buf.len().saturating_add(chunk.len()) > MAX_PLAYLIST_BODY_BYTES {
-                return Err(YouTubeLinkException::with_status(
-                    "That YouTube playlist response was too large to read safely.",
-                    status,
-                )
-                .into());
+                return Err(YouTubeLinkException::with_status(LinkRefusal::TooLarge, status).into());
             }
             buf.extend_from_slice(&chunk);
         }
@@ -257,62 +239,33 @@ impl YouTubeLinkReader {
                 .ok()
                 .and_then(|e| e.error);
             if err.as_deref() == Some("radio_mix") {
-                return Err(YouTubeLinkException::with_status(
-                    "YouTube radio mixes change every time they open and cannot be imported as a playlist.",
-                    status,
-                )
-                .into());
+                return Err(YouTubeLinkException::with_status(LinkRefusal::RadioMix, status).into());
             }
-            return Err(YouTubeLinkException::with_status(
-                "That YouTube playlist link could not be read.",
-                status,
-            )
-            .into());
+            return Err(YouTubeLinkException::with_status(LinkRefusal::Unreadable, status).into());
         }
         if status == 404 {
             let err = serde_json::from_str::<ShimErrorBody>(&body)
                 .ok()
                 .and_then(|e| e.error);
-            let message = match err.as_deref() {
-                Some("private") => {
-                    "That YouTube playlist is private. Make it Unlisted or Public to import it by link, or export it with TuneMyMusic."
-                }
-                Some("not_found") => {
-                    "YouTube has no public playlist at that link. A private playlist can be made Unlisted, or exported with TuneMyMusic."
-                }
-                _ => {
-                    "Your YouTube shim does not support playlist links yet. Update yt-dlp-shim and try again."
-                }
+            let refusal = match err.as_deref() {
+                Some("private") => LinkRefusal::Private,
+                Some("not_found") => LinkRefusal::NoPublicPlaylist,
+                _ => LinkRefusal::ShimOutdated,
             };
-            return Err(YouTubeLinkException::with_status(message, status).into());
+            return Err(YouTubeLinkException::with_status(refusal, status).into());
         }
         if status == 503 {
-            return Err(YouTubeLinkException::with_status(
-                "The YouTube shim is busy or rate-limited by YouTube right now. Try again in a moment.",
-                status,
-            )
-            .into());
+            return Err(YouTubeLinkException::with_status(LinkRefusal::Busy, status).into());
         }
         if status == 504 {
-            return Err(YouTubeLinkException::with_status(
-                "Reading that YouTube playlist took too long. Large playlists can take a few minutes; try again shortly.",
-                status,
-            )
-            .into());
+            return Err(YouTubeLinkException::with_status(LinkRefusal::TooSlow, status).into());
         }
         if !(200..300).contains(&status) {
-            return Err(YouTubeLinkException::with_status(
-                "The YouTube shim could not read that playlist right now. Try again in a moment.",
-                status,
-            )
-            .into());
+            return Err(YouTubeLinkException::with_status(LinkRefusal::ShimFailed, status).into());
         }
 
-        let payload: ShimPlaylistResponse = serde_json::from_str(&body).map_err(|_| {
-            YouTubeLinkException::new(
-                "Octo could not read the YouTube shim's playlist answer. Update yt-dlp-shim and try again.",
-            )
-        })?;
+        let payload: ShimPlaylistResponse = serde_json::from_str(&body)
+            .map_err(|_| YouTubeLinkException::new(LinkRefusal::AnswerUnreadable))?;
 
         let mut tracks = Vec::with_capacity(payload.entries.len());
         let mut skipped = payload.skipped;
@@ -342,10 +295,7 @@ impl YouTubeLinkReader {
             });
         }
         if tracks.is_empty() {
-            return Err(YouTubeLinkException::new(
-                "That YouTube playlist had no playable videos Octo could read.",
-            )
-            .into());
+            return Err(YouTubeLinkException::new(LinkRefusal::NoPlayableVideos).into());
         }
 
         let name = payload

@@ -40,9 +40,16 @@ use async_trait::async_trait;
 use chrono::Utc;
 use octo_core::common::dotnet::eq_ignore_case;
 use octo_core::family::abilities::{AddToLibrary, MusicGoesTo, Preset, RequestQuality};
+use octo_core::family::facts::FactKind;
+use octo_core::family::failure::FailureKind;
 use octo_core::family::policy::{self, RequestDecision, storage_full};
-use octo_core::family::request::{FamilyRequest, FixRequestSpec, RequestKind, RequestOutcome, RequestState};
+use octo_core::family::request::{
+    FamilyRequest, FixRequestSpec, RequestKind, RequestOutcome, RequestState, TitleFacts,
+};
 use octo_core::fingerprint::heart_gate::AcquisitionOrigin;
+use octo_core::i18n::Lang;
+use octo_core::i18n::words::Words;
+use octo_core::key;
 use octo_core::models::domain::{Album, Song};
 use octo_core::settings::{DownloadSource, SettingsStore};
 use octo_core::soulseek::soulseek_metadata_service::RoutingKind;
@@ -63,7 +70,6 @@ use super::pool::{FamilyPool, LinkMode, MemberStars, PoolMoveOutcome, ScanCheck}
 use super::request_store::RequestStore;
 use crate::services::common::MusicFolder;
 use crate::services::common::acquisition_tracker::key_of;
-use crate::services::common::base_download_service::NO_REAL_FLAC;
 use crate::services::common::heart_acquisition_coordinator::TrackOutcome;
 use crate::services::common::{AcquisitionTracker, HeartAcquisitionCoordinator, TrackAcquisitionQueue};
 use crate::services::gate::check::{GateCancel, PlacementGate, TargetSet};
@@ -138,26 +144,52 @@ impl FamilyEvents {
 /// Why a request could not be made or changed, with the Subsonic error code the app gets (10
 /// missing, 50 not allowed, 70 not found) and the words the member reads.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{message}")]
+#[error("{}", words.render(Lang::En))]
 pub struct RequestError {
     pub code: i32,
-    pub message: String,
+    pub words: Words,
 }
 
 impl RequestError {
-    fn new(code: i32, message: impl Into<String>) -> Self {
-        RequestError {
-            code,
-            message: message.into(),
-        }
+    fn new(code: i32, words: Words) -> Self {
+        RequestError { code, words }
     }
 }
 
-/// What a member reads when their account cannot ask for copies.
+/// What a member reads when their account cannot ask for copies, in English, for the song
+/// pickers outside the family routes.
 pub const NO_REQUESTS_MESSAGE: &str = "Asking for copies is off for this account.";
 
-/// What a member reads when the song never showed up in their library.
-pub const NOT_SHOWN_MESSAGE: &str = "The song did not show up in your library.";
+/// What a member reads when their account cannot ask for copies.
+pub fn no_requests() -> Words {
+    Words::new(key!("family.request.no_requests"))
+}
+
+fn no_such_request() -> RequestError {
+    RequestError::new(70, Words::new(key!("family.request.no_such")))
+}
+
+fn approvers_only() -> RequestError {
+    RequestError::new(50, Words::new(key!("family.request.approvers_only")))
+}
+
+fn missing_id() -> RequestError {
+    RequestError::new(
+        10,
+        Words::new(key!("family.subsonic.missing_param")).arg("param", "id"),
+    )
+}
+
+/// Why a download that was asked for could not be got, as the request keeps it: a FLAC request
+/// that found none is "no real FLAC"; any other reason keeps its words for English readers.
+fn failure_of(reason: &str, quality: RequestQuality) -> FailureKind {
+    if quality == RequestQuality::Flac {
+        return FailureKind::NoRealFlac;
+    }
+    FailureKind::Other(
+        octo_core::common::acquisition_tracker::user_safe(Some(reason)).unwrap_or_else(|| reason.to_string()),
+    )
+}
 
 /// An outside song or album an id names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +206,8 @@ pub struct RequestFacts {
     pub artist: String,
     pub album: String,
     pub cover_art: String,
+    /// The numbers behind an ask for every import list, shown as its title in words.
+    pub title_facts: Option<TitleFacts>,
 }
 
 /// What requests look up.
@@ -245,7 +279,7 @@ pub trait RequestFetcher: Send + Sync {
     /// How the better copy of `navidrome_id` ended, once it has: Ok, or the reason.
     fn upgrade_result(&self, navidrome_id: &str) -> Option<Result<(), String>>;
     /// Hands an import list's missing songs to the trickle for `user`. The words to show.
-    async fn import(&self, user: &str, list_id: &str) -> Result<String, String>;
+    async fn import(&self, user: &str, list_id: &str) -> Result<(), FailureKind>;
 }
 
 /// How patiently requests wait.
@@ -334,6 +368,7 @@ pub fn facts_from_path(path: &str) -> RequestFacts {
         artist: parts.get(2).copied().unwrap_or("").to_string(),
         album: parts.get(1).copied().unwrap_or("").to_string(),
         cover_art: String::new(),
+        title_facts: None,
     }
 }
 
@@ -398,17 +433,14 @@ impl RequestService {
 
     fn member(&self, user: &str) -> Result<Member, RequestError> {
         if !self.settings.current().family.enabled {
-            return Err(RequestError::new(50, "Family is off on this server."));
+            return Err(RequestError::new(50, Words::new(key!("family.web.family_off"))));
         }
         let member = self
             .family
             .member(user.trim())
-            .ok_or_else(|| RequestError::new(50, "Only family members ask for copies."))?;
+            .ok_or_else(|| RequestError::new(50, Words::new(key!("family.request.members_only"))))?;
         if member.suspended {
-            return Err(RequestError::new(
-                50,
-                "This account is paused by the family owner.",
-            ));
+            return Err(RequestError::new(50, Words::new(key!("family.web.paused"))));
         }
         Ok(member)
     }
@@ -466,31 +498,25 @@ impl RequestService {
     ) -> Result<FamilyRequest, RequestError> {
         let target = target.trim();
         if target.is_empty() {
-            return Err(RequestError::new(10, "Required parameter is missing: id"));
+            return Err(missing_id());
         }
         let member = self.member(user)?;
         if let Err(refused) = outside_saves(&self.settings.current()) {
-            return Err(RequestError::new(50, refused.words()));
+            return Err(RequestError::new(50, refused.said()));
         }
         let abilities = member.abilities();
         if abilities.add_to_library == AddToLibrary::SaveOnly {
-            return Err(RequestError::new(50, NO_REQUESTS_MESSAGE));
+            return Err(RequestError::new(50, no_requests()));
         }
         if quality.rank() > abilities.request_quality.rank() {
-            return Err(RequestError::new(
-                50,
-                format!(
-                    "This account can ask for {} copies at most.",
-                    abilities.request_quality.label()
-                ),
-            ));
+            return Err(RequestError::new(50, policy::quality_cap(&abilities)));
         }
         let outside = self.catalog.outside(target);
         let kind = match (kind, &outside) {
             (Some(kind), _) => kind,
             (None, Some(outside)) => outside.kind,
             (None, None) if self.pool().index().song(target).is_some() => RequestKind::Upgrade,
-            (None, None) => return Err(RequestError::new(70, "That song was not found.")),
+            (None, None) => return Err(RequestError::new(70, FailureKind::NotFound.words())),
         };
         // Asking again for something still waiting answers the request already made.
         if let Some(existing) = self
@@ -505,14 +531,14 @@ impl RequestService {
             RequestKind::Song => {
                 let outside = outside
                     .filter(|o| o.kind == RequestKind::Song)
-                    .ok_or_else(|| RequestError::new(70, "That song was not found."))?;
+                    .ok_or_else(|| RequestError::new(70, FailureKind::NotFound.words()))?;
                 self.create_song(&member, target, &outside, quality, facts, reuse_slot)
                     .await
             }
             RequestKind::Album => {
                 let outside = outside
                     .filter(|o| o.kind == RequestKind::Album)
-                    .ok_or_else(|| RequestError::new(70, "That album was not found."))?;
+                    .ok_or_else(|| RequestError::new(70, FailureKind::AlbumNotFound.words()))?;
                 self.create_album(&member, target, &outside, quality, facts, reuse_slot)
                     .await
             }
@@ -524,9 +550,12 @@ impl RequestService {
             ),
             RequestKind::PlaylistAdd => Err(RequestError::new(
                 50,
-                "Add the song to the family playlist; the approvers see it there.",
+                Words::new(key!("family.request.add_in_playlist")),
             )),
-            RequestKind::Fix => Err(RequestError::new(50, "Ask for a song fix from Fix this song.")),
+            RequestKind::Fix => Err(RequestError::new(
+                50,
+                Words::new(key!("family.request.fix_from_song")),
+            )),
         }
     }
 
@@ -540,12 +569,12 @@ impl RequestService {
     ) -> Result<FamilyRequest, RequestError> {
         let song_id = song_id.trim();
         if song_id.is_empty() {
-            return Err(RequestError::new(10, "Required parameter is missing: id"));
+            return Err(missing_id());
         }
         let member = self.member(user)?;
         let abilities = member.abilities();
         if abilities.add_to_library == AddToLibrary::SaveOnly || member.preset == Preset::Kid {
-            return Err(RequestError::new(50, NO_REQUESTS_MESSAGE));
+            return Err(RequestError::new(50, no_requests()));
         }
         if spec.song_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
             spec.song_id = Some(song_id.to_string());
@@ -676,10 +705,10 @@ impl RequestService {
     ) -> Result<FamilyRequest, RequestError> {
         let member = self.member(user)?;
         if let Err(refused) = outside_saves(&self.settings.current()) {
-            return Err(RequestError::new(50, refused.words()));
+            return Err(RequestError::new(50, refused.said()));
         }
         if member.abilities().add_to_library == AddToLibrary::SaveOnly {
-            return Err(RequestError::new(50, NO_REQUESTS_MESSAGE));
+            return Err(RequestError::new(50, no_requests()));
         }
         if let Some(existing) = self.requests.for_user(&member.username).into_iter().find(|r| {
             r.kind == RequestKind::Import
@@ -735,6 +764,7 @@ impl RequestService {
             failure: None,
             outcome: None,
             fix: None,
+            title_facts: facts.title_facts,
         }
     }
 
@@ -809,7 +839,7 @@ impl RequestService {
                 }
                 Err(e) => {
                     warn!("FAMILY {} could not be given {}: {e}", member.username, file.path);
-                    Err(RequestError::new(0, e.for_member()))
+                    Err(RequestError::new(0, e.for_member().words()))
                 }
             };
         }
@@ -874,6 +904,7 @@ impl RequestService {
             artist: album.as_ref().map(|a| a.artist.clone()).unwrap_or_default(),
             album: album.as_ref().map(|a| a.title.clone()).unwrap_or_default(),
             cover_art: target.to_string(),
+            title_facts: None,
         });
         let mut request = self.new_request(member, RequestKind::Album, target, quality, facts);
         // Every song already shared, in shared libraries the member sees: nothing to fetch.
@@ -921,7 +952,7 @@ impl RequestService {
         {
             return Err(RequestError::new(
                 50,
-                "Ask for a better copy of a shared song only.",
+                Words::new(key!("family.request.better_copy_shared_only")),
             ));
         }
         let request = self.new_request(
@@ -975,7 +1006,7 @@ impl RequestService {
                         if !matches!(request.kind, RequestKind::PlaylistAdd | RequestKind::Fix)
                             && let Some(full) = storage_full(&abilities, storage)
                         {
-                            request.note = full;
+                            request.note = full.render(Lang::En);
                         }
                     }
                 }
@@ -1016,7 +1047,7 @@ impl RequestService {
     /// same moment one approves, and the other is told it was already decided.
     pub fn approve(&self, id: &str, by: &str, note: Option<&str>) -> Result<FamilyRequest, RequestError> {
         if !self.may_decide(by) {
-            return Err(RequestError::new(50, "Only approvers decide requests."));
+            return Err(approvers_only());
         }
         if let Err(refused) = outside_saves(&self.settings.current())
             && self
@@ -1024,7 +1055,7 @@ impl RequestService {
                 .get(id)
                 .is_some_and(|request| request.kind != RequestKind::PlaylistAdd)
         {
-            return Err(RequestError::new(50, refused.words()));
+            return Err(RequestError::new(50, refused.said()));
         }
         let decided = self
             .requests
@@ -1051,7 +1082,7 @@ impl RequestService {
     /// toward their weekly limit. Checked and changed in one step, as [`Self::approve`].
     pub fn decline(&self, id: &str, by: &str, note: Option<&str>) -> Result<FamilyRequest, RequestError> {
         if !self.may_decide(by) {
-            return Err(RequestError::new(50, "Only approvers decide requests."));
+            return Err(approvers_only());
         }
         let decided = self
             .requests
@@ -1084,9 +1115,9 @@ impl RequestService {
             )
             .map_err(|refused| match refused {
                 Some(request) if eq_ignore_case(&request.username, by_member) => {
-                    RequestError::new(50, "Only a waiting request can be taken back.")
+                    RequestError::new(50, Words::new(key!("family.request.only_waiting")))
                 }
-                _ => RequestError::new(70, "There is no such request."),
+                _ => no_such_request(),
             })?;
         self.signal_withdrawn(id);
         self.drop_playlist_entry(&canceled);
@@ -1160,14 +1191,14 @@ impl RequestService {
             .requests
             .get(id)
             .filter(|r| eq_ignore_case(&r.username, by_member))
-            .ok_or_else(|| RequestError::new(70, "There is no such request."))?;
+            .ok_or_else(no_such_request)?;
         if request.state != RequestState::Failed
             || request.quality != RequestQuality::Flac
             || matches!(request.kind, RequestKind::PlaylistAdd | RequestKind::Fix)
         {
             return Err(RequestError::new(
                 50,
-                "Only a FLAC request that failed can be tried from YouTube.",
+                Words::new(key!("family.request.youtube_retry_flac_only")),
             ));
         }
         let facts = RequestFacts {
@@ -1175,6 +1206,7 @@ impl RequestService {
             artist: request.artist.clone(),
             album: request.album.clone(),
             cover_art: request.cover_art.clone(),
+            title_facts: None,
         };
         self.create_inner(
             by_member,
@@ -1227,7 +1259,7 @@ impl RequestService {
             RequestKind::Upgrade => self.run_upgrade(unlocked, &cancel, &request).await,
             RequestKind::Import => match self.fetcher.import(&request.username, &request.target).await {
                 Ok(_) => self.done(&request, Some(RequestOutcome::Downloaded), None),
-                Err(reason) => self.failed(&request, &reason),
+                Err(kind) => self.failed(&request, kind),
             },
             RequestKind::PlaylistAdd => match self.playlist_entry(&request) {
                 Some((playlist, index)) => {
@@ -1238,7 +1270,7 @@ impl RequestService {
                     );
                     self.done(&request, None, None);
                 }
-                None => self.failed(&request, "The song is no longer waiting in that playlist."),
+                None => self.failed(&request, FailureKind::PlaylistEntryGone),
             },
             RequestKind::Fix => self.run_fix(&request).await,
         }
@@ -1253,12 +1285,12 @@ impl RequestService {
             .filter(|id| !id.trim().is_empty())
             .or_else(|| (!request.target.trim().is_empty()).then(|| request.target.clone()));
         let Some(song_id) = song_id else {
-            self.failed(request, "This fix request did not name a song.");
+            self.failed(request, FailureKind::FixNoSong);
             return;
         };
         if let Some(runner) = self.fix_runner.get() {
             let Some(spec) = request.fix.clone() else {
-                self.failed(request, "This fix request did not name what to fix.");
+                self.failed(request, FailureKind::FixNoSpec);
                 return;
             };
             let configured_owner = self.family.owner();
@@ -1269,7 +1301,7 @@ impl RequestService {
             };
             match (runner)(song_id.clone(), spec, owner).await {
                 Ok(()) => self.done(request, None, Some(song_id)),
-                Err(reason) => self.failed(request, &reason),
+                Err(reason) => self.failed(request, FailureKind::FixFailed(reason)),
             }
         } else {
             self.done(request, None, Some(song_id));
@@ -1310,7 +1342,7 @@ impl RequestService {
         joined: bool,
     ) {
         let Some(outside) = self.catalog.outside(&request.target) else {
-            self.failed(request, "That song was not found.");
+            self.failed(request, FailureKind::NotFound);
             return;
         };
         let user = request.username.clone();
@@ -1528,22 +1560,15 @@ impl RequestService {
                 }
             },
             Fetched::AlreadyThere => self.done(request, Some(RequestOutcome::AlreadyShared), None),
-            Fetched::Failed(reason) => {
-                let reason = if request.quality == RequestQuality::Flac {
-                    NO_REAL_FLAC.to_string()
-                } else {
-                    octo_core::common::acquisition_tracker::user_safe(Some(&reason)).unwrap_or(reason)
-                };
-                self.failed(request, &reason);
-            }
-            Fetched::MornyeCheck(words) => self.failed(request, &words),
+            Fetched::Failed(reason) => self.failed(request, failure_of(&reason, request.quality)),
+            Fetched::MornyeCheck(words) => self.failed(request, FailureKind::MornyeCheck(words)),
             Fetched::Cancelled => {}
         }
     }
 
     async fn run_album(&self, unlocked: &mut Unlocked, cancel: &GateCancel, request: &FamilyRequest) {
         let Some(outside) = self.catalog.outside(&request.target) else {
-            self.failed(request, "That album was not found.");
+            self.failed(request, FailureKind::AlbumNotFound);
             return;
         };
         let landed = self
@@ -1587,7 +1612,7 @@ impl RequestService {
         let Some(first) = shown.first() else {
             match failure {
                 Some(e) => self.failed(request, e.for_member()),
-                None => self.failed(request, "None of the album's songs could be found."),
+                None => self.failed(request, FailureKind::AlbumNoneFound),
             }
             return;
         };
@@ -1648,13 +1673,11 @@ impl RequestService {
             artist: request.artist.clone(),
             album: request.album.clone(),
             cover_art: request.cover_art.clone(),
+            title_facts: None,
         };
         let owner = self.family.owner();
         if !self.fetcher.upgrade(&owner, &request.target, &facts) {
-            self.failed(
-                request,
-                "The better copy could not be asked for now. Try again later.",
-            );
+            self.failed(request, FailureKind::UpgradeNotAsked);
             return;
         }
         let parts = self.pool().gate_parts();
@@ -1667,12 +1690,12 @@ impl RequestService {
             if let Some(result) = self.fetcher.upgrade_result(&request.target) {
                 match result {
                     Ok(()) => self.done(request, Some(RequestOutcome::Downloaded), None),
-                    Err(reason) => self.failed(request, &reason),
+                    Err(reason) => self.failed(request, FailureKind::UpgradeFailed(reason)),
                 }
                 return;
             }
             if deadline.is_expired() {
-                self.failed(request, "No better copy came in time.");
+                self.failed(request, FailureKind::UpgradeTimeout);
                 return;
             }
             if deadline.remaining().is_zero() {
@@ -1785,7 +1808,7 @@ impl RequestService {
         if cancel.is_cancelled(&app_token) || cancel.is_taken_back() || !self.still_approved(request) {
             return;
         }
-        self.failed(request, NOT_SHOWN_MESSAGE);
+        self.failed(request, FailureKind::NotShown);
     }
 
     fn done(
@@ -1812,13 +1835,16 @@ impl RequestService {
         self.events.send(FamilyEvent::RequestDone(done));
     }
 
-    fn failed(&self, request: &FamilyRequest, reason: &str) {
+    /// Marks an approved request failed with `kind`, which every reader sees in their own
+    /// language.
+    fn failed(&self, request: &FamilyRequest, kind: FailureKind) {
+        let reason = kind.english();
         let Ok(failed) = self.requests.update_if(
             &request.id,
             |r| r.state == RequestState::Approved,
             |r| {
                 r.state = RequestState::Failed;
-                r.failure = Some(reason.to_string());
+                r.failure = Some(kind.into());
             },
         ) else {
             return;
@@ -1835,8 +1861,8 @@ impl RequestService {
 /// decided already.
 fn already_decided(refused: Option<Box<FamilyRequest>>) -> RequestError {
     match refused {
-        Some(_) => RequestError::new(50, "This request was already decided."),
-        None => RequestError::new(70, "There is no such request."),
+        Some(_) => RequestError::new(50, Words::new(key!("family.request.already_decided"))),
+        None => no_such_request(),
     }
 }
 
@@ -1863,6 +1889,7 @@ fn song_facts(song: Option<&Song>, target: &str) -> RequestFacts {
         artist: song.map(|s| s.artist.clone()).unwrap_or_default(),
         album: song.map(|s| s.album.clone()).unwrap_or_default(),
         cover_art: target.to_string(),
+        title_facts: None,
     }
 }
 
@@ -2098,21 +2125,19 @@ impl RequestFetcher for LiveRequestFetcher {
         Some(if job.state == UpgradeStates::UPGRADED {
             Ok(())
         } else {
-            Err(job
-                .detail
-                .unwrap_or_else(|| "No better copy was found.".to_string()))
+            Err(job.detail.unwrap_or_default())
         })
     }
 
-    async fn import(&self, user: &str, list_id: &str) -> Result<String, String> {
+    async fn import(&self, user: &str, list_id: &str) -> Result<(), FailureKind> {
         let Some(imports) = self.imports.get().and_then(Weak::upgrade) else {
-            return Err("Imports are not running.".to_string());
+            return Err(FailureKind::ImportsOff);
         };
         let result = imports.approve_family_list(user, list_id);
         if result.ok {
-            Ok(result.message)
+            Ok(())
         } else {
-            Err(result.message)
+            Err(FailureKind::ImportFailed(result.message(Lang::En)))
         }
     }
 }
@@ -2134,6 +2159,7 @@ mod fix_request_tests {
             artist: "Drake".into(),
             album: "For All The Dogs".into(),
             cover_art: "song-99".into(),
+            title_facts: None,
         }
     }
 
@@ -2173,6 +2199,7 @@ mod fix_request_tests {
                 failure: None,
                 outcome: Some(RequestOutcome::Downloaded),
                 fix: None,
+                title_facts: None,
             },
             Utc::now(),
         );

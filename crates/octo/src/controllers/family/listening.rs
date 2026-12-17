@@ -4,6 +4,9 @@
 use axum::extract::{RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::Response;
+use octo_core::i18n::Lang;
+use octo_core::i18n::words::Words;
+use octo_core::key;
 use serde_json::json;
 
 use super::{Web, ok, refusal};
@@ -18,7 +21,13 @@ fn query_value(query: Option<&str>, name: &str) -> Option<String> {
 }
 
 /// The page for the range `range` asks for.
-async fn page(state: &AppState, range: Option<String>, user: Option<String>, everyone: bool) -> Response {
+async fn page(
+    state: &AppState,
+    range: Option<String>,
+    user: Option<String>,
+    everyone: bool,
+    lang: Lang,
+) -> Response {
     let log = state.listening.clone();
     let keep_days = state.settings.current().listening.effective_keep_days();
     let days = rollups::range_of(range.as_deref(), keep_days);
@@ -33,8 +42,9 @@ async fn page(state: &AppState, range: Option<String>, user: Option<String>, eve
     match answer {
         Ok(page) => ok(&page),
         Err(_) => refusal(
+            lang,
             StatusCode::INTERNAL_SERVER_ERROR,
-            "Listening could not be read. Try again.",
+            Words::new(key!("family.page.listening.unreadable")),
         ),
     }
 }
@@ -50,6 +60,7 @@ pub async fn my_listening(State(state): State<AppState>, web: Web, RawQuery(quer
         query_value(query.as_deref(), "range"),
         Some(signed.user().to_string()),
         false,
+        web.lang,
     )
     .await
 }
@@ -69,6 +80,7 @@ pub async fn family_listening(
         query_value(query.as_deref(), "range"),
         query_value(query.as_deref(), "user"),
         true,
+        web.lang,
     )
     .await
 }

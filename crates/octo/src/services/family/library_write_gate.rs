@@ -15,6 +15,9 @@ use std::sync::Arc;
 
 use octo_core::family::abilities::{AddToLibrary, MusicGoesTo};
 use octo_core::family::policy::storage_full;
+use octo_core::i18n::Lang;
+use octo_core::i18n::words::Words;
+use octo_core::key;
 use octo_core::settings::SettingsStore;
 
 use super::caller::FamilyCaller;
@@ -23,8 +26,14 @@ use super::personal_library::PersonalLibrary;
 use crate::services::common::AcquisitionTarget;
 use crate::services::outside_music::outside_saves;
 
-/// What a member reads when their account only saves songs.
+/// What a member reads when their account only saves songs, in English, for callers outside
+/// the family routes.
 pub const SAVE_ONLY_MESSAGE: &str = "Adding songs to your library is off for this account.";
+
+/// What a member reads when their account only saves songs.
+pub fn save_only() -> Words {
+    Words::new(key!("family.request.save_only"))
+}
 
 /// What happens to one library write.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,9 +45,9 @@ pub enum WriteDecision {
     Member(String),
     /// Becomes a request. `full` is the message when the member's library is full (a `Direct`
     /// member past their storage limit).
-    Request { user: String, full: Option<String> },
+    Request { user: String, full: Option<Words> },
     /// Not allowed for this member, with the words they read.
-    Refuse { user: String, message: String },
+    Refuse { user: String, message: Words },
 }
 
 impl WriteDecision {
@@ -171,7 +180,7 @@ impl LibraryWriteGate {
             },
             AddToLibrary::SaveOnly => WriteDecision::Refuse {
                 user: member.username,
-                message: SAVE_ONLY_MESSAGE.to_string(),
+                message: save_only(),
             },
         }
     }
@@ -267,7 +276,10 @@ impl LibraryWriteGate {
         match self.decide_for(caller) {
             WriteDecision::Shared => HeartOutcome::Download(AcquisitionTarget::Shared),
             WriteDecision::Member(user) => HeartOutcome::Download(AcquisitionTarget::Member(user)),
-            WriteDecision::Request { user, full } => HeartOutcome::Save { user, request: full },
+            WriteDecision::Request { user, full } => HeartOutcome::Save {
+                user,
+                request: full.map(|words| words.render(Lang::En)),
+            },
             WriteDecision::Refuse { user, .. } => HeartOutcome::Save { user, request: None },
         }
     }
@@ -318,7 +330,7 @@ mod tests {
             gate.decide(Some("pat")),
             WriteDecision::Refuse {
                 user: "pat".into(),
-                message: SAVE_ONLY_MESSAGE.into()
+                message: super::save_only()
             }
         );
         assert_eq!(gate.decide(Some("winters")), WriteDecision::Shared);
@@ -353,7 +365,10 @@ mod tests {
         match gate.decide(Some("alex")) {
             WriteDecision::Request { user, full } => {
                 assert_eq!(user, "alex");
-                assert_eq!(full.as_deref(), Some("Your library is full (1.2 of 1 GB)"));
+                assert_eq!(
+                    full.map(|words| words.render(Lang::En)).as_deref(),
+                    Some("Your library is full (1.2 of 1 GB)")
+                );
             }
             other => panic!("expected a request, got {other:?}"),
         }
@@ -429,7 +444,7 @@ mod tests {
             gate.decide(Some("pat")),
             WriteDecision::Refuse {
                 user: "pat".into(),
-                message: SAVE_ONLY_MESSAGE.into()
+                message: super::save_only()
             }
         );
         // Everyone else's approved songs land in their own library, as always.

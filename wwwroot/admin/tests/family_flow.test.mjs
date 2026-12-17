@@ -1,22 +1,29 @@
 // The Family pages' flow for bringing music and joining: the heads-up sheet a service tile opens
-// before TuneMyMusic, the words against docs/import-guide.json and docs/import-words.json, the
-// Keep copies here card and its notice, Getting started on the overview, leaving the family, who
-// may be removed and how Members follows a removal, the invite's two ways, join step 3, the Bring
-// your music name, the brand marks and the dashboard's import words.
+// before TuneMyMusic, the words against docs/import-guide.json and docs/import-words.json (and
+// their .ru.json twins), the Keep copies here card and its notice, Getting started on the
+// overview, leaving the family, who may be removed and how Members follows a removal, the
+// invite's two ways, join step 3, the Bring your music name, the brand marks and the dashboard's
+// import words.
 //
 //   node --test wwwroot/admin/tests/family_flow.test.mjs
 
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import { words as loadWords } from './lib/family_words.mjs';
 import { parseHtml } from './lib/mini_dom.mjs';
 
 const read = rel => readFileSync(new URL(rel, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const family = read('../../family/family.js');
 const joinSource = read('../../family/join.js');
-const guideDoc = JSON.parse(read('../../../docs/import-guide.json'));
-const wordsDoc = JSON.parse(read('../../../docs/import-words.json'));
+const DOCS = Object.fromEntries(['import-guide.json', 'import-guide.ru.json', 'import-words.json', 'import-words.ru.json']
+  .map(name => [name, read(`../../../docs/${name}`)]));
+const guideDoc = JSON.parse(DOCS['import-guide.json']);
+const wordsDoc = JSON.parse(DOCS['import-words.json']);
+const CATALOG = { en: JSON.parse(read('../../i18n/family/en.json')), ru: JSON.parse(read('../../i18n/family/ru.json')) };
+const { i18n: EN } = await loadWords('en');
 
 function piece(source, head, end = '\n  }\n') {
   const start = source.indexOf(head);
@@ -30,7 +37,7 @@ const FAMILY_PARTS = [
     .map(head => piece(family, head, '\n  };\n')),
   ...['var START_HIDDEN = ', 'var whereCount = 0;', 'var membersPoll = '].map(head => piece(family, head, '\n')),
   ...[
-    'function fill(', 'function grouped(', 'function etaWords(', 'function cleanOnly(', 'function stillOpen(', 'function badge(',
+    'function grouped(', 'function etaWords(', 'function cleanOnly(', 'function stillOpen(', 'function badge(',
     'function placeBadge(', 'function meter(', 'function countMeter(', 'function outsideWords(', 'function planLines(',
     'function pageHeader(', 'function card(', 'function switchControl(', 'function failed(', 'function confirmIn(',
     'function nextStep(', 'function startHidden(', 'function hideStart(', 'function gettingStarted(', 'function startCard(',
@@ -55,6 +62,7 @@ function world({ answers = {}, session = {}, hash = '' } = {}) {
   const context = vm.createContext({
     document,
     window: {
+      OctoI18n: EN,
       localStorage: { getItem: key => (stored.has(key) ? stored.get(key) : null), setItem: (key, value) => { stored.set(key, String(value)); } },
       matchMedia: () => ({ matches: true }),
     },
@@ -137,21 +145,34 @@ async function importPage(data = {}, me = ME, answers = {}) {
   return { ...w, main };
 }
 
-test('the guide and the import words on the page are the ones in docs/', () => {
+test('the guide and the import words on the page are the ones in docs/, in English and Russian', () => {
   const { context } = world();
-  const { title, line, steps, back, open, notNow } = guideDoc;
-  assert.deepEqual(plain(context.IMPORT_GUIDE), { title, line, steps, back: back.web, open, notNow });
-  assert.deepEqual(Object.keys(back).sort(), ['android', 'desktop', 'ios', 'web']);
-  const { counts, card, time, switches, notes } = wordsDoc;
-  assert.deepEqual(plain(context.IMPORT_WORDS), { counts, card, time, switches, notes });
-  assert.deepEqual(wordsDoc.result, {
-    title: 'Your {n} songs are in',
-    line: '{a} are on this server. The other {b} play from the web when you press play, at lower quality, until a copy is kept.',
-  });
-  assert.equal(wordsDoc.notes.kid, CLEAN_LINE);
-  assert.doesNotMatch(JSON.stringify(wordsDoc) + JSON.stringify(guideDoc), /ready to play/i, 'a match is never promised as ready');
-  assert.deepEqual(Object.keys(wordsDoc.states), ['have', 'missing', 'queued', 'downloading', 'done', 'notFound', 'skipped']);
-  for (const state of Object.values(wordsDoc.states)) assert.deepEqual(Object.keys(state), ['streaming', 'notStreaming']);
+  const keysOf = table => JSON.stringify(table).match(/imports\.[a-z0-9_.]+/g);
+  const used = [...keysOf(context.IMPORT_GUIDE), ...keysOf(context.IMPORT_WORDS)];
+  for (const [lang, suffix] of [['en', ''], ['ru', '.ru']]) {
+    const docs = ['import-guide', 'import-words'].map(name => JSON.parse(DOCS[`${name}${suffix}.json`]));
+    const shared = { strings: Object.assign({}, ...docs.map(doc => doc.strings)), plurals: Object.assign({}, ...docs.map(doc => doc.plurals)) };
+    const page = CATALOG[lang];
+    const pageKeys = [...Object.keys(page.strings), ...Object.keys(page.plurals)].filter(key => key.startsWith('imports.'));
+    assert.deepEqual(pageKeys.sort(), [...new Set(used)].sort(), `${lang}: the page holds exactly the import words it uses`);
+    for (const key of Object.keys(page.strings).filter(k => k.startsWith('imports.'))) assert.equal(page.strings[key], shared.strings[key], `${lang} ${key}`);
+    for (const key of Object.keys(page.plurals).filter(k => k.startsWith('imports.'))) assert.deepEqual(page.plurals[key], shared.plurals[key], `${lang} ${key}`);
+    for (const doc of docs) assert.deepEqual(Object.keys(doc), ['strings', 'plurals'], 'catalog shape');
+  }
+  for (const [name, text] of Object.entries(DOCS)) {
+    assert.equal(createHash('sha256').update(text).digest('hex'), read(`../../../docs/${name}.sha256`).trim(), `${name} is the one its pin names`);
+  }
+  assert.deepEqual(Object.keys(guideDoc.strings).filter(key => key.startsWith('imports.guide.back_')).sort(),
+    ['imports.guide.back_android', 'imports.guide.back_desktop', 'imports.guide.back_ios', 'imports.guide.back_web']);
+  assert.deepEqual(wordsDoc.plurals['imports.result.title'], { one: 'Your {count} song is in', other: 'Your {count} songs are in' });
+  assert.equal(wordsDoc.strings['imports.result.line'], '{a} are on this server. The other {b} play from the web when you press play, at lower quality, until a copy is kept.');
+  assert.equal(wordsDoc.strings['imports.note.kid'], CLEAN_LINE);
+  assert.doesNotMatch(DOCS['import-words.json'] + DOCS['import-guide.json'], /ready to play/i, 'a match is never promised as ready');
+  const states = Object.keys(wordsDoc.strings).filter(key => key.startsWith('imports.state.'));
+  assert.deepEqual([...new Set(states.map(key => key.split('.')[2]))], ['have', 'missing', 'queued', 'downloading', 'done', 'not_found', 'skipped']);
+  for (const state of new Set(states.map(key => key.split('.')[2]))) {
+    assert.deepEqual(states.filter(key => key.split('.')[2] === state).map(key => key.split('.')[3]), ['streaming', 'not_streaming']);
+  }
 });
 
 test('a service tile shows its mark and opens the steps first; only Open TuneMyMusic leaves, then the upload has the focus', async () => {
@@ -198,11 +219,14 @@ test('a service tile shows its mark and opens the steps first; only Open TuneMyM
 
 test('the page and its nav say Bring your music, and the route stays #/import', async () => {
   const p = await importPage();
-  assert.equal(p.context.VIEWS_INFO.import[0], 'Bring your music');
+  assert.equal(p.context.VIEWS_INFO.import[0], 'family.nav.import');
+  assert.equal(CATALOG.en.strings['family.nav.import'], 'Bring your music');
+  assert.equal(CATALOG.ru.strings['family.nav.import'], 'Перенос музыки');
   assert.equal(words(p.main.querySelector('h1')), 'Bring your music');
   assert.ok(all(p.main, 'h2').map(words).includes('Where is your music now?'));
   assert.equal(words(p.main.querySelector('.fam-quiet')), 'No lists yet.');
-  assert.match(family, /key: 'importPlaylists', title: 'Can bring their music'/);
+  assert.match(family, /key: 'importPlaylists', title: 'family\.ability\.import_playlists\.title'/);
+  assert.equal(CATALOG.en.strings['family.ability.import_playlists.title'], 'Can bring their music');
   assert.match(family, /you\.splice\(you\.indexOf\('library'\) \+ 1, 0, 'import'\)/);
   for (const old of ["'Import'", "'Get my music'", "'Import the list'", "'Import playlists'", "'Add member'", "role === 'Kid'", "role !== 'Kid'"]) {
     assert.ok(!family.includes(old), `${old} is gone`);
@@ -667,7 +691,7 @@ test('a home-only link keeps its row and says where it works, in each of the thr
 async function joinDone(session, me) {
   const document = parseHtml('<body></body>');
   document.createElementNS = (ns, tag) => document.createElement(tag);
-  const context = vm.createContext({ document, window: { scrollTo() {} }, navigator: {}, location: { hash: '', host: 'music.example.com' }, fetch: () => new Promise(() => {}) });
+  const context = vm.createContext({ document, window: { scrollTo() {}, OctoI18n: EN }, navigator: {}, location: { hash: '', host: 'music.example.com' }, fetch: () => new Promise(() => {}) });
   vm.runInContext(read('../../family/common.js'), context);
   const F = context.window.OctoFamily;
   F.clear = node => { node.replaceChildren(); return node; };

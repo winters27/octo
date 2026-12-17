@@ -9,9 +9,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import { words } from './lib/family_words.mjs';
 import { parseHtml } from './lib/mini_dom.mjs';
 
 const family = readFileSync(new URL('../../family/family.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const { i18n: EN } = await words('en');
 
 function inner(head, end = '\n  }\n') {
   const start = family.indexOf(head);
@@ -22,6 +24,7 @@ function inner(head, end = '\n  }\n') {
 
 const SHARED = [
   inner('var PRESETS = {', '\n  };\n'),
+  inner('var VIEWS_INFO = {', '\n  };\n'),
   inner('var OUTSIDE_WORDS = {', '\n  };\n'),
   inner('function outsideWords(kind) {'),
   inner('function outsideNote(kind) {'),
@@ -51,7 +54,7 @@ function page(mode, fakes = {}) {
   };
   const context = {
     el,
-    F: { append, clear: node => { node.replaceChildren(); return node; }, toast() {}, errorOf: () => '' },
+    F: { append, clear: node => { node.replaceChildren(); return node; }, toast() {}, errorOf: () => '', t: EN.t, plural: EN.plural, num: n => EN.num(Number(n) || 0) },
     session: { outsideMusic: mode, manager: true, role: 'Owner', abilities: { addToLibrary: 'SaveOnly' } },
     location: { hash: '' },
     pageHeader: (icon, title, desc) => el('header', null, el('h1', null, title), el('p', null, desc)),
@@ -165,7 +168,9 @@ test('Requests this week says the server saves links, or that songs found online
   assert.equal(page('StreamOnly').context.outsideWords('requests'), 'This server saves songs found online as links, without copies.');
   assert.equal(page('Off').context.outsideWords('requests'), 'Songs found online are off on this server.');
   assert.equal(page('StreamAndSave').context.outsideWords('requests'), '');
-  assert.ok(family.includes("a.addToLibrary === 'SaveOnly' ? outsideWords('requests') || 'Your plan saves songs without asking for copies.' : 'Copies you asked for.'"));
+  assert.ok(family.includes("a.addToLibrary === 'SaveOnly' ? outsideWords('requests') || F.t('family.overview.requests_save_only') : F.t('family.overview.requests_desc')"));
+  assert.equal(EN.t('family.overview.requests_save_only'), 'Your plan saves songs without asking for copies.');
+  assert.equal(EN.t('family.overview.requests_desc'), 'Copies you asked for.');
 });
 
 test('the words carry no em dash, and only the two modes that change something have any', () => {
