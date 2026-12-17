@@ -205,12 +205,10 @@ pub async fn get_song(State(state): State<AppState>, req: Request) -> AppResult 
     let mut song = song;
     // A search answers before its rows' album years; this one song gets its year now.
     state.music_metadata.complete_song_year(&mut song).await;
-    if let Some(lookup) = credits {
-        if tokio::time::Instant::now() >= deadline {
-            debug!(target: "artist_credits", song = %song.id, "getSong has no wait left");
-        } else if tokio::time::timeout_at(deadline, lookup).await.is_err() {
-            debug!(target: "artist_credits", song = %song.id, "getSong credit wait expired");
-        }
+    if let Some(lookup) = credits
+        && tokio::time::Instant::now() < deadline
+    {
+        let _ = tokio::time::timeout_at(deadline, lookup).await;
     }
     let seconds = state.row_facts(&song.id).seconds;
     Ok(builder

@@ -470,38 +470,26 @@ impl SoulseekMetadataService {
     pub(crate) fn artist_credit_lookup(&self, id: &str) -> Option<Shared<BoxFuture<'static, ()>>> {
         let (key, r) = self.inner.id_registry.registered_song(id)?;
         if r.artists.len() > 1 {
-            debug!(target: "artist_credits", song = %key, count = r.artists.len(), "source credits");
             return None;
         }
         let inner = Arc::clone(&self.inner);
         let flight = key.clone();
         Some(self.inner.credit_lookups.run(&flight, async move {
             let registry = &inner.id_registry;
-            if let Some(video) = registry.next_video(&r).filter(|v| v.artists.len() > 1) {
-                let count = video.artists.len();
-                debug!(target: "artist_credits", song = %key, count, "YouTube Music credits available");
+            let video = registry.next_video(&r);
+            if video.is_some_and(|v| v.artists.len() > 1)
+                || inner.deezer.cached_song_credits(&key, &r).is_some()
+            {
                 return;
             }
-            if let Some(names) = inner.deezer.cached_song_credits(&key, &r) {
-                debug!(target: "artist_credits", song = %key, count = names.len(), "Deezer cache");
-                return;
-            }
-            let started = tokio::time::Instant::now();
             let Some(_permit) = bounded_wait(&inner.credit_gate).await else {
-                debug!(target: "artist_credits", song = %key, "credit queue wait expired");
                 return;
             };
             inner.deezer.load_song_credits(&key, &r).await;
             if let Some(current) = registry.peek(&key) {
                 let now = current.snapshot();
                 let names = inner.deezer.cached_song_credits(&key, &now);
-                let count = names.map_or(0, |names| names.len());
-                debug!(
-                    target: "artist_credits",
-                    song = %key, count, elapsed_ms = started.elapsed().as_millis() as u64,
-                    "Deezer lookup finished"
-                );
-                if now.artists.len() < 2 && count > 1 {
+                if now.artists.len() < 2 && names.is_some_and(|names| names.len() > 1) {
                     registry.stamp_ids(&[key]);
                 }
             }
