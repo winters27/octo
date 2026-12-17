@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 
 use super::hub::{
     ANSWER_WAIT, AckOutcome, COALESCE, ConnectError, ConnectHub, ConnectSession, GRACE, HEADROOM,
-    OpenRefusal, ResumeOutcome, STREAM_BUFFER, STREAMS_PER_USER, Subscription, TRANSFER_WAIT, plan_transfer,
+    OpenRefusal, ResumeOutcome, STREAM_BUFFER, STREAMS_PER_USER, Subscription, TRANSFER_CAP, TRANSFER_WAIT,
+    plan_transfer,
 };
 use super::place::{MemoryPlaceStore, PlaceOp, PlaceStore, StoredPlace};
 use super::types::{
@@ -102,9 +103,18 @@ fn ack(id: &str, ok: bool) -> AckRequest {
     AckRequest {
         command_id: id.to_string(),
         from_device_id: None,
-        ok,
+        ok: Some(ok),
+        progress: false,
         error_code: None,
         message: None,
+    }
+}
+
+fn progress(id: &str) -> AckRequest {
+    AckRequest {
+        ok: None,
+        progress: true,
+        ..ack(id, false)
     }
 }
 
@@ -2378,4 +2388,515 @@ async fn load_transfer_at_the_song_end_carries_no_running_clock() {
     assert_eq!(load["action"]["positionMs"], 240_000);
     assert_eq!(load["action"]["positionAtServerMs"], Value::Null);
     asking.abort();
+}
+
+type Asking = tokio::task::JoinHandle<Result<TransferResult, ConnectError>>;
+
+/// The pc reports `source`, then asks the phone to take it: the request, and the phone's
+/// `loadTransfer` command.
+async fn slow_move(hub: &ConnectHub, source: ReportRequest, phone: &mut Subscription) -> (Asking, Value) {
+    report(hub, "pc", source);
+    report(hub, "phone", receiver());
+    let asking = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.transfer(&session("sam", "pc"), &move_to("phone")).await })
+    };
+    let load = next_named(phone, "command", SOON).await.expect("the queue came");
+    assert_eq!(load["action"]["type"], "loadTransfer");
+    (asking, load)
+}
+
+fn id_of(command: &Value) -> String {
+    command["commandId"].as_str().expect("an id").to_string()
+}
+
+async fn still_waiting(asking: &mut Asking, within: Duration) -> bool {
+    tokio::time::timeout(within, asking).await.is_err()
+}
+
+async fn answer_within(asking: &mut Asking, within: Duration) -> TransferResult {
+    tokio::time::timeout(within, asking)
+        .await
+        .expect("answered in time")
+        .expect("ran")
+        .expect("answered")
+}
+
+/// Whether no command and no command answer reach `sub` within `within`.
+async fn hears_nothing(sub: &mut Subscription, within: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Ok(Some((bytes, _))) = tokio::time::timeout(left, sub.next_bytes()).await else {
+            return true;
+        };
+        if bytes.starts_with(b"event: command") {
+            return false;
+        }
+    }
+}
+
+async fn told_to_stop(phone: &mut Subscription, id: &str) {
+    let stop = next_named(phone, "command", SOON)
+        .await
+        .expect("the phone is told to stop");
+    assert_eq!(stop["action"]["type"], "pauseSystem");
+    assert_eq!(stop["action"]["reason"], "transfer_expired");
+    assert_eq!(stop["action"]["commandId"], id);
+}
+
+/// Progress answers every 2 s from the move's start until 30 s in, the pc reporting the same
+/// song as it goes.
+async fn ping_until_30s(hub: &ConnectHub, asking: &mut Asking, id: &str) {
+    for _ in 0..15 {
+        assert_eq!(
+            hub.ack(&session("sam", "phone"), &progress(id)),
+            AckOutcome::Progressed
+        );
+        report(hub, "pc", playing(&["a", "b"], 0));
+        assert!(still_waiting(asking, Duration::from_secs(2)).await);
+    }
+}
+
+fn station(id: &str) -> PlaybackReport {
+    let mut current = track("r", TrackKind::Radio);
+    current.station_id = Some(id.into());
+    PlaybackReport {
+        current: Some(current),
+        ..playing(&["r"], 0)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn progress_ack_extends_the_move_up_to_the_cap() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    let (mut asking, load) = slow_move(&hub, playing(&["a", "b"], 0).into(), &mut phone).await;
+    let began = rig.now();
+    assert_eq!(
+        load["action"]["giveUpAtServerMs"].as_i64(),
+        Some(began + TRANSFER_CAP.as_millis() as i64)
+    );
+    assert_eq!(
+        load["action"]["expiresAtServerMs"].as_i64(),
+        Some(began + TRANSFER_WAIT.as_millis() as i64)
+    );
+    let id = id_of(&load);
+    ping_until_30s(&hub, &mut asking, &id).await;
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &progress(&id)),
+        AckOutcome::Progressed
+    );
+    assert!(still_waiting(&mut asking, Duration::from_secs(1)).await);
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &ack(&id, true)),
+        AckOutcome::Relayed
+    );
+    assert!(answer_within(&mut asking, SOON).await.ok);
+    let pause = next_named(&mut pc, "command", SOON).await.expect("the pc pauses");
+    assert_eq!(pause["action"]["reason"], "transferred");
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "phone");
+}
+
+#[tokio::test(start_paused = true)]
+async fn progress_ack_from_another_device_is_refused() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    let _tablet = join(&hub, "tablet").await;
+    let (mut asking, load) = slow_move(&hub, playing(&["a", "b"], 0).into(), &mut phone).await;
+    let id = id_of(&load);
+    let outcome = hub.ack(&session("sam", "tablet"), &progress(&id));
+    assert_eq!(outcome, AckOutcome::NotTarget);
+    assert_eq!(outcome.code(), Some("not_target"));
+    assert!(still_waiting(&mut asking, Duration::from_millis(7_400)).await);
+    let result = answer_within(&mut asking, Duration::from_millis(200)).await;
+    assert_eq!(result.error_code.as_deref(), Some("target_unresponsive"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn progress_ack_for_a_plain_command_keeps_it_pending() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let _phone = join(&hub, "phone").await;
+    let sent = hub
+        .command(
+            &session("sam", "pc"),
+            &command("phone", "c1", ClientConnectAction::Play),
+        )
+        .expect("sent");
+    assert!(sent.accepted);
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &progress("c1")),
+        AckOutcome::Unknown
+    );
+    assert!(hears_nothing(&mut pc, SOON).await);
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &ack("c1", true)),
+        AckOutcome::Relayed
+    );
+    let answer = next_named(&mut pc, "commandAck", SOON)
+        .await
+        .expect("the answer came");
+    assert_eq!(answer["commandId"], "c1");
+    assert_eq!(answer["ok"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_progress_ack_after_expiry_answers_transfer_expired() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    let (mut asking, load) = slow_move(&hub, playing(&["a", "b"], 0).into(), &mut phone).await;
+    let id = id_of(&load);
+    let result = answer_within(&mut asking, Duration::from_secs(8)).await;
+    assert_eq!(result.error_code.as_deref(), Some("target_unresponsive"));
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &progress(&id)),
+        AckOutcome::Expired
+    );
+    assert!(hears_nothing(&mut phone, SOON).await);
+    assert!(hears_nothing(&mut pc, SOON).await);
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "pc");
+}
+
+#[tokio::test(start_paused = true)]
+async fn progress_ack_after_commit_answers_unknown_command() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    let (mut asking, load) = slow_move(&hub, playing(&["a", "b"], 0).into(), &mut phone).await;
+    let id = id_of(&load);
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &ack(&id, true)),
+        AckOutcome::Relayed
+    );
+    assert!(answer_within(&mut asking, SOON).await.ok);
+    let outcome = hub.ack(&session("sam", "phone"), &progress(&id));
+    assert_eq!(outcome, AckOutcome::Unknown);
+    assert_eq!(outcome.code(), Some("unknown_command"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_progress_ack_never_completes_the_move() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    let (mut asking, load) = slow_move(&hub, playing(&["a", "b"], 0).into(), &mut phone).await;
+    let id = id_of(&load);
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &progress(&id)),
+        AckOutcome::Progressed
+    );
+    assert!(hears_nothing(&mut pc, SOON).await);
+    assert!(still_waiting(&mut asking, SOON).await);
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "pc");
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &ack(&id, true)),
+        AckOutcome::Relayed
+    );
+    assert!(answer_within(&mut asking, SOON).await.ok);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_progress_ack_still_gives_up_at_7_5s() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    let (mut asking, _load) = slow_move(&hub, playing(&["a", "b"], 0).into(), &mut phone).await;
+    assert!(still_waiting(&mut asking, Duration::from_millis(7_400)).await);
+    let result = answer_within(&mut asking, Duration::from_millis(200)).await;
+    assert_eq!(result.error_code.as_deref(), Some("target_unresponsive"));
+    assert!(hears_nothing(&mut phone, SOON).await);
+    assert!(hears_nothing(&mut pc, SOON).await);
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "pc");
+}
+
+#[tokio::test(start_paused = true)]
+async fn capped_move_after_progress_acks_answers_target_slow() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    let (mut asking, load) = slow_move(&hub, playing(&["a", "b"], 0).into(), &mut phone).await;
+    let id = id_of(&load);
+    ping_until_30s(&hub, &mut asking, &id).await;
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &progress(&id)),
+        AckOutcome::Progressed
+    );
+    assert!(still_waiting(&mut asking, Duration::from_millis(1_900)).await);
+    let result = answer_within(&mut asking, Duration::from_millis(200)).await;
+    assert_eq!(result.error_code.as_deref(), Some("target_slow"));
+    assert!(!result.from_device_paused);
+    told_to_stop(&mut phone, &id).await;
+    assert!(hears_nothing(&mut pc, SOON).await);
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "pc");
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &progress(&id)),
+        AckOutcome::Expired
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_early_progress_ack_never_shortens_the_first_wait() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    let (mut asking, load) = slow_move(&hub, playing(&["a", "b"], 0).into(), &mut phone).await;
+    let id = id_of(&load);
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &progress(&id)),
+        AckOutcome::Progressed
+    );
+    assert!(still_waiting(&mut asking, Duration::from_millis(7_400)).await);
+    let result = answer_within(&mut asking, Duration::from_millis(200)).await;
+    assert_eq!(result.error_code.as_deref(), Some("target_unresponsive"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_progress_lapse_expires_the_move_and_stops_the_target() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    let (mut asking, load) = slow_move(&hub, playing(&["a", "b"], 0).into(), &mut phone).await;
+    let id = id_of(&load);
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &progress(&id)),
+        AckOutcome::Progressed
+    );
+    assert!(still_waiting(&mut asking, Duration::from_secs(2)).await);
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &progress(&id)),
+        AckOutcome::Progressed
+    );
+    assert!(still_waiting(&mut asking, Duration::from_millis(5_900)).await);
+    let result = answer_within(&mut asking, Duration::from_millis(200)).await;
+    assert_eq!(result.error_code.as_deref(), Some("target_unresponsive"));
+    told_to_stop(&mut phone, &id).await;
+    assert!(hears_nothing(&mut pc, SOON).await);
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &ack(&id, true)),
+        AckOutcome::Expired
+    );
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "pc");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_waiter_ends_at_once() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    let (mut asking, load) = slow_move(&hub, playing(&["a", "b"], 0).into(), &mut phone).await;
+    let id = id_of(&load);
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &progress(&id)),
+        AckOutcome::Progressed
+    );
+    hub.leave(&session("sam", "phone"));
+    let result = answer_within(&mut asking, Duration::from_millis(10)).await;
+    assert_eq!(result.error_code.as_deref(), Some("target_unresponsive"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_source_change_while_waiting_ends_the_move_as_changed() {
+    let cases: [(&str, ReportRequest, ReportRequest); 3] = [
+        (
+            "a newer list",
+            listed(playing(&["a", "b"], 0), 100),
+            listed(playing(&["a", "b"], 0), 200),
+        ),
+        (
+            "a song outside the queue",
+            playing(&["a", "b"], 0).into(),
+            playing(&["z"], 0).into(),
+        ),
+        ("another station", station("ir-7").into(), station("ir-8").into()),
+    ];
+    for (case, before, during) in cases {
+        let rig = Rig::new();
+        let hub = rig.hub();
+        let mut pc = join(&hub, "pc").await;
+        let mut phone = join(&hub, "phone").await;
+        let (mut asking, load) = slow_move(&hub, before, &mut phone).await;
+        let id = id_of(&load);
+        assert_eq!(
+            hub.ack(&session("sam", "phone"), &progress(&id)),
+            AckOutcome::Progressed,
+            "{case}"
+        );
+        report(&hub, "pc", during);
+        let result = answer_within(&mut asking, SOON).await;
+        assert_eq!(result.error_code.as_deref(), Some("changed"), "{case}");
+        told_to_stop(&mut phone, &id).await;
+        assert!(hears_nothing(&mut pc, SOON).await, "{case}");
+        assert_eq!(hub.devices("sam")["activeDeviceId"], "pc", "{case}");
+        assert_eq!(
+            hub.ack(&session("sam", "phone"), &ack(&id, true)),
+            AckOutcome::Expired,
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_natural_advance_while_waiting_never_ends_the_move() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    let (mut asking, load) = slow_move(&hub, listed(window(0, 10, 1), 100), &mut phone).await;
+    let id = id_of(&load);
+    let ticked = PlaybackReport {
+        position_ms: 4_000,
+        ..window(0, 10, 1)
+    };
+    let paused_there = PlaybackReport {
+        playing: false,
+        ..window(5, 12, 2)
+    };
+    let settings = PlaybackReport {
+        shuffle: true,
+        repeat: super::types::RepeatMode::All,
+        volume: Some(0.4),
+        ..window(5, 12, 2)
+    };
+    let reports: [ReportRequest; 6] = [
+        listed(ticked, 100),
+        listed(window(0, 11, 1), 100),
+        listed(window(5, 12, 2), 100),
+        listed(paused_there, 100),
+        listed(settings, 100),
+        window(5, 13, 2).into(),
+    ];
+    for during in reports {
+        report(&hub, "pc", during);
+        assert!(still_waiting(&mut asking, Duration::from_millis(500)).await);
+    }
+    assert!(hears_nothing(&mut phone, SOON).await);
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &ack(&id, true)),
+        AckOutcome::Relayed
+    );
+    assert!(answer_within(&mut asking, SOON).await.ok);
+    let pause = next_named(&mut pc, "command", SOON).await.expect("the pc pauses");
+    assert_eq!(pause["action"]["reason"], "transferred");
+}
+
+/// The pc reports `before`, `during` comes from the pc while the phone is still starting the
+/// move, and the move still lands once the phone sounds.
+async fn move_survives(before: ReportRequest, during: ReportRequest) {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    let (mut asking, load) = slow_move(&hub, before, &mut phone).await;
+    let id = id_of(&load);
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &progress(&id)),
+        AckOutcome::Progressed
+    );
+    report(&hub, "pc", during);
+    assert!(still_waiting(&mut asking, SOON).await);
+    assert!(hears_nothing(&mut phone, SOON).await);
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &ack(&id, true)),
+        AckOutcome::Relayed
+    );
+    assert!(answer_within(&mut asking, SOON).await.ok);
+    let pause = next_named(&mut pc, "command", SOON).await.expect("the pc pauses");
+    assert_eq!(pause["action"]["reason"], "transferred");
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "phone");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_station_report_with_nothing_current_never_ends_the_move() {
+    let nothing = PlaybackReport {
+        current: None,
+        ..station("ir-7")
+    };
+    move_survives(station("ir-7").into(), nothing.into()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_source_advancing_onto_a_local_song_never_ends_the_move() {
+    let on_local = PlaybackReport {
+        current: Some(track("mine", TrackKind::Local)),
+        ..playing(&["a", "mine", "b"], 1)
+    };
+    move_survives(playing(&["a", "mine", "b"], 0).into(), on_local.into()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_same_serial_advance_off_the_planned_set_never_ends_the_move() {
+    let unlisted = PlaybackReport {
+        queue_track_ids: None,
+        ..playing(&["z"], 0)
+    };
+    move_survives(listed(playing(&["a", "b"], 0), 100), listed(unlisted, 100)).await;
+    move_survives(
+        listed(playing(&["a", "b"], 0), 100),
+        listed(playing(&["a", "b", "radio"], 2), 100),
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resume_move_is_extended_by_progress_acks() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    report(&hub, "pc", playing(&["a", "b"], 0));
+    let mut asking = {
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            hub.resume(&session("sam", "phone"), &resume_from("pc", Some("a")))
+                .await
+        })
+    };
+    let load = next_named(&mut phone, "command", SOON)
+        .await
+        .expect("the queue came");
+    assert_eq!(load["action"]["type"], "loadTransfer");
+    let id = id_of(&load);
+    for _ in 0..15 {
+        assert_eq!(
+            hub.ack(&session("sam", "phone"), &progress(&id)),
+            AckOutcome::Progressed
+        );
+        report(&hub, "pc", playing(&["a", "b"], 0));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), &mut asking)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &ack(&id, true)),
+        AckOutcome::Relayed
+    );
+    match tokio::time::timeout(SOON, asking)
+        .await
+        .expect("answered in time")
+        .expect("ran")
+        .expect("answered")
+    {
+        ResumeOutcome::Moved(result) => assert!(result.ok && result.from_device_paused, "{result:?}"),
+        other => panic!("not a move: {other:?}"),
+    }
+    let pause = next_named(&mut pc, "command", SOON).await.expect("the pc pauses");
+    assert_eq!(pause["action"]["reason"], "transferred");
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "phone");
 }

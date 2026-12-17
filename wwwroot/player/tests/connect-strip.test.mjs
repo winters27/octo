@@ -17,10 +17,11 @@ const playerCss = read('../player.css');
 const sandbox = { window: {}, setTimeout, clearTimeout, setInterval, clearInterval, URLSearchParams, TextEncoder };
 vm.createContext(sandbox);
 vm.runInContext('globalThis.__clock = 0; const realNow = Date.now; Date.now = () => (globalThis.__clock || realNow());', sandbox);
-for (const file of ['../prefs.js', '../dsp.js', '../subsonic.js', '../radio_mix.js', '../engine.js', '../connect-ui.js']) {
+for (const file of ['../prefs.js', '../dsp.js', '../subsonic.js', '../radio_mix.js', '../engine.js', '../connect.js', '../connect-ui.js']) {
   vm.runInContext(read(file), sandbox);
 }
 const Eng = sandbox.window.OctoPlayerEngine;
+const C = sandbox.window.OctoConnect;
 const U = sandbox.window.OctoConnectUi;
 const setClock = ms => vm.runInContext(`globalThis.__clock = ${ms};`, sandbox);
 
@@ -261,6 +262,42 @@ test('a strip tap with the saved queue preloaded never plays the preloaded song'
   assert.equal(deckA.plays, 1, 'only the silent unlock played');
 });
 
+test('a strip Resume started while the saved-queue preload is still fetching keeps the moved queue playing', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const client = savingClient();
+  client.getPlayQueueByIndex = () => gate;
+  const deckA = chromiumAudio();
+  const deckB = chromiumAudio();
+  const radio = chromiumAudio();
+  const idle = { setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {} };
+  let bridge = null;
+  const eng = Eng.createEngine({ audio: deckA, audioB: deckB, radioAudio: radio, client, onChange: snap => bridge?.changed(snap) });
+  bridge = C.createBridge({
+    connect: { isOnline: () => true, publish: () => Promise.resolve({ ok: true }), serverNow: () => null },
+    engine: eng,
+    client,
+    identity: { name: 'Me' },
+    settings: { enabled: () => true, pauseWhenElsewhere: () => true },
+    timers: idle,
+  });
+  const restoring = eng.restoreSavedQueue();
+  eng.unlockAudio();
+  bridge.startLocal({ type: 'loadTransfer', queueTrackIds: ['moved'], queueTracks: [{ index: 0, trackId: 'moved', title: 'Moved', duration: 200 }], startIndex: 0, positionMs: 95000, play: true, positionAtServerMs: null });
+  await flush();
+  assert.equal(eng.getSnapshot().playing, true);
+  release({ entry: tracks(['old1', 'old2']), currentIndex: 1, position: 9000 });
+  await restoring;
+  await flush();
+  const snap = eng.getSnapshot();
+  assert.equal(snap.track?.id, 'moved');
+  assert.deepEqual(snap.queue.map(t => t.id), ['moved']);
+  assert.equal(snap.playing, true);
+  assert.equal(bridge.starting(), true, 'the start is still waiting for sound, not stopped');
+  await eng.restoreSavedQueue();
+  assert.equal(eng.getSnapshot().track?.id, 'moved', 'a preload that begins after the start leaves it too');
+});
+
 test('the engine empties an element\'s src only inside detachElement', () => {
   const engineSrc = read('../engine.js').replace(/\r\n/g, '\n');
   const start = engineSrc.indexOf('function detachElement(el) {');
@@ -330,6 +367,19 @@ test('the sound probe reads the deck\'s own clock, past the transcode offset', (
   assert.equal(probe.positionMs, 12500);
   assert.equal(probe.radio, false);
   assert.equal(probe.durationMs, 200000);
+});
+
+test('the sound probe says failed once the deck gives up on a song, and a new song starts clean', () => {
+  const deck = fakeAudio();
+  const eng = Eng.createEngine({ audio: deck, client: savingClient() });
+  eng.playTracks(tracks(['a']), 0);
+  assert.equal(eng.soundProbe().failed, false);
+  deck.emit('error');
+  assert.equal(eng.soundProbe().failed, false, 'the first error retries the song');
+  deck.emit('error');
+  assert.equal(eng.soundProbe().failed, true);
+  eng.playTracks(tracks(['b']), 0);
+  assert.equal(eng.soundProbe().failed, false);
 });
 
 test('a media key Play is a play the person started here', () => {
@@ -507,6 +557,37 @@ test('the strip for a device playing now offers Move here and Control, and a los
   assert.equal(none.els.get('connect-offer-notice').textContent, "Can't reach your server. Try again in a moment.");
 });
 
+test('the Lost strip keeps its close button at the end of the same row as every other strip state', () => {
+  assert.match(indexHtml, /<span class="connect-offer-actions" id="connect-offer-actions" hidden><\/span>\s*<button type="button" class="icon-btn-sm connect-strip-close" id="connect-offer-close"[^>]*>\s*<svg[^>]*><use href="#pi-close"\/><\/svg>\s*<\/button>\s*<\/div>/);
+  const states = [
+    { kind: 'playing', place: { ...place, live: true, playing: true } },
+    { kind: 'last_played', place, ageMs: 60000 },
+    { kind: 'lost', playHere: true, lost: { base: 'x_pc', name: 'Living Room PC', trackId: 's1', title: 'Tone 02', positionMs: 29000 } },
+  ];
+  for (const offer of states) {
+    const h = stripHarness(offer);
+    h.ui.sync();
+    const actions = h.els.get('connect-offer-actions');
+    assert.equal(actions.hidden, false, offer.kind);
+    assert.doesNotMatch(actions.innerHTML, /dismiss|connect-strip-close/, `${offer.kind}: the close button stays outside the actions`);
+    assert.equal(h.els.get('connect-offer-close').hidden, false, offer.kind);
+  }
+  const lost = stripHarness(states[2]);
+  lost.ui.sync();
+  assert.match(lost.els.get('connect-offer-actions').innerHTML, />Play here from 0:29</);
+
+  const desktop = playerCss.slice(playerCss.indexOf('.connect-offer {'), playerCss.indexOf('.connect-earlier-title'));
+  const rule = selector => desktop.match(new RegExp(`(?:^|\\n)${selector.replace(/[.]/g, '\\.')} \\{([^}]*)\\}`))?.[1] || '';
+  assert.match(rule('.connect-offer'), /flex-wrap: nowrap;/);
+  assert.match(rule('.connect-offer-text'), /min-width: 0;/);
+  for (const line of ['.connect-offer-head', '.connect-offer-sub']) {
+    assert.match(rule(line), /white-space: nowrap;/, line);
+    assert.match(rule(line), /text-overflow: ellipsis;/, line);
+  }
+  assert.match(rule('.connect-offer-actions'), /flex-shrink: 0;/);
+  assert.doesNotMatch(playerCss, /lost/i, 'no strip rule applies to one state only');
+});
+
 test('controlling another device hides the offer strip it was showing', () => {
   const h = stripHarness({ kind: 'playing', place: { ...place, live: true, playing: true } });
   h.ui.sync();
@@ -557,7 +638,7 @@ test('a strip tap that re-renders the actions keeps focus on the strip, not the 
   h.ui.sync();
   const resume = h.els.get('connect-offer-actions').querySelector('[data-offer-act]');
   h.doc.activeElement = resume;
-  h.setOffer({ kind: 'moving', name: null });
+  h.setOffer({ kind: 'moving', name: 'Kitchen' });
   h.ui.sync();
   assert.equal(h.doc.activeElement, h.els.get('connect-offer'), 'with no actions left the strip itself holds focus');
   assert.match(indexHtml, /<div class="connect-offer" id="connect-offer" tabindex="-1" hidden>/);

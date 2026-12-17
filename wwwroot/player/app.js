@@ -2943,6 +2943,10 @@
       connectOffers?.personPlayed();
     }
 
+    function personPaused() {
+      connectBridge?.personPaused();
+    }
+
     const localEngine = root.OctoPlayerEngine.createEngine({
       audio: $('audio-el'),
       audioB: $('audio-deck-b'),
@@ -2968,6 +2972,8 @@
       onPlayBlocked: () => connectBridge?.playBlocked() === true,
       mediaRouter: () => (controlling() ? engine : null),
       onPersonPlay: personPlayed,
+      onPersonPause: personPaused,
+      onMediaProgress: () => connectBridge?.mediaProgress(),
       radioDiscoveryAvailable: () => ui.supportsRadioDiscovery,
       savesByIndex: () => (ui.extensionsRead ? hasOpenSubsonicExtension(ui.extensions, 'indexBasedQueue') : null),
     });
@@ -3005,6 +3011,7 @@
 
     const engine = connectKit.routeEngine(localEngine, remote, {
       onPersonPlay: personPlayed,
+      onPersonPause: personPaused,
       onLocalOnly: (what, args = []) => {
         if (what === 'setSleepTimer') {
           toast('Set a sleep timer on the device that is playing.', 'info', { showArt: false });
@@ -3034,6 +3041,8 @@
       onNotice: (message, info) => connectUi?.notice(message, info),
       onBlocked: () => connectUi?.playBlocked(ui.connectFrom, ui.connectFromId),
       onSound: () => connectOffers?.soundStarted(),
+      onStartBegan: (commandId, fromDeviceId) => connectOffers?.startBegan(commandId, fromDeviceId),
+      onStartEnded: result => connectOffers?.startEnded(result),
       saveQueue: () => localEngine.saveQueueNow(),
       userActivated: () => window.navigator?.userActivation?.hasBeenActive !== false,
     });
@@ -3047,6 +3056,7 @@
         return result;
       },
       abandonStart: () => connectBridge.abandonStart(),
+      cancelStart: () => connectBridge.cancelStart(),
       onChange: () => connectUi?.sync(),
     });
     const connectStores = new Map();

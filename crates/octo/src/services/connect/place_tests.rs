@@ -68,8 +68,10 @@ fn everything() -> DeviceCapabilities {
     }
 }
 
-fn service(dir: &Path) -> Arc<UserDataService> {
-    UserDataService::new(dir, Clock::system())
+async fn service(dir: &Path) -> Arc<UserDataService> {
+    let user_data = UserDataService::new(dir, Clock::system());
+    user_data.open_store().await.expect("userdata opens");
+    user_data
 }
 
 fn writer(user_data: &Arc<UserDataService>, follow_play_queue: bool) -> Arc<SqlitePlaceStore> {
@@ -125,13 +127,13 @@ async fn place_survives_restart_with_long_queue() {
     long.radio_seed_id = Some("seed".into());
     long.list_serial = Some(77);
     {
-        let user_data = service(dir.path());
+        let user_data = service(dir.path()).await;
         let store = writer(&user_data, false);
         store.apply(put("sam", long.clone()));
         store.close().await;
         user_data.close().await;
     }
-    let user_data = service(dir.path());
+    let user_data = service(dir.path()).await;
     let store = writer(&user_data, false);
     let rows = store.read("sam").await.expect("reads");
     assert_eq!(rows, vec![long]);
@@ -148,7 +150,7 @@ async fn place_survives_restart_with_long_queue() {
 #[tokio::test]
 async fn older_place_never_overwrites_newer() {
     let dir = tempfile::tempdir().expect("a folder");
-    let user_data = service(dir.path());
+    let user_data = service(dir.path()).await;
     let store = writer(&user_data, false);
     store.apply(put("sam", place("pc", 20, 20, 20_000)));
     store.apply(put("sam", place("pc", 10, 10, 10_000)));
@@ -183,7 +185,7 @@ async fn older_place_never_overwrites_newer() {
 #[tokio::test]
 async fn ops_apply_in_hub_order() {
     let dir = tempfile::tempdir().expect("a folder");
-    let user_data = service(dir.path());
+    let user_data = service(dir.path()).await;
     let store = writer(&user_data, false);
     store.apply(put("sam", place("laptop", 10, 10, 1_000)));
     store.apply(PlaceOp::Delete {
@@ -212,7 +214,7 @@ async fn ops_apply_in_hub_order() {
 #[tokio::test]
 async fn read_after_delete_never_returns_it() {
     let dir = tempfile::tempdir().expect("a folder");
-    let user_data = service(dir.path());
+    let user_data = service(dir.path()).await;
     let store = writer(&user_data, false);
     let hub = ConnectHub::with_places(512, store.clone(), wall_clock());
     let before = chrono::Utc::now().timestamp_millis() - 1_000;
@@ -234,7 +236,7 @@ async fn read_after_delete_never_returns_it() {
 #[tokio::test]
 async fn prune_keeps_8_per_person_and_never_touches_another() {
     let dir = tempfile::tempdir().expect("a folder");
-    let user_data = service(dir.path());
+    let user_data = service(dir.path()).await;
     let store = writer(&user_data, false);
     for n in 1..=9i64 {
         store.apply(put("sam", place(&format!("d{n}"), n, n, 0)));
@@ -261,7 +263,7 @@ async fn prune_keeps_8_per_person_and_never_touches_another() {
 #[tokio::test]
 async fn purge_user_deletes_places() {
     let dir = tempfile::tempdir().expect("a folder");
-    let user_data = service(dir.path());
+    let user_data = service(dir.path()).await;
     let store = writer(&user_data, false);
     let hub = ConnectHub::with_places(512, store.clone(), wall_clock());
     {
@@ -289,7 +291,7 @@ async fn purge_user_deletes_places() {
 #[tokio::test]
 async fn revoke_device_without_a_stream_deletes_its_place() {
     let dir = tempfile::tempdir().expect("a folder");
-    let user_data = service(dir.path());
+    let user_data = service(dir.path()).await;
     let store = writer(&user_data, false);
     let hub = ConnectHub::with_places(512, store.clone(), wall_clock());
     store.apply(put("sam", place("laptop", 10, 10, 0)));
@@ -315,7 +317,7 @@ fn saved_queue(current: &str) -> PlayQueueRecord {
 #[tokio::test]
 async fn own_library_queue_position_follows_place() {
     let dir = tempfile::tempdir().expect("a folder");
-    let user_data = service(dir.path());
+    let user_data = service(dir.path()).await;
     user_data.save_play_queue(saved_queue("a")).await.expect("saves");
     let store = writer(&user_data, true);
     store.apply(put("sam", place("pc", 10, 10, 50_000)));
@@ -357,7 +359,7 @@ async fn own_library_queue_position_follows_place() {
 #[tokio::test]
 async fn navidrome_mode_leaves_play_queue_alone() {
     let dir = tempfile::tempdir().expect("a folder");
-    let user_data = service(dir.path());
+    let user_data = service(dir.path()).await;
     user_data.save_play_queue(saved_queue("a")).await.expect("saves");
     let store = writer(&user_data, false);
     store.apply(put("sam", place("pc", 10, 10, 50_000)));
@@ -375,7 +377,7 @@ async fn navidrome_mode_leaves_play_queue_alone() {
 #[tokio::test]
 async fn writer_drains_before_store_close() {
     let dir = tempfile::tempdir().expect("a folder");
-    let user_data = service(dir.path());
+    let user_data = service(dir.path()).await;
     let store = writer(&user_data, false);
     for n in 1..=50i64 {
         store.apply(put("sam", place("pc", n, n, n as u64 * 1_000)));

@@ -158,6 +158,8 @@
     onPlayBlocked = null,
     mediaRouter = null,
     onPersonPlay = null,
+    onPersonPause = null,
+    onMediaProgress = null,
     savesByIndex = null,
   } = {}) {
     let radioAttempt = 0;
@@ -229,6 +231,7 @@
       isTranscoded: false,
       streamSpec: { format: 'raw', maxBitRate: 0, isTranscoded: false, label: 'Original' },
       decodeRetryCount: 0,
+      deckFailed: false,
       activeRadio: null,
       radioFailed: false,
       radioSession: null,
@@ -928,6 +931,7 @@
         state.decodeRetryCount = 0;
       }
       state.playNonce += 1;
+      state.deckFailed = false;
       const nonce = state.playNonce;
       const clampedStart = Math.max(0, Number(startAt) || 0);
       state.duration = Number(track.duration) || 0;
@@ -1889,6 +1893,7 @@
         radio,
         positionMs: radio ? 0 : (state.streamBaseOffset + raw) * 1000,
         durationMs: (state.duration || currentTrack()?.duration || 0) * 1000,
+        failed: radio ? Boolean(state.radioFailed) : Boolean(state.deckFailed),
       };
     }
 
@@ -1954,6 +1959,11 @@
         if (!isPrimary()) return;
         state.loading = true;
         notify();
+        onMediaProgress?.();
+      });
+      el.addEventListener('progress', () => {
+        if (!isPrimary()) return;
+        onMediaProgress?.();
       });
       el.addEventListener('playing', () => {
         if (!isPrimary()) return;
@@ -2010,6 +2020,7 @@
         }
         state.loading = false;
         state.playing = false;
+        state.deckFailed = true;
         if (track) {
           reportErr(`Could not play "${track.title || 'track'}". Check your connection or try another quality.`);
         }
@@ -2089,7 +2100,10 @@
         if (!routed() && !state.playing) onPersonPlay?.({ newList: false });
         go('play');
       });
-      bind('pause', () => go('pause'));
+      bind('pause', () => {
+        if (!routed()) onPersonPause?.();
+        go('pause');
+      });
       bind('previoustrack', () => go('prev'));
       bind('nexttrack', () => go('next'));
       bind('seekto', details => { if (details?.seekTime !== undefined) go('seek', details.seekTime); });

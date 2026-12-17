@@ -27,6 +27,7 @@
     SAVED_AFTER_PLACE_MS: 60000,
     TAP_WAIT_MS: 5000,
     MOVING_GIVE_UP_MS: 8000,
+    STARTING_WORDS_MS: 3000,
     LOST_CLEAR_MS: 10 * 60 * 1000,
     DISMISSALS_KEPT: 32,
     TICK_MS: 1000,
@@ -45,6 +46,9 @@
     'connect.earlier': 'Earlier',
     'connect.moving_here': 'Moving playback here...',
     'connect.moving_to': 'Moving playback to {device}...',
+    'connect.starting_here': 'Still starting here...',
+    'connect.starting_on': 'Still starting on {device}...',
+    'action.cancel': 'Cancel',
     'connect.device_offline': '{device} went offline',
     'connect.play_here_from': 'Play here from {place}',
     'connect.play_here': 'Play here',
@@ -255,6 +259,7 @@
     capabilities = () => ({}),
     startLocal = async () => ({ ok: false, errorCode: 'failed' }),
     abandonStart = () => {},
+    cancelStart = () => {},
     onChange = null,
   } = {}) {
     const later = timers?.setTimeout || ((fn, ms) => setTimeout(fn, ms));
@@ -279,6 +284,10 @@
     let generation = 0;
     let pending = false;
     let giveUp = null;
+    let starting = null;
+    let ownStart = false;
+    let movingSince = null;
+    let movingName = '';
     let lostClear = null;
     let tick = null;
     let notice = null;
@@ -299,18 +308,29 @@
         live,
         held,
         cached,
-        selfPlaying,
+        selfPlaying: selfPlaying || Boolean(starting),
         controlling,
-        moving,
+        moving: moving || (starting ? HERE : null),
         lost,
         saved,
         dismissed: dismissed.slice(),
       };
     }
 
+    function noteMoving(at) {
+      if (offer.kind !== 'moving') {
+        movingSince = null;
+        return;
+      }
+      const name = offer.name ?? '';
+      if (movingSince === null || name !== movingName) movingSince = at;
+      movingName = name;
+    }
+
     function refresh(nextNotice) {
       const i = input();
       offer = deriveOffer(i);
+      noteMoving(i.now);
       if (offer.kind !== 'moving' && offerKey(offer) !== shownKey) {
         shownKey = offerKey(offer);
         notice = null;
@@ -318,9 +338,15 @@
       if (nextNotice !== undefined) notice = nextNotice;
       earlier = earlierPlaces(i);
       if (tick !== null) cancel(tick);
-      const busy = status !== 'online' || moving || pending;
-      tick = later(() => refresh(), busy ? OFFER_RULES.TICK_MS : OFFER_RULES.TICK_IDLE_MS);
+      const busy = status !== 'online' || moving || pending || starting;
+      const untilSlow = movingSince === null ? 0 : movingSince + OFFER_RULES.STARTING_WORDS_MS - i.now;
+      const wait = busy ? OFFER_RULES.TICK_MS : OFFER_RULES.TICK_IDLE_MS;
+      tick = later(() => refresh(), untilSlow > 0 ? Math.min(wait, untilSlow) : wait);
       onChange?.(offer);
+    }
+
+    function startingSlow() {
+      return offer.kind === 'moving' && movingSince !== null && now() - movingSince >= OFFER_RULES.STARTING_WORDS_MS;
     }
 
     function remember(key) {
@@ -344,6 +370,7 @@
     function cancelPending() {
       generation += 1;
       pending = false;
+      ownStart = false;
       if (giveUp !== null) cancel(giveUp);
       giveUp = null;
       if (moving === HERE) moving = null;
@@ -354,24 +381,54 @@
       giveUp = null;
       moving = null;
       pending = false;
+      ownStart = false;
       refresh(nextNotice);
     }
 
-    function refuse(code, name) {
-      finishMove({ code, device: name || null });
+    function quietCode(code) {
+      return code === 'superseded' || code === 'autoplay_blocked';
+    }
+
+    function refuse(code, name, message = '') {
+      if (ownStart && starting) abandonStart();
+      finishMove(code === 'superseded' ? null : { code, device: name || null, message: message || '' });
     }
 
     function giveUpMove() {
       giveUp = null;
       cancelPending();
       connect.cancelSelfMoves?.();
-      abandonStart();
-      refresh({ code: 'target_slow', device: null });
+      refresh({ code: 'cant_reach', device: null });
     }
 
-    function startProblem(code) {
+    function startProblem(code, message = '') {
       if (moving !== HERE) return;
-      finishMove(code === 'autoplay_blocked' ? null : { code, device: null });
+      finishMove(quietCode(code) ? null : { code, device: null, message: message || '' });
+    }
+
+    function startBegan(commandId = null, fromDeviceId = '') {
+      const self = connect.getView?.()?.selfDeviceId || '';
+      const ours = pending && moving === HERE && (commandId === null || (Boolean(self) && fromDeviceId === self));
+      starting = { commandId: commandId ?? null };
+      if (ours) {
+        ownStart = true;
+        if (giveUp !== null) cancel(giveUp);
+        giveUp = null;
+      }
+      refresh();
+    }
+
+    function startEnded() {
+      starting = null;
+      refresh();
+    }
+
+    function cancelMove() {
+      cancelPending();
+      connect.cancelSelfMoves?.();
+      cancelStart();
+      notice = null;
+      refresh();
     }
 
     async function awaitOnline() {
@@ -401,7 +458,7 @@
           finishMove();
           return true;
         }
-        refuse(moved?.errorCode || 'failed', name);
+        refuse(moved?.errorCode || 'failed', name, moved?.message);
         return false;
       }
       const reply = await connect.takeHere(base, trackId, capabilities());
@@ -417,14 +474,15 @@
           finishMove();
           return true;
         }
-        startProblem(result?.errorCode || 'failed');
+        startProblem(result?.errorCode || 'failed', result?.message);
         return false;
       }
       if (reply?.errorCode === 'changed') {
+        if (ownStart && starting) abandonStart();
         finishMove();
         return false;
       }
-      refuse(reply?.errorCode || 'failed', name);
+      refuse(reply?.errorCode || 'failed', name, reply?.message);
       return false;
     }
 
@@ -609,10 +667,15 @@
         refresh();
       },
       movingHere: () => moving === HERE,
+      startingHere: () => Boolean(starting),
+      startingSlow,
       soundStarted() {
         if (moving === HERE) finishMove();
       },
       startProblem,
+      startBegan,
+      startEnded,
+      cancel: cancelMove,
       personPlayed() {
         cancelPending();
         connect.cancelSelfMoves?.();
@@ -642,6 +705,7 @@
     already_there: to => `${to} already has this music. Choose Control to play or pause it there.`,
     source_offline: (to, from) => `${from} went offline.`,
     transfer_expired: to => `${to} answered too late, so the music stayed where it was.`,
+    target_slow: to => words('connect.err_target_slow', { device: to }),
     not_connected: () => 'Octo is reconnecting. Try again in a moment.',
     rate_limited: () => 'Too many taps. Try again in a moment.',
     unreachable: () => "Octo isn't answering. Check your connection.",
@@ -708,9 +772,10 @@
     return { kind: others.length ? 'devices' : 'alone', self, others, active };
   }
 
-  function rowChoice(device, { selfId, activeId, selfPlaying, targetId }) {
+  function rowChoice(device, { selfId, activeId, selfPlaying, targetId, startingHere = false }) {
     const isSelf = device.deviceId === selfId;
     if (isSelf) {
+      if (startingHere) return { primary: 'none', hint: '' };
       if (targetId) return { primary: 'moveHere', hint: 'Move playback here' };
       if (activeId && activeId !== selfId) return { primary: 'moveHere', hint: 'Move playback here' };
       return { primary: 'none', hint: selfPlaying ? 'Playing here' : '' };
@@ -814,9 +879,15 @@
       return d?.name || 'the other device';
     }
 
+    function movingWords(shown) {
+      const slow = Boolean(offers?.startingSlow?.());
+      if (shown.name) return words(slow ? 'connect.starting_on' : 'connect.moving_to', { device: shown.name });
+      return words(slow ? 'connect.starting_here' : 'connect.moving_here');
+    }
+
     function elsewhereWords() {
       const shown = offers?.offer();
-      if (shown?.kind === 'moving' && shown.name) return { lit: true, text: words('connect.moving_to', { device: shown.name }) };
+      if (shown?.kind === 'moving' && shown.name) return { lit: true, text: movingWords(shown) };
       const view = connect.getView();
       const base = view.selfBaseDeviceId || '';
       const fromPlaces = (view.places || []).find(p => p.live && p.playing && p.baseDeviceId !== base);
@@ -866,9 +937,7 @@
     function offerLines(shown) {
       const place = shown.place;
       const song = place?.current?.title || '';
-      if (shown.kind === 'moving') {
-        return { head: shown.name ? words('connect.moving_to', { device: shown.name }) : words('connect.moving_here'), age: '', sub: '' };
-      }
+      if (shown.kind === 'moving') return { head: movingWords(shown), age: '', sub: '' };
       if (shown.kind === 'lost') {
         const l = shown.lost;
         const sub = l.title ? (shown.playHere ? words('connect.song_at', { song: l.title, place: placeText(l.positionMs) }) : l.title) : '';
@@ -890,11 +959,13 @@
       if (shown.kind === 'playing') return [act('take', words('connect.move_here'), true), act('control', words('connect.control'))];
       if (shown.kind === 'paused' || shown.kind === 'last_played') return [act('take', words('connect.resume'), true)];
       if (shown.kind === 'lost' && shown.playHere) return [act('take', words('connect.play_here_from', { place: placeText(shown.lost.positionMs) }), true)];
+      if (shown.kind === 'moving' && !shown.name) return [act('cancel', words('action.cancel'))];
       return [];
     }
 
     function noticeText(note) {
       if (!note) return '';
+      if (note.code === 'not_playable' && note.message) return note.message;
       const key = offerNoticeKey(note.code);
       if (key) return words(key, { device: note.device || 'the other device' });
       return moveWords(note.code, `this ${selfWord()}`, note.device || 'the other device');
@@ -995,6 +1066,10 @@
         tapOffer();
         return;
       }
+      if (name === 'cancel') {
+        offers.cancel();
+        return;
+      }
       if (name === 'control') {
         const shown = offers.offer();
         if (shown.kind === 'playing' && shown.place.deviceId) remote.control(shown.place.deviceId);
@@ -1090,6 +1165,7 @@
           activeId: view.activeDeviceId,
           selfPlaying: Boolean(local.playing),
           targetId,
+          startingHere: Boolean(offers?.startingHere?.()),
         };
         parts.push('<div class="connect-list">');
         parts.push(rowHtml({ ...state.self, name: identity.name }, rowChoice(state.self, ctx), {
@@ -1209,8 +1285,10 @@
       const to = deviceName(toId);
       const from = deviceName(fromId);
       if (!result?.ok) {
+        if (result?.errorCode === 'superseded' || result?.errorCode === 'changed') return false;
         const retry = result?.errorCode === 'target_unresponsive' || result?.errorCode === 'unreachable';
-        toast(moveWords(result?.errorCode, to, from), 'error', retry ? { actionLabel: 'Retry', onAction: () => move(toId, fromId) } : {});
+        const slowHere = result?.errorCode === 'target_slow' && toId === connect.getView().selfDeviceId;
+        toast(slowHere ? words('connect.err_target_slow_here') : moveWords(result?.errorCode, to, from), 'error', retry ? { actionLabel: 'Retry', onAction: () => move(toId, fromId) } : {});
         return false;
       }
       const notes = [];
