@@ -18,7 +18,12 @@ os.environ.setdefault("YTDLP_UNPACK", "0")
 
 @pytest.fixture(autouse=True)
 def fresh_cooldown(monkeypatch):
-    """The shim's rate-limit cooldown, new for each test once a test module imported app."""
+    """The shim's rate-limit cooldowns, soft-bot window, and unavailable cache, fresh for each test."""
     shim = sys.modules.get("app")
     if shim is not None:
         monkeypatch.setattr(shim, "_COOLDOWN", shim.Cooldown(60, 900))
+        monkeypatch.setattr(shim, "_BG_COOLDOWN", shim.Cooldown(60, 900))
+        with shim._SOFT_BOT_LOCK:
+            shim._SOFT_BOT_HITS.clear()
+        with shim._UNAVAILABLE_LOCK:
+            shim._UNAVAILABLE.clear()

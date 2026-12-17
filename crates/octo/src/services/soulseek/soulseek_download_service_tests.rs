@@ -3125,6 +3125,56 @@ async fn a_play_while_youtube_rate_limits_the_shim_is_rate_limited_with_its_wait
 }
 
 #[tokio::test]
+async fn rate_limited_stream_open_never_calls_facts_fresh_for_dead_pick_recovery() {
+    let root = Root::new("octo-stream-rl-");
+    let walk = build(&root, false, |_| Arc::new(|_: &str| Vec::new())).await;
+    let pinned = walk.songs[0].external_id.clone().expect("an id");
+    walk.registry
+        .choose_stream_video(
+            &pinned,
+            crate::services::soulseek::StreamChoice {
+                video: "limitedvid1".into(),
+                by: "brandon".into(),
+                at: Utc::now(),
+                ..Default::default()
+            },
+        )
+        .expect("pinned");
+    walk.slskd.state.lock().rate_limited = true;
+
+    let result = walk
+        .service
+        .open_direct_stream(
+            "soulseek",
+            &pinned,
+            Some("bytes=0-"),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("no error");
+    assert!(matches!(
+        result,
+        DirectStream::RateLimited {
+            retry_after: 119..=120
+        }
+    ));
+
+    let asked: Vec<String> = walk
+        ._server
+        .received_requests()
+        .await
+        .expect("recording")
+        .iter()
+        .map(|r| r.url.path().to_string())
+        .collect();
+    assert!(
+        !asked.iter().any(|p| p == "/facts"),
+        "rate-limited /stream must not invoke /facts?fresh=1 recovery: {asked:?}"
+    );
+}
+
+#[tokio::test]
 async fn with_soulseek_off_soulseek_then_you_tube_goes_straight_to_the_mp3() {
     let root = Root::new("octo-attempts-");
     let walk = build_with_soulseek(&root, false, DownloadSource::SoulseekThenYouTube, false, |_| {

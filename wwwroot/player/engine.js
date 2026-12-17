@@ -161,7 +161,23 @@
     onPersonPause = null,
     onMediaProgress = null,
     savesByIndex = null,
+    fetchImpl = null,
   } = {}) {
+    const probeFetch = typeof fetchImpl === 'function'
+      ? fetchImpl
+      : (typeof fetch === 'function' ? fetch.bind(globalThis) : null);
+    const isExternalTrack = track => !!track
+      && (track.isExternal === true || /^ext-/i.test(String(track.id || '')));
+    const formatRateLimitError = retryAfter => {
+      const secs = parseInt(String(retryAfter || '').trim(), 10);
+      if (Number.isFinite(secs) && secs > 0) {
+        const wait = secs >= 120
+          ? `about ${Math.ceil(secs / 60)} minutes`
+          : (secs >= 60 ? 'about a minute' : `${secs} seconds`);
+        return `YouTube is temporarily rate-limiting streams. Try again in ${wait}.`;
+      }
+      return 'YouTube is temporarily rate-limiting streams. Try again in a moment.';
+    };
     let radioAttempt = 0;
     let radioHeard = false;
     let radioTimer = null;
@@ -985,7 +1001,8 @@
             if (nonce !== state.playNonce) return;
             state.loading = false;
             state.playing = false;
-            if (err && err.name !== 'AbortError' && !reportBlocked(err)) {
+            const deferExternalUnsupported = isExternalTrack(track) && err?.name === 'NotSupportedError';
+            if (err && err.name !== 'AbortError' && !deferExternalUnsupported && !reportBlocked(err)) {
               reportErr('Could not start playback. Check your connection or audio format.');
             }
             notify();
@@ -1591,8 +1608,8 @@
         playRadio(state.activeRadio);
         return;
       }
-      if (!targetEl.src && currentTrack()) {
-        const resumeAt = state.pendingResumeTime;
+      if ((!targetEl.src || state.deckFailed) && currentTrack()) {
+        const resumeAt = state.deckFailed ? state.currentTime : state.pendingResumeTime;
         loadCurrent(true, { startAt: resumeAt });
         return;
       }
@@ -2013,18 +2030,48 @@
         if (!isPrimary() || !el.src) return;
         const track = currentTrack();
         const errCode = el.error?.code || 0;
+        const finishDeckFailure = message => {
+          state.loading = false;
+          state.playing = false;
+          state.deckFailed = true;
+          if (message) {
+            reportErr(message);
+          } else if (track) {
+            reportErr(`Could not play "${track.title || 'track'}". Check your connection or try another quality.`);
+          }
+          notify();
+        };
+        if (isExternalTrack(track) && errCode !== 3 && typeof probeFetch === 'function') {
+          const nonce = state.playNonce;
+          const probeUrl = el.src;
+          Promise.resolve(probeFetch(probeUrl, { method: 'HEAD' })).then(resp => {
+            if (nonce !== state.playNonce || !isPrimary()) return;
+            if (resp?.status === 429) {
+              finishDeckFailure(formatRateLimitError(resp.headers?.get?.('Retry-After')));
+              return;
+            }
+            if (!resp?.ok) {
+              finishDeckFailure();
+              return;
+            }
+            if (state.decodeRetryCount < 1 && (errCode === 4 || !state.isTranscoded)) {
+              state.decodeRetryCount += 1;
+              loadCurrent(true, { startAt: state.currentTime, forceFallback: true, preserveScrobble: true });
+              return;
+            }
+            finishDeckFailure();
+          }).catch(() => {
+            if (nonce !== state.playNonce || !isPrimary()) return;
+            finishDeckFailure();
+          });
+          return;
+        }
         if (track && state.decodeRetryCount < 1 && (errCode === 3 || errCode === 4 || !state.isTranscoded)) {
           state.decodeRetryCount += 1;
           loadCurrent(true, { startAt: state.currentTime, forceFallback: true, preserveScrobble: true });
           return;
         }
-        state.loading = false;
-        state.playing = false;
-        state.deckFailed = true;
-        if (track) {
-          reportErr(`Could not play "${track.title || 'track'}". Check your connection or try another quality.`);
-        }
-        notify();
+        finishDeckFailure();
       });
     }
 

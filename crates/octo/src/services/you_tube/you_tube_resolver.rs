@@ -353,6 +353,23 @@ fn blocked_header(headers: &reqwest::header::HeaderMap) -> bool {
         .is_some_and(|v| v.as_bytes() == b"1")
 }
 
+/// Whether a rate-limited answer applies only to background work (`X-Octo-Rate-Limit-Scope: background`).
+fn is_background_rate_limit(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get("x-octo-rate-limit-scope")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("background"))
+}
+
+fn remaining_until(slot: &parking_lot::Mutex<Option<Instant>>) -> Option<u64> {
+    let until = (*slot.lock())?;
+    let left = until.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return None;
+    }
+    Some(left.as_secs() + u64::from(left.subsec_nanos() > 0))
+}
+
 /// The header every answer to a fresh request carries. An older shim ignores `fresh=1` and never
 /// sends it.
 pub(crate) const FRESH_HEADER: &str = "x-octo-fresh";
@@ -477,8 +494,10 @@ pub struct YouTubeResolver {
     /// The shim's last fresh `/facts` answer was a 200 that did not say it is fresh: it is older
     /// than Octo. Taken back by a fresh answer and when the shim's or yt-dlp's version changes.
     shim_older: AtomicBool,
-    /// When the wait the shim's last rate-limited answer named ends (its `Retry-After`).
+    /// When the wait the shim's last interactive rate-limited answer named ends (its `Retry-After`).
     rate_limited_until: parking_lot::Mutex<Option<Instant>>,
+    /// When the wait the shim's last background or interactive rate-limited answer named ends.
+    bg_rate_limited_until: parking_lot::Mutex<Option<Instant>>,
     /// The shim's last rate-limited answer said YouTube blocks it (`X-Octo-Blocked: 1`).
     rate_limit_blocked: AtomicBool,
     /// Told on every answer the shim gives, but the loudness feed's and asks'.
@@ -606,6 +625,7 @@ impl YouTubeResolver {
             features_epoch: AtomicU64::new(0),
             shim_older: AtomicBool::new(false),
             rate_limited_until: parking_lot::Mutex::new(None),
+            bg_rate_limited_until: parking_lot::Mutex::new(None),
             rate_limit_blocked: AtomicBool::new(false),
             #[allow(
                 clippy::disallowed_types,
@@ -661,15 +681,23 @@ impl YouTubeResolver {
         self.answered.notified().await;
     }
 
-    /// The seconds left of the wait the shim's last rate-limited answer named (its `Retry-After`),
-    /// which every play shares; None when no such wait runs.
+    /// The seconds left of the wait the shim's last interactive rate-limited answer named (its
+    /// `Retry-After`), which every play shares; None when no such wait runs.
     pub fn rate_limited_for(&self) -> Option<u64> {
-        let until = (*self.rate_limited_until.lock())?;
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return None;
+        remaining_until(&self.rate_limited_until)
+    }
+
+    /// The seconds left of any active background or interactive rate-limit wait; used by the
+    /// background warmer so background-only rate limits pause warming without blocking plays.
+    pub fn bg_rate_limited_for(&self) -> Option<u64> {
+        match (
+            remaining_until(&self.rate_limited_until),
+            remaining_until(&self.bg_rate_limited_until),
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
         }
-        Some(left.as_secs() + u64::from(left.subsec_nanos() > 0))
     }
 
     /// Whether YouTube blocks the shim: its last rate-limited answer said so, and that answer's
@@ -679,13 +707,17 @@ impl YouTubeResolver {
     }
 
     /// Reads the features an answer's headers name (none named: an older shim), keeps the wait a
-    /// rate-limited answer names and whether it says YouTube blocks the shim, and tells the
-    /// waiters an answer came.
+    /// rate-limited answer names (scoped to background when `X-Octo-Rate-Limit-Scope: background`
+    /// is set) and whether it says YouTube blocks the shim, and tells the waiters an answer came.
     fn note_answer(&self, headers: &reqwest::header::HeaderMap) {
         if let Some(seconds) = retry_after_header(headers) {
-            *self.rate_limited_until.lock() = Some(Instant::now() + Duration::from_secs(seconds));
-            self.rate_limit_blocked
-                .store(blocked_header(headers), Ordering::SeqCst);
+            let until = Instant::now() + Duration::from_secs(seconds);
+            *self.bg_rate_limited_until.lock() = Some(until);
+            if !is_background_rate_limit(headers) {
+                *self.rate_limited_until.lock() = Some(until);
+                self.rate_limit_blocked
+                    .store(blocked_header(headers), Ordering::SeqCst);
+            }
         }
         let named = headers
             .get(FEATURES_HEADER)
@@ -693,6 +725,21 @@ impl YouTubeResolver {
             .map(ShimFeatures::parse)
             .unwrap_or(ShimFeatures::None);
         self.note_features(named);
+    }
+
+    /// Records a YouTube-backed shim response: same as [`Self::note_answer`], and clears the
+    /// interactive wait when an interactive request succeeds (`200`/`206`) without `Retry-After`,
+    /// or the background wait when a background request succeeds (`200`/`206`) without `Retry-After`.
+    fn note_youtube_answer(&self, status: u16, headers: &reqwest::header::HeaderMap, background: bool) {
+        self.note_answer(headers);
+        if matches!(status, 200 | 206) && retry_after_header(headers).is_none() {
+            if background {
+                *self.bg_rate_limited_until.lock() = None;
+            } else {
+                *self.rate_limited_until.lock() = None;
+                self.rate_limit_blocked.store(false, Ordering::SeqCst);
+            }
+        }
     }
 
     fn note_features(&self, named: ShimFeatures) {
@@ -857,8 +904,8 @@ impl YouTubeResolver {
         }
         let outcome: anyhow::Result<Lookup<YouTubeHit>> = async {
             let resp = self.search_client.get(&url).send().await?;
-            self.note_answer(resp.headers());
             let status = resp.status().as_u16();
+            self.note_youtube_answer(status, resp.headers(), lane != Lane::Interactive);
             if status != 200 {
                 debug!("shim /search HTTP {status} for '{query}'");
             }
@@ -1110,8 +1157,8 @@ impl YouTubeResolver {
                 });
             }
         };
-        self.note_answer(resp.headers());
         let status = resp.status().as_u16();
+        self.note_youtube_answer(status, resp.headers(), false);
         let body = resp.text().await.unwrap_or_default();
         let root: Option<Value> = serde_json::from_str(&body).ok();
         if status == 503
@@ -1319,8 +1366,8 @@ impl YouTubeResolver {
                 });
             }
         };
-        self.note_answer(resp.headers());
         let status = resp.status().as_u16();
+        self.note_youtube_answer(status, resp.headers(), lane != Lane::Interactive);
         let body = resp.text().await.unwrap_or_default();
         let lookup = classify_facts(status, &body);
         if matches!(lookup, Lookup::Failed(_)) {
@@ -1511,11 +1558,11 @@ impl YouTubeResolver {
                 return Err(refused);
             }
         };
-        self.note_answer(resp.headers());
         // Accept 200 (full body), 206 (partial content) and 416 (a range past the end, whose
         // `bytes */<size>` is the client's answer). Anything else means the upstream/shim
         // couldn't satisfy the request.
         let status = resp.status().as_u16();
+        self.note_youtube_answer(status, resp.headers(), background);
         if !matches!(status, 200 | 206 | 416) {
             warn!("shim /stream HTTP {status} for {video_id}");
             let busy = status == 503 && shim_wait_of(&resp.text().await.unwrap_or_default()).is_some();
@@ -3868,5 +3915,55 @@ mod tests {
         );
         // Every case is read above.
         assert_eq!(fixture["answers"].as_object().expect("answers").len(), 37);
+    }
+
+    #[tokio::test]
+    async fn background_scoped_rate_limit_pauses_background_without_poisoning_interactive() {
+        let shim = MockServer::start().await;
+        Mock::given(path("/facts"))
+            .and(query_param("id", "bgvid000001"))
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .insert_header("retry-after", "90")
+                    .insert_header("x-octo-rate-limit-scope", "background")
+                    .set_body_string(r#"{"error":"rate_limited","retry_after":90}"#),
+            )
+            .mount(&shim)
+            .await;
+        Mock::given(path("/stream"))
+            .and(query_param("id", "okvid000001"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("content-type", "audio/mp4")
+                    .insert_header("content-range", "bytes 0-3/4")
+                    .set_body_bytes(b"abcd".as_slice()),
+            )
+            .mount(&shim)
+            .await;
+
+        Mock::given(path("/facts"))
+            .and(query_param("id", "bgok0000001"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"video_id":"bgok0000001","itag":"140","size":1024,"ext":"m4a","abr":128}"#,
+            ))
+            .mount(&shim)
+            .await;
+
+        let resolver = YouTubeResolver::with_base_url(Some(&shim.uri()));
+        let lookup = resolver.facts_lookup("bgvid000001", Lane::Background).await;
+        assert_eq!(lookup, Lookup::Failed(Failure::RateLimited { retry_after: 90 }));
+        assert_eq!(resolver.rate_limited_for(), None);
+        assert!(matches!(resolver.bg_rate_limited_for(), Some(89..=90)));
+
+        // Interactive stream success keeps background cooldown intact so warmer stays paused,
+        // while a background 200 clears background cooldown.
+        let stream = resolver.try_open_stream("okvid000001").await;
+        assert!(stream.is_ok());
+        assert_eq!(resolver.rate_limited_for(), None);
+        assert!(matches!(resolver.bg_rate_limited_for(), Some(89..=90)));
+
+        let bg_ok = resolver.facts_lookup("bgok0000001", Lane::Background).await;
+        assert!(matches!(bg_ok, Lookup::Found(_)));
+        assert_eq!(resolver.bg_rate_limited_for(), None);
     }
 }

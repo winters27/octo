@@ -90,9 +90,14 @@ def shim(tmp_path, monkeypatch):
         "_PLAYER_CLIENT": "",
         "_DOWNLOAD_ROOT": os.path.realpath(str(tmp_path / "music")),
         "_COOLDOWN": Cooldown(60, 900, clock=s.clock, sleep=s.clock.sleep),
+        "_BG_COOLDOWN": Cooldown(60, 900, clock=s.clock, sleep=s.clock.sleep),
     }
     for name, value in settings.items():
         monkeypatch.setattr(app, name, value)
+    with app._SOFT_BOT_LOCK:
+        app._SOFT_BOT_HITS.clear()
+    with app._UNAVAILABLE_LOCK:
+        app._UNAVAILABLE.clear()
     monkeypatch.setattr(app._RAISE_BUSY, "on", False, raising=False)
     return s
 
@@ -169,7 +174,7 @@ def test_a_run_that_succeeds_brings_the_next_wait_back_to_a_minute(shim):
 
 def test_a_full_gate_is_still_busy_and_any_other_failed_run_starts_no_cooldown(shim, monkeypatch):
     shim.fail(REMOVED)
-    assert shim.client.get("/stream?id=rlvid000301").status_code == 502
+    assert shim.client.get("/stream?id=rlvid000301").status_code == 410
     assert app._COOLDOWN.remaining() == 0
     monkeypatch.setattr(app, "_BG_GATE_WAIT_SEC", 0.05)
     held = 0
@@ -238,7 +243,7 @@ def test_after_two_whole_fifteen_minute_cooldowns_youtube_blocks_the_shim_until_
     assert answer.get_json() == {"error": "rate_limited", "retry_after": 900, "blocked": True}
     assert len(shim.runs()) == 9
     shim.clock.now += 900
-    assert shim.client.get("/stream?id=rlvid000710").status_code == 502
+    assert shim.client.get("/stream?id=rlvid000710").status_code == 410
     answer = shim.client.get("/stream?id=rlvid000711")
     assert answer.get_json() == {"error": "rate_limited", "retry_after": 900, "blocked": True}
     assert len(shim.runs()) == 10
@@ -258,4 +263,128 @@ def test_a_test_may_start_the_shims_own_cooldown():
 
 def test_the_next_test_finds_none_running():
     assert app._COOLDOWN.remaining() == 0
+    assert app._BG_COOLDOWN.remaining() == 0
     assert not app._COOLDOWN.blocked()
+
+
+SOFT_BOT = "ERROR: [youtube] rlvid000801: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies"
+
+
+def test_background_rate_limit_sheds_background_without_blocking_interactive(shim):
+    bg_answer = shim.client.get("/facts?id=rlvid000801&bg=1")
+    assert bg_answer.status_code == 503
+    assert bg_answer.get_json() == {"error": "rate_limited", "retry_after": 60}
+    assert bg_answer.headers.get("X-Octo-Rate-Limit-Scope") == "background"
+    assert app._BG_COOLDOWN.remaining() == 60
+    assert app._COOLDOWN.remaining() == 0
+
+    # A second background call is held immediately with background scope and 0 new runs.
+    bg_held = shim.client.get("/facts?id=rlvid000802&bg=1")
+    assert bg_held.status_code == 503
+    assert bg_held.headers.get("X-Octo-Rate-Limit-Scope") == "background"
+    assert len(shim.runs()) == 1
+
+    # Interactive play still runs while background cooldown stays active for its window.
+    shim.succeed()
+    interactive = shim.client.get("/stream?id=rlvid000803")
+    assert interactive.status_code == 502  # fake_ytdlp exits 0 with no URL
+    assert len(shim.runs()) == 2
+    assert app._COOLDOWN.remaining() == 0
+    assert app._BG_COOLDOWN.remaining() == 60
+
+    # Once the background cooldown elapses, background work resumes cleanly.
+    shim.clock.now += 60
+    bg_after = shim.client.get("/facts?id=rlvid000804&bg=1")
+    assert bg_after.status_code == 502
+    assert len(shim.runs()) == 3
+    assert app._BG_COOLDOWN.remaining() == 0
+
+
+def test_isolated_interactive_soft_bot_check_only_sheds_background_and_second_trips_interactive(shim):
+    shim.fail(SOFT_BOT)
+    first = shim.client.get("/stream?id=rlvid000811")
+    assert first.status_code == 502
+    assert app._COOLDOWN.remaining() == 0
+    assert app._BG_COOLDOWN.remaining() == 60
+
+    # Background work is immediately held during the background cooldown.
+    bg = shim.client.get("/facts?id=rlvid000812&bg=1")
+    assert bg.status_code == 503
+    assert bg.headers.get("X-Octo-Rate-Limit-Scope") == "background"
+
+    # A second distinct video getting a soft bot-check within 120s trips interactive cooldown.
+    second = shim.client.get("/stream?id=rlvid000813")
+    assert second.status_code == 503
+    assert second.get_json() == {"error": "rate_limited", "retry_after": 60}
+    assert "X-Octo-Rate-Limit-Scope" not in second.headers
+    assert app._COOLDOWN.remaining() == 60
+
+
+def test_permanently_removed_video_short_circuits_default_client_and_caches_410(shim, monkeypatch):
+    monkeypatch.setattr(app, "_PLAYER_CLIENT", "visionos")
+    monkeypatch.setattr(app, "_PLAYER_CLIENT_RESTING_UNTIL", 0.0)
+    shim.fail(REMOVED)
+
+    first = shim.client.get("/stream?id=rlvid000821")
+    assert first.status_code == 410
+    assert first.get_json() == {"error": "video_unavailable"}
+    assert len(shim.runs()) == 1
+
+    # Second request hits the negative cache with zero yt-dlp runs.
+    second = shim.client.get("/facts?id=rlvid000821")
+    assert second.status_code == 410
+    assert second.get_json() == {"error": "video_unavailable"}
+    assert len(shim.runs()) == 1
+
+
+def test_stream_403_falls_back_to_default_client_and_rests_player_client(monkeypatch):
+    monkeypatch.setattr(app, "_PLAYER_CLIENT", "visionos")
+    monkeypatch.setattr(app, "_PLAYER_CLIENT_RESTING_UNTIL", 0.0)
+    vid = "rlvid000831"
+    app._url_cache_evict(vid)
+    vis_url = "https://rr1---sn-x.googlevideo.com/videoplayback?itag=140&mime=audio%2Fmp4&clen=4&src=vis"
+    def_url = "https://rr1---sn-x.googlevideo.com/videoplayback?itag=140&mime=audio%2Fmp4&clen=4&src=def"
+    run_calls = []
+
+    def fake_run(args, **kwargs):
+        run_calls.append(list(args))
+        is_vis = "--extractor-args" in args
+        url = vis_url if is_vis else def_url
+        out = f"140|4|m4a|128|NA|10\n{url}\n"
+        if kwargs.get("capture"):
+            import subprocess
+            return subprocess.CompletedProcess(args, 0, out, "")
+        return out
+
+    class FakeResp:
+        def __init__(self, status, body=b"abcd"):
+            self.status_code = status
+            self.headers = {"Content-Type": "audio/mp4", "Content-Length": str(len(body)), "Content-Range": f"bytes 0-{len(body)-1}/{len(body)}"}
+            self._body = body
+
+            class Raw:
+                @staticmethod
+                def read(*a, **k):
+                    return b"refused"
+
+            self.raw = Raw()
+
+        def iter_content(self, chunk_size=65536):
+            yield self._body
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(app, "_run", fake_run)
+    monkeypatch.setattr(
+        app,
+        "_open_upstream",
+        lambda url, headers, video_id: FakeResp(403) if "src=vis" in url else FakeResp(206),
+    )
+
+    resp = app.app.test_client().get(f"/stream?id={vid}", headers={"Range": "bytes=0-3"})
+    assert resp.status_code == 206
+    assert resp.data == b"abcd"
+    assert app._url_cache_get(vid) == def_url
+    assert app._client_args() == []
+    assert any("--extractor-args" not in args for args in run_calls)

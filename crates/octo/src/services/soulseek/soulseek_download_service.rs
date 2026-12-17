@@ -4534,11 +4534,12 @@ impl DownloadBackend for SoulseekDownloadService {
                 let opened = tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => return Ok(DirectStream::Unplayable),
-                    opened = self.youtube.open_stream(&video_id, range_header) => opened,
+                    opened = self.youtube.try_open_stream_at(&video_id, range_header) => opened,
                 };
                 let opened = match opened {
-                    Some(opened) => Some((video_id.clone(), opened)),
-                    None => tokio::select! {
+                    Ok(opened) => Some((video_id.clone(), opened)),
+                    Err(refused) if refused.busy || self.youtube.rate_limited_for().is_some() => None,
+                    Err(_) => tokio::select! {
                         biased;
                         _ = cancellation_token.cancelled() => return Ok(DirectStream::Unplayable),
                         fallback = self.after_dead_pick(
