@@ -495,6 +495,80 @@ fn the_import_rule_only_adds_refusals() {
     );
 }
 
+/// Same-ISRC duplicate/compilation recordings (with matching studio title/length) and known
+/// duplicates of R stand as unproven on the import rule instead of being falsely refused;
+/// unmerged recordings with no matching ISRC, conflicting ISRCs, other versions, other songs,
+/// and mismatched lengths are still refused.
+#[test]
+fn import_judgement_allows_same_isrc_duplicate_and_refuses_unmerged_other_recordings() {
+    let mut r = help_r();
+    r.catalog_seconds = Some(139);
+    r.duplicates.push("rec-known-dup".into());
+    let judge = |rec: AnswerRecording| {
+        let reading = read_answer(&answer(vec![rec]), &r, MATCH_SCORE);
+        assert_eq!(
+            reading.reading,
+            Reading::Another,
+            "precondition: read_answer stays Another"
+        );
+        let facts = FileFacts::new(AcoustIdOutcome::Busy, FileLabels::default());
+        import_judgement(&reading, &facts, &r)
+    };
+    let make = |id: &str, title: &str, isrcs: &[&str], duration: Option<f64>| AnswerRecording {
+        id: id.into(),
+        title: title.into(),
+        artists: vec![AnswerArtist {
+            id: Some(BEATLES.0.into()),
+            name: BEATLES.1.into(),
+        }],
+        duration_seconds: duration,
+        isrcs: isrcs.iter().map(|s| s.to_string()).collect(),
+        sources: 120,
+    };
+
+    // Known duplicate MBID of R stands as unproven.
+    assert_eq!(
+        judge(make("rec-known-dup", "Help!", &[], Some(139.0))),
+        ImportJudgement::Stands { proven: false }
+    );
+    // Multi-ISRC compilation/regional recording sharing R's ISRC stands as unproven.
+    assert_eq!(
+        judge(make(
+            "rec-regional-dup",
+            "Help!",
+            &[ISRC_2009, "GBREG9800001"],
+            Some(139.0)
+        )),
+        ImportJudgement::Stands { proven: false }
+    );
+    // Unmerged recording with empty ISRCs is still refused unless MusicBrainz merges it into R.
+    assert_eq!(
+        judge(make("rec-unmerged-no-isrc", "Help!", &[], Some(139.0))),
+        ImportJudgement::Refuse
+    );
+    // Conflicting ISRC only is still refused.
+    assert_eq!(
+        judge(make("rec-2015-mix", "Help!", &[ISRC_2015], Some(139.0))),
+        ImportJudgement::Refuse
+    );
+    // Distinct version marker in title (even sharing R's ISRC) is still refused.
+    assert_eq!(
+        judge(make("rec-live", "Help! (Live)", &[ISRC_2009], Some(139.0))),
+        ImportJudgement::Refuse
+    );
+    assert_eq!(
+        judge(make("rec-remix", "Help! (Club Remix)", &[ISRC_2009], Some(139.0))),
+        ImportJudgement::Refuse
+    );
+    // Unlabeled extended cut whose duration disagrees with R's catalog length is still refused.
+    assert_eq!(
+        judge(make("rec-extended", "Help!", &[ISRC_2009], Some(360.0))),
+        ImportJudgement::Refuse
+    );
+    // Another song is still refused.
+    assert_eq!(judge(wonderwall(120)), ImportJudgement::Refuse);
+}
+
 #[test]
 fn labels_name_r_another_mix_or_another_song() {
     let r = help_r();

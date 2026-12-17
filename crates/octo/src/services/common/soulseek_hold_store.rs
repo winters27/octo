@@ -277,6 +277,54 @@ impl HeldLidarrFile {
     }
 }
 
+/// Candidate provenance of a held file so a refusal on resume remembers the right peer, video,
+/// or source instead of re-fetching it forever.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct HeldFileOrigin {
+    /// The held file's path in the hold folder (matches an entry in `held_files`).
+    #[serde(deserialize_with = "state_file::null_as_default")]
+    pub path: String,
+    /// Candidate source: `"soulseek"`, `"youtube"`, or `"mornye"`.
+    #[serde(deserialize_with = "state_file::null_as_default")]
+    pub source: String,
+    /// Peer username for Soulseek, or `"youtube"` for YouTube; omitted for Mornye.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    /// Peer filename for Soulseek, or YouTube `video_id`; omitted for Mornye.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<String>,
+}
+
+impl HeldFileOrigin {
+    pub fn soulseek(path: impl Into<String>, peer: impl Into<String>, filename: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            source: "soulseek".to_string(),
+            peer: Some(peer.into()),
+            candidate: Some(filename.into()),
+        }
+    }
+
+    pub fn youtube(path: impl Into<String>, video_id: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            source: "youtube".to_string(),
+            peer: Some("youtube".to_string()),
+            candidate: Some(video_id.into()),
+        }
+    }
+
+    pub fn mornye(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            source: "mornye".to_string(),
+            peer: None,
+            candidate: None,
+        }
+    }
+}
+
 /// A held acquisition: a heart waiting out a Soulseek outage, or a heart, a play's file or an
 /// album track waiting for an answer, a proof or the person. HeldSinceUtc survives a restart, so
 /// a Soulseek wait is the setting's length in total, not that long again after every restart.
@@ -310,6 +358,15 @@ pub struct HeldAcquisition {
     /// The folder token each of `held_files` was stamped with when it was first seen in its hold folder (see
     /// `folder_token`); a file with none is judged by the unstamped rule.
     pub file_tokens: BTreeMap<String, String>,
+    /// Candidate provenance for files in `held_files`, used on resume to remember refusals and
+    /// restore source attribution on acceptance.
+    pub file_origins: Vec<HeldFileOrigin>,
+    /// How many held copies for this acquisition have already been refused on resume, bounding
+    /// hold-and-retry loops.
+    pub hold_refusals: u32,
+    /// Whether a held Mornye copy for this acquisition was already refused on resume, so Mornye
+    /// is skipped on subsequent retries.
+    pub mornye_refused: bool,
     /// The album row and catalog track of a held album track.
     pub album_track: Option<HeldAlbumTrack>,
     /// The line its downloads row shows while it waits.
@@ -332,6 +389,9 @@ impl Default for HeldAcquisition {
             held_files: Vec::new(),
             lidarr_files: Vec::new(),
             file_tokens: BTreeMap::new(),
+            file_origins: Vec::new(),
+            hold_refusals: 0,
+            mornye_refused: false,
             album_track: None,
             line: None,
         }
@@ -406,8 +466,8 @@ impl HeldAcquisition {
     }
 
     /// Keeps the labels of the Lidarr files it still holds, one per file: a file that left the
-    /// record takes its labels with it, and its folder token.
-    fn tidy_lidarr_files(&mut self) {
+    /// record takes its labels with it, its folder token, and its candidate origin.
+    pub(crate) fn tidy_lidarr_files(&mut self) {
         let held = &self.held_files;
         let mut seen: Vec<String> = Vec::new();
         self.lidarr_files.retain(|file| {
@@ -418,12 +478,26 @@ impl HeldAcquisition {
             keep
         });
         self.tidy_file_tokens();
+        self.tidy_file_origins();
     }
 
     /// Keeps only the folder tokens of files it still holds.
     fn tidy_file_tokens(&mut self) {
         let held = &self.held_files;
         self.file_tokens.retain(|path, _| held.contains(path));
+    }
+
+    /// Keeps only the candidate origins of files it still holds, one per file.
+    fn tidy_file_origins(&mut self) {
+        let held = &self.held_files;
+        let mut seen: Vec<String> = Vec::new();
+        self.file_origins.retain(|origin| {
+            let keep = held.contains(&origin.path) && !seen.contains(&origin.path);
+            if keep {
+                seen.push(origin.path.clone());
+            }
+            keep
+        });
     }
 
     /// Each held file with the token it carries, None when it carries none yet.
@@ -476,6 +550,9 @@ impl Serialize for HeldAcquisition {
             !self.held_files.is_empty(),
             !self.lidarr_files.is_empty(),
             !self.file_tokens.is_empty(),
+            !self.file_origins.is_empty(),
+            self.hold_refusals > 0,
+            self.mornye_refused,
             self.album_track.is_some(),
             self.line.is_some(),
         ]
@@ -511,6 +588,15 @@ impl Serialize for HeldAcquisition {
         }
         if !self.file_tokens.is_empty() {
             s.serialize_field("FileTokens", &self.file_tokens)?;
+        }
+        if !self.file_origins.is_empty() {
+            s.serialize_field("FileOrigins", &self.file_origins)?;
+        }
+        if self.hold_refusals > 0 {
+            s.serialize_field("HoldRefusals", &self.hold_refusals)?;
+        }
+        if self.mornye_refused {
+            s.serialize_field("MornyeRefused", &self.mornye_refused)?;
         }
         if let Some(track) = &self.album_track {
             s.serialize_field("AlbumTrack", track)?;
@@ -953,6 +1039,21 @@ impl SoulseekHoldStore {
                     changed = true;
                 }
             }
+            for origin in held.file_origins {
+                if !kept.file_origins.contains(&origin) {
+                    kept.file_origins.retain(|known| known.path != origin.path);
+                    kept.file_origins.push(origin);
+                    changed = true;
+                }
+            }
+            if held.hold_refusals > kept.hold_refusals {
+                kept.hold_refusals = held.hold_refusals;
+                changed = true;
+            }
+            if held.mornye_refused && !kept.mornye_refused {
+                kept.mornye_refused = true;
+                changed = true;
+            }
             for user in held.keep_requested {
                 if !kept
                     .keep_requested
@@ -1079,6 +1180,29 @@ impl SoulseekHoldStore {
                     take_album_track(&mut kept, moved.album_track.take());
                     let own = HoldRoute::of(&kept);
                     merge_holders(&mut kept.holders, moved.holders, own, joining);
+                    for file in moved.held_files {
+                        if !kept.held_files.contains(&file) {
+                            kept.held_files.push(file);
+                        }
+                    }
+                    for file in moved.lidarr_files {
+                        if !kept.lidarr_files.contains(&file) {
+                            kept.lidarr_files.retain(|known| known.path != file.path);
+                            kept.lidarr_files.push(file);
+                        }
+                    }
+                    for (path, token) in moved.file_tokens {
+                        kept.file_tokens.entry(path).or_insert(token);
+                    }
+                    for origin in moved.file_origins {
+                        if !kept.file_origins.contains(&origin) {
+                            kept.file_origins.retain(|known| known.path != origin.path);
+                            kept.file_origins.push(origin);
+                        }
+                    }
+                    kept.hold_refusals = kept.hold_refusals.max(moved.hold_refusals);
+                    kept.mornye_refused |= moved.mornye_refused;
+                    kept.tidy_lidarr_files();
                     kept
                 }
                 None => moved,
@@ -2834,5 +2958,68 @@ mod tests {
         assert_eq!(store.proof().parked(), vec![base_key_3.clone()]);
         store.update(&fourth_key, |h| h.held_files.clear());
         assert!(store.proof().parked().is_empty());
+    }
+
+    /// `file_origins`, `hold_refusals`, and `mornye_refused` round-trip through disk, stay
+    /// rollback-safe against `v2026_11_15::HeldAcquisition`, omit themselves when empty/default,
+    /// tidy with `held_files`, and survive `move_to`.
+    #[test]
+    fn held_acquisition_provenance_and_refusals_round_trip_and_stay_rollback_safe() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("holds.json");
+        let store = SoulseekHoldStore::new(Some(path.clone()));
+
+        let mut plain = held(HeldKind::Track, "plain", 1);
+        plain.waiting_for = Some(WaitingFor::AcoustId);
+        store.hold(plain);
+        let raw_plain = std::fs::read_to_string(&path).expect("saved plain");
+        assert!(!raw_plain.contains("FileOrigins"), "{raw_plain}");
+        assert!(!raw_plain.contains("HoldRefusals"), "{raw_plain}");
+        assert!(!raw_plain.contains("MornyeRefused"), "{raw_plain}");
+
+        let mut rich = held(HeldKind::Track, "rich", 2);
+        rich.waiting_for = Some(WaitingFor::AcoustId);
+        rich.held_files = vec!["/held/a.flac".into(), "/held/b.opus".into()];
+        rich.file_origins = vec![
+            HeldFileOrigin::soulseek("/held/a.flac", "peerA", r"A\song.flac"),
+            HeldFileOrigin::youtube("/held/b.opus", "vid123"),
+        ];
+        rich.hold_refusals = 3;
+        rich.mornye_refused = true;
+        let key = store.hold(rich.clone()).key();
+
+        let raw = std::fs::read_to_string(&path).expect("saved rich");
+        let old_build: Vec<crate::services::v2026_11_15::HeldAcquisition> =
+            serde_json::from_str(&raw).expect("v2026_11_15 deserializes newer holds cleanly");
+        assert_eq!(old_build.len(), 2);
+
+        let reloaded = SoulseekHoldStore::new(Some(path));
+        let got = reloaded.get(&key).expect("reloaded rich hold");
+        assert_eq!(got.file_origins, rich.file_origins);
+        assert_eq!(got.hold_refusals, 3);
+        assert!(got.mornye_refused);
+
+        // Pruning a held file tidies its origin automatically.
+        let updated = reloaded
+            .update(&key, |kept| {
+                kept.held_files.retain(|f| f != "/held/a.flac");
+                kept.tidy_lidarr_files();
+            })
+            .expect("updated");
+        assert_eq!(updated.file_origins.len(), 1);
+        assert_eq!(updated.file_origins[0].path, "/held/b.opus");
+
+        // `move_to` merging into an existing target hold preserves files, origins, and refusals.
+        let mut target = held(HeldKind::Track, "rich", 3);
+        target.waiting_for = Some(WaitingFor::MusicBrainz);
+        target.hold_refusals = 1;
+        reloaded.hold(target);
+        let moved = reloaded
+            .move_to(&key, Some(WaitingFor::MusicBrainz))
+            .expect("moved");
+        assert_eq!(moved.held_files, vec!["/held/b.opus".to_string()]);
+        assert_eq!(moved.file_origins.len(), 1);
+        assert_eq!(moved.hold_refusals, 3);
+        assert!(moved.mornye_refused);
     }
 }

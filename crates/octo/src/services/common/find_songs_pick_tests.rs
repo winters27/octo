@@ -969,6 +969,9 @@ async fn a_pick_is_held_to_its_songs_recording_and_its_row_ends_with_the_checks_
             files: vec![held.to_string_lossy().into_owned()],
             lidarr: Vec::new(),
             users: Vec::new(),
+            origins: Vec::new(),
+            hold_refusals: 0,
+            mornye_refused: false,
         }));
     for _ in 0..200 {
         if error_of().as_deref() == Some(ACOUST_ID_BUSY) {

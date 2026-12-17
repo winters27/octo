@@ -128,6 +128,9 @@ fn held_tracks_are_taken_once_and_left_alone_by_later_walks() {
         files: vec!["/held/help.flac".into()],
         lidarr: Vec::new(),
         users: Vec::new(),
+        origins: Vec::new(),
+        hold_refusals: 0,
+        mornye_refused: false,
     };
     gates.held("soulseek", "help-album", &users, "help", held.clone());
     assert!(gates.settled("soulseek", "help-album", &users, "help"));

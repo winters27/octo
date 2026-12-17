@@ -4937,9 +4937,13 @@ impl LibraryActionExecutor {
                 .then_some(request.username.as_str());
             let mut attempt = 0;
             // The file a replacement's check left waiting for AcoustID's bulk turn, with the labels
-            // of a file Lidarr brought.
+            // of a file Lidarr brought and its candidate origins / refusal progress.
             let mut waiting: Vec<String> = Vec::new();
             let mut waiting_lidarr = Vec::new();
+            let mut waiting_origins = Vec::new();
+            let mut waiting_refusals: u32 = 0;
+            let mut waiting_mornye_refused = false;
+            let waiting_progress = crate::services::common::HeldProgress::new(0, false);
             loop {
                 let Some(&source) = sources.get(attempt) else {
                     return Err(Arc::new(anyhow::anyhow!(
@@ -4964,6 +4968,12 @@ impl LibraryActionExecutor {
                     crate::services::common::HeldFiles::of(
                         std::mem::take(&mut waiting),
                         std::mem::take(&mut waiting_lidarr),
+                    )
+                    .with_context(
+                        std::mem::take(&mut waiting_origins),
+                        waiting_refusals.max(waiting_progress.hold_refusals()),
+                        waiting_mornye_refused || waiting_progress.mornye_refused(),
+                        waiting_progress.clone(),
                     ),
                     &acquisition_target,
                     false,
@@ -5031,6 +5041,9 @@ impl LibraryActionExecutor {
                         .await;
                     waiting = held.files.clone();
                     waiting_lidarr = held.lidarr.clone();
+                    waiting_origins = held.origins.clone();
+                    waiting_refusals = held.hold_refusals;
+                    waiting_mornye_refused = held.mornye_refused;
                     continue;
                 }
                 // A file a heart kept is never held for: a copy its gate cannot judge now (AcoustID
@@ -5058,6 +5071,9 @@ impl LibraryActionExecutor {
                     );
                     waiting = held.files.clone();
                     waiting_lidarr = held.lidarr.clone();
+                    waiting_origins = held.origins.clone();
+                    waiting_refusals = held.hold_refusals;
+                    waiting_mornye_refused = held.mornye_refused;
                     continue;
                 }
                 match outcome {

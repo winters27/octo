@@ -4416,3 +4416,244 @@ async fn a_resumed_holds_files_on_a_share_that_is_away_hold_again_with_every_fil
     assert!(walk.slskd.searches().is_empty(), "{:?}", walk.slskd.searches());
     assert!(std::path::Path::new(&path).is_file());
 }
+
+/// An import whose AcoustID dominant recording is an unmerged same-song compilation MBID that
+/// shares R's ISRC lands as "version not proven" instead of being thrown away in a loop.
+#[tokio::test]
+async fn an_import_accepts_same_isrc_compilation_recording_as_version_not_proven() {
+    let root = Root::new("octo-import-comp-");
+    let Some((walk, _)) = verified_walk(&root).await else {
+        return;
+    };
+    {
+        let mut state = walk.slskd.state.lock();
+        state.last_download = "x".into();
+        state.lookup_by_video.insert(
+            "x".into(),
+            json!({"status": "ok", "results": [{
+                "id": "result", "score": 0.97,
+                "recordings": [{
+                    "id": "rec-club-mix-98",
+                    "title": "Started",
+                    "artists": [{"name": "Drake"}],
+                    "duration": 180,
+                    "sources": 120,
+                    "isrcs": ["USCM51400001", "GBREG9800001"],
+                }],
+            }]}),
+        );
+    }
+    let landed = import_with(&walk, import_gate(&["rec-started"]))
+        .await
+        .expect("same-ISRC compilation duplicate lands");
+    assert!(std::path::Path::new(&landed).is_file(), "{landed}");
+    let users: Vec<String> = walk.slskd.batches().into_iter().map(|(u, ..)| u).collect();
+    assert_eq!(
+        users,
+        names(&["wrongpeer"]),
+        "first matching peer lands without looping"
+    );
+}
+
+/// A resumed held import file that fails `import_refuses` remembers its Soulseek peer in the
+/// shipped scope (counted in `rejected_peers` without contaminating shared denials), skips that
+/// peer on the retry, and terminates cleanly with `HoldRefusalLimit` once `MAX_HELD_REFUSALS`
+/// held copies have failed.
+#[tokio::test]
+async fn a_refused_held_import_records_its_peer_skips_it_and_stops_at_the_cap() {
+    let root = Root::new("octo-held-import-");
+    let Some((walk, _)) = verified_walk(&root).await else {
+        return;
+    };
+    let real_flac = walk
+        .slskd
+        .state
+        .lock()
+        .sound
+        .get(r"B\Drake\04 - Started.flac")
+        .expect("real flac bytes")
+        .clone();
+    let held_a = root.write(".octo-incoming/held/Track_soulseek_started/a.flac", 0);
+    std::fs::write(&held_a, &real_flac).expect("write held flac");
+    // Stamp folder token so `take_held_file` sees `FileState::Present`.
+    crate::services::common::folder_token::shared()
+        .judge_known_async(vec![held_a.clone()])
+        .await;
+
+    // AcoustID returns a conflicting-ISRC recording for the held file, then the wanted recording
+    // once rightpeer is downloaded.
+    {
+        let mut state = walk.slskd.state.lock();
+        state.last_download = "x".into();
+        state
+            .lookup_by_video
+            .insert("x".into(), answer_naming(&[("rec-remix", 12, "USCM51400099")]));
+    }
+    let song_id = walk.songs[3].external_id.as_deref().expect("an id").to_string();
+    let gate = import_gate(&["rec-started"]);
+    let err = started_with(
+        &walk,
+        crate::services::common::AcquisitionPlace {
+            origin: Some(AcquisitionOrigin::Import),
+            gates: vec![gate.clone()],
+            held_files: vec![held_a.clone()],
+            held_origins: vec![crate::services::common::HeldFileOrigin::soulseek(
+                held_a.clone(),
+                "wrongpeer",
+                r"A\Drake\04 - Started.flac",
+            )],
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("all candidates are rec-remix");
+    assert!(
+        !std::path::Path::new(&held_a).exists(),
+        "refused held file deleted"
+    );
+    assert!(
+        walk.rejected.is_denied_for_shipped(
+            &song_id,
+            gate.r.as_ref().expect("gate r"),
+            Some("wrongpeer"),
+            Some(r"A\Drake\04 - Started.flac"),
+        ),
+        "held peer recorded in shipped scope: {err:?}"
+    );
+    assert!(walk.rejected.count() >= 1, "refused peers reflected in count");
+    assert!(
+        !walk
+            .rejected
+            .is_denied(Some("wrongpeer"), Some(r"A\Drake\04 - Started.flac")),
+        "shipped denial never contaminates global shared scope"
+    );
+    // Because `wrongpeer` was recorded when `held_a` failed `take_held_file`, Soulseek skipped
+    // `wrongpeer` and only downloaded from `rightpeer`.
+    let users: Vec<String> = walk.slskd.batches().into_iter().map(|(u, ..)| u).collect();
+    assert_eq!(
+        users,
+        names(&["rightpeer"]),
+        "wrongpeer skipped after held refusal"
+    );
+
+    // Reaching the hold-refusal cap terminates with `HoldRefusalLimit` without touching Soulseek.
+    let held_cap = root.write(".octo-incoming/held/Track_soulseek_started/cap.flac", 0);
+    std::fs::write(&held_cap, &real_flac).expect("write cap flac");
+    crate::services::common::folder_token::shared()
+        .judge_known_async(vec![held_cap.clone()])
+        .await;
+    let before_batches = walk.slskd.batches().len();
+    let capped = started_with(
+        &walk,
+        crate::services::common::AcquisitionPlace {
+            origin: Some(AcquisitionOrigin::Import),
+            gates: vec![gate],
+            held_files: vec![held_cap],
+            hold_refusals: 4,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("cap reached");
+    assert!(
+        capped
+            .downcast_ref::<crate::services::common::HoldRefusalLimit>()
+            .is_some(),
+        "expected HoldRefusalLimit, got: {capped:?}"
+    );
+    assert_eq!(
+        walk.slskd.batches().len(),
+        before_batches,
+        "no new Soulseek transfer started once hold refusal cap is reached"
+    );
+}
+
+/// A YouTube import refused by `import_refuses` records the video under `YOUTUBE_PEER` in the
+/// shipped scope, so a subsequent run skips that video instead of downloading it again in a loop.
+#[tokio::test]
+async fn a_youtube_import_refused_by_acoustid_records_the_video_and_skips_it_on_retry() {
+    let root = Root::new("octo-yt-import-refuse-");
+    let Some((walk, preview)) = verified_walk(&root).await else {
+        return;
+    };
+    let mut settings = (*walk.settings.current()).clone();
+    settings.subsonic.you_tube_download_format = octo_core::settings::YouTubeDownloadFormat::M4a;
+    walk.settings.set(settings);
+    let song_id = walk.songs[3].external_id.as_deref().expect("an id").to_string();
+    {
+        let mut state = walk.slskd.state.lock();
+        state.search_videos = vec!["ytm-atv".into()];
+        state.last_download = "ytm-atv".into();
+        state.lookup_by_video.insert(
+            "ytm-atv".into(),
+            answer_naming(&[("rec-remix", 12, "USCM51400099")]),
+        );
+        state.fresh_streams.insert(140, (preview, "audio/mp4"));
+    }
+    let gate = import_gate(&["rec-started"]);
+    let place = || crate::services::common::AcquisitionPlace {
+        origin: Some(AcquisitionOrigin::Import),
+        gates: vec![gate.clone()],
+        ..Default::default()
+    };
+    let first = tokio::time::timeout(
+        Duration::from_secs(60),
+        walk.service.execute_acquisition_to(
+            "soulseek",
+            &song_id,
+            false,
+            true,
+            Some(DownloadSource::YouTube),
+            &CancellationToken::new(),
+            None,
+            false,
+            None,
+            place(),
+        ),
+    )
+    .await
+    .expect("within a minute");
+    assert!(first.is_err(), "conflicting ISRC video refused: {first:?}");
+    assert!(
+        walk.rejected.is_denied_for_shipped(
+            &song_id,
+            gate.r.as_ref().expect("gate r"),
+            Some(crate::services::fingerprint::download_verification_service::YOUTUBE_PEER),
+            Some("ytm-atv"),
+        ),
+        "refused YouTube video recorded in shipped scope"
+    );
+    assert!(
+        !walk.rejected.is_denied(
+            Some(crate::services::fingerprint::download_verification_service::YOUTUBE_PEER),
+            Some("ytm-atv"),
+        ),
+        "shipped YouTube denial stays isolated from shared scope"
+    );
+
+    // On a second acquisition with the same gate, `ytm-atv` is skipped without re-fetching it.
+    walk.slskd.state.lock().last_download.clear();
+    let second = tokio::time::timeout(
+        Duration::from_secs(60),
+        walk.service.execute_acquisition_to(
+            "soulseek",
+            &song_id,
+            false,
+            true,
+            Some(DownloadSource::YouTube),
+            &CancellationToken::new(),
+            None,
+            false,
+            None,
+            place(),
+        ),
+    )
+    .await
+    .expect("within a minute");
+    assert!(second.is_err(), "no other video available: {second:?}");
+    assert_ne!(
+        walk.slskd.state.lock().last_download,
+        "ytm-atv",
+        "previously refused YouTube video was not re-downloaded on retry"
+    );
+}

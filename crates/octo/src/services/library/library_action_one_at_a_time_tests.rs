@@ -595,6 +595,9 @@ async fn a_replacement_runs_as_one_and_its_file_waits_for_the_bulk_turn() {
             files: vec![staged.clone()],
             lidarr: vec![brought.clone()],
             users: Vec::new(),
+            origins: Vec::new(),
+            hold_refusals: 0,
+            mornye_refused: false,
         }),
     );
 
@@ -1393,6 +1396,9 @@ async fn a_replacement_held_for_its_folder_deletes_nothing_and_lands_once_the_sh
             files: vec![held.clone()],
             lidarr: Vec::new(),
             users: Vec::new(),
+            origins: Vec::new(),
+            hold_refusals: 0,
+            mornye_refused: false,
         }),
     );
     until(|| {

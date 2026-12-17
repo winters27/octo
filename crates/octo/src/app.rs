@@ -1560,7 +1560,12 @@ impl Acquisition {
         // turns again.
         {
             let acoust_id = clients.acoust_id.clone();
-            track_acquisition_queue.use_turns(Arc::new(move |wake| acoust_id.hold_lookup(wake)));
+            track_acquisition_queue.use_turns(Arc::new(move |wake| {
+                acoust_id.hold_lookup_for(
+                    crate::services::fingerprint::acoust_id_rate_limiter::LookupClass::Bulk,
+                    wake,
+                )
+            }));
         }
         // Files kept as heard are checked again on a play or a heart of their song and after each
         // heart a gate proves; a check that could now prove a better copy queues its upgrade.

@@ -466,6 +466,9 @@ impl Inner {
             files: vec![held_path.clone()],
             lidarr: vec![HeldLidarrFile::of(&held_path, labels)],
             users: users.clone(),
+            origins: Vec::new(),
+            hold_refusals: 0,
+            mornye_refused: false,
         };
         let hook = self.album_holds.lock().clone();
         let mut handed = false;

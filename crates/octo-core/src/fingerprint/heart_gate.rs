@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::common::version_gap::{Against, other_version};
 use crate::common::{SongIdentity, SongMatchOptions, SongTitle};
 use crate::fingerprint::acoust_id_client::{AcoustIdAnswer, AcoustIdOutcome, AnswerRecording};
 use crate::fingerprint::clip_check;
@@ -17,7 +18,7 @@ use crate::fingerprint::keyless::{self, FileClip, KeylessSays};
 use crate::fingerprint::name_check::SongSays;
 use crate::fingerprint::verification::{
     AnswerReading, MIN_SHARE, MIN_SOURCES_TO_CONFIRM, Reading, SongName, WeighedRecording,
-    believed_other_song, r_song, read_answer, recording_says, same_song, song_says,
+    believed_other_song, length_fits, r_song, read_answer, recording_says, same_song, song_says,
 };
 use crate::models::domain::explicit_status;
 
@@ -1051,6 +1052,46 @@ pub fn check_labels(reading: Option<&AnswerReading>, facts: &FileFacts, r: &Hear
     combine(&label_findings(reading, facts, r))
 }
 
+/// Whether an AcoustID reading of [`Reading::Another`] should refuse a file on the import rule.
+/// Another song, another version (live/remix/acoustic/etc.), an unmerged recording with no ISRC
+/// matching R's, a conflicting ISRC, or a length that disagrees with R's catalog length is
+/// refused. A known duplicate of R or an unmerged duplicate/compilation recording that carries
+/// one of R's own ISRCs (with matching song title, version, and catalog length) stands as
+/// unproven instead.
+pub fn import_reading_refuses(reading: &AnswerReading, r: &HeardRecording) -> bool {
+    if reading.reading != Reading::Another {
+        return false;
+    }
+    let Some(dominant) = reading.dominant() else {
+        return true;
+    };
+    if recording_says(reading, r, dominant) != SongSays::Same {
+        return true;
+    }
+    if is_duplicate(r, &dominant.id) {
+        return false;
+    }
+    if other_version(&r.title, &dominant.title, Against::Title) {
+        return true;
+    }
+    let shares_isrc = !dominant.isrcs.is_empty()
+        && dominant
+            .isrcs
+            .iter()
+            .any(|code| r.isrcs.iter().any(|own| own.eq_ignore_ascii_case(code)));
+    if !shares_isrc {
+        return true;
+    }
+    if let (Some(catalog), Some(dur)) = (
+        r.catalog_seconds.filter(|&seconds| seconds > 0),
+        dominant.duration_seconds.filter(|&seconds| seconds > 0.0),
+    ) && !length_fits(dur, f64::from(catalog))
+    {
+        return true;
+    }
+    false
+}
+
 /// How a file of an origin that keeps the shipped checks fares against its AcoustID reading:
 /// refused when the reading names another recording or one of its labels does, the shipped
 /// verdict standing otherwise, proven only by a clear reading. A label MusicBrainz has not
@@ -1059,7 +1100,7 @@ pub fn import_judgement(reading: &AnswerReading, facts: &FileFacts, r: &HeardRec
     let refused_by_label = label_findings(Some(reading), facts, r)
         .iter()
         .any(|finding| matches!(finding, LabelCheck::NamesAnother { .. }));
-    if reading.reading == Reading::Another || refused_by_label {
+    if refused_by_label || import_reading_refuses(reading, r) {
         ImportJudgement::Refuse
     } else {
         ImportJudgement::Stands {

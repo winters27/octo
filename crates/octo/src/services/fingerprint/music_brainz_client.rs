@@ -695,6 +695,12 @@ impl MusicBrainzClient {
     /// a 404 or a refused question; busy when MusicBrainz did not answer after the heart lane's
     /// retries. Answers are kept as a heart's rows are.
     pub async fn current_recording(&self, recording_id: &str) -> MusicBrainzFact<String> {
+        self.current_recording_on(recording_id, Lane::Heart).await
+    }
+
+    /// [`Self::current_recording`] on `lane`, so bulk origins ask on the background lane without
+    /// starving interactive hearts.
+    pub async fn current_recording_on(&self, recording_id: &str, lane: Lane) -> MusicBrainzFact<String> {
         let id = recording_id.trim().to_lowercase();
         if !pure::is_mbid(&id) {
             return MusicBrainzFact::NotKnown;
@@ -705,7 +711,7 @@ impl MusicBrainzClient {
             return MusicBrainzFact::Known(current);
         }
         let question = recording_question(&id).unwrap_or_default();
-        match self.ask_on(&question, "recording lookup", Lane::Heart).await {
+        match self.ask_on(&question, "recording lookup", lane).await {
             Ok(Asked::Answer(doc)) => {
                 let current = doc
                     .get("id")

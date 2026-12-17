@@ -271,6 +271,9 @@ impl IDownloadService for Pipeline {
                     files: vec![held.to_string_lossy().into_owned()],
                     lidarr: Vec::new(),
                     users: place.gates.iter().map(|gate| gate.user.clone()).collect(),
+                    origins: Vec::new(),
+                    hold_refusals: 0,
+                    mornye_refused: false,
                 }
                 .into());
             }

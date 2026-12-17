@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
@@ -29,7 +29,7 @@ use crate::services::common::gate_parked_store::{
     GateParkedRecord, GateParkedStore, ParkedRequestRecord, ParkedSettleRecord, SettleOrigin,
 };
 use crate::services::common::heart_take_back::HeartRun;
-use crate::services::common::soulseek_hold_store::HeldLidarrFile;
+use crate::services::common::soulseek_hold_store::{HeldFileOrigin, HeldLidarrFile};
 use crate::services::gate::{
     CheckAbort, GateCancel, GateParts, Park, ReadAnswers, RootHandle, RootSend, RootSignal, Target,
     TargetSet, Unlocked, WakeTicket, root_channel,
@@ -51,8 +51,9 @@ pub enum PlayOutcome {
 
 /// A download that holds instead of landing: what it waits for, the line its row shows, the
 /// files it keeps in the one hold path, those of them Lidarr brought with where their labels are
-/// read from, and whose gates hold (empty for everyone who asked). A verify step resolves the
-/// request's completion with it, and the heart chain files the hold.
+/// read from, their candidate origins, how many held copies have already been refused, whether
+/// Mornye was refused, and whose gates hold (empty for everyone who asked). A verify step resolves
+/// the request's completion with it, and the heart chain files the hold.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{line}")]
 pub struct AcquisitionHeld {
@@ -61,6 +62,9 @@ pub struct AcquisitionHeld {
     pub files: Vec<String>,
     pub lidarr: Vec<HeldLidarrFile>,
     pub users: Vec<String>,
+    pub origins: Vec<HeldFileOrigin>,
+    pub hold_refusals: u32,
+    pub mornye_refused: bool,
 }
 
 impl AcquisitionHeld {
@@ -68,6 +72,113 @@ impl AcquisitionHeld {
     /// yet, a dead mount): it waits for the folder, never for an answer, and nothing it holds is deleted meanwhile.
     pub fn waits_for_folder(&self) -> bool {
         self.line == crate::services::common::soulseek_hold_store::FOLDER_LINE
+    }
+
+    /// Attaches a candidate origin for a file this hold keeps.
+    pub fn with_origin(mut self, origin: HeldFileOrigin) -> Self {
+        self.origins.retain(|known| known.path != origin.path);
+        self.origins.push(origin);
+        self
+    }
+
+    /// Preserves accumulated hold refusal count and Mornye refusal across re-holds.
+    pub fn with_progress(mut self, hold_refusals: u32, mornye_refused: bool) -> Self {
+        self.hold_refusals = self.hold_refusals.max(hold_refusals);
+        self.mornye_refused |= mornye_refused;
+        self
+    }
+}
+
+/// Terminal error returned when a held acquisition exceeds its maximum number of refused held
+/// copies, ending the hold-and-retry cycle cleanly instead of looping forever.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct HoldRefusalLimit {
+    pub message: String,
+}
+
+struct HeldProgressState {
+    refusals: AtomicU32,
+    mornye_refused: AtomicBool,
+}
+
+/// Shared refusal progress across steps of one resumed hold chain (and across coalesced chains
+/// that join the same queued request), so increments inside an earlier source step survive
+/// fallback to a later source step for every participating chain.
+#[derive(Clone, Default)]
+pub struct HeldProgress {
+    states: Vec<Arc<HeldProgressState>>,
+}
+
+impl HeldProgress {
+    pub fn new(hold_refusals: u32, mornye_refused: bool) -> Self {
+        Self {
+            states: vec![Arc::new(HeldProgressState {
+                refusals: AtomicU32::new(hold_refusals),
+                mornye_refused: AtomicBool::new(mornye_refused),
+            })],
+        }
+    }
+
+    /// Merges another chain's progress handles into this one (fan-out on request coalescing),
+    /// synchronizing both sides to the maximum refusal count and OR'd Mornye flag.
+    pub fn merge(&mut self, other: &HeldProgress) {
+        for state in &other.states {
+            if !self.states.iter().any(|known| Arc::ptr_eq(known, state)) {
+                self.states.push(Arc::clone(state));
+            }
+        }
+        let max_refusals = self.hold_refusals();
+        let any_mornye = self.mornye_refused();
+        if max_refusals > 0 {
+            self.record_refusals(max_refusals);
+        }
+        if any_mornye {
+            self.mark_mornye_refused();
+        }
+    }
+
+    pub fn record_refusals(&self, count: u32) {
+        for state in &self.states {
+            state.refusals.fetch_max(count, Ordering::SeqCst);
+        }
+    }
+
+    pub fn mark_mornye_refused(&self) {
+        for state in &self.states {
+            state.mornye_refused.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn hold_refusals(&self) -> u32 {
+        self.states
+            .iter()
+            .map(|state| state.refusals.load(Ordering::SeqCst))
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn mornye_refused(&self) -> bool {
+        self.states
+            .iter()
+            .any(|state| state.mornye_refused.load(Ordering::SeqCst))
+    }
+}
+
+impl PartialEq for HeldProgress {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for HeldProgress {}
+
+impl std::fmt::Debug for HeldProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldProgress")
+            .field("hold_refusals", &self.hold_refusals())
+            .field("mornye_refused", &self.mornye_refused())
+            .finish()
     }
 }
 
@@ -579,6 +690,14 @@ pub struct AcquisitionPlace {
     pub held_files: Vec<String>,
     /// Those of `held_files` Lidarr brought, each with where its labels are read from.
     pub held_lidarr: Vec<HeldLidarrFile>,
+    /// Candidate provenance for files in `held_files`.
+    pub held_origins: Vec<HeldFileOrigin>,
+    /// Number of held copies already refused on earlier resumes of this hold.
+    pub hold_refusals: u32,
+    /// Whether a held Mornye copy was already refused for this acquisition.
+    pub mornye_refused: bool,
+    /// Chain-shared refusal progress so increments in an earlier source step survive fallback.
+    pub held_progress: HeldProgress,
     /// Where each gate's verdict on the file is written, for everyone who waits on it.
     pub ledger: GateLedger,
     /// What a replacement refuses by its original's sound.
@@ -604,12 +723,16 @@ pub struct AcquisitionPlace {
 }
 
 /// What a resumed hold brings to its download: the files it held, which the download checks
-/// before any source, the labels of those Lidarr brought, and whether other people of the hold
-/// judge the same files on requests of their own.
+/// before any source, the labels of those Lidarr brought, candidate origins, accumulated refusal
+/// state, and whether other people of the hold judge the same files on requests of their own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HeldFiles {
     pub files: Vec<String>,
     pub lidarr: Vec<HeldLidarrFile>,
+    pub origins: Vec<HeldFileOrigin>,
+    pub hold_refusals: u32,
+    pub mornye_refused: bool,
+    pub progress: HeldProgress,
     pub shared: bool,
 }
 
@@ -619,8 +742,27 @@ impl HeldFiles {
         HeldFiles {
             files,
             lidarr,
+            origins: Vec::new(),
+            hold_refusals: 0,
+            mornye_refused: false,
+            progress: HeldProgress::default(),
             shared: false,
         }
+    }
+
+    /// Attaches candidate origins and persisted refusal progress from a `HeldAcquisition` or retry.
+    pub fn with_context(
+        mut self,
+        origins: Vec<HeldFileOrigin>,
+        hold_refusals: u32,
+        mornye_refused: bool,
+        progress: HeldProgress,
+    ) -> Self {
+        self.origins = origins;
+        self.hold_refusals = hold_refusals;
+        self.mornye_refused = mornye_refused;
+        self.progress = progress;
+        self
     }
 }
 
@@ -670,6 +812,14 @@ pub struct AcquisitionRequest {
     held_files: Mutex<Vec<String>>,
     /// Those of the held files Lidarr brought, with where their labels are read from.
     held_lidarr: Mutex<Vec<HeldLidarrFile>>,
+    /// Candidate provenance for the held files.
+    held_origins: Mutex<Vec<HeldFileOrigin>>,
+    /// Accumulated held-file refusal count carried from the hold record.
+    hold_refusals: AtomicU32,
+    /// Whether a held Mornye copy was already refused for this acquisition.
+    mornye_refused: AtomicBool,
+    /// Chain-shared refusal progress handle.
+    held_progress: Mutex<HeldProgress>,
     /// Hearts and plays that joined with a gate of their own: their library, their name and their
     /// claim on the outcome are recorded only once their own gate passes the landed file.
     joiners: Mutex<Vec<GatedJoiner>>,
@@ -754,6 +904,10 @@ impl AcquisitionRequest {
             gates: Arc::new(Mutex::new(Vec::new())),
             held_files: Mutex::new(Vec::new()),
             held_lidarr: Mutex::new(Vec::new()),
+            held_origins: Mutex::new(Vec::new()),
+            hold_refusals: AtomicU32::new(0),
+            mornye_refused: AtomicBool::new(false),
+            held_progress: Mutex::new(HeldProgress::default()),
             joiners: Mutex::new(Vec::new()),
             deny: None,
             import_rule: false,
@@ -889,6 +1043,26 @@ impl AcquisitionRequest {
         }
     }
 
+    /// Applies the complete `HeldFiles` payload (files, Lidarr labels, candidate origins,
+    /// refusal progress, and shared flag) to this request.
+    pub fn add_held(&self, held: &HeldFiles) {
+        self.add_held_files(&held.files, &held.lidarr);
+        let mut origins = self.held_origins.lock();
+        for origin in &held.origins {
+            if held.files.contains(&origin.path) && !origins.iter().any(|known| known.path == origin.path) {
+                origins.push(origin.clone());
+            }
+        }
+        self.hold_refusals.fetch_max(held.hold_refusals, Ordering::SeqCst);
+        if held.mornye_refused {
+            self.mornye_refused.store(true, Ordering::SeqCst);
+        }
+        self.held_progress.lock().merge(&held.progress);
+        if held.shared {
+            self.held_for_others.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// The same request, wanting only a real FLAC file.
     pub fn with_flac_only(mut self, flac_only: bool) -> Self {
         self.flac_only = flac_only;
@@ -980,6 +1154,10 @@ impl AcquisitionRequest {
             live_shared: SharedWanted(Some(Arc::clone(&self.shared_wanted))),
             held_files: self.held_files.lock().clone(),
             held_lidarr: self.held_lidarr.lock().clone(),
+            held_origins: self.held_origins.lock().clone(),
+            hold_refusals: self.hold_refusals.load(Ordering::SeqCst),
+            mornye_refused: self.mornye_refused.load(Ordering::SeqCst),
+            held_progress: self.held_progress.lock().clone(),
             ledger: self.completion.ledger().clone(),
             deny: self.deny.clone(),
             import_rule: self.import_rule,
@@ -2654,10 +2832,7 @@ impl TrackAcquisitionQueue {
         if keep {
             request.add_keepers(&gates);
         }
-        request.add_held_files(&held.files, &held.lidarr);
-        if held.shared {
-            request.held_for_others.store(true, Ordering::SeqCst);
-        }
+        request.add_held(&held);
         if upgrade_search {
             request.ask_for_upgrade_search();
         }
@@ -2688,10 +2863,7 @@ impl TrackAcquisitionQueue {
                 if keep {
                     existing.add_keepers(&gates);
                 }
-                existing.add_held_files(&held.files, &held.lidarr);
-                if held.shared {
-                    existing.held_for_others.store(true, Ordering::SeqCst);
-                }
+                existing.add_held(&held);
                 if upgrade_search {
                     existing.ask_for_upgrade_search();
                 }
@@ -2741,10 +2913,7 @@ impl TrackAcquisitionQueue {
         for gate in &gates {
             request.add_gate(gate.clone());
         }
-        request.add_held_files(&held.files, &held.lidarr);
-        if held.shared {
-            request.held_for_others.store(true, Ordering::SeqCst);
-        }
+        request.add_held(&held);
         if upgrade_search {
             request.ask_for_upgrade_search();
         }

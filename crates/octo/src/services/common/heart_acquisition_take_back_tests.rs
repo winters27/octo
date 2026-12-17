@@ -617,6 +617,9 @@ fn hold_failed(t: &TakeBack, request: &Arc<AcquisitionRequest>, files: Vec<Strin
             files,
             lidarr: Vec::new(),
             users: users.iter().map(|user| user.to_string()).collect(),
+            origins: Vec::new(),
+            hold_refusals: 0,
+            mornye_refused: false,
         }));
 }
 

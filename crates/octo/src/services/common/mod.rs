@@ -63,14 +63,15 @@ pub use heart_acquisition_coordinator::{
 pub use music_folder::MusicFolder;
 pub use song_finder::{SongFinder, SongFinderServices};
 pub use soulseek_hold_resumer::SoulseekHoldResumer;
-pub use soulseek_hold_store::{HeldAcquisition, HeldKind, Holder, SoulseekHoldStore};
+pub use soulseek_hold_store::{HeldAcquisition, HeldFileOrigin, HeldKind, Holder, SoulseekHoldStore};
 pub use star_on_arrival::{StarNavidrome, StarOnArrival, WaitingStar, member_visibility};
 pub use top_songs_service::{ChartFetch, TopList, TopSong, TopSongsService};
 pub use track_acquisition_queue::{
     AcquisitionHeld, AcquisitionOutcome, AcquisitionPlace, AcquisitionRequest, AcquisitionTarget, Completion,
-    CompletionLevel, GateLedger, GateOutcome, HeldFiles, LosslessMember, ParkResult, ParkStage, ParkState,
-    ParkedEntryView, ParkedSummary, PlayOutcome, QueueGateClosed, QueueTakenBack, ReentryRunner,
-    SettleMember, SharedGates, SharedWanted, SoundDeny, TrackAcquisitionQueue, acquisition_key,
+    CompletionLevel, GateLedger, GateOutcome, HeldFiles, HeldProgress, HoldRefusalLimit, LosslessMember,
+    ParkResult, ParkStage, ParkState, ParkedEntryView, ParkedSummary, PlayOutcome, QueueGateClosed,
+    QueueTakenBack, ReentryRunner, SettleMember, SharedGates, SharedWanted, SoundDeny, TrackAcquisitionQueue,
+    acquisition_key,
 };
 
 #[cfg(test)]

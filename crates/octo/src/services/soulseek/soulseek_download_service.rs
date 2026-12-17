@@ -61,10 +61,10 @@ use super::soulseek_metadata_service::SoulseekMetadataService;
 use crate::services::common::acquisition_tracker::acquisition_event_kinds;
 use crate::services::common::base_download_service::{AheadBusy, Judged as CandidateJudged};
 use crate::services::common::download_picks::{LIDARR_SOURCE, SOULSEEK_SOURCE};
-use crate::services::common::soulseek_hold_store::HeldLidarrFile;
+use crate::services::common::soulseek_hold_store::{HeldFileOrigin, HeldLidarrFile};
 use crate::services::common::{
     AcquisitionHeld, AcquisitionState, BaseDownloadService, DownloadBackend, DownloadCore, DownloadServices,
-    OperationCanceled, TrackDownload,
+    HoldRefusalLimit, OperationCanceled, TrackDownload,
 };
 use crate::services::fingerprint::DownloadVerificationService;
 use crate::services::fingerprint::acoust_id_rate_limiter::{AcoustIdRateLimiter, LookupClass};
@@ -1356,7 +1356,14 @@ impl SoulseekDownloadService {
                         store_source_state(download, source_state);
                         return Err(err);
                     }
-                    FileJudged::Hold(held) => return Err(held.into()),
+                    FileJudged::Hold(mut held) => {
+                        for file in held.files.clone() {
+                            held = held.with_origin(HeldFileOrigin::youtube(file, video_id.clone()));
+                        }
+                        return Err(held
+                            .with_progress(download.hold_refusals, download.mornye_refused)
+                            .into());
+                    }
                     FileJudged::NotProven(_) => {
                         let _ = remove_file_with_pass(download.passes.as_ref(), &path);
                         return Err(not_proven());
@@ -1423,9 +1430,12 @@ impl SoulseekDownloadService {
                         return Err(AcquisitionHeld {
                             waiting_for: octo_core::fingerprint::heart_gate::WaitingFor::AcoustId,
                             line: "Waiting for AcoustID".to_string(),
-                            files: vec![moved],
+                            files: vec![moved.clone()],
                             lidarr: Vec::new(),
                             users: Vec::new(),
+                            origins: vec![HeldFileOrigin::youtube(moved, video_id.clone())],
+                            hold_refusals: download.hold_refusals,
+                            mornye_refused: download.mornye_refused,
                         }
                         .into());
                     }
@@ -1451,9 +1461,22 @@ impl SoulseekDownloadService {
                 }
             }
             if verdict.verdict != VerificationVerdict::Mismatch
-                && self.import_refuses(base, download, &path, &mut verdict, &LabelSource::TheFile)
+                && self
+                    .import_refuses(base, download, &path, &mut verdict, &LabelSource::TheFile)
+                    .await
             {
                 let _ = remove_file_with_pass(download.passes.as_ref(), &path);
+                let gates_r: Vec<HeardRecording> = soulseek_gate::shipped_gates(download)
+                    .into_iter()
+                    .map(|gate| gate.r.clone().unwrap_or_default())
+                    .collect();
+                self.deny_for_gates(
+                    download,
+                    &gates_r,
+                    YOUTUBE_PEER,
+                    &video_id,
+                    "is another recording by AcoustID's reading",
+                );
                 yt.last_refusal = Some(format!(
                     "AcoustID's reading names another recording than '{artist} - {title}' for YouTube's video"
                 ));
@@ -1465,6 +1488,11 @@ impl SoulseekDownloadService {
             }
             if let Some(why) = self.denied_by_sound(base, download, &verdict) {
                 let _ = remove_file_with_pass(download.passes.as_ref(), &path);
+                let gates_r: Vec<HeardRecording> = soulseek_gate::shipped_gates(download)
+                    .into_iter()
+                    .map(|gate| gate.r.clone().unwrap_or_default())
+                    .collect();
+                self.deny_for_gates(download, &gates_r, YOUTUBE_PEER, &video_id, why);
                 yt.last_refusal = Some(format!("YouTube's video for '{artist} - {title}' {why}"));
                 if ct.is_cancelled() {
                     return Err(OperationCanceled.into());
@@ -1520,12 +1548,22 @@ impl SoulseekDownloadService {
                         self.id_registry.mark_changed_routing(routing);
                         self.id_registry.refuse_video(&track_key, &video_id);
                         self.id_registry.refuse_song_video(&artist, &title, &video_id);
-                        let gates_r: Vec<HeardRecording> = download
-                            .gates
-                            .iter()
+                        let gates_r: Vec<HeardRecording> = soulseek_gate::shipped_gates(download)
+                            .into_iter()
                             .map(|gate| gate.r.clone().unwrap_or_default())
                             .collect();
                         self.deny_for_gates(download, &gates_r, YOUTUBE_PEER, &video_id, &reason);
+                        if !soulseek_gate::gated(download) {
+                            for r in &gates_r {
+                                self.rejected_peers.deny_for_heart(
+                                    &track_key,
+                                    r,
+                                    Some(YOUTUBE_PEER),
+                                    Some(&video_id),
+                                    &reason,
+                                );
+                            }
+                        }
                         yt.last_refusal = Some(format!("YouTube's video for '{artist} - {title}' {reason}"));
                         if ct.is_cancelled() {
                             return Err(OperationCanceled.into());
@@ -2302,17 +2340,38 @@ impl SoulseekDownloadService {
         routing: &SoulseekRouting,
         reason: &str,
     ) {
+        self.deny_candidate_pair(&hit.username, &hit.filename, scope, routing, reason);
+    }
+
+    fn deny_candidate_pair(
+        &self,
+        username: &str,
+        filename: &str,
+        scope: &SongScope,
+        routing: &SoulseekRouting,
+        reason: &str,
+    ) {
         if !self.verification.remembers_rejections() {
             return;
         }
         let (artist, title) = names(routing);
         self.rejected_peers.deny_for_song(
             scope,
-            Some(&hit.username),
-            Some(&hit.filename),
+            Some(username),
+            Some(filename),
             reason,
             &format!("{artist} - {title}"),
         );
+    }
+
+    fn refuse_youtube_video(&self, track_key: &str, routing: &SoulseekRouting, video_id: &str) {
+        let (artist, title) = names(routing);
+        if let Some(shared) = self.id_registry.peek_song(track_key) {
+            shared.lock().refuse_video(video_id);
+            self.id_registry.mark_changed_routing(&shared);
+        }
+        self.id_registry.refuse_video(track_key, video_id);
+        self.id_registry.refuse_song_video(&artist, &title, video_id);
     }
 
     // Lossless FLAC via Soulseek/slskd: walk the top-N peers in quality order,
@@ -2938,7 +2997,7 @@ impl SoulseekDownloadService {
                             store_source_state(download, source_state);
                             return Err(err);
                         }
-                        FileJudged::Hold(held) => {
+                        FileJudged::Hold(mut held) => {
                             info!(
                                 "Soulseek attempt {attempt_idx} for '{artist} - {title}' waits: {}",
                                 held.line
@@ -2950,7 +3009,16 @@ impl SoulseekDownloadService {
                                     kept.started_utc,
                                 );
                             }
-                            return Err(held.into());
+                            for file in held.files.clone() {
+                                held = held.with_origin(HeldFileOrigin::soulseek(
+                                    file,
+                                    hit.username.clone(),
+                                    hit.filename.clone(),
+                                ));
+                            }
+                            return Err(held
+                                .with_progress(download.hold_refusals, download.mornye_refused)
+                                .into());
                         }
                         FileJudged::NotProven(why) => {
                             info!(
@@ -3028,6 +3096,17 @@ impl SoulseekDownloadService {
                                     &hit.filename,
                                     &reason,
                                 );
+                                if is_keyless_refusal(&verdict) && !soulseek_gate::gated(download) {
+                                    for r in &refused {
+                                        self.rejected_peers.deny_for_heart(
+                                            &track_key,
+                                            r,
+                                            Some(&hit.username),
+                                            Some(&hit.filename),
+                                            &reason,
+                                        );
+                                    }
+                                }
                             }
                             if shared && verdict.verdict == VerificationVerdict::Mismatch {
                                 warn!(
@@ -3674,24 +3753,42 @@ impl SoulseekDownloadService {
         routing: &SoulseekRouting,
         download: &mut TrackDownload,
     ) -> anyhow::Result<Option<String>> {
+        const MAX_HELD_REFUSALS: u32 = 5;
         let held = std::mem::take(&mut download.held_files);
         let lidarr = std::mem::take(&mut download.held_lidarr);
+        let origins = std::mem::take(&mut download.held_origins);
         if held.is_empty() {
             return Ok(None);
         }
-        // The files that wait on with a hold, with the labels of those Lidarr brought.
-        let waiting_on = |mut again: AcquisitionHeld, rest: Vec<String>| {
-            again
-                .lidarr
-                .extend(lidarr.iter().filter(|file| rest.contains(&file.path)).cloned());
-            again.files.extend(rest);
-            again
-        };
+        let provider = base.provider_name().to_string();
+        let track_key = download.song.external_id.clone().unwrap_or_default();
+        let scope = SongScope::of_routing(&provider, &track_key, routing);
+        // The files that wait on with a hold, with the labels and origins of every file kept in
+        // `again.files` (including the current re-held file as well as `rest`).
+        let waiting_on =
+            |mut again: AcquisitionHeld, rest: Vec<String>, refusals: u32, mornye_refused: bool| {
+                again.files.extend(rest);
+                for file in &lidarr {
+                    if again.files.contains(&file.path)
+                        && !again.lidarr.iter().any(|known| known.path == file.path)
+                    {
+                        again.lidarr.push(file.clone());
+                    }
+                }
+                for origin in &origins {
+                    if again.files.contains(&origin.path)
+                        && !again.origins.iter().any(|known| known.path == origin.path)
+                    {
+                        again.origins.push(origin.clone());
+                    }
+                }
+                again.with_progress(refusals, mornye_refused)
+            };
         let length_known = routing.duration.is_some_and(|s| s > 0);
         let mut refused_by_lidarr = None;
         // Each held file judged by its folder's token. One that cannot be told (its folder unreachable: a share not
-        // mounted, a dead mount) holds the download again with every file and label, nothing thrown away or
-        // searched for; the holds park until the folder is back.
+        // mounted, a dead mount) holds the download again with every file, label, and origin, nothing thrown away
+        // or searched for; the holds park until the folder is back.
         let judged = crate::services::common::folder_token::shared()
             .judge_known_async(held.clone())
             .await;
@@ -3702,6 +3799,9 @@ impl SoulseekDownloadService {
                 files: held,
                 lidarr,
                 users: Vec::new(),
+                origins,
+                hold_refusals: download.hold_refusals,
+                mornye_refused: download.mornye_refused,
             }
             .into());
         }
@@ -3734,7 +3834,15 @@ impl SoulseekDownloadService {
                     }
                     Err(e) if is_gate_fs_error(&e) => return Err(e),
                     Err(e) => match e.downcast::<AcquisitionHeld>() {
-                        Ok(again) => return Err(waiting_on(again, left.collect()).into()),
+                        Ok(again) => {
+                            return Err(waiting_on(
+                                again,
+                                left.collect(),
+                                download.hold_refusals,
+                                download.mornye_refused,
+                            )
+                            .into());
+                        }
                         Err(e) => {
                             info!(
                                 "Lidarr's held file of '{}' failed its checks again ({e}); thrown away: {file}",
@@ -3752,6 +3860,9 @@ impl SoulseekDownloadService {
             {
                 FileJudged::Keep(verdict) => {
                     info!("Resumed with its held file: {file}");
+                    if let Some(origin) = origins.iter().find(|origin| origin.path == file) {
+                        soulseek_gate::apply_held_origin(download, origin);
+                    }
                     verdict.apply_tags_to(&mut download.song);
                     download.song.verification = Some(Box::new(verdict));
                     if !for_others {
@@ -3764,22 +3875,143 @@ impl SoulseekDownloadService {
                 FileJudged::GateError(err) => return Err(err),
                 FileJudged::Hold(again) => {
                     // Still waiting: the rest wait with it.
-                    return Err(waiting_on(again, left.collect()).into());
+                    return Err(waiting_on(
+                        again,
+                        left.collect(),
+                        download.hold_refusals,
+                        download.mornye_refused,
+                    )
+                    .into());
                 }
-                // Other people of the hold judge the same file on their own requests: it stays
-                // held for them, and goes with the hold.
-                FileJudged::NotProven(_) | FileJudged::Refuse { .. } if download.held_for_others => {
-                    info!(
-                        "A held file of '{}' is not this download's; it stays held for the others: {file}",
-                        download.song.title
-                    );
+                FileJudged::NotProven(why) => {
+                    if download.held_for_others {
+                        info!(
+                            "A held file of '{}' is not this download's; it stays held for the others: {file}",
+                            download.song.title
+                        );
+                    } else {
+                        info!(
+                            "A held file of '{}' failed its checks again ({why}); thrown away: {file}",
+                            download.song.title
+                        );
+                        let _ = remove_file_with_pass(download.passes.as_ref(), &file);
+                    }
+                    if let Some(origin) = origins.iter().find(|origin| origin.path == file)
+                        && origin.source == "mornye"
+                    {
+                        download.mornye_refused = true;
+                        download.held_progress.mark_mornye_refused();
+                    }
+                    download.hold_refusals = download.hold_refusals.saturating_add(1);
+                    download.held_progress.record_refusals(download.hold_refusals);
+                    if download.hold_refusals >= MAX_HELD_REFUSALS {
+                        if !for_others {
+                            for other in left {
+                                let _ = remove_file_with_pass(download.passes.as_ref(), &other);
+                            }
+                        }
+                        return Err(HoldRefusalLimit {
+                            message: format!(
+                                "Stopped retrying '{}' after {} held copies failed verification ({why})",
+                                download.song.title, download.hold_refusals
+                            ),
+                        }
+                        .into());
+                    }
                 }
-                FileJudged::NotProven(_) | FileJudged::Refuse { .. } => {
-                    info!(
-                        "A held file of '{}' failed its checks again; thrown away: {file}",
-                        download.song.title
-                    );
-                    let _ = remove_file_with_pass(download.passes.as_ref(), &file);
+                FileJudged::Refuse {
+                    reason,
+                    shared,
+                    verdict,
+                    refused,
+                } => {
+                    if download.held_for_others {
+                        info!(
+                            "A held file of '{}' is not this download's; it stays held for the others: {file}",
+                            download.song.title
+                        );
+                    } else {
+                        info!(
+                            "A held file of '{}' failed its checks again ({reason}); thrown away: {file}",
+                            download.song.title
+                        );
+                        let _ = remove_file_with_pass(download.passes.as_ref(), &file);
+                    }
+                    if let Some(origin) = origins.iter().find(|origin| origin.path == file) {
+                        match origin.source.as_str() {
+                            "soulseek" => {
+                                if let (Some(peer), Some(filename)) =
+                                    (origin.peer.as_deref(), origin.candidate.as_deref())
+                                {
+                                    if shared || is_keyless_refusal(&verdict) {
+                                        self.deny_candidate_pair(peer, filename, &scope, routing, &reason);
+                                    }
+                                    if !shared {
+                                        self.deny_for_gates(download, &refused, peer, filename, &reason);
+                                        if is_keyless_refusal(&verdict) && !soulseek_gate::gated(download) {
+                                            for r in &refused {
+                                                self.rejected_peers.deny_for_heart(
+                                                    &track_key,
+                                                    r,
+                                                    Some(peer),
+                                                    Some(filename),
+                                                    &reason,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            "youtube" => {
+                                if let Some(video_id) = origin.candidate.as_deref() {
+                                    if shared || is_keyless_refusal(&verdict) {
+                                        self.refuse_youtube_video(&track_key, routing, video_id);
+                                    }
+                                    if !shared {
+                                        self.deny_for_gates(
+                                            download,
+                                            &refused,
+                                            YOUTUBE_PEER,
+                                            video_id,
+                                            &reason,
+                                        );
+                                        if is_keyless_refusal(&verdict) && !soulseek_gate::gated(download) {
+                                            for r in &refused {
+                                                self.rejected_peers.deny_for_heart(
+                                                    &track_key,
+                                                    r,
+                                                    Some(YOUTUBE_PEER),
+                                                    Some(video_id),
+                                                    &reason,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            "mornye" => {
+                                download.mornye_refused = true;
+                                download.held_progress.mark_mornye_refused();
+                            }
+                            _ => {}
+                        }
+                    }
+                    download.hold_refusals = download.hold_refusals.saturating_add(1);
+                    download.held_progress.record_refusals(download.hold_refusals);
+                    if download.hold_refusals >= MAX_HELD_REFUSALS {
+                        if !for_others {
+                            for other in left {
+                                let _ = remove_file_with_pass(download.passes.as_ref(), &other);
+                            }
+                        }
+                        return Err(HoldRefusalLimit {
+                            message: format!(
+                                "Stopped retrying '{}' after {} held copies failed verification ({reason})",
+                                download.song.title, download.hold_refusals
+                            ),
+                        }
+                        .into());
+                    }
                 }
             }
         }
@@ -4402,6 +4634,9 @@ impl DownloadBackend for SoulseekDownloadService {
                         files: std::mem::take(&mut download.held_files),
                         lidarr: std::mem::take(&mut download.held_lidarr),
                         users: Vec::new(),
+                        origins: std::mem::take(&mut download.held_origins),
+                        hold_refusals: download.hold_refusals,
+                        mornye_refused: download.mornye_refused,
                     }
                     .into());
                 }
@@ -6519,6 +6754,10 @@ mod card13_candidate_tests {
             ahead: false,
             held_files: Vec::new(),
             held_lidarr: Vec::new(),
+            held_origins: Vec::new(),
+            hold_refusals: 0,
+            mornye_refused: false,
+            held_progress: Default::default(),
             origin: None,
             gates: Vec::new(),
             live_gates: SharedGates::of(Vec::new()),

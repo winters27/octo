@@ -38,6 +38,9 @@ const MORNYE_OFF: &str = "Mornye is off";
 /// for it first.
 const MORNYE_ASKED_FIRST: &str = "Mornye was asked for this song before Soulseek";
 
+/// Why Mornye is skipped after a held Mornye copy for the same acquisition was already refused.
+const MORNYE_REFUSED: &str = "Mornye's held copy was already refused for this song";
+
 /// Whether the song's artist, title or album is written in Chinese, Japanese, Korean or Thai
 /// script.
 fn names_in_asian_script(routing: &SoulseekRouting) -> bool {
@@ -116,6 +119,9 @@ impl SoulseekDownloadService {
                 anyhow::bail!(MORNYE_ASKED_FIRST);
             }
             Some(LosslessMember::Mornye | LosslessMember::MornyeNotAsian) => {
+                if download.mornye_refused {
+                    return Err(file_not_found(MORNYE_REFUSED.to_string()));
+                }
                 let Some(client) = self.spotiflac_on() else {
                     anyhow::bail!(MORNYE_OFF);
                 };
@@ -125,7 +131,10 @@ impl SoulseekDownloadService {
             Some(LosslessMember::SoulseekAsianFirst) | None => {}
         }
         let soulseek_on = self.slskd.is_on();
-        let Some(client) = self.spotiflac_on() else {
+        let Some(client) = self.spotiflac_on().filter(|_| !download.mornye_refused) else {
+            if !soulseek_on && download.mornye_refused {
+                return Err(file_not_found(MORNYE_REFUSED.to_string()));
+            }
             return self.soulseek_boxed(base, routing, download, profile, ct).await;
         };
         let names = [
@@ -685,9 +694,14 @@ impl SoulseekDownloadService {
         {
             FileJudged::Keep(verdict) => verdict,
             FileJudged::GateError(err) => return Err(err),
-            FileJudged::Hold(held) => {
+            FileJudged::Hold(mut held) => {
                 info!("Mornye's file for '{artist} - {title}' waits: {}", held.line);
-                return Err(held.into());
+                for file in held.files.clone() {
+                    held = held.with_origin(crate::services::common::HeldFileOrigin::mornye(file));
+                }
+                return Err(held
+                    .with_progress(download.hold_refusals, download.mornye_refused)
+                    .into());
             }
             FileJudged::NotProven(why) => {
                 info!("Mornye's file for the play of '{artist} - {title}' is not kept: {why}");
