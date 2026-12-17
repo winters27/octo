@@ -2647,6 +2647,23 @@ async fn capped_move_after_progress_acks_answers_target_slow() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_early_progress_ack_never_shortens_the_first_wait() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let _pc = join(&hub, "pc").await;
+    let mut phone = join(&hub, "phone").await;
+    let (mut asking, load) = slow_move(&hub, playing(&["a", "b"], 0).into(), &mut phone).await;
+    let id = id_of(&load);
+    assert_eq!(
+        hub.ack(&session("sam", "phone"), &progress(&id)),
+        AckOutcome::Progressed
+    );
+    assert!(still_waiting(&mut asking, Duration::from_millis(7_400)).await);
+    let result = answer_within(&mut asking, Duration::from_millis(200)).await;
+    assert_eq!(result.error_code.as_deref(), Some("target_unresponsive"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_progress_lapse_expires_the_move_and_stops_the_target() {
     let rig = Rig::new();
     let hub = rig.hub();

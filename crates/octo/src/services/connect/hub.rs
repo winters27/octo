@@ -1398,7 +1398,8 @@ impl Bucket {
     }
 
     /// The receiving device of a move says its start is still under way: the move waits up to
-    /// [`PROGRESS_WINDOW`] more, never past [`TRANSFER_HUB_CAP`]. Nothing is carried out,
+    /// [`PROGRESS_WINDOW`] more, never less than it already would and never past
+    /// [`TRANSFER_HUB_CAP`]. Nothing is carried out,
     /// relayed or sent.
     fn progress(&mut self, caller: &str, ack: &AckRequest, t: Moment) -> AckOutcome {
         let Some(pending) = self
@@ -1422,7 +1423,9 @@ impl Bucket {
             return AckOutcome::Expired;
         }
         commit.progressed = true;
-        commit.deadline = (t.at + PROGRESS_WINDOW).min(commit.started + TRANSFER_HUB_CAP);
+        commit.deadline = commit
+            .deadline
+            .max((t.at + PROGRESS_WINDOW).min(commit.started + TRANSFER_HUB_CAP));
         AckOutcome::Progressed
     }
 
