@@ -3485,21 +3485,23 @@ async fn a_copy_of_an_unshown_link_is_octos_after_a_restart() {
 #[cfg(unix)]
 #[tokio::test]
 async fn detach_for_edit_completes_cleanly_even_when_caller_future_is_dropped() {
-    use std::time::Duration;
-
     let world = World::new(None);
     let pooled = world.pool_file(SONG, 20);
     let alex_link = world.pool.link(&pooled, "alex").await.expect("alex");
     let sam_link = world.pool.link(&pooled, "sam").await.expect("sam");
 
-    world.pool.slow_copies(Duration::from_millis(80));
+    let (reached, release) = world.pool.pause_detach_before_copy(&pooled);
     {
-        let mut fut = Box::pin(world.pool.detach_for_edit(&pooled, "alex"));
-        let _ = tokio::time::timeout(Duration::from_millis(15), &mut fut).await;
-        // Caller drops `fut` while `on_disk` is running.
+        let mut alex = Box::pin(world.pool.detach_for_edit(&pooled, "alex"));
+        let paused = tokio::task::spawn_blocking(move || reached.recv());
+        tokio::select! {
+            done = &mut alex => panic!("Alex's detach ended before its disk work began: {done:?}"),
+            paused = paused => paused
+                .expect("pause waiter joined")
+                .expect("Alex's disk work paused before its copy"),
+        }
     }
-    world.pool.slow_copies(Duration::ZERO);
-    // Sam's detach waits for Alex's claim to finish cleanly, then moves the sole remaining copy.
+    release.send(()).expect("Alex's disk work waits for its release");
     assert!(
         world
             .pool

@@ -760,12 +760,43 @@ fn has_valid_folder(name: &str) -> bool {
     valid_username(&folder_of(name))
 }
 
-/// One-shot test pause fired right after `move_pool_file_with_pass` in `detach_for_edit`.
+/// One-shot test pause inside `detach_for_edit`'s disk work for one pool file.
 #[cfg(test)]
 struct DetachPause {
     pool_path: String,
     reached: std::sync::mpsc::SyncSender<()>,
     release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+impl DetachPause {
+    fn arm(
+        slot: &Mutex<Option<DetachPause>>,
+        pool_path: &str,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::SyncSender<()>) {
+        let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        *slot.lock() = Some(DetachPause {
+            pool_path: pool_path.to_string(),
+            reached: reached_tx,
+            release: release_rx,
+        });
+        (reached_rx, release_tx)
+    }
+
+    fn take(slot: &Mutex<Option<DetachPause>>, pool_path: &str) -> Option<DetachPause> {
+        let mut slot = slot.lock();
+        if slot.as_ref().is_some_and(|p| p.pool_path == pool_path) {
+            slot.take()
+        } else {
+            None
+        }
+    }
+
+    fn hold(self) {
+        let _ = self.reached.send(());
+        let _ = self.release.recv();
+    }
 }
 
 /// How [`remove_member_link_with_pass`] handles a regular (non-symlink) file at a member's path.
@@ -844,6 +875,9 @@ pub struct FamilyPool {
     /// One-shot test pause fired right after `move_pool_file` in `detach_for_edit`.
     #[cfg(test)]
     detach_after_move: Mutex<Option<DetachPause>>,
+    /// One-shot test pause fired in `detach_for_edit`'s disk work before its copy or move starts.
+    #[cfg(test)]
+    detach_before_copy: Mutex<Option<DetachPause>>,
     /// How many sweeps got past the spacing (tests count them).
     #[cfg(test)]
     sweeps_run: std::sync::atomic::AtomicUsize,
@@ -909,6 +943,8 @@ impl FamilyPool {
             copy_pause: Mutex::new(Duration::ZERO),
             #[cfg(test)]
             detach_after_move: Mutex::new(None),
+            #[cfg(test)]
+            detach_before_copy: Mutex::new(None),
             #[cfg(test)]
             sweeps_run: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -1054,24 +1090,18 @@ impl FamilyPool {
         &self,
         pool_path: &str,
     ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::SyncSender<()>) {
-        let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(1);
-        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
-        *self.detach_after_move.lock() = Some(DetachPause {
-            pool_path: pool_path.to_string(),
-            reached: reached_tx,
-            release: release_rx,
-        });
-        (reached_rx, release_tx)
+        DetachPause::arm(&self.detach_after_move, pool_path)
     }
 
+    /// Arms a one-shot pause in `detach_for_edit`'s disk work for `pool_path`, before its copy or
+    /// move starts. Returns `(reached_rx, release_tx)`: a caller seeing `reached` knows the change
+    /// runs in its own task and holds the file's claim.
     #[cfg(test)]
-    fn take_detach_after_move(&self, pool_path: &str) -> Option<DetachPause> {
-        let mut slot = self.detach_after_move.lock();
-        if slot.as_ref().is_some_and(|p| p.pool_path == pool_path) {
-            slot.take()
-        } else {
-            None
-        }
+    pub(crate) fn pause_detach_before_copy(
+        &self,
+        pool_path: &str,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::SyncSender<()>) {
+        DetachPause::arm(&self.detach_before_copy, pool_path)
     }
 
     fn copy_quarantine_for(&self, pool_path: &str, name: &str) -> CopyMemberFile {
@@ -1372,7 +1402,9 @@ impl FamilyPool {
         let pause = self.copy_pause();
         let child_passes = passes.for_child();
         #[cfg(test)]
-        let after_move = self.take_detach_after_move(pool_path);
+        let after_move = DetachPause::take(&self.detach_after_move, pool_path);
+        #[cfg(test)]
+        let before_copy = DetachPause::take(&self.detach_before_copy, pool_path);
         let outcome = on_disk(move || -> Result<DetachedKind, GatedFsError> {
             let link_path = Path::new(&link_owned);
             let pool_file = Path::new(&pool_owned);
@@ -1429,6 +1461,10 @@ impl FamilyPool {
                     }
                 }
 
+                #[cfg(test)]
+                if let Some(gate) = before_copy {
+                    gate.hold();
+                }
                 wait_before_copy(pause);
 
                 if sole_owner {
@@ -1444,8 +1480,7 @@ impl FamilyPool {
                     move_pool_file_with_pass(&child_passes, &places.staging, pool_file, link_path)?;
                     #[cfg(test)]
                     if let Some(gate) = after_move {
-                        let _ = gate.reached.send(());
-                        let _ = gate.release.recv();
+                        gate.hold();
                     }
                     if let Some(mtime) = source_mtime
                         && let Err(err) = gated_fs::set_modified(&child_passes, link_path, mtime)
