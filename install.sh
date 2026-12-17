@@ -51,11 +51,21 @@ ask_yn() {
 }
 
 random_password() {
-  if command -v openssl >/dev/null 2>&1; then
-    openssl rand -base64 18 | tr -d '/+=' | cut -c1-24
-  else
-    LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24
-  fi
+  local len="${1:-24}" out="" chunk="" tries=0
+  while [ "${#out}" -lt "$len" ]; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 32 ]; then
+      red "  Couldn't generate a random password." >&2
+      return 1
+    fi
+    if command -v openssl >/dev/null 2>&1; then
+      chunk="$(openssl rand -base64 "$len" | LC_ALL=C tr -dc 'A-Za-z0-9')" || return 1
+    else
+      chunk="$(dd if=/dev/urandom bs=256 count=1 2>/dev/null | LC_ALL=C tr -dc 'A-Za-z0-9')" || return 1
+    fi
+    out+="$chunk"
+  done
+  printf '%s\n' "${out:0:$len}"
 }
 
 # Resolve a path argument to absolute (handle ~, relative, missing-trailing-slash).
@@ -123,10 +133,10 @@ probe_lastfm() {
   [ -z "$key" ] && return 0
   local body
   body=$(curl -sS -m 5 "https://ws.audioscrobbler.com/2.0/?method=track.getInfo&artist=cher&track=believe&api_key=$key&format=json" 2>/dev/null || echo "")
-  if echo "$body" | grep -q '"track"'; then
+  if grep -q '"track"' <<< "$body"; then
     green "  ✓ Last.fm API key works"
     return 0
-  elif echo "$body" | grep -qE '"error":(10|26)'; then
+  elif grep -qE '"error":(10|26)' <<< "$body"; then
     yellow "  ⚠ Last.fm rejected that key (invalid, suspended, or the account has no Last.fm Pro). Search will use Deezer; Last.fm radio and scrobbling stay off."
     return 1
   else
@@ -391,7 +401,7 @@ $(setting SPOTIFLAC_REGISTRIES "")"
     [ -n "$SPOTIFLAC_REGISTRIES" ] || yellow "  Mornye installs no extensions until SPOTIFLAC_REGISTRIES is set in .env."
     SPOTIFLAC_WEB_TOKEN="$(existing SPOTIFLAC_WEB_TOKEN)"
     if [ -z "$SPOTIFLAC_WEB_TOKEN" ]; then
-      SPOTIFLAC_WEB_TOKEN="$(random_password)$(random_password)"
+      SPOTIFLAC_WEB_TOKEN="$(random_password 48)"
       green "  ✓ generated Mornye's web token (saved in .env as SPOTIFLAC_WEB_TOKEN)"
     fi
     MORNYE_LINES="SPOTIFLAC_ENABLED=true
@@ -515,16 +525,55 @@ echo
 # Storage / layout (keep the simple defaults visible)
 # ─────────────────────────────────────────────────────────────────
 bold "─── Storage / layout ───────────────────────────────────────"
-echo "  Stream     plays songs from outside your library; star one to download it (recommended)"
-echo "  Permanent  downloads every song you play"
-echo "  Cache      keeps songs you play for a while, then cleans them up"
-STORAGE_MODE=$(ask "Storage mode" "$(existing STORAGE_MODE "Stream")")
+normalize_storage_mode() {
+  local v="${1,,}"
+  v="${v//[[:space:]_-]/}"
+  case "$v" in
+    1|stream) echo Stream ;;
+    2|permanent) echo Permanent ;;
+    3|cache) echo Cache ;;
+    *) echo "" ;;
+  esac
+}
+normalize_folder_structure() {
+  local v="${1,,}"
+  v="${v//[[:space:]_-]/}"
+  case "$v" in
+    1|flat) echo Flat ;;
+    2|byartist) echo ByArtist ;;
+    3|organized) echo Organized ;;
+    4|custom) echo Custom ;;
+    *) echo "" ;;
+  esac
+}
+STORAGE_DEFAULT="$(normalize_storage_mode "$(existing STORAGE_MODE)")"
+STORAGE_DEFAULT="${STORAGE_DEFAULT:-Stream}"
+echo "  1  Stream: plays songs from outside your library; star one to download it (recommended)"
+echo "  2  Permanent: downloads every song you play"
+echo "  3  Cache: keeps songs you play for a while, then cleans them up"
+while true; do
+  STORAGE_MODE="$(normalize_storage_mode "$(ask "Storage mode (1-3)" "$STORAGE_DEFAULT")")"
+  if [ -z "$STORAGE_MODE" ]; then
+    red "  please answer 1, 2 or 3"
+    continue
+  fi
+  break
+done
 echo
-echo "  Flat       Artist - Title.flac, all in one folder (easier to browse)"
-echo "  ByArtist   Artist/Title.flac, a folder per artist"
-echo "  Organized  Artist/Album/01 - Title.flac"
-echo "  Custom     your own layout, set later on the dashboard (Library folder, File layout)"
-FOLDER_STRUCTURE=$(ask "Folder layout" "$(existing FOLDER_STRUCTURE "Flat")")
+FOLDER_DEFAULT="$(normalize_folder_structure "$(existing FOLDER_STRUCTURE)")"
+FOLDER_DEFAULT="${FOLDER_DEFAULT:-Flat}"
+echo "  1  Flat: Artist - Title.flac, all in one folder (easier to browse)"
+echo "  2  ByArtist: Artist/Title.flac, a folder per artist"
+echo "  3  Organized: Artist/Album/01 - Title.flac"
+echo "  4  Custom: your own layout, set later on the dashboard (Library folder, File layout)"
+while true; do
+  FOLDER_STRUCTURE="$(normalize_folder_structure "$(ask "Folder layout (1-4)" "$FOLDER_DEFAULT")")"
+  if [ -z "$FOLDER_STRUCTURE" ]; then
+    red "  please answer 1, 2, 3 or 4"
+    continue
+  fi
+  break
+done
 echo
 
 # slskd web UI admin — auto-generate on first run, preserve on re-run
@@ -647,7 +696,7 @@ chmod 600 .env
 green "✓ wrote .env (chmod 600)"
 # Mornye turned off: its container and image go (a profile left out is not stopped by up -d).
 if [ "$MORNYE_WAS_ON" = true ] && [ "$MORNYE_ON" = false ]; then
-  mornye_image="$(docker compose --profile spotiflac config --images spotiflac 2>/dev/null | head -n 1 || true)"
+  mornye_image="$({ docker compose --profile spotiflac config --images spotiflac 2>/dev/null || true; } | awk 'NR==1{print}')"
   docker compose --profile spotiflac rm -sf spotiflac >/dev/null 2>&1 \
     || yellow "  ⚠ Mornye's container was not removed; run: docker compose --profile spotiflac rm -sf spotiflac"
   if [ -n "$mornye_image" ]; then
@@ -690,7 +739,7 @@ folder_release() {
   if [ -f VERSION ]; then
     tr -d ' \r\n' < VERSION
   else
-    sed -n 's:.*<InformationalVersion>\(.*\)</InformationalVersion>.*:\1:p' octo/octo.csproj 2>/dev/null | head -n 1
+    { sed -n 's:.*<InformationalVersion>\(.*\)</InformationalVersion>.*:\1:p' octo/octo.csproj 2>/dev/null || true; } | awk 'NR==1{print}'
   fi
 }
 
@@ -730,7 +779,7 @@ fi
 # uses stays, and nothing here stops the install.
 remove_old_mornye() {
   local current image
-  current="$({ docker compose --profile spotiflac config --images spotiflac 2>/dev/null || true; } | head -n 1)"
+  current="$({ docker compose --profile spotiflac config --images spotiflac 2>/dev/null || true; } | awk 'NR==1{print}')"
   [ -n "$current" ] || return 0
   for image in $({ docker image ls --format '{{.Repository}}:{{.Tag}}' octo-mornye 2>/dev/null || true; }); do
     case "$image" in "$current" | *:"<none>") continue ;; esac
@@ -751,7 +800,10 @@ fi
 # left out, so Octo still starts. Without its profile this is the plain up -d it always was.
 case ",${COMPOSE_PROFILES// /}," in
   *,spotiflac,*)
-    if docker compose build spotiflac || docker image inspect "$(docker compose config --images spotiflac | head -n 1)" > /dev/null 2>&1; then
+    if docker compose build spotiflac || {
+      mornye_image="$({ docker compose config --images spotiflac 2>/dev/null || true; } | awk 'NR==1{print}')"
+      [ -n "$mornye_image" ] && docker image inspect "$mornye_image" > /dev/null 2>&1
+    }; then
       docker compose up -d
     else
       yellow "  ⚠ Mornye (spotiflac) did not get ready, so Octo starts without it. Run docker compose build spotiflac later."
@@ -802,7 +854,7 @@ else
   waited=false
   for _ in $(seq 1 12); do
     status_json=$(curl -sS -m 5 "http://localhost:${OCTO_PORT}/api/admin/status" 2>/dev/null || echo "{}")
-    echo "$status_json" | grep -Eq '"(navidrome|slskd|ytDlpShim)":\{"ok":false' || break
+    grep -Eq '"(navidrome|slskd|ytDlpShim)":\{"ok":false' <<< "$status_json" || break
     [ "$waited" = true ] || echo -n "  waiting for the other services to start "
     waited=true
     echo -n "."
@@ -811,13 +863,15 @@ else
   if [ "$waited" = true ]; then echo; fi
   check_svc() {
     local name="$1" key="$2"
-    if echo "$status_json" | grep -Eq "\"$key\":\\{[^}]*\"configured\":false"; then
+    if grep -Eq "\"$key\":\\{[^}]*\"configured\":false" <<< "$status_json"; then
       printf "  %-14s " "$name"; dim "- off (optional)"
-    elif echo "$status_json" | grep -q "\"$key\":{\"ok\":true"; then
+    elif grep -q "\"$key\":{\"ok\":true" <<< "$status_json"; then
       printf "  %-14s " "$name"; green "✓ ok"
     else
       local detail
-      detail=$(echo "$status_json" | sed -n "s/.*\"$key\":{[^}]*\"detail\":\"\\([^\"]*\\)\".*/\\1/p" | head -c 100)
+      detail=$(sed -n "s/.*\"$key\":{[^}]*\"detail\":\"\\([^\"]*\\)\".*/\\1/p" <<< "$status_json")
+      detail="${detail%%$'\n'*}"
+      detail="${detail:0:100}"
       printf "  %-14s " "$name"; yellow "⚠ ${detail:-not reachable, see the dashboard for why}"
     fi
   }

@@ -37,7 +37,12 @@ if [ "\$1" = compose ]; then
   fi
   if [ "\${1:-}" = config ] && [ "\${2:-}" = --images ] && [ "\${3:-}" = spotiflac ]; then
     image="\${FAKE_MORNYE_IMAGE-octo-mornye:2026.10.28}"
-    [ "\$image" = none ] || echo "\$image"
+    if [ "\$image" != none ]; then
+      echo "\$image"
+      if [ -n "\${FAKE_EXTRA_IMAGE_LINES:-}" ]; then
+        printf 'extra-line-0123456789abcdef0123456789abcdef\n%.0s' \$(seq 1 "\$FAKE_EXTRA_IMAGE_LINES")
+      fi
+    fi
   fi
   exit 0
 fi
@@ -58,13 +63,23 @@ for arg in "$@"; do
   [ "$arg" = -w ] && { echo 200; exit 0; }
 done
 case "$*" in
-  *audioscrobbler*) echo '{"track":{}}' ;;
+  *audioscrobbler*)
+    if [ -n "${FAKE_LASTFM_PAD_LEN:-}" ]; then
+      pad="$(printf '%*s' "$FAKE_LASTFM_PAD_LEN" '' | tr ' ' 'x')"
+      printf '{"track":{},\n"pad":"%s"}\n' "$pad"
+    else
+      echo '{"track":{}}'
+    fi ;;
   */api/admin/status*)
     calls="$(( $(cat "$FAKE_STATUS_CALLS" 2>/dev/null || echo 0) + 1 ))"
     echo "$calls" > "$FAKE_STATUS_CALLS"
     if [ "$calls" -le "${FAKE_SLOW_SLSKD:-0}" ]; then ok=false; else ok=true; fi
     sonic=true; [ -z "${FAKE_SONIC_DOWN:-}" ] || sonic=false
-    echo "{\"services\":{\"slskd\":{\"ok\":$ok,\"detail\":\"\",\"warning\":false,\"configured\":true},\"sonic\":{\"ok\":$sonic,\"detail\":\"\",\"warning\":false,\"configured\":true}}}" ;;
+    sonic_detail=""
+    if [ -n "${FAKE_SONIC_DETAIL_LEN:-}" ]; then
+      sonic_detail="$(printf '%*s' "$FAKE_SONIC_DETAIL_LEN" '' | tr ' ' 'd')"
+    fi
+    printf '{"services":{"slskd":{"ok":%s,"detail":"","warning":false,"configured":true},"sonic":{"ok":%s,"detail":"%s","warning":false,"configured":true}}}\n' "$ok" "$sonic" "$sonic_detail" ;;
   *) echo '{}' ;;
 esac
 EOF
@@ -85,14 +100,14 @@ printf '\n%.0s' $(seq 1 50) > "$work/answers"
 run() { # answers every question with Enter
   : > "$work/docker.log"
   rm -f "$FAKE_STATUS_CALLS"
-  bash "$work/octo/install.sh" < "$work/answers" > "$work/out.log" 2>&1
+  "$BASH" "$work/octo/install.sh" < "$work/answers" > "$work/out.log" 2>&1
 }
 run_with() { # answers the questions with the lines given, then Enter
   printf '%s\n' "$@" > "$work/typed"
   printf '\n%.0s' $(seq 1 50) >> "$work/typed"
   : > "$work/docker.log"
   rm -f "$FAKE_STATUS_CALLS"
-  bash "$work/octo/install.sh" < "$work/typed" > "$work/out.log" 2>&1
+  "$BASH" "$work/octo/install.sh" < "$work/typed" > "$work/out.log" 2>&1
 }
 # The questions before the Soulseek username on an install that already has Navidrome at
 # SUBSONIC_URL: Navidrome yes, its URL, the music folder, the Last.fm key.
@@ -376,7 +391,7 @@ FAKE_MORNYE_TAGS="$MORNYE_103 octo-mornye:2026.10.22 octo-mornye:2026.10.28" run
   && pass "every octo-mornye tag but this release's is removed, without the profile too" || fail "removed: $(removed)"
 grep -qx 'docker image prune -f --filter label=app.octo.mornye=1' "$work/docker.log" \
   && pass "untagged images Octo's Mornye builds left are pruned" || fail "the untagged Mornye images were not pruned"
-[ "$(grep -n -e '^docker compose up -d' -e '^docker image ls' "$work/docker.log" | cut -d: -f2- | head -n 1)" = "docker compose up -d" ] \
+[ "$(grep -n -e '^docker compose up -d' -e '^docker image ls' "$work/docker.log" | cut -d: -f2- | awk 'NR==1{print}')" = "docker compose up -d" ] \
   && pass "the removal comes after the stack starts" || fail "the removal came before the start"
 FAKE_MORNYE_TAGS="$MORNYE_103" FAKE_IN_USE="$MORNYE_103" run \
   && pass "an old Mornye image still in use never stops the installer" || fail "an image in use stopped the installer"
@@ -469,6 +484,143 @@ run_with "${BEFORE_SOULSEEK[@]}" "" "" "" "n"
 grep -qx 'COMPOSE_PROFILES=' "$work/octo/.env" && grep -qx 'SPOTIFLAC_ENABLED=false' "$work/octo/.env" \
   && grep -qx 'docker compose --profile spotiflac rm -sf spotiflac' "$work/docker.log" \
   && pass "Mornye no takes its profile, its switch and its container away" || fail "Mornye no: $(grep -E 'COMPOSE_PROFILES|SPOTIFLAC_ENABLED' "$work/octo/.env" | paste -sd ' ' -)"
+
+# random_password without openssl must not trip pipefail/SIGPIPE and must emit 24 alphanumeric chars.
+mkdir -p "$work/no-openssl-bin"
+IFS=: read -r -a path_dirs <<< "$PATH"
+for bindir in "${path_dirs[@]}"; do
+  [ -n "$bindir" ] && [ "$bindir" != "$work/bin" ] && [ -d "$bindir" ] || continue
+  for tool in "$bindir"/*; do
+    [ -e "$tool" ] || continue
+    base="$(basename "$tool")"
+    [ "$base" = openssl ] && continue
+    [ -e "$work/no-openssl-bin/$base" ] || ln -s "$tool" "$work/no-openssl-bin/$base" 2>/dev/null || true
+  done
+done
+fresh
+if PATH="$work/bin:$work/no-openssl-bin" "$BASH" -c '! command -v openssl >/dev/null 2>&1'; then
+  PATH="$work/bin:$work/no-openssl-bin" run_with "" "" "" "" "y" "" "" "" "" "" \
+    && pass "first install without openssl finishes without Broken pipe" || { fail "first install without openssl failed:"; tail -n 20 "$work/out.log"; }
+  grep -qi 'broken pipe' "$work/out.log" \
+    && fail "without openssl printed Broken pipe" || pass "without openssl has no Broken pipe output"
+  pw="$(value_of "$work/octo/.env" SLSKD_PASSWORD)"
+  [[ "$pw" =~ ^[A-Za-z0-9]{24}$ ]] \
+    && pass "without openssl generates a 24-char alphanumeric slskd password" || fail "slskd password without openssl: '$pw' (len ${#pw})"
+  tok="$(value_of "$work/octo/.env" SPOTIFLAC_WEB_TOKEN)"
+  [[ "$tok" =~ ^[A-Za-z0-9]{48}$ ]] \
+    && pass "without openssl generates a 48-char alphanumeric Mornye web token" || fail "Mornye web token without openssl: '$tok' (len ${#tok})"
+else
+  fail "restricted PATH still resolved openssl"
+fi
+
+# random_password fails fast instead of hanging when openssl exits non-zero.
+mkdir -p "$work/failing-openssl-bin"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$work/failing-openssl-bin/openssl"
+chmod +x "$work/failing-openssl-bin/openssl"
+fresh
+fail_rc=0
+if command -v timeout >/dev/null 2>&1; then
+  PATH="$work/bin:$work/failing-openssl-bin:$work/no-openssl-bin" timeout 5 "$BASH" "$work/octo/install.sh" < "$work/answers" > "$work/out.log" 2>&1 || fail_rc=$?
+else
+  PATH="$work/bin:$work/failing-openssl-bin:$work/no-openssl-bin" run || fail_rc=$?
+fi
+if [ "$fail_rc" = 124 ]; then
+  fail "a failing openssl hung instead of aborting"
+elif [ "$fail_rc" = 0 ]; then
+  fail "a failing openssl should abort the installer instead of succeeding"
+else
+  pass "a failing openssl aborts cleanly instead of hanging"
+fi
+
+# random_password with openssl loops until 24 alphanumeric chars even when base64 contains many /+= chars.
+mkdir -p "$work/short-openssl-bin"
+cat > "$work/short-openssl-bin/openssl" <<'EOF'
+#!/usr/bin/env bash
+echo "////////////////////++++Ab12===="
+EOF
+chmod +x "$work/short-openssl-bin/openssl"
+fresh
+PATH="$work/bin:$work/short-openssl-bin:$work/no-openssl-bin" run \
+  && pass "first install with symbol-heavy openssl output finishes" || { fail "symbol-heavy openssl failed:"; tail -n 20 "$work/out.log"; }
+pw="$(value_of "$work/octo/.env" SLSKD_PASSWORD)"
+[[ "$pw" =~ ^[A-Za-z0-9]{24}$ ]] \
+  && pass "symbol-heavy openssl still produces exactly 24 alphanumeric chars" || fail "symbol-heavy openssl password: '$pw' (len ${#pw})"
+
+# Storage mode (1-3) and Folder layout (1-4): numbered picks, normalized names, invalid re-prompt, and re-run defaults.
+# Fresh install questions before Storage mode: Navidrome, Music dir, Last.fm, Soulseek user, Mornye, Heart source, AcoustID (7 lines).
+BEFORE_STORAGE=("" "" "" "" "" "" "")
+fresh
+run_with "${BEFORE_STORAGE[@]}" "1" "1"
+grep -qx 'STORAGE_MODE=Stream' "$work/octo/.env" && grep -qx 'FOLDER_STRUCTURE=Flat' "$work/octo/.env" \
+  && pass "numbered pick 1/1 writes Stream and Flat" || fail "1/1: $(grep -E '^(STORAGE_MODE|FOLDER_STRUCTURE)=' "$work/octo/.env" | paste -sd ' ' -)"
+fresh
+run_with "${BEFORE_STORAGE[@]}" "2" "2"
+grep -qx 'STORAGE_MODE=Permanent' "$work/octo/.env" && grep -qx 'FOLDER_STRUCTURE=ByArtist' "$work/octo/.env" \
+  && pass "numbered pick 2/2 writes Permanent and ByArtist" || fail "2/2: $(grep -E '^(STORAGE_MODE|FOLDER_STRUCTURE)=' "$work/octo/.env" | paste -sd ' ' -)"
+fresh
+run_with "${BEFORE_STORAGE[@]}" "3" "3"
+grep -qx 'STORAGE_MODE=Cache' "$work/octo/.env" && grep -qx 'FOLDER_STRUCTURE=Organized' "$work/octo/.env" \
+  && pass "numbered pick 3/3 writes Cache and Organized" || fail "3/3: $(grep -E '^(STORAGE_MODE|FOLDER_STRUCTURE)=' "$work/octo/.env" | paste -sd ' ' -)"
+fresh
+run_with "${BEFORE_STORAGE[@]}" "permanent" "4"
+grep -qx 'STORAGE_MODE=Permanent' "$work/octo/.env" && grep -qx 'FOLDER_STRUCTURE=Custom' "$work/octo/.env" \
+  && pass "lowercase storage name and numbered 4 write Permanent and Custom" || fail "permanent/4: $(grep -E '^(STORAGE_MODE|FOLDER_STRUCTURE)=' "$work/octo/.env" | paste -sd ' ' -)"
+fresh
+run_with "${BEFORE_STORAGE[@]}" "CACHE" "by artist"
+grep -qx 'STORAGE_MODE=Cache' "$work/octo/.env" && grep -qx 'FOLDER_STRUCTURE=ByArtist' "$work/octo/.env" \
+  && pass "uppercase Cache and spaced 'by artist' write canonical PascalCase" || fail "CACHE/by artist: $(grep -E '^(STORAGE_MODE|FOLDER_STRUCTURE)=' "$work/octo/.env" | paste -sd ' ' -)"
+fresh
+run_with "${BEFORE_STORAGE[@]}" "  stream  " "by_artist"
+grep -qx 'STORAGE_MODE=Stream' "$work/octo/.env" && grep -qx 'FOLDER_STRUCTURE=ByArtist' "$work/octo/.env" \
+  && pass "trimmed storage name and underscore by_artist normalize cleanly" || fail "stream/by_artist: $(grep -E '^(STORAGE_MODE|FOLDER_STRUCTURE)=' "$work/octo/.env" | paste -sd ' ' -)"
+fresh
+run_with "${BEFORE_STORAGE[@]}" "0" "4" "bogus" "2" "0" "5" "invalid" "by-artist"
+grep -q 'please answer 1, 2 or 3' "$work/out.log" && grep -q 'please answer 1, 2, 3 or 4' "$work/out.log" \
+  && grep -qx 'STORAGE_MODE=Permanent' "$work/octo/.env" && grep -qx 'FOLDER_STRUCTURE=ByArtist' "$work/octo/.env" \
+  && pass "invalid storage/layout answers re-prompt and accept canonicalized follow-ups" || fail "invalid re-prompt: $(grep -E '^(STORAGE_MODE|FOLDER_STRUCTURE)=' "$work/octo/.env" | paste -sd ' ' -)"
+fresh
+known_navidrome "STORAGE_MODE=cache" "FOLDER_STRUCTURE=by artist"
+run
+grep -qx 'STORAGE_MODE=Cache' "$work/octo/.env" && grep -qx 'FOLDER_STRUCTURE=ByArtist' "$work/octo/.env" \
+  && pass "re-run normalizes existing lowercase/spaced storage and layout defaults" || fail "normalized rerun: $(grep -E '^(STORAGE_MODE|FOLDER_STRUCTURE)=' "$work/octo/.env" | paste -sd ' ' -)"
+fresh
+known_navidrome "STORAGE_MODE=bogus" "FOLDER_STRUCTURE=invalid"
+run
+grep -qx 'STORAGE_MODE=Stream' "$work/octo/.env" && grep -qx 'FOLDER_STRUCTURE=Flat' "$work/octo/.env" \
+  && pass "re-run with invalid existing storage/layout falls back to Stream and Flat" || fail "invalid existing fallback: $(grep -E '^(STORAGE_MODE|FOLDER_STRUCTURE)=' "$work/octo/.env" | paste -sd ' ' -)"
+
+# SIGPIPE safety under pipefail: long service detail, large Last.fm response, large octo.csproj, and multi-line compose images.
+fresh
+FAKE_SONIC_DOWN=1 FAKE_SONIC_DETAIL_LEN=131072 run \
+  && pass "check_svc survives >64 KB service detail without SIGPIPE" || { fail "check_svc long detail failed:"; tail -n 20 "$work/out.log"; }
+want100="$(printf '%*s' 100 '' | tr ' ' 'd')"
+grep -q "$want100" "$work/out.log" && ! grep -q "${want100}d" "$work/out.log" \
+  && pass "check_svc truncates long detail to 100 chars" || fail "check_svc did not truncate to 100 chars"
+
+fresh
+FAKE_LASTFM_PAD_LEN=131072 run_with "" "" "testkey" \
+  && pass "probe_lastfm survives >64 KB response without SIGPIPE" || fail "probe_lastfm large response failed"
+grep -q 'Last.fm API key works' "$work/out.log" \
+  && pass "probe_lastfm still recognizes valid key on >64 KB response" || fail "probe_lastfm misclassified large response"
+
+fresh
+(
+  cd "$work/octo" || exit 1
+  mkdir -p octo yt-dlp-shim sonic
+  printf '<InformationalVersion>2026.10.05</InformationalVersion>\n' > octo/octo.csproj
+  printf '<InformationalVersion>2026.10.05-extra-padding-line-0123456789abcdef</InformationalVersion>\n%.0s' $(seq 1 2000) >> octo/octo.csproj
+  echo one > yt-dlp-shim/app.py && echo one > sonic/main.rs
+  git init -q . && git config core.autocrlf false && git add -A && git -c user.email=t@example.com -c user.name=t commit -qm release && git tag 2026.10.05
+) || fail "could not make large csproj checkout"
+echo two > "$work/octo/yt-dlp-shim/app.py"
+run && pass "folder_release survives >64 KB of matches in octo.csproj without SIGPIPE" || fail "folder_release large csproj failed"
+expect_images "folder_release reads the first version on large octo.csproj" "octo octo-sonic | yt-dlp-shim-source"
+
+fresh
+FAKE_EXTRA_IMAGE_LINES=2500 FAKE_MORNYE_TAGS="$MORNYE_103 octo-mornye:2026.10.28" run \
+  && pass "remove_old_mornye survives >64 KB compose --images output without SIGPIPE" || fail "remove_old_mornye multi-line images failed"
+[ "$(removed)" = "$MORNYE_103" ] \
+  && pass "remove_old_mornye still keeps the first image line" || fail "remove_old_mornye multi-line removed: $(removed)"
 
 echo
 [ "$failures" = 0 ] && echo "All installer tests passed." || echo "$failures installer test(s) failed."
