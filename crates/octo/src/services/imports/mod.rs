@@ -66,7 +66,7 @@ pub(crate) fn load_or_default<T: DeserializeOwned + Default>(path: &Path, what: 
         Ok(value) => value.unwrap_or_default(),
         Err(e) => {
             let kept = crate::services::family::store_file::broken_path(path, chrono::Utc::now().timestamp());
-            match std::fs::rename(path, &kept) {
+            match state_file::move_aside(path, &kept) {
                 Ok(()) => warn!("{what} could not be read: {e}; kept as {}", kept.display()),
                 Err(moved) => warn!("{what} could not be read: {e}; nor kept aside: {moved}"),
             }

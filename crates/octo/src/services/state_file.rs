@@ -242,6 +242,16 @@ fn rename_and_sync(dir: Option<&Path>, temp: &Path, path: &Path) -> io::Result<(
     Ok(())
 }
 
+/// Moves an unreadable state file aside (typically to `<file>.broken-<unix time>`) and syncs its
+/// parent directory, so the store's next save never writes over what could not be read.
+pub fn move_aside(path: &Path, kept: &Path) -> io::Result<()> {
+    let dir = kept
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .or_else(|| path.parent().filter(|d| !d.as_os_str().is_empty()));
+    rename_and_sync(dir, path, kept)
+}
+
 /// [`save_atomic`] for a file holding a secret. On unix a leftover `<file>.tmp` is removed first
 /// (a mode applies only when a file is created) and the temporary file is created with mode 0600,
 /// so the secret is never readable by others, not even before the rename.
@@ -581,5 +591,16 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&second).expect("second"), "[4]");
         assert!(!tmp_path(&first).exists());
         assert!(!tmp_path(&second).exists());
+    }
+
+    #[test]
+    fn move_aside_moves_the_file_to_the_kept_path() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("imports.json");
+        let kept = dir.path().join("imports.json.broken-123");
+        std::fs::write(&path, "{ broken").expect("written");
+        move_aside(&path, &kept).expect("moved aside");
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_to_string(&kept).expect("kept"), "{ broken");
     }
 }
