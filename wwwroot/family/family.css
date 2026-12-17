@@ -880,6 +880,44 @@
 .imp-keep-line { margin: 0; color: var(--ink-1); line-height: 1.5; }
 .imp-list-switches { display: flex; flex-wrap: wrap; gap: var(--s-m) var(--s-l); }
 
+.fam-lang { display: flex; }
+.fam-lang:empty { display: none; }
+.sidebar-footer .fam-lang { margin-bottom: var(--s-m); }
+.hz-stack > .fam-lang { justify-content: flex-end; margin-bottom: var(--s-l); }
+.fam-lang-page { position: absolute; top: calc(var(--s-xl) + env(safe-area-inset-top)); right: var(--s-xl); z-index: var(--z-raised); }
+.fam-topbar > .octo-globe { margin-left: auto; }
+.octo-globe {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-s);
+  min-height: 36px;
+  max-width: 100%;
+  padding: 0 var(--s-l);
+  border-radius: var(--r-pill);
+  background: var(--glass);
+  box-shadow: var(--glass-rim);
+  color: var(--text-secondary);
+  font-size: var(--t-meta);
+  transition: background var(--t-hover), color var(--t-hover);
+}
+.octo-globe:hover { background: var(--hover); color: var(--ink); }
+.octo-globe:focus-within { outline: 2px solid var(--focus); outline-offset: 2px; color: var(--ink); }
+.octo-globe-icon { width: 16px; height: 16px; flex: 0 0 auto; }
+.octo-globe-pick {
+  appearance: none;
+  min-width: 0;
+  min-height: 36px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.octo-globe-pick:focus { outline: none; }
+.octo-globe-pick option { background: var(--surface); color: var(--ink); }
+
 @media (prefers-reduced-motion: reduce) {
   .fam-skel, .fam-arriving, .fam-qr-tile .fam-leaving, .fam-sheet[open], .fam-sheet[open]::backdrop { animation: none; }
   .fam-qr-tile .fam-leaving { opacity: 0; }

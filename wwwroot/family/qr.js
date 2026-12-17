@@ -333,7 +333,7 @@
         }
       }
     }
-    if (!version) throw new Error('Too long for a QR code');
+    if (!version) throw new Error('octo-qr:too-long');
     var best = null, bestMask = 0;
     var masks = options.mask === undefined ? [0, 1, 2, 3, 4, 5, 6, 7] : [options.mask];
     masks.forEach(function (mask) {
@@ -363,7 +363,7 @@
     el.setAttribute('viewBox', '0 0 ' + size + ' ' + size);
     el.setAttribute('shape-rendering', 'crispEdges');
     el.setAttribute('role', 'img');
-    el.setAttribute('aria-label', label || 'QR code');
+    el.setAttribute('aria-label', label || global.OctoI18n.t('family.common.qr'));
     el.setAttribute('class', 'qr');
     var bg = document.createElementNS(SVG_NS, 'rect');
     bg.setAttribute('width', size);

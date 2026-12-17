@@ -7,10 +7,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import { words } from './lib/family_words.mjs';
 import { parseHtml } from './lib/mini_dom.mjs';
 
 const read = name => readFileSync(new URL(`../../family/${name}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const family = read('family.js');
+const { i18n: EN } = await words('en');
 
 function inner(head) {
   const start = family.indexOf(head);
@@ -24,8 +26,9 @@ const KEPT = { id: 3, name: 'Kids', path: '/kids', adminsOnly: true };
 
 async function picker(libraries, current) {
   const document = parseHtml('<body></body>');
-  const context = vm.createContext({ document, window: {}, fetch: () => new Promise(() => {}), navigator: {}, location: {} });
+  const context = vm.createContext({ document, window: { OctoI18n: EN }, fetch: () => new Promise(() => {}), navigator: {}, location: {} });
   vm.runInContext(read('common.js'), context);
+  context.F = context.window.OctoFamily;
   context.api = async () => ({ ok: true, data: libraries });
   context.el = (tag, ...rest) => {
     const node = context.window.OctoFamily.el(tag, ...rest);

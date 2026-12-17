@@ -1,6 +1,7 @@
 // The web literal scanner (PLAN §4.14b B11, §4.14e): in each listed script every string literal
 // with a Latin word must be a catalog key, code (an identifier, class list, selector, route, URL,
-// header name, MIME type or SVG path) or a name the caller allows (brands). In each listed page
+// header name, MIME type, SVG path, CSS value, DOM key name, or markup whose every readable text
+// and text attribute passes the same test) or a name the caller allows (brands). In each listed page
 // every text a person can read with a Latin word must be one of those, fixed bilingual text
 // (Latin and Cyrillic together), the static <title> (the English fallback a script replaces), or
 // the text of an element whose data-i18n or data-i18n-<attribute> names a catalog key. A listed
@@ -14,8 +15,10 @@ import { stringLiterals, visibleText } from './source_text.mjs';
 
 const LATIN_WORD = /[A-Za-z]{2,}/;
 const CYRILLIC = /[Ѐ-ӿ]/;
-const CODE_WORDS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'use strict']);
+const CODE_WORDS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'use strict', 'Escape', 'Enter', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'UTC', '2-digit', '_blank']);
 const CODE_MARK = /[-_.:#/[\]=()0-9]/;
+const MARKUP = /<\/?[a-z][a-z0-9-]*(?:[\s/>{]|$)/;
+const ATTRIBUTES = /^(?:\s*[a-z][a-z-]*="[^"]*")+$/;
 
 export const CODE_SHAPES = {
   identifier: /^[a-z][a-z0-9]*(?:[-_:.][a-z0-9]+)*$/,
@@ -27,13 +30,25 @@ export const CODE_SHAPES = {
   selector: /^(?=.*[.#[:>])[a-z*.#[][\w.#[\]=^$*|"'()~>+:-]*$/,
   mime: /^[a-z]+\/[a-z0-9.+-]+(?:;\s*charset=[\w-]+)?$/,
   svgPath: /^(?=.*\d)[MmLlHhVvCcSsQqTtAaZz0-9.,\s-]+$/,
+  classList: /^(?=.*-)[a-z][a-z0-9-]*(?:\s+[a-z][a-z0-9-]*)+$/,
+  classPrefix: /^[a-z][a-z0-9-]*-$/,
+  hashRoute: /^#\/[a-z0-9-]*(?:\?[a-z0-9=&-]*)?$/,
+  urlPart: /^[&?#;][\w.;=:-]*$/,
+  cssLength: /^-?\d*\.?\d+(?:px|em|rem|%|s|ms|deg|vh|vw|fr)(?:\s+-?\d*\.?\d+(?:px|em|rem|%|s|ms|deg|vh|vw|fr)?)*$/,
+  cssProperty: /^--[a-z0-9-]+$/,
+  cssDeclarations: /^(?:\s*-{0,2}[a-z][a-z-]*:[^;:]+;?)+\s*$/,
+  cssFunction: /^[a-z-]+\(.*\)$/,
+  mediaQuery: /^\([a-z-]+:\s*[a-z0-9.-]+\)$/,
+  entity: /^&[a-z]+;$/,
 };
 
-// Whether `text` is code a person never reads as a word.
+// Whether `text` is code a person never reads as a word. A `{}` (a template's hole) counts as a
+// digit here, so `{}px` and `ls{}` read as code and `{} days` does not.
 export function isCode(text) {
   const trimmed = text.trim();
+  const filled = trimmed.replace(/\{\}/g, '0');
   if (CODE_WORDS.has(trimmed)) return true;
-  if (Object.values(CODE_SHAPES).some(shape => shape.test(trimmed))) return true;
+  if (Object.values(CODE_SHAPES).some(shape => shape.test(trimmed) || shape.test(filled))) return true;
   const tokens = trimmed.split(/\s+/);
   return tokens.length > 1 && tokens.every(token => !LATIN_WORD.test(token) || (CODE_MARK.test(token) && isCode(token)));
 }
@@ -50,7 +65,9 @@ export function catalogKeys(...catalogs) {
 
 function allowed(text, keys, allow) {
   const trimmed = text.trim();
-  return !LATIN_WORD.test(trimmed) || keys.has(trimmed) || allow.includes(trimmed) || isCode(trimmed);
+  if (!LATIN_WORD.test(trimmed) || keys.has(trimmed) || allow.includes(trimmed) || isCode(trimmed)) return true;
+  const markup = MARKUP.test(trimmed) ? trimmed : ATTRIBUTES.test(trimmed) ? `<x ${trimmed}>` : null;
+  return markup !== null && visibleText(markup).every(item => allowed(item.text, keys, allow));
 }
 
 // The literals of one script that say words outside the catalogs: `{ count, hits }`.

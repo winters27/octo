@@ -1,19 +1,17 @@
 {
-  "about": "The heads-up sheet a service tile opens on Bring your music, before TuneMyMusic opens: its title, its line, four steps, the line on what to do back in Octo (one per app) and its two buttons. {name} is the service's name and {tile} the words on its TuneMyMusic tile, both from the server's services list; a blank tile uses {name}. The web page, the Android app, the desktop app and the iPhone app show exactly these words. Pinned by import-guide.json.sha256.",
-  "title": "Bring your {name}",
-  "line": "This opens tunemymusic.com, which turns your lists into a file Octo reads.",
-  "steps": [
-    "Tap Let’s Start, then pick {tile}.",
-    "Sign in to {name}, then choose the playlists and liked songs to bring.",
-    "Pick Export to file, choose CSV, then tap Export.",
-    "Save the file, then come back to Octo."
-  ],
-  "back": {
-    "android": "Back in Octo, tap Use the file I just downloaded. It opens your Downloads.",
-    "ios": "Back in Octo, tap Use the file I just downloaded, then look in Recents or Downloads.",
-    "desktop": "Back in Octo, tap Use the file I just downloaded, or drop the file on this page.",
-    "web": "Then upload the file below."
+  "strings": {
+    "imports.guide.title": "Bring your {service}",
+    "imports.guide.line": "This opens tunemymusic.com, which turns your lists into a file Octo reads.",
+    "imports.guide.step_pick": "Tap Let’s Start, then pick {tile}.",
+    "imports.guide.step_sign_in": "Sign in to {service}, then choose the playlists and liked songs to bring.",
+    "imports.guide.step_export": "Pick Export to file, choose CSV, then tap Export.",
+    "imports.guide.step_save": "Save the file, then come back to Octo.",
+    "imports.guide.back_android": "Back in Octo, tap Use the file I just downloaded. It opens your Downloads.",
+    "imports.guide.back_ios": "Back in Octo, tap Use the file I just downloaded, then look in Recents or Downloads.",
+    "imports.guide.back_desktop": "Back in Octo, tap Use the file I just downloaded, or drop the file on this page.",
+    "imports.guide.back_web": "Then upload the file below.",
+    "imports.guide.open": "Open TuneMyMusic",
+    "imports.guide.not_now": "Not now"
   },
-  "open": "Open TuneMyMusic",
-  "notNow": "Not now"
+  "plurals": {}
 }

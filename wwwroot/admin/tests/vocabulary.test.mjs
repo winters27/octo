@@ -1,5 +1,6 @@
-// The words the dashboard shows. The page's visible text (index.html) and the string literals of
-// admin.js, crashes.js and listening.js are scanned for the 15 needles of lib/vocab_scan.mjs:
+// The words the dashboard shows. The page's visible text (index.html), the string literals of
+// admin.js, crashes.js and listening.js, and every value of the words catalogs in wwwroot/i18n
+// (with its own reasoned list) are scanned for the 15 needles of lib/vocab_scan.mjs:
 // words that name Octo's inner parts instead of what a person does ("Subsonic client", "heart
 // source", "slskd", "lossless", "quarantine", "dry run", "track", ...), British spellings, and the
 // em dash. What is stripped first (code values, not words people read), the allowed contexts and
@@ -20,7 +21,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { atLeast, visibleText } from './lib/source_text.mjs';
-import { JS_ALLOWED_LITERALS, NEEDLES, NEVER_ALLOWED, scanHtml, scanScript } from './lib/vocab_scan.mjs';
+import { JS_ALLOWED_LITERALS, NEEDLES, NEVER_ALLOWED, needleHits, scanHtml, scanScript } from './lib/vocab_scan.mjs';
 
 const here = rel => new URL(rel, import.meta.url);
 const read = rel => readFileSync(here(rel), 'utf8');
@@ -34,12 +35,48 @@ const MIN_RESTART_LABELS = 4;
 
 const show = hit => `${hit.file}:${hit.line} [${hit.needle}] ${JSON.stringify(hit.text.slice(0, 90))}`;
 
+const CATALOGS = ['shared', 'family', 'player', 'admin'].flatMap(surface => ['en', 'ru'].map(lang => [surface, lang]));
+const SUBSONIC_APPS = 'the Family pages name the apps a person installs by the protocol they speak';
+const CATALOG_ALLOWED = [
+  { file: 'family/en.json', key: 'family.account.login_desc', needle: 'client', reason: SUBSONIC_APPS },
+  { file: 'family/en.json', key: 'family.handover.other_app_line', needle: 'client', reason: SUBSONIC_APPS },
+  { file: 'family/en.json', key: 'family.join.login_use', needle: 'client', reason: SUBSONIC_APPS },
+  { file: 'family/en.json', key: 'family.overview.first_app_desc', needle: 'client', reason: SUBSONIC_APPS },
+];
+
+function catalogValues(surface, lang) {
+  const catalog = JSON.parse(read(`../../i18n/${surface}/${lang}.json`));
+  return [
+    ...Object.entries(catalog.strings),
+    ...Object.entries(catalog.plurals).flatMap(([key, forms]) => Object.entries(forms).map(([form, value]) => [`${key}.${form}`, value])),
+  ];
+}
+
 test('the page and the scripts hold none of the needles outside an allowed context', () => {
   const left = [
     ...scanHtml(indexHtml).filter(hit => !hit.allowed),
     ...SCRIPTS.flatMap(name => scanScript(sources[name], name).hits.filter(hit => !hit.allowed)),
   ];
   assert.deepEqual(left.map(show), []);
+});
+
+test('the words catalogs hold none of the needles outside the reasoned list, and never lossless or an em dash', () => {
+  const left = [];
+  const seen = new Set();
+  for (const [surface, lang] of CATALOGS) {
+    const file = `${surface}/${lang}.json`;
+    for (const [key, value] of catalogValues(surface, lang)) {
+      for (const { needle } of needleHits(value)) {
+        const entry = CATALOG_ALLOWED.find(item => item.file === file && item.key === key && item.needle === needle);
+        if (entry && !NEVER_ALLOWED.has(needle)) seen.add(entry);
+        else left.push(`${file} ${key} [${needle}] ${JSON.stringify(value.slice(0, 90))}`);
+      }
+    }
+  }
+  assert.deepEqual(left, []);
+  assert.deepEqual(CATALOG_ALLOWED.filter(entry => !seen.has(entry)).map(entry => entry.key), [], 'every allowed entry still matches');
+  assert.ok(CATALOG_ALLOWED.every(entry => entry.reason.length > 20 && !NEVER_ALLOWED.has(entry.needle)));
+  atLeast('family catalog values', catalogValues('family', 'en'), 700);
 });
 
 test('the scan reads enough text to mean something', () => {
@@ -207,7 +244,7 @@ test('no page or script uses store badge wording, and Get the apps keeps its App
     '../../family/join.html', '../../family/signin.html',
   ];
   const found = [];
-  for (const file of files) {
+  for (const file of [...files, ...CATALOGS.map(([surface, lang]) => `../../i18n/${surface}/${lang}.json`)]) {
     const text = read(file);
     if (/Get it on F-Droid|Download on the App Store|Add to F-Droid/i.test(text)) found.push(`${file}: badge wording`);
   }
@@ -215,9 +252,9 @@ test('no page or script uses store badge wording, and Get the apps keeps its App
   const apps = read('../../apps.js');
   assert.match(apps, /\{ id: 'iphone', [^\n]*icon: \['apple'\]/);
   assert.match(apps, /\{ id: 'mac', [^\n]*icon: \['apple'\]/);
-  assert.match(apps, /\{ kind: 'get', label: 'Get the iPhone beta', [^\n]*mark: 'testflight' \}/);
+  assert.match(apps, /\{ kind: 'get', label: 'shared\.apps\.iphone_get', [^\n]*mark: 'testflight' \}/);
   assert.match(apps, /testflight: \{ src: '\/brand\/testflight-40\.png', srcset: '\/brand\/testflight-40\.png 2x, \/brand\/testflight-60\.png 3x' \}/);
-  assert.match(apps, /\{ kind: 'get', label: 'Get it for Android', [^\n]*mark: 'fdroid' \}/);
+  assert.match(apps, /\{ kind: 'get', label: 'shared\.apps\.android_get', [^\n]*mark: 'fdroid' \}/);
   assert.match(apps, /\n {4}apple: \{ box: "0 0 24 24", d: "M12\.152 6\.896/);
   assert.match(apps, /\n {4}fdroid: \{ box: "0 0 24 24", d: "M20\.472,10\.081[^\n]*fill: "#1976D2" \}/);
 });

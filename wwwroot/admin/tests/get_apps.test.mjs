@@ -70,8 +70,11 @@ test('the get pills carry the site wording, and only the F-Droid one has an arro
 
 test('Android has no Copy repo button anywhere: its get pill links out to our F-Droid repo', () => {
   const android = apps.data.rows.find(row => row.id === 'android');
-  assert.deepEqual(android.actions.map(action => action.label), ['Get it for Android', 'APK on GitHub']);
-  assert.equal(android.actions[0].sub, 'via our F‑Droid repo');
+  assert.deepEqual(android.actions.map(action => action.label), ['shared.apps.android_get', 'shared.apps.android_apk']);
+  assert.equal(android.actions[0].sub, 'shared.apps.android_get_sub');
+  const words = JSON.parse(readFileSync(new URL('../../i18n/shared/en.json', import.meta.url), 'utf8')).strings;
+  assert.deepEqual(android.actions.map(action => words[action.label]), ['Get it for Android', 'APK on GitHub']);
+  assert.equal(words[android.actions[0].sub], 'via our F‑Droid repo');
   assert.equal(android.actions[0].href, 'https://winters27.github.io/octo/fdroid/');
   for (const root of [apps.tiles(doc), apps.list(doc), apps.deviceList(doc, 'android'), apps.deviceList(doc, 'iphone')]) {
     assert.deepEqual(all(root).filter(node => node.tag === 'button'), [], 'no button in the apps table');
@@ -84,7 +87,7 @@ test('Android has no Copy repo button anywhere: its get pill links out to our F-
 test('the Family join list shows the F-Droid repository address under Android with no copy button', () => {
   const common = readFileSync(new URL('../../family/common.js', import.meta.url), 'utf8');
   const getOcto = common.slice(common.indexOf('F.getOcto = function'), common.indexOf('};', common.indexOf('F.getOcto = function')));
-  assert.match(getOcto, /F\.table\(F\.row\('F-Droid repository', F\.FDROID_REPO\)\)/);
+  assert.match(getOcto, /F\.table\(F\.row\(F\.t\('family\.getocto\.repository'\), F\.FDROID_REPO\)\)/);
   assert.match(getOcto, /apps\.deviceList\(document, here, \{ android: repository \}\)/);
   assert.doesNotMatch(getOcto, /F\.secret|copy|Copy/);
 });

@@ -1,0 +1,17 @@
+{
+  "strings": {
+    "imports.guide.title": "Перенос музыки: {service}",
+    "imports.guide.line": "Откроется сайт TuneMyMusic. Он превратит ваши плейлисты в файл, который читает Octo.",
+    "imports.guide.step_pick": "Нажмите «Давайте начнем», затем выберите {tile}.",
+    "imports.guide.step_sign_in": "Войдите в аккаунт {service} и выберите плейлисты и любимые треки для переноса.",
+    "imports.guide.step_export": "Выберите «Экспорт в файл», затем формат CSV и нажмите «Экспорт».",
+    "imports.guide.step_save": "Сохраните файл и вернитесь в Octo.",
+    "imports.guide.back_android": "В Octo нажмите «Открыть скачанный файл». Откроется папка загрузок.",
+    "imports.guide.back_ios": "В Octo нажмите «Открыть скачанный файл» и найдите его в недавних или в загрузках.",
+    "imports.guide.back_desktop": "В Octo нажмите «Открыть скачанный файл» или перетащите файл на эту страницу.",
+    "imports.guide.back_web": "Потом загрузите файл ниже.",
+    "imports.guide.open": "Открыть TuneMyMusic",
+    "imports.guide.not_now": "Не сейчас"
+  },
+  "plurals": {}
+}

@@ -267,7 +267,9 @@ test('turning Family on shows the server\'s sentence, or the fixed one, in the r
 test('the Family page points at Music server for the outside address', () => {
   assert.match(familyJs, /var OUTSIDE_ADDRESS = '\/admin\/#subsonic\/public-address';/);
   assert.doesNotMatch(familyJs, /STATUS_ADDRESS|Status page|#status\/public-address/);
-  assert.equal(familyJs.split('Set it on Music server').length - 1, 3);
-  assert.equal(familyJs.split('Change it on Music server').length - 1, 1);
+  const words = JSON.parse(fs.readFileSync(path.join(here, '..', '..', 'i18n', 'family', 'en.json'), 'utf8')).strings;
+  const uses = text => Object.keys(words).filter(key => words[key] === text).reduce((n, key) => n + familyJs.split(`'${key}'`).length - 1, 0);
+  assert.equal(uses('Set it on Music server'), 3);
+  assert.equal(uses('Change it on Music server'), 1);
   assert.equal(familyJs.split('href: dashboardLink(OUTSIDE_ADDRESS)').length - 1, 4);
 });

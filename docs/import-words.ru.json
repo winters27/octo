@@ -1,0 +1,89 @@
+{
+  "strings": {
+    "imports.state.have.streaming": "На этом сервере",
+    "imports.state.have.not_streaming": "На этом сервере",
+    "imports.state.missing.streaming": "Из сети",
+    "imports.state.missing.not_streaming": "Пока нет на этом сервере",
+    "imports.state.queued.streaming": "Готовим копию",
+    "imports.state.queued.not_streaming": "Готовим копию",
+    "imports.state.downloading.streaming": "Готовим копию",
+    "imports.state.downloading.not_streaming": "Готовим копию",
+    "imports.state.done.streaming": "Хранится на сервере",
+    "imports.state.done.not_streaming": "Хранится на сервере",
+    "imports.state.not_found.streaming": "Из сети",
+    "imports.state.not_found.not_streaming": "Копия не найдена",
+    "imports.state.skipped.streaming": "Пропущен",
+    "imports.state.skipped.not_streaming": "Пропущен",
+    "imports.count.separator": " · ",
+    "imports.count.all": "Все на этом сервере: {total}",
+    "imports.count.streaming": "На этом сервере: {onServer}",
+    "imports.count.web": "Из сети: {web}",
+    "imports.count.not_streaming": "На этом сервере: {onServer} из {total}",
+    "imports.count.not_here": "Пока нет на сервере: {notHere}",
+    "imports.count.keeping": "Готовим копии: {keeping}",
+    "imports.count.no_copy": "Копия не найдена: {notFound}",
+    "imports.keep.title": "Хранить копии здесь",
+    "imports.keep.pick_lists": "Выбрать плейлисты",
+    "imports.keep.ask": "Запросить разрешение: {approver}",
+    "imports.keep.stop": "Перестать хранить",
+    "imports.keep.pause": "Пауза",
+    "imports.keep.resume": "Продолжить",
+    "imports.keep.own_no_limit": "Копии попадут в ваше хранилище.",
+    "imports.keep.shared": "Копии попадут в медиатеку семьи, и их сможет слушать вся семья.",
+    "imports.keep.full": "Ваше хранилище заполнено ({used} из {limit}). Попросите больше места. Решает: {owner}.",
+    "imports.keep.approval": "Хранить копии можно только с разрешения. Решает: {approver}. Попросите, и Octo начнет сразу после одобрения.",
+    "imports.keep.asked": "Запрос отправлен {date}. Решает: {approver}. Octo начнет сразу после одобрения.",
+    "imports.keep.progress": "Осталось сохранить: {saving}",
+    "imports.keep.progress_eta": "осталось минимум {eta}",
+    "imports.keep.done": "Готово. На этом сервере: {onServer}, копия не найдена: {noCopy}.",
+    "imports.keep.done_all": "Готово. На этом сервере: {onServer}.",
+    "imports.keep.stream_only": "Этот сервер играет треки из сети и не хранит копии.",
+    "imports.keep.keeping_off": "Хранение копий на этом сервере выключено, поэтому треки играют только из сети.",
+    "imports.keep.keeping_off_ask": "Попросите включить. Решает: {owner}.",
+    "imports.keep.keeping_off_no_web": "Хранение копий на этом сервере выключено.",
+    "imports.keep.sent": "Ваши плейлисты уже здесь и играют из сети. Хранение копий одобряет: {approver}.",
+    "imports.keep.sent_no_web": "Ваши плейлисты уже здесь. Хранение копий одобряет: {approver}.",
+    "imports.switch.stream": "Слушать из сети",
+    "imports.switch.keep": "Хранить на сервере копии треков, которых здесь нет",
+    "imports.result.line": "На этом сервере: {a}. Остальные ({b}) играют из сети в более низком качестве, пока копия не сохранена.",
+    "imports.note.kid": "Треки из сети нельзя проверить на нецензурные слова, поэтому они не играют в аккаунтах с режимом «Только чистые треки»."
+  },
+  "plurals": {
+    "imports.keep.keep_all": {
+      "one": "Хранить все ({count})",
+      "few": "Хранить все ({count})",
+      "many": "Хранить все ({count})",
+      "other": "Хранить все ({count})"
+    },
+    "imports.keep.own": {
+      "one": "Копии попадут в ваше хранилище (занято {used}, всего {limit}), там хватит места еще примерно на {count} трек. Octo остановится, когда место закончится.",
+      "few": "Копии попадут в ваше хранилище (занято {used}, всего {limit}), там хватит места еще примерно на {count} трека. Octo остановится, когда место закончится.",
+      "many": "Копии попадут в ваше хранилище (занято {used}, всего {limit}), там хватит места еще примерно на {count} треков. Octo остановится, когда место закончится.",
+      "other": "Копии попадут в ваше хранилище (занято {used}, всего {limit}), там хватит места еще примерно на {count} трека. Octo остановится, когда место закончится."
+    },
+    "imports.keep.eta": {
+      "one": "Octo сохраняет до {count} трека в час, поэтому на это уйдет минимум {eta}. Слушать можно уже сейчас.",
+      "few": "Octo сохраняет до {count} треков в час, поэтому на это уйдет минимум {eta}. Слушать можно уже сейчас.",
+      "many": "Octo сохраняет до {count} треков в час, поэтому на это уйдет минимум {eta}. Слушать можно уже сейчас.",
+      "other": "Octo сохраняет до {count} трека в час, поэтому на это уйдет минимум {eta}. Слушать можно уже сейчас."
+    },
+    "imports.time.hours": {
+      "one": "{count} час",
+      "few": "{count} часа",
+      "many": "{count} часов",
+      "other": "{count} часа"
+    },
+    "imports.time.days": {
+      "one": "{count} день",
+      "few": "{count} дня",
+      "many": "{count} дней",
+      "other": "{count} дня"
+    },
+    "imports.result.title": {
+      "one": "Ваш {count} трек уже здесь",
+      "few": "Ваши {count} трека уже здесь",
+      "many": "Ваши {count} треков уже здесь",
+      "other": "Ваши {count} трека уже здесь"
+    }
+  }
+}

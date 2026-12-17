@@ -9,6 +9,8 @@ docs/library-health-words.json text eol=lf
 # The words for bringing music and the service marks are pinned by sha256 here and in the apps.
 docs/import-guide.json text eol=lf
 docs/import-words.json text eol=lf
+docs/import-guide.ru.json text eol=lf
+docs/import-words.ru.json text eol=lf
 scripts/admin-icons/brands/svc-*.svg text eol=lf
 # The shared scrub cases are the same bytes on every checkout (the apps repo pins them by sha256).
 crates/octo-core/src/common/details_scrub/*.txt text eol=lf

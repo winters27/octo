@@ -16,6 +16,7 @@
   var root = document.getElementById('join');
 
   var STEPS = 3;
+  var redraw = null;
 
   function params() {
     return new URLSearchParams(location.hash.replace(/^#/, ''));
@@ -34,7 +35,7 @@
   function progress(step) {
     var bars = [];
     for (var n = 1; n <= STEPS; n++) bars.push(el('li', { class: n <= step ? 'on' : null, 'aria-current': n === step ? 'step' : null }));
-    return el('ol', { class: 'hz-steps', role: 'img', 'aria-label': 'Step ' + step + ' of ' + STEPS }, bars);
+    return el('ol', { class: 'hz-steps', role: 'img', 'aria-label': F.t('family.join.step', { step: step, steps: STEPS }) }, bars);
   }
 
   function go(words, href) {
@@ -54,21 +55,22 @@
 
   // ── Step 1: your name and password ───────────────────────────────────────────────────
   function renderInvite(token) {
+    redraw = function () { renderInvite(token); };
     var name = el('input', { id: 'name', autocomplete: 'name' });
     var pass = el('input', { id: 'password', type: 'password', autocomplete: 'new-password', minlength: 8, required: true });
     var again = el('input', { id: 'password-again', type: 'password', autocomplete: 'new-password', minlength: 8, required: true });
     var error = el('p', { class: 'hz-error', role: 'alert' });
-    var button = el('button', { class: 'hz-go', type: 'submit' }, 'Continue');
+    var button = el('button', { class: 'hz-go', type: 'submit' }, F.t('family.join.continue'));
     var form = el('form', { class: 'hz-form', onsubmit: async function (e) {
       e.preventDefault();
       sign.say(error, '');
       if (pass.value !== again.value) {
         again.value = '';
-        sign.say(error, 'Not the same. Type it again.', again);
+        sign.say(error, F.t('family.join.not_same'), again);
         again.focus();
         return;
       }
-      sign.busy(form, button, 'Setting up');
+      sign.busy(form, button, F.t('family.join.setting_up'));
       var reply = await F.api('POST', '/join', { token: token, password: pass.value, displayName: name.value.trim() || null });
       sign.busy(form, button, '');
       if (!reply.ok) {
@@ -80,75 +82,78 @@
       renderLogin(name.value.trim() || reply.data.username);
     } },
     el('div', { class: 'hz-fields hz-group' },
-      F.fieldRow('The name your family sees', 'name', name),
-      F.fieldRow('Choose a password', 'lock', pass),
-      F.fieldRow('Type it again', 'again', again)),
+      F.fieldRow(F.t('family.join.name_label'), 'name', name),
+      F.fieldRow(F.t('family.join.password_label'), 'lock', pass),
+      F.fieldRow(F.t('family.join.again_label'), 'again', again)),
     F.strengthHint(pass, 'hz-hint'),
     error,
     button);
     show([
       progress(1),
-      heading('Welcome to Octo', 'You’re invited to listen at ' + location.host + '. Choose your name and a password.'),
+      heading(F.t('family.join.welcome'), F.t('family.join.invited', { host: location.host })),
       form,
-      el('p', { class: 'hz-help' }, 'Your username and this password are your login for Octo and any other music app.')
+      el('p', { class: 'hz-help' }, F.t('family.join.login_help'))
     ]);
   }
 
   // ── Step 2: your login ───────────────────────────────────────────────────────────────
   async function renderLogin(name) {
-    var title = 'You’re in, ' + name;
+    redraw = function () { renderLogin(name); };
+    var title = F.t('family.join.in', { name: name });
     show([
       progress(2),
-      heading(title, 'Getting your login ready.'),
-      el('section', { class: 'fam-page-skel hz-wide', 'aria-busy': 'true', 'aria-label': 'Loading' },
+      heading(title, F.t('family.join.login_getting')),
+      el('section', { class: 'fam-page-skel hz-wide', 'aria-busy': 'true', 'aria-label': F.t('family.join.loading') },
         el('span', { class: 'fam-skel fam-skel-card' }))
     ], true);
     var reply = await F.api('GET', '/me/login');
     if (!reply.ok) {
       show([
         progress(2),
-        heading(title, 'Your login is on your Family page.'),
-        go('Open my Family page', '/family/#/account')
+        heading(title, F.t('family.join.login_on_page')),
+        go(F.t('family.join.open_my_page'), '/family/#/account')
       ]);
       return;
     }
     show([
       progress(2),
-      heading(title, 'Use this login in Octo or any Subsonic app, on as many devices as you like.'),
+      heading(title, F.t('family.join.login_use')),
       el('div', { class: 'hz-wide' },
         card(
-          el('h2', { class: 'info-card-title' }, 'Your login'),
-          el('div', { class: 'fam-gap' }, F.loginCard(reply.data, { passwordWords: 'The one you just chose' }))),
-        card(el('h2', { class: 'info-card-title' }, 'Get Octo'), el('div', { class: 'fam-gap' }, F.getOcto()))),
-      el('button', { class: 'hz-go hz-solo', type: 'button', onclick: function () { renderDone(name); } }, 'Done'),
-      el('p', { class: 'hz-help' }, 'Your login, devices and audio quality are always on ', el('a', { href: '/family/#/account' }, 'your Family page'), '.')
+          el('h2', { class: 'info-card-title' }, F.t('family.join.login_title')),
+          el('div', { class: 'fam-gap' }, F.loginCard(reply.data, { passwordWords: F.t('family.join.password_just_chosen') }))),
+        card(el('h2', { class: 'info-card-title' }, F.t('family.join.get_octo')), el('div', { class: 'fam-gap' }, F.getOcto()))),
+      el('button', { class: 'hz-go hz-solo', type: 'button', onclick: function () { renderDone(name); } }, F.t('family.join.done')),
+      el('p', { class: 'hz-help' }, F.around('family.join.always_on', 'link', el('a', { href: '/family/#/account' }, F.t('family.join.your_page'))))
     ], true);
   }
 
   // ── Step 3: done ─────────────────────────────────────────────────────────────────────
   async function renderDone(name) {
+    redraw = function () { renderDone(name); };
     var replies = await Promise.all([F.api('GET', '/session'), F.api('GET', '/me')]);
     var session = replies[0].ok ? replies[0].data : {};
     var me = replies[1].ok ? replies[1].data : {};
     if (session.importPlaylists === true && !(me.listsImported > 0)) {
       show([
         progress(3),
-        heading('You’re all set', 'Welcome, ' + name + '. Next, bring your music over from Apple Music, Spotify and more.'),
-        go('Bring my music', '/family/#/import'),
-        el('p', { class: 'hz-help' }, el('a', { href: '/family/' }, 'Open my Family page'))
+        heading(F.t('family.join.all_set'), F.t('family.join.welcome_bring', { name: name })),
+        go(F.t('family.join.bring'), '/family/#/import'),
+        el('p', { class: 'hz-help' }, el('a', { href: '/family/' }, F.t('family.join.open_my_page')))
       ]);
       return;
     }
     show([
       progress(3),
-      heading('You’re all set', 'Welcome, ' + name + '. Your music is ready on every app you sign in to.'),
-      go('Open my Family page', '/family/'),
-      el('p', { class: 'hz-help' }, 'Heart songs in your app to save them. Your login, devices, plan and audio quality are on your Family page.')
+      heading(F.t('family.join.all_set'), F.t('family.join.welcome_ready', { name: name })),
+      go(F.t('family.join.open_my_page'), '/family/'),
+      el('p', { class: 'hz-help' }, F.t('family.join.heart_help'))
     ]);
   }
 
   // ── Start ────────────────────────────────────────────────────────────────────────────
   function start() {
+    redraw = start;
     var p = params();
     var invite = p.get('invite');
     if (invite) return renderInvite(invite);
@@ -161,17 +166,24 @@
     }
     if (p.get('c')) {
       show([
-        heading('This link no longer works', 'Family codes are gone: everyone has one login now. Sign in on any app with the server, your username and your password.'),
-        go('Open the Family page', '/family/')
+        heading(F.t('family.join.gone_title'), F.t('family.join.gone_line')),
+        go(F.t('family.join.open_page'), '/family/')
       ]);
       return;
     }
     show([
-      heading('This link isn’t complete', 'Ask for a new link, or sign in on the Family page.'),
-      go('Open the Family page', '/family/')
+      heading(F.t('family.join.incomplete_title'), F.t('family.join.incomplete_line')),
+      go(F.t('family.join.open_page'), '/family/')
     ]);
   }
 
-  window.addEventListener('hashchange', start);
-  start();
+  function speak() {
+    F.speakPage(F.t('family.join.page_title'));
+    if (redraw) return redraw();
+    F.pageGlobe();
+    window.addEventListener('hashchange', start);
+    start();
+  }
+
+  window.OctoI18n.start({ render: speak });
 })();
