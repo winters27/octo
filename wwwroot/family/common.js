@@ -313,11 +313,13 @@
     if (!sheet.hasAttribute('data-watched')) {
       sheet.setAttribute('data-watched', '');
       sheet.addEventListener('close', onSheetClose);
+      sheet.addEventListener('cancel', function (e) { if (sheet.getAttribute('data-busy') === '1') e.preventDefault(); });
       // A click on the backdrop (the dialog itself, outside its frame) closes it.
-      sheet.addEventListener('click', function (e) { if (e.target === sheet) F.closeSheet(); });
+      sheet.addEventListener('click', function (e) { if (e.target === sheet && sheet.getAttribute('data-busy') !== '1') F.closeSheet(); });
     }
     runCleanups();
     F.clear(sheet);
+    sheet.removeAttribute('data-busy');
     sheet.className = 'fam-sheet ' + (kind || '');
     sheet.removeAttribute('aria-describedby');
     return sheet;
@@ -410,9 +412,18 @@
     return parts;
   };
 
+  F.setSheetBusy = function (busy) {
+    var sheet = document.getElementById('sheet');
+    if (!sheet) return;
+    if (busy) sheet.setAttribute('data-busy', '1');
+    else sheet.removeAttribute('data-busy');
+    var x = sheet.querySelector ? sheet.querySelector('.fam-close') : null;
+    if (x) x.disabled = !!busy;
+  };
+
   F.closeSheet = function () {
     var sheet = document.getElementById('sheet');
-    if (sheet && sheet.open) sheet.close();
+    if (sheet && sheet.open && sheet.getAttribute('data-busy') !== '1') sheet.close();
   };
 
   // A person's initial on a round tile.

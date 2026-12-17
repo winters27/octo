@@ -1091,8 +1091,9 @@
     };
     var buttons = state.kind === 'ready' ? [button('keep', state.keepAll, 'btn-primary'), button('pick', F.t(w.pickLists), 'btn-ghost')]
       : state.kind === 'approval' ? [button('keep', state.ask, 'btn-primary')]
-        : state.kind === 'progress' ? [button(state.paused ? 'resume' : 'pause', F.t(state.paused ? w.resume : w.pause), ''), button('stop', F.t(w.stop), 'btn-ghost')]
-          : [];
+        : state.kind === 'asked' ? [button('stop', F.t(w.stop), 'btn-ghost')]
+          : state.kind === 'progress' ? [button(state.paused ? 'resume' : 'pause', F.t(state.paused ? w.resume : w.pause), ''), button('stop', F.t(w.stop), 'btn-ghost')]
+            : [];
     var pct = state.of > 0 ? Math.round((state.done / state.of) * 100) : 0;
     var node = card(F.t(w.title), null, null,
       el('p', { class: 'imp-keep-line', role: 'status' }, state.line),
@@ -1139,12 +1140,29 @@
     var notice = el('p', { class: 'notice', role: 'status', hidden: true });
     var keepSlot = el('div', { class: 'imp-keep-slot' });
 
+    var pollTimer = null;
+    function needsPoll() {
+      var t = data.totals || {};
+      var tr = data.trickle || {};
+      return (t.saving || 0) > 0 || (tr.queued || 0) > 0 || (tr.downloading || 0) > 0;
+    }
+    function schedulePoll() {
+      if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+      if (!needsPoll() || !main.isConnected) return;
+      pollTimer = setTimeout(async function () {
+        pollTimer = null;
+        if (!main.isConnected) return;
+        await reload();
+      }, 3000);
+    }
+
     async function reload() {
       var again = await api('GET', '/me/imports');
       if (!again.ok) return;
       data = again.data;
       drawKeep();
       drawLists(data.lists || []);
+      schedulePoll();
     }
 
     async function added(answer) {
@@ -1230,7 +1248,7 @@
           el('span', { class: 'fam-row-ico', 'aria-hidden': 'true' }, F.icon('playlist')),
           el('div', { class: 'fam-row-main' },
             el('div', { class: 'fam-row-title' }, list.name),
-            el('div', { class: 'fam-row-meta' }, countsLine(cleanOnly(me) ? Object.assign({}, list, { streamWithoutDownloading: false }) : list))),
+            el('div', { class: 'fam-row-meta' }, countsLine((cleanOnly(me) || me.outsideMusic === 'Off') ? Object.assign({}, list, { streamWithoutDownloading: false }) : list))),
           listSwitches(list)));
       });
     }
@@ -1283,6 +1301,7 @@
           paste)),
       listsCard
     ]);
+    schedulePoll();
   }
 
   function askSheet(song) {
@@ -1543,15 +1562,23 @@
     var cancel = el('button', { class: 'btn btn-ghost', type: 'button', onclick: F.closeSheet }, F.t('family.leave.cancel'));
     var button = el('button', { class: 'btn btn-primary btn-destructive', type: 'submit', form: 'leave-family', disabled: true }, F.t('family.leave.title'));
     var matches = function () { return confirmInput.value.trim().toLowerCase() === String(me.username).toLowerCase(); };
-    confirmInput.addEventListener('input', function () { button.disabled = !matches(); });
+    confirmInput.addEventListener('input', function () {
+      error.textContent = '';
+      button.textContent = F.t('family.leave.title');
+      button.disabled = !matches();
+    });
     var form = el('form', { class: 'fam-form', id: 'leave-family', onsubmit: async function (e) {
       e.preventDefault();
       if (!matches()) return;
       error.textContent = '';
       button.disabled = true;
       cancel.disabled = true;
+      confirmInput.disabled = true;
+      if (F.setSheetBusy) F.setSheetBusy(true);
       var r = await api('POST', '/me/leave', { confirm: confirmInput.value.trim() });
+      if (F.setSheetBusy) F.setSheetBusy(false);
       cancel.disabled = false;
+      confirmInput.disabled = false;
       if (r.status === 204 || r.status === 202 || r.status === 401 || (r.data && r.data.code === 'not_member')) {
         F.closeSheet();
         session = null;
@@ -1559,11 +1586,12 @@
         renderSignIn(F.t('family.leave.left', { host: location.host }));
         return;
       }
-      button.disabled = false;
-      var refused = r.status === 503 ? F.t('family.leave.unfinished') : F.errorOf(r);
+      button.disabled = !matches();
+      var serverDown = r.status >= 500;
+      var refused = serverDown ? F.t('family.leave.unfinished') : F.errorOf(r);
       if (!stillOpen(sheet, form)) return F.toast(refused, true);
       error.textContent = refused;
-      if (r.status === 503) button.textContent = F.t('family.leave.try_again');
+      if (serverDown) button.textContent = F.t('family.leave.try_again');
     } },
     el('ul', { class: 'fam-lines' },
       el('li', null, F.t('family.leave.desc')),
@@ -2231,7 +2259,12 @@
     var confirmInput = el('input', { class: 'set-input', id: 'confirm-name', autocapitalize: 'none', spellcheck: 'false', autocomplete: 'off' });
     var error = el('p', { class: 'field-error', role: 'alert' });
     var button = el('button', { class: 'btn btn-primary btn-destructive', type: 'submit', form: 'remove-member', disabled: true }, F.t('family.remove.button', { name: m.displayName }));
-    confirmInput.addEventListener('input', function () { button.disabled = confirmInput.value.trim().toLowerCase() !== m.username.toLowerCase(); });
+    var matches = function () { return confirmInput.value.trim().toLowerCase() === m.username.toLowerCase(); };
+    confirmInput.addEventListener('input', function () {
+      error.textContent = '';
+      button.textContent = F.t('family.remove.button', { name: m.displayName });
+      button.disabled = !matches();
+    });
     var choices = [
       ['keep', F.t('family.remove.keep'), F.t('family.remove.keep_help')],
       ['promote', F.t('family.remove.promote'), F.t('family.remove.promote_help')],
@@ -2241,16 +2274,25 @@
     var cancel = el('button', { class: 'btn btn-ghost', type: 'button', onclick: F.closeSheet }, F.t('family.add.cancel'));
     var form = el('form', { class: 'fam-form', id: 'remove-member', onsubmit: async function (e) {
       e.preventDefault();
+      if (!matches()) return;
+      error.textContent = '';
       button.disabled = true;
       cancel.disabled = true;
+      confirmInput.disabled = true;
+      keepAccount.input.disabled = true;
+      if (F.setSheetBusy) F.setSheetBusy(true);
       var r = await api('DELETE', '/members/' + encodeURIComponent(m.username), { confirm: confirmInput.value.trim(), files: files, keepAccount: keepAccount.input.checked });
-      button.disabled = false;
+      if (F.setSheetBusy) F.setSheetBusy(false);
       cancel.disabled = false;
-      var refused = r.status === 503 ? F.t('family.remove.busy') : !r.ok && r.status !== 404 ? F.errorOf(r) : '';
+      confirmInput.disabled = false;
+      keepAccount.input.disabled = false;
+      button.disabled = !matches();
+      var serverDown = r.status >= 500;
+      var refused = serverDown ? F.t('family.remove.busy') : !r.ok && r.status !== 404 ? F.errorOf(r) : '';
       if (refused && !stillOpen(sheet, form)) return F.toast(refused, true);
       if (refused) {
         error.textContent = refused;
-        if (r.status === 503) button.textContent = F.t('family.remove.try_again');
+        if (serverDown) button.textContent = F.t('family.remove.try_again');
         return;
       }
       if (stillOpen(sheet, form)) F.closeSheet();

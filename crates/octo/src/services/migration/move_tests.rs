@@ -166,6 +166,25 @@ impl Kit {
         written
     }
 
+    fn age_the_music(&self) {
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let mut folders = vec![self.music(), self.dir.path().join("music2")];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).expect("a music folder") {
+                let path = entry.expect("an entry").path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&path)
+                        .and_then(|file| file.set_modified(long_ago))
+                        .expect("an older song");
+                }
+            }
+        }
+    }
+
     async fn start_the_library(&mut self) {
         let library = self.state.own_library.clone();
         let stop = self.stop.clone();
@@ -190,6 +209,20 @@ impl Kit {
             .read(move |conn| Ok(rows_of(conn, sql)))
             .await
             .expect("read")
+    }
+
+    async fn second_library_scanned(&self) {
+        let second = self
+            .state
+            .own_library
+            .member_state(2)
+            .expect("the second library runs");
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            second.wait_for(|state| state.pass.is_none() && state.last_pass.is_some()),
+        )
+        .await
+        .expect("the second library's first scan");
     }
 
     async fn wait_for_second_library(&self, songs: usize) {
@@ -1304,8 +1337,11 @@ async fn songs_without_a_match_are_listed_after_the_first_scan() {
 async fn a_scan_that_stops_unfinished_does_not_leave_a_move_looking_forever() {
     let mut kit = Kit::new("0.65.0");
     kit.put_the_music_there();
+    kit.age_the_music();
     kit.run().await;
     kit.start_the_library().await;
+    kit.reconcile().await;
+    kit.second_library_scanned().await;
     kit.reconcile().await;
 
     let state = kit.state.own_library.state();

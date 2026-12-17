@@ -43,6 +43,10 @@ pub(super) fn is_reconcile_ready(snap: &LibraryState) -> bool {
         && (snap.last_pass.is_some() || snap.counts.present > 0)
 }
 
+fn ready_throughout(own_library: &OwnLibraryService, began: &LibraryState) -> bool {
+    is_reconcile_ready(began) && own_library.state().get().generation == began.generation
+}
+
 async fn run_reconcile_pass(
     own: &Arc<OwnLibraryService>,
     accounts: &AccountService,
@@ -123,7 +127,7 @@ pub async fn drive_migration_reconciler_loop(
     if own_library.live_store().is_some()
         && is_reconcile_ready(&initial_snap)
         && run_reconcile_pass(&own_library, &accounts, &user_data).await
-        && is_reconcile_ready(&own_library.state().get())
+        && ready_throughout(&own_library, &initial_snap)
     {
         last_watermark = Some(state_watermark(&initial_snap));
     }
@@ -196,9 +200,8 @@ pub async fn drive_migration_reconciler_loop(
         }
 
         let succeeded = run_reconcile_pass(&own_library, &accounts, &user_data).await;
-        let quiet = is_reconcile_ready(&own_library.state().get());
         if succeeded
-            && quiet
+            && ready_throughout(&own_library, &current)
             && let ReconcilerWake::State(wm) = wake
         {
             last_watermark = Some(wm);
