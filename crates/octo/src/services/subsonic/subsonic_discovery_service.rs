@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,7 +32,8 @@ const MAX_CONCURRENCY: usize = 96;
 /// a non-Subsonic host returns 404/HTML. The envelope also carries the server `type` and
 /// `serverVersion` for display.
 ///
-/// Scope is the host's own /24 on a small set of well-known ports, run concurrently with short
+/// Scope is the host's own private-network /24s (never a public address) on a small set of
+/// well-known ports, run concurrently with short
 /// timeouts, so a full sweep takes a few seconds. Only works where Octo can see the real LAN
 /// (host networking or an LXC); in a Docker bridge network it only sees the internal subnet
 /// and will typically find nothing.
@@ -169,33 +170,45 @@ fn own_addresses() -> Vec<String> {
         .collect()
 }
 
-/// The host's own /24 address list (network+1 .. network+254), across every up, non-loopback
-/// IPv4 interface. Capped at /24 so the sweep is bounded even when the real subnet is larger.
+/// The /24 address lists (network+1 .. network+254) of every up, non-loopback IPv4 interface
+/// that sits on a private home or container network. Capped at /24 so the sweep is bounded even
+/// when the real subnet is larger.
 fn build_targets() -> Vec<String> {
     let Ok(interfaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
     };
+    let addresses: Vec<Ipv4Addr> = interfaces
+        .into_iter()
+        .filter(|i| i.is_oper_up() && !i.is_loopback())
+        .filter_map(|i| match i.ip() {
+            IpAddr::V4(a) => Some(a),
+            IpAddr::V6(_) => None,
+        })
+        .collect();
+    sweep_targets(&addresses)
+}
+
+/// Only RFC 1918 networks (10/8, 172.16/12 which holds Docker's bridges, 192.168/16) are ever
+/// swept. A public address (a VPS or cloud box) or a carrier-grade NAT one would make the sweep
+/// probe a hosting provider's other customers, so those interfaces are left alone.
+fn is_sweepable(address: Ipv4Addr) -> bool {
+    address.is_private()
+}
+
+fn sweep_targets(addresses: &[Ipv4Addr]) -> Vec<String> {
     let mut ips: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
-    for interface in interfaces {
-        if !interface.is_oper_up() || interface.is_loopback() {
-            continue;
-        }
-        let IpAddr::V4(address) = interface.ip() else {
-            continue;
-        };
+    for address in addresses.iter().copied() {
         let [a, b, c, _] = address.octets();
-        // Skip link-local 169.254.x.x and anything that isn't a normal LAN.
-        if a == 169 && b == 254 {
+        if !is_sweepable(address) {
+            info!("Server discovery: not sweeping {a}.{b}.{c}.0/24, it is not a private network.");
             continue;
         }
-        // Enumerate the /24 containing this address (a.b.c.x, 1..254).
-        for host in 1..=254 {
-            let ip = format!("{a}.{b}.{c}.{host}");
-            if seen.insert(ip.clone()) {
-                ips.push(ip);
-            }
+        if !seen.insert((a, b, c)) {
+            continue;
         }
+        info!("Server discovery: sweeping {a}.{b}.{c}.0/24.");
+        ips.extend((1..=254).map(|host| format!("{a}.{b}.{c}.{host}")));
     }
     ips
 }
@@ -256,6 +269,42 @@ mod tests {
     #[test]
     fn the_sweep_skips_loopback() {
         assert!(build_targets().iter().all(|ip| !ip.starts_with("127.")));
+    }
+
+    fn v4(text: &str) -> Ipv4Addr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn the_live_sweep_never_leaves_private_networks() {
+        assert!(build_targets().iter().all(|ip| is_sweepable(v4(ip))));
+    }
+
+    #[test]
+    fn a_public_address_is_never_swept() {
+        for public in ["199.127.62.17", "8.8.8.8", "100.64.3.4", "100.127.255.1", "169.254.10.2", "172.32.0.5", "192.169.1.1", "11.0.0.1"] {
+            assert!(sweep_targets(&[v4(public)]).is_empty(), "{public} was swept");
+        }
+    }
+
+    #[test]
+    fn home_and_container_networks_are_swept_whole() {
+        for (private, first, last) in [
+            ("192.168.50.134", "192.168.50.1", "192.168.50.254"),
+            ("10.0.0.7", "10.0.0.1", "10.0.0.254"),
+            ("172.17.0.2", "172.17.0.1", "172.17.0.254"),
+            ("172.31.9.9", "172.31.9.1", "172.31.9.254"),
+        ] {
+            let ips = sweep_targets(&[v4(private)]);
+            assert_eq!((ips.len(), ips[0].as_str(), ips[253].as_str()), (254, first, last), "{private}");
+        }
+    }
+
+    #[test]
+    fn a_vps_with_a_docker_bridge_sweeps_only_the_bridge() {
+        let ips = sweep_targets(&[v4("199.127.62.17"), v4("172.18.0.1"), v4("172.18.0.9")]);
+        assert_eq!(ips.len(), 254);
+        assert!(ips.iter().all(|ip| ip.starts_with("172.18.0.")));
     }
 
     #[tokio::test]
