@@ -277,12 +277,21 @@ mod tests {
 
     #[test]
     fn the_live_sweep_never_leaves_private_networks() {
-        assert!(build_targets().iter().all(|ip| is_sweepable(v4(ip))));
+        assert!(build_targets().iter().all(|ip| v4(ip).is_private()));
     }
 
     #[test]
     fn a_public_address_is_never_swept() {
-        for public in ["199.127.62.17", "8.8.8.8", "100.64.3.4", "100.127.255.1", "169.254.10.2", "172.32.0.5", "192.169.1.1", "11.0.0.1"] {
+        for public in [
+            "199.127.62.17",
+            "8.8.8.8",
+            "100.64.3.4",
+            "100.127.255.1",
+            "169.254.10.2",
+            "172.32.0.5",
+            "192.169.1.1",
+            "11.0.0.1",
+        ] {
             assert!(sweep_targets(&[v4(public)]).is_empty(), "{public} was swept");
         }
     }
@@ -296,7 +305,11 @@ mod tests {
             ("172.31.9.9", "172.31.9.1", "172.31.9.254"),
         ] {
             let ips = sweep_targets(&[v4(private)]);
-            assert_eq!((ips.len(), ips[0].as_str(), ips[253].as_str()), (254, first, last), "{private}");
+            assert_eq!(
+                (ips.len(), ips[0].as_str(), ips[253].as_str()),
+                (254, first, last),
+                "{private}"
+            );
         }
     }
 
