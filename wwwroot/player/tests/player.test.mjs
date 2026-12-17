@@ -5962,3 +5962,100 @@ test('T-W1g: modal-fix class cleanup within 190ms, #imm-more radio visibility, #
   assert.equal(trackMenu.hidden, true);
   assert.equal(fakeRowBtn.focusedCount, 1);
 });
+
+test('external track HTTP 429 reports Retry-After wait without firing a forceFallback reload', async () => {
+  const makeAudio = () => {
+    const listeners = new Map();
+    return {
+      src: '',
+      currentTime: 0,
+      duration: 0,
+      volume: 1,
+      muted: false,
+      paused: true,
+      readyState: 0,
+      playbackRate: 1,
+      preservesPitch: true,
+      error: null,
+      play() { this.paused = false; return Promise.resolve(); },
+      pause() { this.paused = true; },
+      load() {},
+      removeAttribute(attr) { if (attr === 'src') this.src = ''; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+      emit(type) { for (const fn of listeners.get(type) || []) fn(); },
+    };
+  };
+
+  const deck = makeAudio();
+  const streamCalls = [];
+  const errors = [];
+  const probeCalls = [];
+  const client = {
+    isSignedIn: () => true,
+    getQuality: () => ({ key: 'original', shortLabel: 'Original', format: 'raw', maxBitRate: 0 }),
+    streamUrl: (id, opts) => {
+      streamCalls.push({ id, forceFallback: !!opts?.forceFallback });
+      return `/rest/stream?id=${id}${opts?.forceFallback ? '&format=mp3' : ''}`;
+    },
+    coverArtUrl: id => `/rest/getCoverArt?id=${id}`,
+    savePlayQueueByIndex: () => Promise.resolve(),
+    scrobble: () => Promise.resolve(),
+  };
+
+  let probeResponse = {
+    ok: false,
+    status: 429,
+    headers: { get: name => (name.toLowerCase() === 'retry-after' ? '120' : null) },
+  };
+  const eng = Eng.createEngine({
+    audio: deck,
+    client,
+    onError: msg => errors.push(msg),
+    fetchImpl: async (url, init) => {
+      probeCalls.push({ url, method: init?.method });
+      return probeResponse;
+    },
+  });
+
+  eng.playTracks([{ id: 'ext-chart-1', title: 'Chart Hit', duration: 200, isExternal: true }], 0);
+  assert.equal(streamCalls.length, 1);
+
+  deck.error = { code: 4 };
+  deck.emit('error');
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(probeCalls.length, 1);
+  assert.equal(probeCalls[0].method, 'HEAD');
+  assert.equal(streamCalls.length, 1, '429 must not trigger forceFallback reload');
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /rate-limiting/i);
+  assert.match(errors[0], /2 minutes/i);
+
+  // Clicking Play after a 429 reloads the errored track instead of reusing the failed element.
+  eng.play();
+  assert.equal(streamCalls.length, 2, 'play() after 429 must reload the failed deck');
+  assert.equal(streamCalls[1].forceFallback, false);
+
+  // Non-ok 502 on external track also suppresses forceFallback reload.
+  probeResponse = { ok: false, status: 502, headers: { get: () => null } };
+  eng.playTracks([{ id: 'ext-chart-2', title: 'Unavailable Hit', duration: 200, isExternal: true }], 0);
+  assert.equal(streamCalls.length, 3);
+  deck.error = { code: 4 };
+  deck.emit('error');
+  await new Promise(r => setImmediate(r));
+  assert.equal(streamCalls.length, 3, '502 must not trigger forceFallback reload');
+
+  // MEDIA_ERR_DECODE (code 3) skips HEAD probe and still retries with forceFallback.
+  eng.playTracks([{ id: 'ext-chart-3', title: 'Decode Retry', duration: 200, isExternal: true }], 0);
+  assert.equal(streamCalls.length, 4);
+  const probesBeforeDecode = probeCalls.length;
+  deck.error = { code: 3 };
+  deck.emit('error');
+  assert.equal(probeCalls.length, probesBeforeDecode);
+  assert.equal(streamCalls.length, 5);
+  assert.equal(streamCalls[4].forceFallback, true);
+});

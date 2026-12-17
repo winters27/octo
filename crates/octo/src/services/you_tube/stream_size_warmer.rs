@@ -60,7 +60,7 @@ pub const QUEUE_CAPACITY: usize = 512;
 /// Lookups started per minute when the setting does not say otherwise.
 pub const PER_MINUTE: usize = 5;
 /// Background lookups running at once, at most.
-pub const CONCURRENT: usize = 2;
+pub const CONCURRENT: usize = 1;
 /// The most outside rows an answer may list for its unpinned songs to be searched for.
 pub const SEARCH_LISTING_MAX: usize = 50;
 /// Lookups in a row the shim could not answer that open the breaker.
@@ -123,6 +123,10 @@ pub trait StreamFactsSource: Send + Sync {
     ) -> Result<LoudnessSetAnswer, Failure>;
     /// `/loudness/done`.
     async fn loudness_done(&self, boot: Option<&str>, after: u64) -> Result<LoudnessDone, Failure>;
+    /// Seconds remaining while the shim's background or interactive cooldown is active.
+    fn rate_limited_for(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// The shim, as the warmer asks it: the resolver for facts and loudness, the play's picker for
@@ -172,6 +176,10 @@ impl StreamFactsSource for ShimSource {
     async fn loudness_done(&self, boot: Option<&str>, after: u64) -> Result<LoudnessDone, Failure> {
         self.resolver.loudness_done(boot, after).await
     }
+
+    fn rate_limited_for(&self) -> Option<u64> {
+        self.resolver.bg_rate_limited_for()
+    }
 }
 
 /// The caller key a loudness ask is filed under: a hash of the player key, so no name reaches the
@@ -217,6 +225,40 @@ impl RateWindow {
         }
         let oldest = *self.starts.front()?;
         Some(MINUTE.saturating_sub(now.duration_since(oldest)))
+    }
+
+    /// Like [`Self::wait_before_next`], plus enforces a minimum gap of `60s / per_minute` between
+    /// consecutive background starts so a listing never fires a burst into YouTube.
+    pub fn wait_before_next_paced(&mut self, now: Instant) -> Option<Duration> {
+        const MINUTE: Duration = Duration::from_secs(60);
+        while self
+            .starts
+            .front()
+            .is_some_and(|start| now.duration_since(*start) >= MINUTE)
+        {
+            self.starts.pop_front();
+        }
+        let divisor = u32::try_from(self.per_minute).unwrap_or(u32::MAX);
+        let min_gap = MINUTE / divisor;
+        let gap_wait = self.starts.back().and_then(|last| {
+            let elapsed = now.duration_since(*last);
+            (elapsed < min_gap).then(|| min_gap - elapsed)
+        });
+        let window_wait = if self.starts.len() >= self.per_minute {
+            self.starts
+                .front()
+                .map(|oldest| MINUTE.saturating_sub(now.duration_since(*oldest)))
+        } else {
+            None
+        };
+        match (gap_wait, window_wait) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => {
+                self.starts.push_back(now);
+                None
+            }
+        }
     }
 
     /// Whether a lookup may start at `now`, counting it when it may; never waits.
@@ -1007,7 +1049,7 @@ impl StreamSizeWarmer {
     /// time, one scout at a time while the breaker is open, until shutdown. Waits on work only,
     /// and on the setting's pace.
     pub async fn run(self: Arc<Self>, token: CancellationToken) -> anyhow::Result<()> {
-        loop {
+        'outer: loop {
             let id = loop {
                 if token.is_cancelled() {
                     return Ok(());
@@ -1031,6 +1073,14 @@ impl StreamSizeWarmer {
                 // Turned off while it waited: dropped, free to be listed again.
                 self.queues.lock().remove(&id);
                 continue;
+            }
+            if let Some(secs) = self.source.rate_limited_for() {
+                self.requeue_front(&id);
+                tokio::select! {
+                    () = token.cancelled() => return Ok(()),
+                    () = tokio::time::sleep(Duration::from_secs(secs.max(1))) => {}
+                }
+                continue 'outer;
             }
             // Some(true): this lookup is the open breaker's scout; None: a scout is out.
             let scout = {
@@ -1059,19 +1109,40 @@ impl StreamSizeWarmer {
                 continue;
             };
             loop {
+                if let Some(secs) = self.source.rate_limited_for() {
+                    if scout {
+                        self.breaker.lock().scout_done();
+                    }
+                    self.requeue_front(&id);
+                    tokio::select! {
+                        () = token.cancelled() => return Ok(()),
+                        () = tokio::time::sleep(Duration::from_secs(secs.max(1))) => {}
+                    }
+                    continue 'outer;
+                }
                 let wait = {
                     let mut window = self.window.lock();
                     window.set_per_minute(per_minute);
-                    window.wait_before_next(Instant::now())
+                    window.wait_before_next_paced(Instant::now())
                 };
                 let Some(wait) = wait else { break };
                 tokio::select! {
-                    () = token.cancelled() => return Ok(()),
+                    () = token.cancelled() => {
+                        if scout {
+                            self.breaker.lock().scout_done();
+                        }
+                        return Ok(());
+                    }
                     () = tokio::time::sleep(wait) => {}
                 }
             }
             let permit = tokio::select! {
-                () = token.cancelled() => return Ok(()),
+                () = token.cancelled() => {
+                    if scout {
+                        self.breaker.lock().scout_done();
+                    }
+                    return Ok(());
+                }
                 permit = Arc::clone(&self.gate).acquire_owned() => permit?,
             };
             let warmer = Arc::clone(&self);
@@ -1104,7 +1175,7 @@ impl StreamSizeWarmer {
         if raw.video.is_some() && !self.source.features().has("seconds") {
             return;
         }
-        if wait.is_zero() || self.per_minute() == 0 {
+        if wait.is_zero() || self.per_minute() == 0 || self.source.rate_limited_for().is_some() {
             self.want(&raw.id, true);
             return;
         }

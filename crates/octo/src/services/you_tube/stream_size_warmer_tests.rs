@@ -57,6 +57,7 @@ struct FakeShim {
     run: Mutex<(String, u64)>,
     done_wake: Notify,
     answered: Notify,
+    rate_limited_secs: AtomicU64,
 }
 
 impl FakeShim {
@@ -164,6 +165,11 @@ impl StreamFactsSource for FakeShim {
             }
             self.done_wake.notified().await;
         }
+    }
+
+    fn rate_limited_for(&self) -> Option<u64> {
+        let secs = self.rate_limited_secs.load(Ordering::SeqCst);
+        (secs > 0).then_some(secs)
     }
 }
 
@@ -1222,4 +1228,64 @@ async fn concurrent_facts_flight_joins_existing_flight_even_when_gate_is_full() 
     drop(held_permits);
     assert_eq!(shim.facts_calls.load(Ordering::SeqCst), 1);
     assert!(warmer.settles.lock().is_empty());
+}
+
+#[test]
+fn paced_rate_window_spreads_starts_across_the_minute_instead_of_bursting() {
+    let t0 = Instant::now();
+    let mut window = RateWindow::new(5);
+    assert_eq!(window.wait_before_next_paced(t0), None);
+    // Immediate second start must wait 12s (60 / 5), not burst right away.
+    assert_eq!(
+        window.wait_before_next_paced(t0 + Duration::from_secs(1)),
+        Some(Duration::from_secs(11))
+    );
+    assert_eq!(window.wait_before_next_paced(t0 + Duration::from_secs(12)), None);
+    // Urgent try_start still respects only the per-minute window, not the background spacing.
+    assert!(window.try_start(t0 + Duration::from_secs(12)));
+}
+
+#[tokio::test]
+async fn worker_pauses_while_rate_limited_without_leaking_scout_and_settle_defers() {
+    let shim = FakeShim::default();
+    *shim.features.lock() = FakeShim::listing(&["seconds"]);
+    shim.facts
+        .lock()
+        .insert("vid-rl".into(), Lookup::Found(sized(99)));
+    shim.rate_limited_secs.store(1, Ordering::SeqCst);
+    let (registry, shim, warmer) = over(shim, 600);
+    let id = registry.register(song("Artist", "RateLimited"));
+    registry.set_you_tube_id(&id, "vid-rl");
+
+    // settle_now queues as a want and makes zero shim calls while rate-limited.
+    warmer.settle_now(&id, Duration::from_secs(5)).await;
+    assert!(shim.asked.lock().is_empty());
+    assert!(warmer.queues.lock().queued.contains_key(&id));
+
+    // Open the breaker so we also prove pausing while rate-limited does not leak the scout lock.
+    {
+        let mut breaker = warmer.breaker.lock();
+        for _ in 0..BREAKER_MISSES {
+            breaker.record(Outcome::Transient);
+        }
+        assert!(breaker.is_open());
+    }
+
+    let token = CancellationToken::new();
+    let worker = tokio::spawn(Arc::clone(&warmer).run(token.clone()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        shim.asked.lock().is_empty(),
+        "must not query shim while rate-limited"
+    );
+
+    // Clear the cooldown; the worker must resume and complete the queued item.
+    shim.rate_limited_secs.store(0, Ordering::SeqCst);
+    until(|| registry.stream_facts(&id).is_some()).await;
+    token.cancel();
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("in time")
+        .expect("joins")
+        .expect("ends cleanly");
 }

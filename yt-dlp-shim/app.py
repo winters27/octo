@@ -84,6 +84,7 @@ Endpoints:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import logging
 import math
@@ -284,8 +285,60 @@ def _keep_url(video_id: str, format_line: Optional[str], url: str):
                           **stream_info.stream_length(format_line, url)})
 
 
+# Negative cache for videos YouTube confirmed are permanently gone (removed, private,
+# terminated). Avoids re-running yt-dlp across retries and background warm passes.
+_UNAVAILABLE_LOCK = threading.Lock()
+_UNAVAILABLE: "OrderedDict[str, float]" = OrderedDict()
+_UNAVAILABLE_MAX = int(os.environ.get("UNAVAILABLE_CACHE_MAX", "512"))
+_UNAVAILABLE_TTL = int(os.environ.get("UNAVAILABLE_CACHE_TTL", "600"))
+
+_PERMANENTLY_REMOVED_SIGNS = (
+    "this video has been removed",
+    "this video is no longer available",
+    "private video",
+    "this video is private",
+    "account associated with this video has been terminated",
+)
+
+
+def _unavailable_get(video_id: str) -> bool:
+    if not video_id:
+        return False
+    with _UNAVAILABLE_LOCK:
+        ts = _UNAVAILABLE.get(video_id)
+        if ts is None:
+            return False
+        if time.time() - ts > _UNAVAILABLE_TTL:
+            del _UNAVAILABLE[video_id]
+            return False
+        _UNAVAILABLE.move_to_end(video_id)
+        return True
+
+
+def _unavailable_put(video_id: str) -> None:
+    if not video_id:
+        return
+    with _UNAVAILABLE_LOCK:
+        _UNAVAILABLE[video_id] = time.time()
+        _UNAVAILABLE.move_to_end(video_id)
+        while len(_UNAVAILABLE) > _UNAVAILABLE_MAX:
+            _UNAVAILABLE.popitem(last=False)
+
+
+def _permanently_removed_in(stderr: Optional[str]) -> bool:
+    text = (stderr or "").replace("’", "'").lower()
+    return any(sign in text for sign in _PERMANENTLY_REMOVED_SIGNS)
+
+
 # Until when the player client is left out after it gave no URL where yt-dlp's own client did.
 _PLAYER_CLIENT_RESTING_UNTIL = 0.0
+
+
+def _rest_player_client(reason: str) -> None:
+    global _PLAYER_CLIENT_RESTING_UNTIL
+    log.warning("%s; leaving player client %s out for %ds",
+                reason, _PLAYER_CLIENT, _PLAYER_CLIENT_REST_SEC)
+    _PLAYER_CLIENT_RESTING_UNTIL = time.time() + _PLAYER_CLIENT_REST_SEC
 
 
 def _client_args() -> list[str]:
@@ -295,19 +348,60 @@ def _client_args() -> list[str]:
     return ["--extractor-args", f"youtube:player_client={_PLAYER_CLIENT}"]
 
 
-def _run_with_client(args: list[str], label: str, bg: bool, timeout: int = 15) -> Optional[str]:
+def _unpack_run(res) -> tuple[Optional[str], str, int]:
+    """Normalize _run(..., capture=True) results and legacy str|None monkeypatches."""
+    if res is None:
+        return None, "", -1
+    if isinstance(res, str):
+        return res, "", 0
+    out = res.stdout if res.returncode == 0 else None
+    return out, res.stderr or "", res.returncode
+
+
+def _run_with_client(args: list[str], label: str, bg: bool, timeout: int = 15,
+                     video_id: Optional[str] = None) -> Optional[str]:
     """A format-selecting run with the player client, then with yt-dlp's own client when that
-    gives no URL. A video both clients fail on costs two runs and leaves the client in use."""
-    global _PLAYER_CLIENT_RESTING_UNTIL
+    gives no URL. Permanently-dead videos short-circuit before the fallback run and populate the
+    negative cache when `video_id` is given. A video both clients fail on leaves the client in
+    use."""
     client = _client_args()
-    out = _run([*client, *args], timeout=timeout, label=label, bg=bg)
-    if not client or (out and stream_info.split_run(out)[2]):
+    capture = bool(video_id) or bool(client)
+    run_key = video_id or getattr(_RUN_OPTS, "video_key", None)
+    with _run_options(poison_interactive=True, video_key=run_key):
+        primary_res = _run([*client, *args], timeout=timeout, label=label, bg=bg, capture=capture)
+    out, primary_err, _ = _unpack_run(primary_res)
+    if out and stream_info.split_run(out)[2]:
         return out
-    fallback = _run(args, timeout=timeout, label=f"{label}-default", bg=bg)
+    if video_id and _permanently_removed_in(primary_err):
+        _unavailable_put(video_id)
+        if has_request_context():
+            raise VideoUnavailable(video_id)
+        return None
+    if not client:
+        if video_id and _fresh_trouble(primary_err, False) == "removed":
+            _unavailable_put(video_id)
+            if has_request_context():
+                raise VideoUnavailable(video_id)
+            return None
+        return out
+    with _run_options(poison_interactive=False, video_key=run_key):
+        fallback_res = _run(args, timeout=timeout, label=f"{label}-default", bg=bg, capture=capture)
+    fallback, fallback_err, _ = _unpack_run(fallback_res)
     if fallback and stream_info.split_run(fallback)[2]:
-        log.warning("player client %s gave no URL where yt-dlp's own did; leaving it out for %ds",
-                    _PLAYER_CLIENT, _PLAYER_CLIENT_REST_SEC)
-        _PLAYER_CLIENT_RESTING_UNTIL = time.time() + _PLAYER_CLIENT_REST_SEC
+        if not _rate_limit_in(primary_err):
+            _rest_player_client(f"player client {_PLAYER_CLIENT} gave no URL where yt-dlp's own did")
+        return fallback
+    if video_id and (
+        _permanently_removed_in(fallback_err)
+        or (
+            _fresh_trouble(primary_err, False) == "removed"
+            and _fresh_trouble(fallback_err, False) == "removed"
+        )
+    ):
+        _unavailable_put(video_id)
+        if has_request_context():
+            raise VideoUnavailable(video_id)
+        return None
     return fallback or out
 
 # What each video's stream is (itag, size, container, bit rate), learned in the same run that
@@ -464,40 +558,72 @@ def _gate_full(_error):
     return jsonify(error="busy"), 503
 
 
+class VideoUnavailable(Exception):
+    """YouTube confirmed the video is permanently unavailable."""
+
+
+@app.errorhandler(VideoUnavailable)
+def _video_unavailable(_error):
+    return jsonify(error="video_unavailable"), 410
+
+
 _RATE_LIMIT_FIRST_SEC = int(os.environ.get("RATE_LIMIT_FIRST_SEC", "60"))
 _RATE_LIMIT_LONGEST_SEC = int(os.environ.get("RATE_LIMIT_LONGEST_SEC", "900"))
 _COOLDOWN = Cooldown(_RATE_LIMIT_FIRST_SEC, _RATE_LIMIT_LONGEST_SEC)
-_RATE_LIMIT_SIGNS = (
+_BG_RATE_LIMIT_FIRST_SEC = int(os.environ.get("BG_RATE_LIMIT_FIRST_SEC", str(_RATE_LIMIT_FIRST_SEC)))
+_BG_RATE_LIMIT_LONGEST_SEC = int(os.environ.get("BG_RATE_LIMIT_LONGEST_SEC", str(_RATE_LIMIT_LONGEST_SEC)))
+_BG_COOLDOWN = Cooldown(_BG_RATE_LIMIT_FIRST_SEC, _BG_RATE_LIMIT_LONGEST_SEC)
+_HARD_RATE_LIMIT_SIGNS = (
     "try again later",
     "rate-limit",
     "rate limit",
     "captcha",
-    "sign in to confirm you're not a bot",
     "http error 429",
 )
+_SOFT_BOT_SIGNS = (
+    "sign in to confirm you're not a bot",
+)
+_RATE_LIMIT_SIGNS = _HARD_RATE_LIMIT_SIGNS + _SOFT_BOT_SIGNS
+_SOFT_BOT_WINDOW_SEC = float(os.environ.get("SOFT_BOT_WINDOW_SEC", "120"))
+_SOFT_BOT_LOCK = threading.Lock()
+_SOFT_BOT_HITS: "dict[str, float]" = {}
 
 
 class RateLimited(GateFull):
     """YouTube rate-limits this address: no yt-dlp starts for `retry_after` seconds. A GateFull, so
     every caller that sheds a full gate sheds this too. `blocked` when the rate limits went on
-    through two whole longest cooldowns with no run succeeding (Cooldown.blocked)."""
+    through two whole longest cooldowns with no run succeeding (Cooldown.blocked). `scope` is
+    "background" when only the background cooldown holds this run."""
 
-    def __init__(self, retry_after: int, blocked: bool = False):
+    def __init__(self, retry_after: int, blocked: bool = False, scope: str = "interactive"):
         super().__init__(f"rate limited for {retry_after}s")
         self.retry_after = retry_after
         self.blocked = blocked
+        self.scope = scope
 
 
 @app.errorhandler(RateLimited)
 def _rate_limited(limited):
     body = {"error": "rate_limited", "retry_after": limited.retry_after}
     headers = {"Retry-After": str(limited.retry_after)}
+    if limited.scope == "background":
+        headers["X-Octo-Rate-Limit-Scope"] = "background"
     if limited.blocked:
         body["blocked"] = True
         headers["X-Octo-Blocked"] = "1"
     if _in_fresh_request():
         body["fresh"] = True
     return jsonify(body), 503, headers
+
+
+def _hard_rate_limit_in(stderr: Optional[str]) -> bool:
+    text = (stderr or "").replace("’", "'").lower()
+    return any(sign in text for sign in _HARD_RATE_LIMIT_SIGNS)
+
+
+def _soft_bot_in(stderr: Optional[str]) -> bool:
+    text = (stderr or "").replace("’", "'").lower()
+    return any(sign in text for sign in _SOFT_BOT_SIGNS)
 
 
 def _rate_limit_in(stderr: Optional[str]) -> bool:
@@ -510,6 +636,21 @@ def _rate_limit_in(stderr: Optional[str]) -> bool:
 # Set on a thread outside any request (the loudness worker) that wants a full gate raised as
 # GateFull, as a request gets it, instead of answered None like a run that failed.
 _RAISE_BUSY = threading.local()
+# Per-call options for _run (kept thread-local so _run's signature stays stable for callers and tests).
+_RUN_OPTS = threading.local()
+
+
+@contextmanager
+def _run_options(poison_interactive: bool = True, video_key: Optional[str] = None):
+    prev_poison = getattr(_RUN_OPTS, "poison_interactive", True)
+    prev_key = getattr(_RUN_OPTS, "video_key", None)
+    _RUN_OPTS.poison_interactive = poison_interactive
+    _RUN_OPTS.video_key = video_key
+    try:
+        yield
+    finally:
+        _RUN_OPTS.poison_interactive = prev_poison
+        _RUN_OPTS.video_key = prev_key
 
 
 def _raises_busy() -> bool:
@@ -518,31 +659,78 @@ def _raises_busy() -> bool:
     return has_request_context() or getattr(_RAISE_BUSY, "on", False)
 
 
-def _held_by_cooldown(args: list[str], starting: bool = False) -> bool:
-    """Whether the cooldown holds this run back. Where a full gate raises GateFull it raises
-    RateLimited with the seconds left; elsewhere it answers True, and the run starts nothing.
-    `starting` once the run holds its gate slot: while YouTube blocks this address, that is where
-    the one try after each cooldown is let through (Cooldown.admit)."""
+def _held_by_cooldown(args: list[str], starting: bool = False, bg: bool = False) -> bool:
+    """Whether a cooldown holds this run back. Interactive cooldown holds everything; background
+    cooldown holds only background runs and tags RateLimited with scope="background"."""
     left = _COOLDOWN.admit() if starting else _COOLDOWN.remaining()
-    if not left:
-        return False
-    log.warning("yt-dlp held back %ds more while YouTube rate-limits: %s", left, " ".join(args))
-    if _raises_busy():
-        raise RateLimited(left, _COOLDOWN.blocked())
-    return True
+    if left:
+        log.warning("yt-dlp held back %ds more while YouTube rate-limits: %s", left, " ".join(args))
+        if _raises_busy():
+            raise RateLimited(left, _COOLDOWN.blocked(), scope="interactive")
+        return True
+    if bg:
+        bg_left = _BG_COOLDOWN.admit() if starting else _BG_COOLDOWN.remaining()
+        if bg_left:
+            log.warning("background yt-dlp held back %ds more while background cools: %s",
+                        bg_left, " ".join(args))
+            if _raises_busy():
+                raise RateLimited(bg_left, False, scope="background")
+            return True
+    return False
 
 
-def _youtube_said(returncode: int, stderr: Optional[str], label: str) -> int:
-    """Keeps what a finished run says of YouTube's rate limit: a failed run whose output shows one
-    starts the cooldown (or finds it running), and a run that succeeded ends the back-off. The
-    cooldown's seconds left when the run was rate-limited, else 0."""
-    if returncode != 0 and _rate_limit_in(stderr):
-        left = _COOLDOWN.hit()
-        log.warning("YouTube rate-limited yt-dlp (%s): no yt-dlp starts for %ds", label, left)
-        return left
+def _record_soft_bot_hit(key: str) -> int:
+    """Record a soft bot-check hit for `key` within the sliding window and return distinct hits."""
+    now = _COOLDOWN._clock()
+    cutoff = now - _SOFT_BOT_WINDOW_SEC
+    with _SOFT_BOT_LOCK:
+        stale = [k for k, ts in _SOFT_BOT_HITS.items() if ts < cutoff]
+        for k in stale:
+            del _SOFT_BOT_HITS[k]
+        _SOFT_BOT_HITS[key] = now
+        return len(_SOFT_BOT_HITS)
+
+
+def _youtube_said(returncode: int, stderr: Optional[str], label: str,
+                  bg: bool = False, poison_interactive: bool = True,
+                  video_key: Optional[str] = None) -> tuple[int, str]:
+    """Keeps what a finished run says of YouTube's rate limit. Background runs and non-poisoning
+    fallback runs trip only _BG_COOLDOWN. An isolated interactive soft bot-check trips _BG_COOLDOWN
+    only; a second distinct soft bot-check within the window or any hard interactive rate limit
+    trips _COOLDOWN too. Returns (seconds_left, scope)."""
+    if returncode != 0:
+        hard = _hard_rate_limit_in(stderr)
+        soft = (not hard) and _soft_bot_in(stderr)
+        if hard or soft:
+            bg_left = _BG_COOLDOWN.hit()
+            if bg:
+                log.warning("YouTube rate-limited background yt-dlp (%s): background paused for %ds",
+                            label, bg_left)
+                return bg_left, "background"
+            if not poison_interactive:
+                log.warning("YouTube rate-limited fallback yt-dlp (%s): background paused for %ds",
+                            label, bg_left)
+                return 0, "background"
+            if hard:
+                left = _COOLDOWN.hit()
+                log.warning("YouTube rate-limited yt-dlp (%s): no yt-dlp starts for %ds", label, left)
+                return left, "interactive"
+            hits = _record_soft_bot_hit(video_key or label)
+            if hits >= 2:
+                left = _COOLDOWN.hit()
+                log.warning("YouTube bot-checked %d distinct videos (%s): no yt-dlp starts for %ds",
+                            hits, label, left)
+                return left, "interactive"
+            log.warning("YouTube soft bot-check on %s (%s): background paused for %ds, interactive kept open",
+                        video_key or label, label, bg_left)
+            return 0, "background"
     if returncode == 0:
-        _COOLDOWN.clear()
-    return 0
+        _BG_COOLDOWN.clear()
+        if not bg:
+            with _SOFT_BOT_LOCK:
+                _SOFT_BOT_HITS.clear()
+            _COOLDOWN.clear()
+    return 0, "interactive"
 
 
 # Set on the thread of a /download that wants yt-dlp's progress: _run then starts yt-dlp with
@@ -658,7 +846,7 @@ def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
     resolves are queuing behind background prewarm (grep `gate_wait_ms`), and
     `bg` so the two can actually be told apart in the log.
     """
-    if not zip_only and _held_by_cooldown(args):
+    if not zip_only and _held_by_cooldown(args, bg=bg):
         return None
     t_acquire = time.monotonic()
     wait = max(min_wait, _BG_GATE_WAIT_SEC if bg else _GATE_WAIT_SEC)
@@ -670,7 +858,7 @@ def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
         return None
     gate_ms = (time.monotonic() - t_acquire) * 1000.0
     try:
-        if not zip_only and _held_by_cooldown(args, starting=True):
+        if not zip_only and _held_by_cooldown(args, starting=True, bg=bg):
             return None
         # NOTE: --no-cache-dir intentionally removed. The cache stores the
         # player base.js + solved nsig signatures; disabling it forced a
@@ -709,11 +897,17 @@ def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
         wall_ms = (time.monotonic() - t_run) * 1000.0
         log.info("ytdlp label=%s bg=%d gate_wait_ms=%.0f wall_ms=%.0f rc=%d",
                  label, int(bg), gate_ms, wall_ms, cp.returncode)
-        limited = 0 if zip_only else _youtube_said(cp.returncode, cp.stderr, label)
+        poison_interactive = getattr(_RUN_OPTS, "poison_interactive", True)
+        video_key = getattr(_RUN_OPTS, "video_key", None)
+        limited, scope = (0, "interactive") if zip_only else _youtube_said(
+            cp.returncode, cp.stderr, label,
+            bg=bg, poison_interactive=poison_interactive, video_key=video_key,
+        )
         if cp.returncode != 0:
             log.warning("yt-dlp exit %d (%s): %s", cp.returncode, label, cp.stderr.strip()[:300])
             if limited and _raises_busy():
-                raise RateLimited(limited, _COOLDOWN.blocked())
+                blocked = _COOLDOWN.blocked() if scope == "interactive" else False
+                raise RateLimited(limited, blocked, scope=scope)
             return cp if capture else None
         return cp if capture else cp.stdout
     finally:
@@ -832,18 +1026,19 @@ def _payload_from(data: dict) -> dict:
 def _search_single(q: str, bg: bool = False) -> Optional[dict]:
     """No duration hint: fast path. One extraction yields metadata AND the
     stream URL, which we warm into the URL cache so /stream is a cache hit."""
-    out = _run_with_client(
-        [
-            f"ytsearch1:{q}",
-            "-f", _AUDIO_FORMAT,
-            "--ignore-no-formats-error",
-            "--print", "%(.{id,title,duration,channel})j",
-            "--print", stream_info.FORMAT_PRINT,
-            "--print", "%(urls)s",
-        ],
-        label="search+resolve",
-        bg=bg,
-    )
+    with _run_options(video_key=f"search:{q.lower()}"):
+        out = _run_with_client(
+            [
+                f"ytsearch1:{q}",
+                "-f", _AUDIO_FORMAT,
+                "--ignore-no-formats-error",
+                "--print", "%(.{id,title,duration,channel})j",
+                "--print", stream_info.FORMAT_PRINT,
+                "--print", "%(urls)s",
+            ],
+            label="search+resolve",
+            bg=bg,
+        )
     if out is None:
         return None
     lines, format_line, stream_url = stream_info.split_run(out)
@@ -996,16 +1191,17 @@ def _search_with_hint(q: str, duration_hint: Optional[int], bg: bool = False, sk
     Note this path costs TWO gated yt-dlp runs per track (search5 then resolve),
     where the no-hint path gets both from one extraction.
     """
-    out = _run(
-        [
-            f"ytsearch5:{q}",
-            "--flat-playlist",
-            "--print", "%(.{id,title,duration,channel})j",
-        ],
-        timeout=20,
-        label="search5",
-        bg=bg,
-    )
+    with _run_options(video_key=f"search:{q.lower()}"):
+        out = _run(
+            [
+                f"ytsearch5:{q}",
+                "--flat-playlist",
+                "--print", "%(.{id,title,duration,channel})j",
+            ],
+            timeout=20,
+            label="search5",
+            bg=bg,
+        )
     if out is None:
         return None
     candidates = []
@@ -1029,7 +1225,7 @@ def _search_with_hint(q: str, duration_hint: Optional[int], bg: bool = False, sk
         # it cold; the search itself still answers.
         try:
             _resolve_url(payload["video_id"], bg)
-        except GateFull:
+        except (GateFull, VideoUnavailable):
             pass
     return _with_facts(payload)
 
@@ -1054,16 +1250,17 @@ def candidates():
         return jsonify(**cached)
 
     # Enough rows that `limit` are left once the skipped ones are out.
-    out = _run(
-        [
-            f"ytsearch{min(limit + len(skip), 25)}:{q}",
-            "--flat-playlist",
-            "--print", "%(.{id,title,duration,channel})j",
-        ],
-        timeout=20,
-        label="candidates",
-        bg=_is_bg(),
-    )
+    with _run_options(video_key=f"candidates:{q.lower()}"):
+        out = _run(
+            [
+                f"ytsearch{min(limit + len(skip), 25)}:{q}",
+                "--flat-playlist",
+                "--print", "%(.{id,title,duration,channel})j",
+            ],
+            timeout=20,
+            label="candidates",
+            bg=_is_bg(),
+        )
     if out is None:
         return jsonify(error="search_failed"), 502
     rows = []
@@ -1193,18 +1390,19 @@ def _run_playlist_stream(
     bg: bool,
     max_lines: int = _PLAYLIST_MAX_LIMIT + 1,
     max_bytes: int = _PLAYLIST_MAX_BYTES,
+    video_key: Optional[str] = None,
 ) -> tuple[list[str], str, int, bool, bool]:
     """Stream flat-playlist JSON lines under one overall deadline (gate wait + yt-dlp run),
     enforcing line and byte caps and preserving lines already read if a massive playlist hits
     the deadline or cap."""
-    if _held_by_cooldown(args):
+    if _held_by_cooldown(args, bg=bg):
         return [], "", -1, False, False
     deadline = time.monotonic() + timeout
     wait = _BG_GATE_WAIT_SEC if bg else _GATE_WAIT_SEC
     if not _GATE.acquire(bg, wait):
         raise GateFull()
     try:
-        if _held_by_cooldown(args, starting=True):
+        if _held_by_cooldown(args, starting=True, bg=bg):
             return [], "", -1, False, False
         remaining = max(10.0, deadline - time.monotonic())
         exe = _exe(False)
@@ -1269,7 +1467,7 @@ def _run_playlist_stream(
                 rc = proc.returncode if proc.returncode is not None else -1
                 with lock:
                     found, stderr = list(lines), "".join(err_parts)
-                _youtube_said(rc, stderr, "playlist")
+                _youtube_said(rc, stderr, "playlist", bg=bg, video_key=video_key)
                 return found, stderr, rc, timed_out, truncated
         except OSError as e:
             log.warning("yt-dlp could not be executed for playlist: %s", e)
@@ -1312,6 +1510,7 @@ def playlist():
             timeout=_playlist_timeout(limit),
             bg=bg,
             max_lines=limit + 1,
+            video_key=f"playlist:{pid}",
         )
     finally:
         _PLAYLIST_SEM.release()
@@ -1336,6 +1535,10 @@ def playlist():
             left = _COOLDOWN.remaining()
             if left:
                 raise RateLimited(left, _COOLDOWN.blocked())
+            if bg:
+                bg_left = _BG_COOLDOWN.remaining()
+                if bg_left:
+                    raise RateLimited(bg_left, False, scope="background")
             return jsonify(error="busy"), 503
         if kind in ("private", "not_found"):
             return jsonify(error=kind), 404
@@ -1491,8 +1694,9 @@ def meta():
 
     data = None
     if duration_hint is None:
-        out = _run([f"ytsearch1:{q}", "--flat-playlist", "--print", "%(.{id,title,duration,channel})j"],
-                   timeout=15, label="meta", bg=bg)
+        with _run_options(video_key=f"meta:{q.lower()}"):
+            out = _run([f"ytsearch1:{q}", "--flat-playlist", "--print", "%(.{id,title,duration,channel})j"],
+                       timeout=15, label="meta", bg=bg)
         if out is None:
             return jsonify(error="search_failed"), 502
         line = next((ln.strip() for ln in out.strip().split("\n") if ln.strip()), "")
@@ -1508,8 +1712,9 @@ def meta():
         if _rank_key(data, core, extra, _takes(q), None)[:3] != (0, 0, 0):
             data = None
     if data is None:
-        out = _run([f"ytsearch5:{q}", "--flat-playlist", "--print", "%(.{id,title,duration,channel})j"],
-                   timeout=20, label="meta5", bg=bg)
+        with _run_options(video_key=f"meta:{q.lower()}"):
+            out = _run([f"ytsearch5:{q}", "--flat-playlist", "--print", "%(.{id,title,duration,channel})j"],
+                       timeout=20, label="meta5", bg=bg)
         cands = []
         for ln in (out or "").strip().split("\n"):
             ln = ln.strip()
@@ -1541,6 +1746,10 @@ def _resolve_url(video_id: str, bg: bool = False) -> Optional[str]:
     cached = _url_cache_get(video_id)
     if cached:
         return cached
+    if _unavailable_get(video_id):
+        if has_request_context():
+            raise VideoUnavailable(video_id)
+        return None
 
     # Single-flight per video id: if a prefetch/other /stream is already
     # resolving this id, wait for it and reuse its result instead of forking a
@@ -1562,6 +1771,10 @@ def _resolve_url(video_id: str, bg: bool = False) -> Optional[str]:
         cached = _url_cache_get(video_id)
         if cached:
             return cached
+        if _unavailable_get(video_id):
+            if has_request_context():
+                raise VideoUnavailable(video_id)
+            return None
         # The same URL `-g` printed, plus the picked format's facts from the same run.
         out = _run_with_client(
             [
@@ -1572,6 +1785,7 @@ def _resolve_url(video_id: str, bg: bool = False) -> Optional[str]:
             ],
             label="resolve",
             bg=bg,
+            video_id=video_id,
         )
         if not out:
             return None
@@ -1851,7 +2065,9 @@ def _measure_video(video_id: str) -> tuple:
     _RAISE_BUSY.on = True
     url = _url_cache_get(video_id)
     if not url:
-        _COOLDOWN.wait_out()
+        while _COOLDOWN.remaining() or _BG_COOLDOWN.remaining():
+            _COOLDOWN.wait_out()
+            _BG_COOLDOWN.wait_out()
         url, trouble = _measure_resolve(video_id)
         if not url:
             return {"removed": "failed", "busy": "transient"}.get(trouble, "none"), None
@@ -1877,8 +2093,9 @@ def _measure_resolve(video_id: str) -> tuple:
     troubles = []
     for run_args, label in runs:
         try:
-            cp = _run(run_args, timeout=15, label=label, bg=True, capture=True,
-                      min_wait=_MEASURE_GATE_WAIT_MIN_SEC)
+            with _run_options(poison_interactive=False, video_key=video_id):
+                cp = _run(run_args, timeout=15, label=label, bg=True, capture=True,
+                          min_wait=_MEASURE_GATE_WAIT_MIN_SEC)
         except GateFull:
             return None, "busy"
         if cp is None:
@@ -2055,7 +2272,7 @@ def iter_pieces(video_id, url, start, last, bg=True, upstream_headers=None, firs
                     raise
                 # Mid-answer there is no way to say busy or gone: the piece simply fails.
                 current["url"] = None
-            except FreshRefused:
+            except (FreshRefused, VideoUnavailable):
                 current["url"] = None
             finally:
                 _RAISE_BUSY.on = raised_before
@@ -2410,7 +2627,8 @@ def _fresh_resolve(video_id: str, itag: Optional[str] = None, with_channel: bool
     troubles = []
     for run_args, label in runs:
         try:
-            cp = _run(run_args, timeout=15, label=label, bg=_is_bg(), capture=True)
+            with _run_options(poison_interactive=(label == "fresh"), video_key=video_id):
+                cp = _run(run_args, timeout=15, label=label, bg=_is_bg(), capture=True)
         except RateLimited:
             raise
         except GateFull:
@@ -2424,7 +2642,10 @@ def _fresh_resolve(video_id: str, itag: Optional[str] = None, with_channel: bool
             _url_ready_put(url, stream_info.available_at(format_line))
             return url, format_line, _channel_of(rest)
         troubles.append(_fresh_trouble(cp.stderr, itag is not None))
-    raise FreshRefused(*_fresh_failure(troubles))
+    status, error = _fresh_failure(troubles)
+    if status == 410 and error == "video_unavailable":
+        _unavailable_put(video_id)
+    raise FreshRefused(status, error)
 
 
 def _fresh_url(video_id: str) -> str:
@@ -2568,6 +2789,47 @@ def stream():
         _url_cache_evict_if(video_id, url)
         url = _resolve_url(video_id, bg)
         upstream = _open_upstream(url, upstream_headers, video_id) if url else None
+        # If the active player client's signed URL was refused twice (for example visionos
+        # handed out a googlevideo URL that 403s on fetch), try yt-dlp's own default client
+        # once before blaming the cache or binary, and rest the player client if that works.
+        if (
+            upstream is not None
+            and upstream.status_code in (403, 410)
+            and not _in_fresh_request()
+            and bool(_client_args())
+        ):
+            upstream.close()
+            _url_cache_evict_if(video_id, url)
+            with _run_options(poison_interactive=False, video_key=video_id):
+                fb_out = _run(
+                    [
+                        "-f", _AUDIO_FORMAT,
+                        "--print", stream_info.FORMAT_PRINT,
+                        "--print", "%(urls)s",
+                        f"https://www.youtube.com/watch?v={video_id}",
+                    ],
+                    timeout=15,
+                    label="resolve-403-default",
+                    bg=bg,
+                )
+            fb_format_line, fb_url = (None, None)
+            if fb_out:
+                _, fb_format_line, fb_url = stream_info.split_run(fb_out)
+            if fb_url:
+                _url_ready_put(fb_url, stream_info.available_at(fb_format_line))
+            fb_upstream = _open_upstream(fb_url, upstream_headers, video_id) if fb_url else None
+            if fb_upstream is not None and fb_upstream.status_code in (200, 206):
+                _rest_player_client(
+                    f"stream {video_id}: {_PLAYER_CLIENT} URL returned 403/410 while default client succeeded"
+                )
+                _keep_url(video_id, fb_format_line, fb_url)
+                url = fb_url
+                upstream = fb_upstream
+            elif fb_upstream is not None and fb_upstream.status_code == 416 and fb_url:
+                url = fb_url
+                upstream = fb_upstream
+            else:
+                upstream = fb_upstream
         # A freshly resolved URL that is refused again is not an expiry; the
         # most common remaining cause is a stale cached player. A fresh request
         # is Octo proving one video in the background: its refusal is that
