@@ -52,12 +52,15 @@ function fakeClock() {
         const due = [...jobs.entries()].filter(([, j]) => j.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
         if (!due) break;
         jobs.delete(due[0]);
-        now = due[1].at;
+        now = Math.max(now, due[1].at);
         due[1].fn();
         await flush();
       }
-      now = end;
+      now = Math.max(now, end);
       await flush();
+    },
+    jump(ms) {
+      now += ms;
     },
   };
 }
@@ -70,6 +73,8 @@ function fakeEngine() {
     getSnapshot: () => snap,
     set(next) { snap = { ...snap, ...next }; },
     pause() { calls.push('pause'); snap = { ...snap, playing: false }; },
+    togglePlay() { calls.push('togglePlay'); snap = { ...snap, playing: !snap.playing }; },
+    playRadio() { calls.push('playRadio'); },
     seek() { calls.push('seek'); },
     adoptQueue(tracks) { calls.push('adoptQueue'); snap = { ...snap, queue: tracks, index: 0, track: tracks[0] }; },
     updateTrackMetadata() {},
@@ -135,12 +140,13 @@ const arriving = (fromDeviceId, extra = {}) => ({
   action: plan({ expiresAtServerMs: 9500, giveUpAtServerMs: 31300, ...extra }),
 });
 
-function rig() {
+function rig({ resolveStation = null } = {}) {
   const clock = fakeClock();
   const engine = fakeEngine();
   const takes = [];
   const transfers = [];
   const toasts = [];
+  const pings = [];
   let cancels = 0;
   let view = {
     selfDeviceId: 'c_me',
@@ -153,7 +159,10 @@ function rig() {
   const connect = {
     isOnline: () => true,
     publish: () => Promise.resolve({ ok: true }),
-    progress: () => Promise.resolve({ ok: true }),
+    progress: commandId => {
+      pings.push({ at: clock.now(), commandId });
+      return Promise.resolve({ ok: true });
+    },
     serverNow: () => null,
     getStatus: () => 'online',
     getStopReason: () => '',
@@ -173,6 +182,7 @@ function rig() {
     client: { getSong: async id => ({ id, title: `Song ${id}`, duration: 100 }) },
     identity: { name: 'Me' },
     settings: { enabled: () => true, pauseWhenElsewhere: () => true },
+    resolveStation,
     timers: clock,
     now: clock.now,
     onSound: () => offers.soundStarted(),
@@ -228,6 +238,9 @@ function rig() {
     takes,
     transfers,
     toasts,
+    pings,
+    doc,
+    el: id => els.get(id),
     cancels: () => cancels,
     words: () => els.get('connect-offer-words').textContent,
     notice: () => els.get('connect-offer-notice').textContent,
@@ -415,4 +428,188 @@ test('cancelOnAControllerDrivenMoveStopsItQuietly: Cancel on a start another dev
   assert.equal(r.engine.calls.includes('dropQueue'), true);
   assert.equal(r.offers.notice(), null);
   assert.equal(r.offers.offer().kind, 'playing');
+});
+
+test('aControllersMoveThatGivesUpSaysTheTargetTookTooLong: a move to another device answered target_slow names that device', async () => {
+  const r = rig();
+  r.online([pc({ playing: false })]);
+  const moved = r.ui.move('c_tv', 'c_me');
+  await flush();
+  r.transfers.at(-1).resolve({ ok: false, errorCode: 'target_slow' });
+  await moved;
+  assert.deepEqual(r.toasts.map(t => t[0]), ['Kitchen took too long to start, so the music stayed where it was.']);
+});
+
+test('aDevicesMoveHereThatGivesUpSaysThisDeviceTookTooLong: a move to this browser answered target_slow says this device took too long', async () => {
+  const r = rig();
+  r.online([pc()]);
+  const moved = r.ui.move('c_me', 'c_pc');
+  await flush();
+  r.transfers.at(-1).resolve({ ok: false, errorCode: 'target_slow' });
+  await moved;
+  assert.deepEqual(r.toasts.map(t => t[0]), ['This device took too long to start, so the music stayed where it was.']);
+});
+
+test('notPlayableShowsThePlayersMessage: a start the player could not play shows the player\'s own words, and generic words when it has none', async () => {
+  const local = rig();
+  local.online([pc({ live: false, playing: false, deviceId: null })]);
+  const tapped = local.offers.tap();
+  await flush();
+  local.takes[0].resolve({ ok: true, mode: 'local', action: plan() });
+  await flush();
+  await local.clock.advance(2500);
+  assert.equal(await tapped, false);
+  assert.equal(local.offers.notice().code, 'not_playable');
+  assert.equal(local.notice(), "This browser couldn't play that.");
+
+  const told = rig();
+  told.online([pc()]);
+  const asked = told.offers.tap();
+  await flush();
+  told.takes[0].resolve({ ok: false, errorCode: 'not_playable', message: 'That song is not available right now.' });
+  assert.equal(await asked, false);
+  assert.equal(told.notice(), 'That song is not available right now.');
+
+  const bare = rig();
+  bare.online([pc()]);
+  const plain = bare.offers.tap();
+  await flush();
+  bare.takes[0].resolve({ ok: false, errorCode: 'not_playable' });
+  assert.equal(await plain, false);
+  assert.match(bare.notice(), /^Playback couldn't move to this /);
+});
+
+test('aPersonsPauseDuringASlowStartCancelsQuietly: pausing while a start is still loading here stops it as superseded with no words', async () => {
+  for (const press of ['pause', 'togglePlay']) {
+    const r = rig();
+    r.online([pc()]);
+    const routed = C.routeEngine(r.engine, { targetId: () => null, actions: {} }, {
+      onPersonPlay: opts => r.bridge.personPlayed(opts),
+      onPersonPause: () => r.bridge.personPaused?.(),
+    });
+    let answer = null;
+    r.bridge.apply(arriving('c_pc')).then(a => { answer = a; });
+    await flush();
+    r.engine.set({ playing: true, loading: true });
+    await r.clock.advance(4000);
+    routed[press]();
+    r.engine.set({ playing: false, loading: false });
+    await r.clock.advance(3000);
+    assert.equal(answer?.errorCode, 'superseded', `${press} during a slow start is a Cancel`);
+    assert.equal(r.bridge.starting(), false);
+    assert.equal(r.offers.notice(), null);
+    assert.equal(r.notice(), '');
+  }
+
+  const idle = rig();
+  const routed = C.routeEngine(idle.engine, { targetId: () => null, actions: {} }, { onPersonPause: () => idle.bridge.personPaused?.() });
+  idle.engine.set({ playing: true });
+  routed.pause();
+  assert.equal(idle.engine.calls.includes('dropQueue'), false, 'a pause with no start in flight only pauses');
+});
+
+test('aLateSoundAfterExpiryIsPausedByTheBackstop: the hub expiring a move that already sounded here pauses it; another command id pauses nothing', async () => {
+  const r = rig();
+  r.online([pc()]);
+  const answer = r.bridge.apply(arriving('c_pc'));
+  await flush();
+  await r.sound();
+  assert.equal((await answer).ok, true);
+  const expired = (commandId, moveId) => r.bridge.apply({ commandId, action: { type: 'pauseSystem', reason: 'transfer_expired', commandId: moveId } });
+  await expired('h1', 'm9');
+  assert.equal(r.engine.getSnapshot().playing, true, 'an expiry for another move pauses nothing');
+  assert.equal(r.engine.calls.includes('pause'), false);
+  await expired('h2', 'm1');
+  assert.equal(r.engine.getSnapshot().playing, false);
+  assert.equal(r.engine.calls.includes('pause'), true);
+
+  const kept = rig();
+  kept.online([pc()]);
+  const again = kept.bridge.apply(arriving('c_pc'));
+  await flush();
+  await kept.sound();
+  assert.equal((await again).ok, true);
+  kept.bridge.personPlayed({ newList: false });
+  await kept.bridge.apply({ commandId: 'h3', action: { type: 'pauseSystem', reason: 'transfer_expired', commandId: 'm1' } });
+  assert.equal(kept.engine.calls.includes('pause'), false, 'after a person plays, the old move\'s expiry pauses nothing');
+});
+
+test('mediaEventsPingWhenTimersAreThrottled: the deck\'s progress and waiting events say still starting when timers are held back, never more than once in two seconds', async () => {
+  const r = rig();
+  r.online([pc()]);
+  const answer = r.bridge.apply(arriving('c_pc'));
+  await flush();
+  r.engine.set({ loading: true });
+  assert.deepEqual(r.pings.map(p => p.at), [0]);
+  r.clock.jump(3000);
+  r.bridge.mediaProgress?.();
+  r.bridge.mediaProgress?.();
+  await flush();
+  assert.deepEqual(r.pings.map(p => p.at), [0, 3000]);
+  r.clock.jump(500);
+  r.bridge.mediaProgress?.();
+  await r.clock.advance(0);
+  assert.deepEqual(r.pings.map(p => p.at), [0, 3000], 'the late timer and the event share the two-second limit');
+  await r.clock.advance(2000);
+  assert.deepEqual(r.pings.map(p => p.at), [0, 3000, 5500]);
+  for (let i = 1; i < r.pings.length; i += 1) assert.ok(r.pings[i].at - r.pings[i - 1].at >= 2000);
+  assert.ok(r.pings.every(p => p.commandId === 'm1'));
+  await r.sound();
+  assert.equal((await answer).ok, true);
+  const sent = r.pings.length;
+  r.clock.jump(5000);
+  r.bridge.mediaProgress?.();
+  assert.equal(r.pings.length, sent, 'no progress after sound');
+});
+
+test('cancelWhileTheStationLookupIsOutPlaysNothing: Cancel while a moved station is still being looked up answers superseded and never plays it', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const r = rig({ resolveStation: () => gate });
+  r.online([pc()]);
+  const answer = r.bridge.apply(arriving('c_pc', { radioStationId: 'st1', queueTrackIds: [], queueTracks: [] }));
+  await flush();
+  await r.clock.advance(1000);
+  assert.match(r.actions(), /data-offer-act="cancel"/);
+  r.click('cancel');
+  await flush();
+  assert.equal((await answer).errorCode, 'superseded');
+  release({ id: 'st1', name: 'Jazz', streamUrl: 'http://x' });
+  await flush();
+  await r.clock.advance(5000);
+  assert.equal(r.engine.calls.includes('playRadio'), false);
+  assert.equal(r.offers.notice(), null);
+  assert.equal(r.bridge.starting(), false);
+});
+
+test('movingHereStripFocusesALabelledCancel: the moving-here strip moves keyboard focus to a labelled Cancel, the only control it shows, and back to Resume after Cancel', async () => {
+  const r = rig();
+  r.online([pc({ live: false, playing: false, deviceId: null })]);
+  const actions = r.el('connect-offer-actions');
+  actions.querySelector = selector => {
+    if (selector !== '[data-offer-act]') return null;
+    const found = actions.innerHTML.match(/<button type="button"[^>]*data-offer-act="(\w+)"[^>]*>([^<]*)</);
+    return found ? { act: found[1], label: found[2], focus() { r.doc.activeElement = this; } } : null;
+  };
+  actions.contains = el => Boolean(el?.act);
+  r.ui.sync();
+  actions.querySelector('[data-offer-act]').focus();
+  assert.equal(r.doc.activeElement.act, 'take');
+  const tapped = r.offers.tap();
+  await flush();
+  r.takes[0].resolve({ ok: true, mode: 'local', action: plan() });
+  await flush();
+  r.engine.set({ loading: true });
+  await r.clock.advance(1000);
+  assert.equal(r.offers.offer().kind, 'moving');
+  assert.equal(r.doc.activeElement.act, 'cancel', 'focus follows to Cancel');
+  assert.equal(r.doc.activeElement.label, 'Cancel');
+  assert.equal((actions.innerHTML.match(/data-offer-act=/g) || []).length, 1, 'Cancel is the only action in the strip');
+  assert.equal(actions.hidden, false);
+  assert.equal(r.el('connect-offer-close').hidden, true, 'Not now is hidden, so Cancel is the strip\'s only stop');
+  r.click('cancel');
+  await flush();
+  assert.equal(await tapped, false);
+  assert.equal(r.doc.activeElement.act, 'take', 'focus returns to Resume');
+  assert.equal(r.doc.activeElement.label, 'Resume');
 });

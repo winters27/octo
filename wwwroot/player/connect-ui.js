@@ -389,9 +389,9 @@
       return code === 'superseded' || code === 'autoplay_blocked';
     }
 
-    function refuse(code, name) {
+    function refuse(code, name, message = '') {
       if (ownStart && starting) abandonStart();
-      finishMove(code === 'superseded' ? null : { code, device: name || null });
+      finishMove(code === 'superseded' ? null : { code, device: name || null, message: message || '' });
     }
 
     function giveUpMove() {
@@ -401,9 +401,9 @@
       refresh({ code: 'cant_reach', device: null });
     }
 
-    function startProblem(code) {
+    function startProblem(code, message = '') {
       if (moving !== HERE) return;
-      finishMove(quietCode(code) ? null : { code, device: null });
+      finishMove(quietCode(code) ? null : { code, device: null, message: message || '' });
     }
 
     function startBegan(commandId = null, fromDeviceId = '') {
@@ -458,7 +458,7 @@
           finishMove();
           return true;
         }
-        refuse(moved?.errorCode || 'failed', name);
+        refuse(moved?.errorCode || 'failed', name, moved?.message);
         return false;
       }
       const reply = await connect.takeHere(base, trackId, capabilities());
@@ -474,7 +474,7 @@
           finishMove();
           return true;
         }
-        startProblem(result?.errorCode || 'failed');
+        startProblem(result?.errorCode || 'failed', result?.message);
         return false;
       }
       if (reply?.errorCode === 'changed') {
@@ -482,7 +482,7 @@
         finishMove();
         return false;
       }
-      refuse(reply?.errorCode || 'failed', name);
+      refuse(reply?.errorCode || 'failed', name, reply?.message);
       return false;
     }
 
@@ -705,6 +705,7 @@
     already_there: to => `${to} already has this music. Choose Control to play or pause it there.`,
     source_offline: (to, from) => `${from} went offline.`,
     transfer_expired: to => `${to} answered too late, so the music stayed where it was.`,
+    target_slow: to => words('connect.err_target_slow', { device: to }),
     not_connected: () => 'Octo is reconnecting. Try again in a moment.',
     rate_limited: () => 'Too many taps. Try again in a moment.',
     unreachable: () => "Octo isn't answering. Check your connection.",
@@ -964,6 +965,7 @@
 
     function noticeText(note) {
       if (!note) return '';
+      if (note.code === 'not_playable' && note.message) return note.message;
       const key = offerNoticeKey(note.code);
       if (key) return words(key, { device: note.device || 'the other device' });
       return moveWords(note.code, `this ${selfWord()}`, note.device || 'the other device');
@@ -1285,7 +1287,8 @@
       if (!result?.ok) {
         if (result?.errorCode === 'superseded' || result?.errorCode === 'changed') return false;
         const retry = result?.errorCode === 'target_unresponsive' || result?.errorCode === 'unreachable';
-        toast(moveWords(result?.errorCode, to, from), 'error', retry ? { actionLabel: 'Retry', onAction: () => move(toId, fromId) } : {});
+        const slowHere = result?.errorCode === 'target_slow' && toId === connect.getView().selfDeviceId;
+        toast(slowHere ? words('connect.err_target_slow_here') : moveWords(result?.errorCode, to, from), 'error', retry ? { actionLabel: 'Retry', onAction: () => move(toId, fromId) } : {});
         return false;
       }
       const notes = [];

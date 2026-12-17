@@ -158,6 +158,8 @@
     onPlayBlocked = null,
     mediaRouter = null,
     onPersonPlay = null,
+    onPersonPause = null,
+    onMediaProgress = null,
     savesByIndex = null,
   } = {}) {
     let radioAttempt = 0;
@@ -1957,6 +1959,11 @@
         if (!isPrimary()) return;
         state.loading = true;
         notify();
+        onMediaProgress?.();
+      });
+      el.addEventListener('progress', () => {
+        if (!isPrimary()) return;
+        onMediaProgress?.();
       });
       el.addEventListener('playing', () => {
         if (!isPrimary()) return;
@@ -2093,7 +2100,10 @@
         if (!routed() && !state.playing) onPersonPlay?.({ newList: false });
         go('play');
       });
-      bind('pause', () => go('pause'));
+      bind('pause', () => {
+        if (!routed()) onPersonPause?.();
+        go('pause');
+      });
       bind('previoustrack', () => go('prev'));
       bind('nexttrack', () => go('next'));
       bind('seekto', details => { if (details?.seekTime !== undefined) go('seek', details.seekTime); });

@@ -783,6 +783,7 @@
     let serverOffset = 0;
     let startGen = 0;
     let run = null;
+    let lastSoundedCommandId = '';
     let localStart = false;
     let floor = null;
     let queueSig = '';
@@ -886,7 +887,16 @@
     function personPlayed({ newList = false } = {}) {
       bump('superseded');
       clearRemoteStart();
+      lastSoundedCommandId = '';
       if (newList) listStarted();
+    }
+
+    function personPaused() {
+      if (run) cancelStart();
+    }
+
+    function mediaProgress() {
+      run?.ping?.();
     }
 
     function syncFloor(snap = engine.getSnapshot()) {
@@ -991,6 +1001,7 @@
 
     function markRemoteStart(windowMs = REMOTE_COMMAND_WINDOW_MS) {
       clearRemoteStart();
+      lastSoundedCommandId = '';
       remoteStart = true;
       blocked = false;
       remoteStartTimer = later(clearRemoteStart, windowMs);
@@ -1093,9 +1104,10 @@
 
     function startLoad(action, { command = null, arrivedAt = now(), serverNow = null } = {}) {
       bump('superseded');
+      lastSoundedCommandId = '';
       const local = !command;
       const play = action.play !== false;
-      const mine = { gen: startGen, commandId: String(command?.commandId || ''), done: false, started: false, finish: null };
+      const mine = { gen: startGen, commandId: String(command?.commandId || ''), done: false, started: false, finish: null, ping: null };
       run = mine;
       const wanted = () => mine.gen === startGen;
       blocked = false;
@@ -1127,13 +1139,18 @@
         }, giveUpDelay(action, local, arrivedAt, serverNow));
         if (!local && Number(action.giveUpAtServerMs) > 0 && typeof connect.progress === 'function') {
           const from = String(command.fromDeviceId || '');
-          const tick = () => {
+          let pingedAt = null;
+          mine.ping = () => {
+            if (mine.done) return;
+            const at = now();
+            if (pingedAt !== null && at - pingedAt < PROGRESS_EVERY_MS) return;
+            pingedAt = at;
             Promise.resolve(connect.progress(mine.commandId, from)).then(reply => {
-              if (reply?.errorCode === 'transfer_expired') pausedBy({ action: { reason: 'transfer_expired', commandId: mine.commandId } });
+              if (reply?.errorCode === 'transfer_expired' && run === mine) bump('expired');
             }).catch(() => {});
           };
-          tick();
-          ticker = every(tick, PROGRESS_EVERY_MS);
+          mine.ping();
+          ticker = every(mine.ping, PROGRESS_EVERY_MS);
         }
         if (local) {
           localStart = play;
@@ -1194,6 +1211,7 @@
           }
           const snap = engine.getSnapshot();
           timing('sound-start', snap);
+          if (!local) lastSoundedCommandId = mine.commandId;
           onSound?.(snap);
           mine.finish({ ok: true });
         };
@@ -1295,6 +1313,10 @@
         if (run && !run.commandId) return;
         if (!moveId) engine.pause();
         else if (run && run.commandId === moveId) bump('expired');
+        else if (moveId === lastSoundedCommandId) {
+          lastSoundedCommandId = '';
+          engine.pause();
+        }
         return;
       }
       if (action.reason === 'transferred') {
@@ -1477,6 +1499,8 @@
       claimPlayback,
       listStarted,
       personPlayed,
+      personPaused,
+      mediaProgress,
       abandonStart,
       cancelStart,
       startLocal: action => startLoad(action || {}),
@@ -1836,16 +1860,20 @@
   const ROUTED = ['togglePlay', 'play', 'pause', 'next', 'prev', 'seek', 'setVolume', 'toggleMute', 'toggleShuffle', 'cycleRepeat', 'jumpTo', 'moveTrack', 'removeAt', 'clearQueue', 'playTracks', 'playNext', 'enqueue', 'playRadio'];
   const PERSON_STARTS = { playTracks: true, playRadio: true, startSongRadio: true, play: false, togglePlay: false, jumpTo: false };
 
-  function routeEngine(engine, remote, { onLocalOnly = null, onPersonPlay = null } = {}) {
+  function routeEngine(engine, remote, { onLocalOnly = null, onPersonPlay = null, onPersonPause = null } = {}) {
     const routed = { ...engine };
     const personStart = name => {
       if (!(name in PERSON_STARTS)) return;
       if ((name === 'play' || name === 'togglePlay') && engine.getSnapshot().playing) return;
       onPersonPlay?.({ newList: PERSON_STARTS[name] });
     };
+    const personStop = name => {
+      if (name === 'pause' || (name === 'togglePlay' && engine.getSnapshot().playing)) onPersonPause?.();
+    };
     for (const name of ROUTED) {
       routed[name] = (...args) => {
         if (remote.targetId() && typeof remote.actions[name] === 'function') return remote.actions[name](...args);
+        personStop(name);
         personStart(name);
         return engine[name](...args);
       };
