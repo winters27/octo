@@ -55,7 +55,15 @@ if [ "$1" = compose ]; then
       if [ "${2:-}" = --services ]; then
         services
       elif [ "${2:-}" = --images ]; then
-        [ "${3:-}" = spotiflac ] && mornye_image
+        if [ "${3:-}" = spotiflac ]; then
+          img="$(mornye_image)"
+          if [ -n "$img" ]; then
+            echo "$img"
+            if [ -n "${FAKE_EXTRA_IMAGE_LINES:-}" ]; then
+              printf 'extra-line-0123456789abcdef0123456789abcdef\n%.0s' $(seq 1 "$FAKE_EXTRA_IMAGE_LINES")
+            fi
+          fi
+        fi
       else
         # As docker compose config prints it: services in name order, octo-sonic's image
         # quoted and the shim's not, slskd someone else's image, a volume list after. The
@@ -174,8 +182,8 @@ copied() { # the same folder, copied by hand: not a git clone
 request() { # tag, id
   printf 'id=%s\ntag=%s\nby=test\nat=2026-10-03T12:00:00Z\n' "${2:-0b7c7a8e-1111-4222-8333-444455556666}" "$1" > "$work/config/update/request"
 }
-status_of() { sed -n "s/^$1=//p" "$work/config/update/status" 2>/dev/null | head -n 1; }
-helper_says() { sed -n "s/^$1=//p" "$work/config/update/helper" 2>/dev/null | head -n 1; }
+status_of() { sed -n "s/^$1=//p" "$work/config/update/status" 2>/dev/null | awk 'NR==1{print}'; }
+helper_says() { sed -n "s/^$1=//p" "$work/config/update/helper" 2>/dev/null | awk 'NR==1{print}'; }
 check() { # name, expected state, expected checkout, words the error must hold; UPDATER picks the helper
   local name="$1" state head error
   OCTO_DIR="$work/octo" OCTO_UPDATE_DIR="$work/config/update" bash "${UPDATER:-$script}" > /dev/null 2>&1
@@ -476,6 +484,15 @@ expect "no request, no run" test ! -f "$work/config/update/status"
 fresh
 OCTO_DIR="$work/octo" OCTO_UPDATE_DIR="$work/config/update" bash "$script" --describe > /dev/null 2>&1
 expect "--describe writes version 2" test "$(helper_says version) $(helper_says mode)" = "2 git"
+
+fresh; request 2026.10.04
+FAKE_SPOTIFLAC=1 FAKE_NO_BUILD=spotiflac FAKE_EXTRA_IMAGE_LINES=2500 FAKE_MORNYE_TAGS="$MORNYE_103 octo-mornye:2026.10.04" \
+  check "octo-updater survives >64 KB compose --images output without SIGPIPE" "done" 2026.10.04 ""
+expect_images "and still removes old Mornye images using the first line" "ls --format {{.Repository}}:{{.Tag}} octo-mornye|rm $MORNYE_103|prune -f --filter label=app.octo.mornye=1"
+
+FAKE_EXTRA_IMAGE_LINES=2500 FAKE_MORNYE_TAGS="$MORNYE_103 octo-mornye:2026.10.04" FAKE_IN_USE="" tidy
+expect "install-updater --tidy survives >64 KB compose --images output without SIGPIPE" test $? = 0
+expect_images "and --tidy still removes old Mornye images using the first line" "ls --format {{.Repository}}:{{.Tag}} octo-mornye|rm $MORNYE_103|prune -f --filter label=app.octo.mornye=1"
 
 echo
 [ "$failures" = 0 ] && echo "All update helper tests passed." || echo "$failures update helper test(s) failed."

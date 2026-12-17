@@ -40,7 +40,7 @@ tidy_mornye() {
     printf '%s\n' "SPOTIFLAC_BUILD_REF is no longer read; Octo's Mornye is 1.0.5. To run another Mornye, set SPOTIFLAC_IMAGE."
   fi
   command -v docker > /dev/null 2>&1 || return 0
-  current="$({ (cd "$octo_dir" && docker compose --profile spotiflac config --images spotiflac) 2>/dev/null || true; } | head -n 1)"
+  current="$({ (cd "$octo_dir" && docker compose --profile spotiflac config --images spotiflac) 2>/dev/null || true; } | awk 'NR==1{print}')"
   [ -n "$current" ] || return 0
   for image in $({ docker image ls --format '{{.Repository}}:{{.Tag}}' octo-mornye 2>/dev/null || true; }); do
     case "$image" in "$current" | *:"<none>") continue ;; esac

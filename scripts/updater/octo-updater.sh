@@ -180,7 +180,7 @@ ready_optional() {
     [[ "$services" == *" $service "* ]] || continue
     write_status building "Getting $service ready"
     run docker compose build "$service" && continue
-    image="$({ docker compose config --images "$service" 2>/dev/null || true; } | head -n 1)"
+    image="$({ docker compose config --images "$service" 2>/dev/null || true; } | awk 'NR==1{print}')"
     if [ -n "$image" ] && run docker image inspect "$image"; then
       log "$service did not get ready, so it keeps the image it has"
       continue
@@ -196,7 +196,7 @@ ready_optional() {
 # nothing here can fail the update.
 remove_old_mornye() {
   local current image
-  current="$({ docker compose --profile spotiflac config --images spotiflac 2>/dev/null || true; } | head -n 1)"
+  current="$({ docker compose --profile spotiflac config --images spotiflac 2>/dev/null || true; } | awk 'NR==1{print}')"
   [ -n "$current" ] || return 0
   for image in $({ docker image ls --format '{{.Repository}}:{{.Tag}}' octo-mornye 2>/dev/null || true; }); do
     case "$image" in "$current" | *:"<none>") continue ;; esac
