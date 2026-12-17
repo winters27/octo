@@ -44,7 +44,8 @@ pub const TRANSFER_WAIT: Duration = Duration::from_millis(7500);
 pub const TRANSFER_CAP: Duration = Duration::from_secs(30);
 /// The longest a transfer waits, past [`TRANSFER_CAP`], so the receiving device's own give-up
 /// lands first.
-pub const TRANSFER_HUB_CAP: Duration = Duration::from_secs(32);
+pub const TRANSFER_HUB_CAP: Duration = TRANSFER_CAP.saturating_add(Duration::from_secs(2));
+const _: () = assert!(TRANSFER_HUB_CAP.as_millis() > TRANSFER_CAP.as_millis());
 /// How long a transfer waits after the receiving device last said it is still starting.
 pub const PROGRESS_WINDOW: Duration = Duration::from_secs(6);
 /// How long a command is remembered, for retries and for its acknowledgement.
@@ -575,11 +576,15 @@ impl Planned {
     }
 
     /// Whether a report from the source shows other music chosen there: a newer list, a song
-    /// outside the planned queue, or another station.
+    /// outside the planned queue while the source names no list or another one, or another
+    /// station.
     fn changed_by(&self, list_serial: Option<i64>, current: Option<&NowPlayingTrack>) -> bool {
         let newer_list = matches!((self.list_serial, list_serial), (Some(old), Some(new)) if new > old);
+        let same_list = self.list_serial.is_some() && list_serial == self.list_serial;
         let other_music = current.is_some_and(|track| match &self.music {
-            PlannedMusic::Queue(ids) => track.track_id.as_ref().is_some_and(|id| !ids.contains(id)),
+            PlannedMusic::Queue(ids) => {
+                !same_list && track.track_id.as_ref().is_some_and(|id| !ids.contains(id))
+            }
             PlannedMusic::Station(id, uuid) => station_of(track) != (id.clone(), uuid.clone()),
         });
         newer_list || other_music
