@@ -3019,7 +3019,8 @@ impl HeartGates for DownloadVerificationService {
                 self.file_questions.lock().remove(&song)
             })
             .flatten();
-        self.wake_for(&key, waiting, user, heard.as_ref(), question);
+        let class = LookupClass::for_origin(record.origin());
+        self.wake_for(&key, waiting, user, heard.as_ref(), question, class);
     }
 
     fn wake_for(
@@ -3029,6 +3030,7 @@ impl HeartGates for DownloadVerificationService {
         user: &str,
         heard: Option<&HeardRecord>,
         question: Option<String>,
+        class: LookupClass,
     ) {
         let Some(parts) = self.heart.get() else {
             return;
@@ -3058,9 +3060,31 @@ impl HeartGates for DownloadVerificationService {
                 parts.samples.wait_for_shim_video(&key, user, video.as_deref());
             }
             WaitingFor::AcoustId => {
+                struct PendingWakeGuard {
+                    pending: Arc<parking_lot::Mutex<std::collections::HashSet<(String, bool)>>>,
+                    entry: (String, bool),
+                }
+                impl Drop for PendingWakeGuard {
+                    fn drop(&mut self) {
+                        self.pending.lock().remove(&self.entry);
+                    }
+                }
                 let resume = self.resume.lock().clone();
-                if let Some(resume) = resume {
-                    self.client.hold_lookup(Box::new(move || resume(&key)));
+                let entry = (key.clone(), class == LookupClass::Bulk);
+                if let Some(resume) = resume
+                    && self.pending_acoust_id_wakes.lock().insert(entry.clone())
+                {
+                    let guard = PendingWakeGuard {
+                        pending: Arc::clone(&self.pending_acoust_id_wakes),
+                        entry,
+                    };
+                    self.client.hold_lookup_for(
+                        class,
+                        Box::new(move || {
+                            drop(guard);
+                            resume(&key);
+                        }),
+                    );
                 }
             }
             WaitingFor::MusicBrainz => {

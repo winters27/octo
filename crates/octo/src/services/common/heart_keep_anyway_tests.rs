@@ -320,6 +320,9 @@ fn share_goes_then_lands(rig: &Rig, music: &std::path::Path) -> (Taken, Cancella
                 files: request.place().held_files.clone(),
                 lidarr: Vec::new(),
                 users: Vec::new(),
+                origins: Vec::new(),
+                hold_refusals: 0,
+                mornye_refused: false,
             }
             .into());
         }
@@ -641,6 +644,9 @@ async fn a_busy_shim_holds_the_keep_with_its_line_until_its_round_keeps_it() {
                 files: Vec::new(),
                 lidarr: Vec::new(),
                 users: vec!["brandon".into()],
+                origins: Vec::new(),
+                hold_refusals: 0,
+                mornye_refused: false,
             }
             .into());
         }

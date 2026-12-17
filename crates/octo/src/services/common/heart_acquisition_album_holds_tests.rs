@@ -90,6 +90,9 @@ async fn an_album_chain_that_ends_leaves_a_held_track_waiting_and_keep_anyway_en
                 files: vec![file.lock().clone()],
                 lidarr: Vec::new(),
                 users: Vec::new(),
+                origins: Vec::new(),
+                hold_refusals: 0,
+                mornye_refused: false,
             },
         );
         Ok(false)
@@ -404,6 +407,9 @@ async fn an_album_heart_taken_back_stops_its_chain_unless_another_person_waits_f
                         files: vec![file.lock().clone()],
                         lidarr: Vec::new(),
                         users: Vec::new(),
+                        origins: Vec::new(),
+                        hold_refusals: 0,
+                        mornye_refused: false,
                     },
                 );
             }
@@ -827,6 +833,9 @@ fn night_held(file: &str) -> AcquisitionHeld {
         files: vec![file.to_string()],
         lidarr: Vec::new(),
         users: Vec::new(),
+        origins: Vec::new(),
+        hold_refusals: 0,
+        mornye_refused: false,
     }
 }
 
@@ -1913,6 +1922,9 @@ fn share_goes_then_lands(
                         files: request.place().held_files.clone(),
                         lidarr: Vec::new(),
                         users: Vec::new(),
+                        origins: Vec::new(),
+                        hold_refusals: 0,
+                        mornye_refused: false,
                     },
                 ));
                 continue;

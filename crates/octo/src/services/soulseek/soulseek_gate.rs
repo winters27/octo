@@ -4,12 +4,14 @@
 //! with the AcoustID reading's refusals added when its R is known, and an import or replacement
 //! whose lookup would have to wait for its bulk turn moves its file to the one hold path instead.
 
+use octo_core::common::version_gap::{Against, other_version};
 use octo_core::fingerprint::heart_gate::{
     AcquisitionOrigin, FileFacts, GateVerdict, HeardReading, HeardRecording, HeardSource, HeartGate,
-    ImportJudgement, Refusal, TagClaim, Undecided, WaitingFor, import_judgement,
+    ImportJudgement, MusicBrainzFact, Refusal, TagClaim, Undecided, WaitingFor, import_judgement,
+    import_reading_refuses,
 };
-use octo_core::fingerprint::name_check::{ArtistTest, AskedIdentity, NameDecision};
-use octo_core::fingerprint::verification::{RecordingProof, length_fits, read_answer};
+use octo_core::fingerprint::name_check::{ArtistTest, AskedIdentity, NameDecision, SongSays};
+use octo_core::fingerprint::verification::{RecordingProof, length_fits, read_answer, recording_says};
 use octo_core::soulseek::ProvenIds;
 
 use super::*;
@@ -18,12 +20,13 @@ use crate::services::common::heart_acquisition_coordinator::{
     KEEP_WAITS_FOR_YOUTUBE, KEEP_WAITS_FOR_YOUTUBE_BY_OCTO, VIDEO_CHANGED, waiting_line, waiting_line_for,
 };
 use crate::services::common::song_finder::ACOUST_ID_BUSY;
-use crate::services::common::soulseek_hold_store::held_root;
+use crate::services::common::soulseek_hold_store::{HeldFileOrigin, held_root};
 use crate::services::common::{AcquisitionHeld, GateOutcome, HeldAcquisition, HeldKind, PlayOutcome};
 use crate::services::fingerprint::catalog_clip::ClipPrints;
 use crate::services::fingerprint::download_verification_service::ANOTHER_VERSION_PREFIX;
 use crate::services::fingerprint::download_verification_service::GateBuild;
 use crate::services::fingerprint::download_verification_service::{HeartCandidate, HeartCheck, LabelSource};
+use crate::services::fingerprint::music_brainz_client::Lane as MbLane;
 use crate::services::gate::library_read::{open_tags, read_file_facts};
 use octo_core::fingerprint::heart_gate::HeardRecord;
 use octo_core::fingerprint::keyless::KeylessSays;
@@ -1054,6 +1057,9 @@ impl SoulseekDownloadService {
                 files: vec![moved],
                 lidarr: Vec::new(),
                 users: holding.iter().map(|(gate, _)| gate.user.clone()).collect(),
+                origins: Vec::new(),
+                hold_refusals: download.hold_refusals,
+                mornye_refused: download.mornye_refused,
             });
         }
 
@@ -1165,6 +1171,9 @@ impl SoulseekDownloadService {
                         files: vec![moved],
                         lidarr: Vec::new(),
                         users: Vec::new(),
+                        origins: Vec::new(),
+                        hold_refusals: download.hold_refusals,
+                        mornye_refused: download.mornye_refused,
                     })
                 }
                 Ok(None) => FileJudged::Keep(verdict),
@@ -1185,6 +1194,9 @@ impl SoulseekDownloadService {
                 files: Vec::new(),
                 lidarr: Vec::new(),
                 users: Vec::new(),
+                origins: Vec::new(),
+                hold_refusals: download.hold_refusals,
+                mornye_refused: download.mornye_refused,
             });
         }
         if verdict.verdict == VerificationVerdict::Mismatch {
@@ -1214,13 +1226,15 @@ impl SoulseekDownloadService {
         }
 
         let gates_r = || {
-            download
-                .gates
-                .iter()
+            shipped_gates(download)
+                .into_iter()
                 .map(|gate| gate.r.clone().unwrap_or_default())
                 .collect()
         };
-        if self.import_refuses(base, download, path, &mut verdict, labels) {
+        if self
+            .import_refuses(base, download, path, &mut verdict, labels)
+            .await
+        {
             return FileJudged::Refuse {
                 reason: "is another recording by AcoustID's reading".to_string(),
                 shared: false,
@@ -1378,6 +1392,9 @@ impl SoulseekDownloadService {
                                 files: vec![moved],
                                 lidarr: Vec::new(),
                                 users: Vec::new(),
+                                origins: Vec::new(),
+                                hold_refusals: download.hold_refusals,
+                                mornye_refused: download.mornye_refused,
                             });
                         }
                         Ok(None) => unmoved,
@@ -1467,10 +1484,11 @@ impl SoulseekDownloadService {
     /// The import rule, for an origin that keeps the shipped checks and whose own gate carries R
     /// (a replacement's only when its R is the original's own recording or it is a Wrong version,
     /// see [`import_r`]): true
-    /// when AcoustID's reading names another recording, or one of the file's own labels (read from
+    /// when AcoustID's reading names another recording (after checking MusicBrainz for merged-away
+    /// recording ids on the origin's lane), or one of the file's own labels (read from
     /// `labels`) does, so the file is refused whatever the shipped check said. A confirmed file
     /// the reading cannot settle is marked "version not proven", and carries no recording tags.
-    pub(crate) fn import_refuses(
+    pub(crate) async fn import_refuses(
         &self,
         base: &BaseDownloadService,
         download: &TrackDownload,
@@ -1479,14 +1497,35 @@ impl SoulseekDownloadService {
         labels: &LabelSource,
     ) -> bool {
         let track_key = download.song.external_id.clone().unwrap_or_default();
-        let Some(r) = import_r(download.origin, &download.gates, download.import_rule) else {
+        let Some(mut r) = import_r(download.origin, &download.gates, download.import_rule) else {
             return false;
         };
         let Some(answer) = verdict.lookup.as_ref().and_then(|lookup| lookup.answer.clone()) else {
             return false;
         };
         let min = base.current_soulseek_settings().effective_min_score_fraction();
-        let reading = read_answer(&answer, &r, min);
+        let mut reading = read_answer(&answer, &r, min);
+        // Only ask MusicBrainz about merged recordings when the reading would otherwise refuse
+        // and the dominant recording could plausibly be a merged-away id of the same song.
+        if import_reading_refuses(&reading, &r)
+            && let Some(dominant) = reading.dominant().cloned()
+            && !r.holds(&dominant.id)
+            && !r
+                .duplicates
+                .iter()
+                .any(|dup| dup.eq_ignore_ascii_case(&dominant.id))
+            && recording_says(&reading, &r, &dominant) != SongSays::Other
+            && !other_version(&r.title, &dominant.title, Against::Recording)
+        {
+            let lane = download.origin.map_or(MbLane::Background, MbLane::for_gate);
+            if let Some(MusicBrainzFact::Known(current)) =
+                self.verification.current_recording_on(&dominant.id, lane).await
+                && (r.holds(&current) || r.duplicates.iter().any(|dup| dup.eq_ignore_ascii_case(&current)))
+            {
+                r.ids.push(dominant.id);
+                reading = read_answer(&answer, &r, min);
+            }
+        }
         let read_labels = |from: &str| {
             let facts = read_file_facts(from, true);
             octo_core::fingerprint::heart_gate::FileLabels {
@@ -1567,11 +1606,13 @@ impl SoulseekDownloadService {
         Some(why)
     }
 
-    /// Whether every gate of a gated download has refused this peer's file before.
+    /// Whether every relevant gate of `download` has refused this peer's file before: heart/play
+    /// gates read the heart scope, while shipped origins (import, replacement, pick) read their
+    /// own disjoint shipped scope so strict heart refusals never block imports.
     pub(crate) fn denied_for_gates(&self, download: &TrackDownload, username: &str, filename: &str) -> bool {
         let song = download.song.external_id.clone().unwrap_or_default();
-        gated(download)
-            && download.gates.iter().all(|gate| {
+        if gated(download) {
+            download.gates.iter().all(|gate| {
                 self.rejected_peers.is_denied_for_heart(
                     &song,
                     &gate.r.clone().unwrap_or_default(),
@@ -1579,10 +1620,23 @@ impl SoulseekDownloadService {
                     Some(filename),
                 )
             })
+        } else {
+            let own = shipped_gates(download);
+            !own.is_empty()
+                && own.iter().all(|gate| {
+                    self.rejected_peers.is_denied_for_shipped(
+                        &song,
+                        &gate.r.clone().unwrap_or_default(),
+                        Some(username),
+                        Some(filename),
+                    )
+                })
+        }
     }
 
     /// Remembers a peer's file the gates of `refused` (their R) refused, for the song and each of
-    /// those R only. None remembers a file no gate refused.
+    /// those R only, in the heart scope for gated origins or the disjoint shipped scope for
+    /// non-gated origins. None remembers a file no gate refused.
     pub(crate) fn deny_for_gates(
         &self,
         download: &TrackDownload,
@@ -1592,29 +1646,49 @@ impl SoulseekDownloadService {
         reason: &str,
     ) {
         let song = download.song.external_id.clone().unwrap_or_default();
-        for r in refused {
-            self.rejected_peers
-                .deny_for_heart(&song, r, Some(username), Some(filename), reason);
+        if gated(download) {
+            for r in refused {
+                self.rejected_peers
+                    .deny_for_heart(&song, r, Some(username), Some(filename), reason);
+            }
+        } else {
+            for r in refused {
+                self.rejected_peers
+                    .deny_for_shipped(&song, r, Some(username), Some(filename), reason);
+            }
         }
     }
 
-    /// Every filename that every gate of a gated download has previously refused from `username`.
+    /// Every filename that every relevant gate of `download` has previously refused from
+    /// `username`, in the heart scope for gated origins or the shipped scope for non-gated ones.
     pub(crate) fn denied_filenames_for_gates(&self, download: &TrackDownload, username: &str) -> Vec<String> {
-        if !gated(download) {
-            return Vec::new();
-        }
-        let Some(first) = download.gates.first() else {
-            return Vec::new();
-        };
         let song = download.song.external_id.clone().unwrap_or_default();
-        let first_r = first.r.clone().unwrap_or_default();
-        let mut denied = self
-            .rejected_peers
-            .denied_filenames_for_heart(&song, &first_r, username);
-        if download.gates.len() > 1 {
-            denied.retain(|filename| self.denied_for_gates(download, username, filename));
+        if gated(download) {
+            let Some(first) = download.gates.first() else {
+                return Vec::new();
+            };
+            let first_r = first.r.clone().unwrap_or_default();
+            let mut denied = self
+                .rejected_peers
+                .denied_filenames_for_heart(&song, &first_r, username);
+            if download.gates.len() > 1 {
+                denied.retain(|filename| self.denied_for_gates(download, username, filename));
+            }
+            denied
+        } else {
+            let own = shipped_gates(download);
+            let Some(first) = own.first() else {
+                return Vec::new();
+            };
+            let first_r = first.r.clone().unwrap_or_default();
+            let mut denied = self
+                .rejected_peers
+                .denied_filenames_for_shipped(&song, &first_r, username);
+            if own.len() > 1 {
+                denied.retain(|filename| self.denied_for_gates(download, username, filename));
+            }
+            denied
         }
-        denied
     }
 }
 
@@ -1689,6 +1763,9 @@ impl SoulseekDownloadService {
                     files: Vec::new(),
                     lidarr: Vec::new(),
                     users: made_users,
+                    origins: Vec::new(),
+                    hold_refusals: download.hold_refusals,
+                    mornye_refused: download.mornye_refused,
                 }
                 .into()));
             }
@@ -1804,7 +1881,14 @@ impl SoulseekDownloadService {
                     return Some(Ok(landed));
                 }
                 FileJudged::GateError(err) => return Some(Err(err)),
-                FileJudged::Hold(held) => return Some(Err(held.into())),
+                FileJudged::Hold(mut held) => {
+                    for file in held.files.clone() {
+                        held = held.with_origin(HeldFileOrigin::youtube(file, id.clone()));
+                    }
+                    return Some(Err(held
+                        .with_progress(download.hold_refusals, download.mornye_refused)
+                        .into()));
+                }
                 FileJudged::NotProven(_) => {
                     let _ = remove_file_with_pass(download.passes.as_ref(), &remuxed);
                     return Some(Err(not_proven()));
@@ -1832,6 +1916,9 @@ impl SoulseekDownloadService {
                 files: Vec::new(),
                 lidarr: Vec::new(),
                 users: download.gates.iter().map(|gate| gate.user.clone()).collect(),
+                origins: Vec::new(),
+                hold_refusals: download.hold_refusals,
+                mornye_refused: download.mornye_refused,
             }
             .into()));
         }
@@ -1936,6 +2023,10 @@ impl SoulseekDownloadService {
         let Some(file) = left.next() else {
             return KeptHeld::NoneLeft;
         };
+        let origins = std::mem::take(&mut download.held_origins);
+        if let Some(origin) = origins.iter().find(|origin| origin.path == file) {
+            apply_held_origin(download, origin);
+        }
         for other in left {
             let _ = remove_file_with_pass(download.passes.as_ref(), &other);
         }
@@ -1981,6 +2072,45 @@ impl SoulseekDownloadService {
         );
         info!("Kept anyway: its held file {file}");
         KeptHeld::File(file)
+    }
+}
+
+/// The gates belonging to `download`'s own origin for shipped (non-gated) paths, matching
+/// [`import_r`].
+pub(crate) fn shipped_gates(download: &TrackDownload) -> Vec<&HeartGate> {
+    match download.origin {
+        Some(origin) => download
+            .gates
+            .iter()
+            .filter(|gate| gate.origin == origin)
+            .collect(),
+        None => download.gates.iter().collect(),
+    }
+}
+
+/// Restores source attribution (`fetched_from`, `source_peer`/`source_file`, `fetched_video`)
+/// from a held file's saved candidate origin when that held file lands.
+pub(crate) fn apply_held_origin(download: &mut TrackDownload, origin: &HeldFileOrigin) {
+    match origin.source.as_str() {
+        "soulseek" => {
+            download.fetched_from = Some("Soulseek".to_string());
+            if let Some(peer) = &origin.peer {
+                download.song.source_peer = Some(peer.clone());
+            }
+            if let Some(file) = &origin.candidate {
+                download.song.source_file = Some(file.clone());
+            }
+        }
+        "youtube" => {
+            download.fetched_from = Some("YouTube".to_string());
+            if let Some(video) = &origin.candidate {
+                download.fetched_video = Some(video.clone());
+            }
+        }
+        "mornye" => {
+            download.fetched_from = Some(super::spotiflac_download::SPOTIFLAC_SOURCE.to_string());
+        }
+        _ => {}
     }
 }
 

@@ -407,6 +407,9 @@ async fn a_download_that_waits_for_a_bulk_turn_moves_to_the_hold_path_and_its_jo
             files: vec![file.into()],
             lidarr: Vec::new(),
             users: Vec::new(),
+            origins: Vec::new(),
+            hold_refusals: 0,
+            mornye_refused: false,
         }));
     import
         .await
@@ -475,6 +478,9 @@ async fn a_held_lidarr_files_labels_are_filed_with_it_handed_back_on_resume_and_
             files: vec![file.into()],
             lidarr: vec![brought.clone()],
             users: Vec::new(),
+            origins: Vec::new(),
+            hold_refusals: 0,
+            mornye_refused: false,
         }));
     import
         .await
@@ -2753,6 +2759,9 @@ async fn a_song_heart_held_first_then_its_album_heart_each_keep_the_person_in_it
         files: vec![file.clone()],
         lidarr: Vec::new(),
         users: vec!["brandon".into()],
+        origins: Vec::new(),
+        hold_refusals: 0,
+        mornye_refused: false,
     };
     rig.coordinator.file_hold(
         "soulseek",
@@ -3675,6 +3684,7 @@ impl HeartGates for BusyGates {
         user: &str,
         _: Option<&HeardRecord>,
         _: Option<String>,
+        _: crate::services::fingerprint::acoust_id_rate_limiter::LookupClass,
     ) {
         self.wakes
             .lock()
@@ -5018,6 +5028,9 @@ async fn keyless_coordinator_a_request_parked_on_deezer_files_a_hold_and_is_judg
         files: vec![file.clone()],
         lidarr: Vec::new(),
         users: vec!["anna".into()],
+        origins: Vec::new(),
+        hold_refusals: 0,
+        mornye_refused: false,
     };
 
     rig.coordinator.file_hold(
@@ -5056,6 +5069,9 @@ async fn keyless_coordinator_a_play_park_files_nothing_even_with_files() {
         files: vec!["/held/a.flac".into()],
         lidarr: Vec::new(),
         users: Vec::new(),
+        origins: Vec::new(),
+        hold_refusals: 0,
+        mornye_refused: false,
     };
     rig.coordinator.file_hold(
         "soulseek",

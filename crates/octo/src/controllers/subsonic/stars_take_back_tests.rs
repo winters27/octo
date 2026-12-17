@@ -499,6 +499,9 @@ impl Rig {
                     files: vec![file.to_string_lossy().into_owned()],
                     lidarr: Vec::new(),
                     users: vec![user.into()],
+                    origins: Vec::new(),
+                    hold_refusals: 0,
+                    mornye_refused: false,
                 })),
             "the request was still open"
         );

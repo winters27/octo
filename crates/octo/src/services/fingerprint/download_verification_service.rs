@@ -192,6 +192,11 @@ pub struct DownloadVerificationService {
     /// The MusicBrainz question a file's label check met busy, by song and person, until the hold
     /// it left is filed and asks it again.
     file_questions: parking_lot::Mutex<HashMap<(String, String), String>>,
+    /// Hold keys (with whether the pending wake is bulk-paced) that already have a pending
+    /// AcoustID wake registered, preventing duplicate wakes when a multi-holder hold files for
+    /// several users at once while still allowing a person-paced wake when a Heart joins a Bulk
+    /// hold. Cleared by a Drop guard so `MAX_HELD_WAKES` eviction never leaks entries.
+    pending_acoust_id_wakes: Arc<parking_lot::Mutex<std::collections::HashSet<(String, bool)>>>,
     /// Told when a keyless clip or ISRC reading lands a song, so the sweep that waits on such
     /// readings wakes.
     keyless_landed: OnceLock<Arc<dyn Fn() + Send + Sync>>,
@@ -226,8 +231,20 @@ impl DownloadVerificationService {
             resume: parking_lot::Mutex::new(None),
             clip_prints: parking_lot::Mutex::new(HashMap::new()),
             file_questions: parking_lot::Mutex::new(HashMap::new()),
+            pending_acoust_id_wakes: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             keyless_landed: OnceLock::new(),
         }
+    }
+
+    /// Resolves a MusicBrainz recording id on `lane` when a MusicBrainz client is attached,
+    /// returning the current id for merged-away recordings.
+    pub(crate) async fn current_recording_on(
+        &self,
+        recording_id: &str,
+        lane: Lane,
+    ) -> Option<octo_core::fingerprint::heart_gate::MusicBrainzFact<String>> {
+        let brainz = self.music_brainz.as_ref()?;
+        Some(brainz.current_recording_on(recording_id, lane).await)
     }
 
     /// Gives the heart gate the catalog its expectation asks. Once only.

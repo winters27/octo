@@ -493,7 +493,7 @@ async fn a_panicking_wake_does_not_stall_waking_or_paying_loops() {
     tokio::time::sleep(Duration::from_secs(20)).await;
     assert_eq!(woken.lock().len(), 1);
     assert_eq!(woken.lock()[0].0, 2);
-    assert!(!limiter.lanes.lane(KeyLane::BuiltIn).pacing.lock().waking);
+    assert!(!limiter.lanes.lane(KeyLane::BuiltIn).pacing.lock().waking[0]);
 
     // Part 2: paying loop survives a panicking callback and resets paying when drained.
     let limiter2 = steady();
@@ -514,7 +514,7 @@ async fn a_panicking_wake_does_not_stall_waking_or_paying_loops() {
     tokio::time::sleep(Duration::from_secs(20)).await;
     assert_eq!(woken2.lock().len(), 1);
     assert_eq!(woken2.lock()[0].0, 7);
-    assert!(!limiter2.lanes.lane(KeyLane::BuiltIn).pacing.lock().paying);
+    assert!(!limiter2.lanes.lane(KeyLane::BuiltIn).pacing.lock().paying[0]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -530,5 +530,75 @@ async fn held_wakes_are_capped_at_max_held_wakes() {
         limiter.hold(KeyLane::BuiltIn, waker(&woken, i));
     }
     let pacing = limiter.lanes.lane(KeyLane::BuiltIn).pacing.lock();
-    assert_eq!(pacing.held.len(), MAX_HELD_WAKES);
+    assert_eq!(pacing.held[0].len(), MAX_HELD_WAKES);
+}
+
+/// Bulk held lookups on Octo's built-in key wake at the 20s bulk gap rather than spamming wakes
+/// every 2s person gap, and `pay_wakes` waits while a person-paced call is ahead in the queue.
+#[tokio::test(start_paused = true)]
+async fn bulk_held_lookups_wait_for_the_bulk_gap_and_behind_waiting_person_calls() {
+    let limiter = steady();
+    let woken = Arc::new(Mutex::new(Vec::new()));
+    let bulk_turn = limiter
+        .permit(KeyLane::BuiltIn, LookupClass::Bulk, true)
+        .await
+        .expect("first bulk turn");
+    bulk_turn.end(CallEnd::Answered);
+
+    limiter.hold_for(KeyLane::BuiltIn, LookupClass::Bulk, waker(&woken, 1));
+    // Must not wake at the 2s person gap or halfway through the 20s bulk gap.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(
+        woken.lock().is_empty(),
+        "woke before bulk gap: {:?}",
+        *woken.lock()
+    );
+
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert_eq!(woken.lock().len(), 1, "woke after 20s bulk gap");
+    assert_eq!(woken.lock()[0].0, 1);
+
+    // Earned bulk wake via pay_wakes must not fire while a person call is waiting ahead of it.
+    let limiter2 = Arc::new(steady());
+    let woken2 = Arc::new(Mutex::new(Vec::new()));
+    let b1 = limiter2
+        .permit(KeyLane::BuiltIn, LookupClass::Bulk, true)
+        .await
+        .expect("bulk 1");
+    b1.end(CallEnd::Answered);
+    // Start a heart call now so a second heart call will wait in `pacing.waiting`.
+    let h1 = limiter2
+        .permit(KeyLane::BuiltIn, LookupClass::Heart, true)
+        .await
+        .expect("heart 1");
+    limiter2.hold_for(KeyLane::BuiltIn, LookupClass::Bulk, waker(&woken2, 42));
+    // Advance 19s so bulk gap is almost up, then end h1 (earning a bulk wake via pay_wakes) and
+    // queue h2 so `pacing.waiting` is non-empty right as the 20s bulk due time arrives.
+    tokio::time::sleep(Duration::from_secs(19)).await;
+    h1.end(CallEnd::Answered);
+    let h_hold = limiter2
+        .permit(KeyLane::BuiltIn, LookupClass::Heart, true)
+        .await
+        .expect("heart 2");
+    let lim_for_waiter = Arc::clone(&limiter2);
+    let waiter = tokio::spawn(async move {
+        let p = lim_for_waiter
+            .permit(KeyLane::BuiltIn, LookupClass::Heart, true)
+            .await
+            .expect("heart 3");
+        p.end(CallEnd::Answered);
+    });
+    tokio::task::yield_now().await;
+    // At t = 20.5s, heart 3 is still waiting for the 2s person gap (t = 21s), so bulk must wait.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        woken2.lock().is_empty(),
+        "bulk wake fired while heart call was waiting: {:?}",
+        *woken2.lock()
+    );
+    h_hold.end(CallEnd::Answered);
+    waiter.await.expect("heart 3 finished");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(woken2.lock().len(), 1);
+    assert_eq!(woken2.lock()[0].0, 42);
 }

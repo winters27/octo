@@ -857,6 +857,9 @@ async fn an_upgrade_of_a_kept_file_that_meets_a_busy_lookup_stops_quietly_and_ho
                 files: vec![slash_root(&held)],
                 lidarr: Vec::new(),
                 users: Vec::new(),
+                origins: Vec::new(),
+                hold_refusals: 0,
+                mornye_refused: false,
             }));
         let outcome = tokio::time::timeout(Duration::from_secs(10), applied)
             .await

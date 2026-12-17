@@ -1020,6 +1020,9 @@ async fn a_walk_whose_track_is_held_files_its_hold_before_it_returns() {
         files: Vec::new(),
         lidarr: Vec::new(),
         users: Vec::new(),
+        origins: Vec::new(),
+        hold_refusals: 0,
+        mornye_refused: false,
     });
 
     walk_shared(&family.service, &CancellationToken::new()).await;

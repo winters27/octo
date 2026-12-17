@@ -2478,6 +2478,168 @@ async fn a_heart_behind_an_import_on_a_backed_off_bulk_gap_starts_at_once_and_th
     stop.cancel();
 }
 
+/// On the import rule, a conflicting-ISRC AcoustID recording whose MBID MusicBrainz merged into
+/// R's recording lands; when MusicBrainz is temporarily busy (503), the conflicting-ISRC recording
+/// stays refused rather than being silently accepted.
+#[tokio::test]
+async fn an_import_resolves_merged_recording_on_musicbrainz_and_refuses_when_mb_busy() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const MERGED_OLD: &str = "11111111-1111-4111-8111-111111111111";
+    const CURRENT_R: &str = "22222222-2222-4222-8222-222222222222";
+    const BUSY_OTHER: &str = "33333333-3333-4333-8333-333333333333";
+
+    let mb = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/ws/2/recording/{MERGED_OLD}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": CURRENT_R })))
+        .mount(&mb)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/ws/2/recording/{BUSY_OTHER}")))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&mb)
+        .await;
+    let base = url::Url::parse(&format!("{}/ws/2/", mb.uri())).expect("parses");
+    let quick = Duration::from_millis(5);
+    let client = Arc::new(
+        crate::services::fingerprint::MusicBrainzClient::with_base_url(base).with_pace(
+            quick,
+            Duration::from_millis(200),
+            quick,
+        ),
+    );
+
+    let root = Root::new("octo-import-mb-merge-");
+    let g = gated_with(
+        &root,
+        DownloadSource::Soulseek,
+        vec![peer(
+            "rightpeer",
+            FIRST,
+            named_flac("started", "started-master", "started", None),
+            1_000_000,
+        )],
+        Options {
+            key: "key",
+            verify: true,
+            music_brainz: Some(client),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // 1. Conflicting ISRC on a merged-away MBID resolves via MusicBrainz and lands.
+    g.answers.answer(
+        "started",
+        &json!({"status": "ok", "results": [{
+            "id": "result", "score": 0.97,
+            "recordings": [{
+                "id": MERGED_OLD,
+                "title": "Started",
+                "artists": [{"name": "Drake"}],
+                "duration": 180,
+                "sources": 12,
+                "isrcs": ["USCM51400099"],
+            }],
+        }]})
+        .to_string(),
+    );
+    let merged_ok = tokio::time::timeout(
+        Duration::from_secs(60),
+        g.walk.service.execute_acquisition_to(
+            "soulseek",
+            &g.started(),
+            false,
+            true,
+            Some(DownloadSource::Soulseek),
+            &CancellationToken::new(),
+            None,
+            false,
+            None,
+            AcquisitionPlace {
+                origin: Some(AcquisitionOrigin::Import),
+                gates: vec![import_gate(&[CURRENT_R])],
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("within a minute")
+    .expect("merged MBID lands");
+    assert!(std::path::Path::new(&merged_ok).is_file(), "{merged_ok}");
+
+    // 2. Conflicting ISRC on an unmerged MBID when MusicBrainz answers 503 Busy stays refused.
+    let root_busy = Root::new("octo-import-mb-busy-");
+    let base_busy = url::Url::parse(&format!("{}/ws/2/", mb.uri())).expect("parses");
+    let client_busy = Arc::new(
+        crate::services::fingerprint::MusicBrainzClient::with_base_url(base_busy).with_pace(
+            quick,
+            Duration::from_millis(200),
+            quick,
+        ),
+    );
+    let g_busy = gated_with(
+        &root_busy,
+        DownloadSource::Soulseek,
+        vec![peer(
+            "rightpeer",
+            FIRST,
+            named_flac("started", "started-master", "started", None),
+            1_000_000,
+        )],
+        Options {
+            key: "key",
+            verify: true,
+            music_brainz: Some(client_busy),
+            ..Default::default()
+        },
+    )
+    .await;
+    g_busy.answers.answer(
+        "started",
+        &json!({"status": "ok", "results": [{
+            "id": "result", "score": 0.97,
+            "recordings": [{
+                "id": BUSY_OTHER,
+                "title": "Started",
+                "artists": [{"name": "Drake"}],
+                "duration": 180,
+                "sources": 12,
+                "isrcs": ["USCM51400099"],
+            }],
+        }]})
+        .to_string(),
+    );
+    let busy_err = tokio::time::timeout(
+        Duration::from_secs(60),
+        g_busy.walk.service.execute_acquisition_to(
+            "soulseek",
+            &g_busy.started(),
+            false,
+            true,
+            Some(DownloadSource::Soulseek),
+            &CancellationToken::new(),
+            None,
+            false,
+            None,
+            AcquisitionPlace {
+                origin: Some(AcquisitionOrigin::Import),
+                gates: vec![import_gate(&[CURRENT_R])],
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("within a minute")
+    .expect_err("busy MB must not accept conflicting ISRC");
+    assert!(
+        busy_err.to_string().contains("another recording"),
+        "expected another recording refusal, got: {busy_err:?}"
+    );
+}
+
 #[path = "soulseek_album_gate_tests.rs"]
 mod album;
 

@@ -321,6 +321,9 @@ async fn an_album_heart_files_what_its_walk_held_and_no_later_source_fetches_it_
                     files: vec![file.lock().clone()],
                     lidarr: Vec::new(),
                     users: Vec::new(),
+                    origins: Vec::new(),
+                    hold_refusals: 0,
+                    mornye_refused: false,
                 },
             );
             return Ok(false);

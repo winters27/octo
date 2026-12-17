@@ -736,15 +736,19 @@ impl AcoustIdClient {
         self.keys.watch();
     }
 
-    /// Holds a lookup that met a busy AcoustID until its lane answers again: `wake` runs once,
-    /// after an answered call on the lane a heart's lookup now takes, or at that lane's person gap
-    /// while nothing else is sent on it.
+    /// Holds a person-paced lookup that met a busy AcoustID until its lane answers again.
     pub fn hold_lookup(&self, wake: Box<dyn FnOnce() + Send>) {
+        self.hold_lookup_for(LookupClass::Heart, wake);
+    }
+
+    /// Holds a lookup of `class` that met a busy AcoustID or turned-away bulk turn until its
+    /// pace can run again on the lane `class` currently uses.
+    pub fn hold_lookup_for(&self, class: LookupClass, wake: Box<dyn FnOnce() + Send>) {
         let lane = self
             .keys
-            .key_for(LookupClass::Heart)
+            .key_for(class)
             .map_or(KeyLane::BuiltIn, |(_, lane)| lane);
-        self.http.limiter().hold(lane, wake);
+        self.http.limiter().hold_for(lane, class, wake);
     }
 
     /// Whether AcoustID refused the user key pasted in Settings: it is not sent until another is

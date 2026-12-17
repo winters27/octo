@@ -26,6 +26,11 @@ use crate::services::state_file;
 /// as refusals of the file for every song.
 const SCOPE_PREFIX: &str = "scope|";
 
+/// The start of the `heart` field of a refusal by a shipped (non-gated) origin such as an import,
+/// replacement, or Find songs pick. Kept separate from heart scopes so a strict heart refusal
+/// (e.g. "no entry" or lone link) never denies the peer for an import, and vice versa.
+const SHIPPED_PREFIX: &str = "shipped|";
+
 /// The words of a refusal of a file with no decodable audio, which stands for every song.
 const NO_DECODABLE_AUDIO: &str = "no decodable audio";
 
@@ -168,9 +173,14 @@ impl Entry {
         self.heart.starts_with(SCOPE_PREFIX)
     }
 
+    /// A refusal by a shipped (non-gated) origin's gate, for one song and the recording it wanted.
+    fn for_one_shipped(&self) -> bool {
+        self.heart.starts_with(SHIPPED_PREFIX)
+    }
+
     /// A refusal by one heart's or play's gate, for one song and the recording it wanted.
     fn for_one_heart(&self) -> bool {
-        !self.heart.is_empty() && !self.for_one_song()
+        !self.heart.is_empty() && !self.for_one_song() && !self.for_one_shipped()
     }
 
     /// Whether this refusal stands for the song `scope` names; with none, whether it stands for
@@ -178,9 +188,9 @@ impl Entry {
     /// key when both lengths are known and fit. A refusal written for every song (as earlier
     /// releases wrote each) stands for the song its saved track names, unless it refused names
     /// written in another script than that track's; one of a file with no decodable audio stands
-    /// for every song. A heart's refusal is read only by hearts.
+    /// for every song. A heart's or shipped-gate's refusal is read only by its own scope.
     fn refuses_for(&self, scope: Option<&SongScope>) -> bool {
-        if self.for_one_heart() {
+        if self.for_one_heart() || self.for_one_shipped() {
             return false;
         }
         if !self.for_one_song() {
@@ -228,6 +238,11 @@ fn heart_scope(song: &str, r: &HeardRecording) -> String {
     ids.sort();
     ids.dedup();
     format!("{}|{}", song.trim(), ids.join(","))
+}
+
+/// The scope of a shipped-origin (import/replacement/pick) gate refusal, disjoint from heart scopes.
+fn shipped_scope(song: &str, r: &HeardRecording) -> String {
+    format!("{SHIPPED_PREFIX}{}", heart_scope(song, r))
 }
 
 /// Remembers the peer-and-file pairs a completed download proved were the wrong recording,
@@ -515,18 +530,77 @@ impl RejectedPeerRegistry {
     /// Every non-expired filename a heart's or play's gate refused from `username` for `song` and
     /// `r`. Used by YouTube fallback so all previously gate-denied videos are skipped across runs.
     pub fn denied_filenames_for_heart(&self, song: &str, r: &HeardRecording, username: &str) -> Vec<String> {
+        self.denied_filenames_for_scope(&heart_scope(song, r), username)
+    }
+
+    /// A refusal by a shipped (non-gated) origin's gate, isolated from heart scopes and shared
+    /// refusals.
+    pub fn deny_for_shipped(
+        &self,
+        song: &str,
+        r: &HeardRecording,
+        username: Option<&str>,
+        filename: Option<&str>,
+        reason: &str,
+    ) {
+        self.remember(
+            username,
+            filename,
+            reason,
+            song,
+            shipped_scope(song, r),
+            String::new(),
+            None,
+        );
+    }
+
+    /// Whether a shipped (non-gated) origin's gate refused this peer's file for `song` and `r`.
+    pub fn is_denied_for_shipped(
+        &self,
+        song: &str,
+        r: &HeardRecording,
+        username: Option<&str>,
+        filename: Option<&str>,
+    ) -> bool {
+        let (Some(username), Some(filename)) = (
+            username.filter(|u| !u.is_empty()),
+            filename.filter(|f| !f.is_empty()),
+        ) else {
+            return false;
+        };
+        let entry = Entry {
+            username: username.to_string(),
+            filename: filename.to_string(),
+            heart: shipped_scope(song, r),
+            ..Default::default()
+        };
+        self.is_denied_key(&ordinal_ignore_case_key(&entry.key()))
+    }
+
+    /// Every non-expired filename a shipped (non-gated) origin's gate refused from `username`
+    /// for `song` and `r`.
+    pub fn denied_filenames_for_shipped(
+        &self,
+        song: &str,
+        r: &HeardRecording,
+        username: &str,
+    ) -> Vec<String> {
+        self.denied_filenames_for_scope(&shipped_scope(song, r), username)
+    }
+
+    fn denied_filenames_for_scope(&self, scope: &str, username: &str) -> Vec<String> {
         if username.is_empty() {
             return Vec::new();
         }
         let wanted_user = ordinal_ignore_case_key(username);
-        let wanted_heart = ordinal_ignore_case_key(&heart_scope(song, r));
+        let wanted_scope = ordinal_ignore_case_key(scope);
         let now = self.clock.now();
         let ttl = (self.ttl_days)();
         let lru = self.lru.lock();
         let mut out = Vec::new();
         for (entry, _) in lru.by_key.values() {
             if ordinal_ignore_case_key(&entry.username) == wanted_user
-                && ordinal_ignore_case_key(&entry.heart) == wanted_heart
+                && ordinal_ignore_case_key(&entry.heart) == wanted_scope
                 && !Self::is_expired(entry.rejected_utc, now, ttl)
                 && !out.contains(&entry.filename)
             {
@@ -562,7 +636,11 @@ impl RejectedPeerRegistry {
             song_names,
             song_seconds,
         };
-        let (for_song, for_heart) = (entry.for_one_song(), entry.for_one_heart());
+        let (for_song, for_heart, for_shipped) = (
+            entry.for_one_song(),
+            entry.for_one_heart(),
+            entry.for_one_shipped(),
+        );
         {
             let mut lru = self.lru.lock();
             lru.put(ordinal_ignore_case_key(&entry.key()), entry);
@@ -574,6 +652,10 @@ impl RejectedPeerRegistry {
         } else if for_heart {
             info!(
                 "Remembering {username} -> {filename} as refused for one heart's version of {track} ({reason})"
+            );
+        } else if for_shipped {
+            info!(
+                "Remembering {username} -> {filename} as refused for this import/replacement version of {track} ({reason})"
             );
         } else {
             info!("Remembering rejected candidate {username} -> {filename} ({reason})");
@@ -1277,6 +1359,42 @@ mod tests {
         assert!(!registry.is_denied_for_song_hearts("song-2", Some("youtube"), Some("VIDEO1")));
         assert!(!registry.is_denied_for_song(Some(&started("song-1")), Some("youtube"), Some("VIDEO1")));
         assert!(registry.is_denied_for_heart("song-1", &r(&["rec-2009"]), Some("youtube"), Some("VIDEO1")));
+    }
+
+    /// Shipped-origin (import/replacement/pick) gate denials live in their own scope disjoint from
+    /// heart scopes and shared denials, and are counted in `count()`.
+    #[test]
+    fn shipped_gate_denials_are_isolated_from_heart_and_shared_scopes_and_counted() {
+        let registry = RejectedPeerRegistry::in_memory();
+        let rec = r(&["rec-started"]);
+        registry.deny_for_shipped(
+            "song-1",
+            &rec,
+            Some("wrongpeer"),
+            Some(FILE1),
+            "another recording",
+        );
+        assert_eq!(registry.count(), 1);
+        assert!(registry.is_denied_for_shipped("song-1", &rec, Some("wrongpeer"), Some(FILE1)));
+        assert_eq!(
+            registry.denied_filenames_for_shipped("song-1", &rec, "wrongpeer"),
+            vec![FILE1.to_string()]
+        );
+        // Never leaks into shared, song, or heart scopes.
+        assert!(!registry.is_denied(Some("wrongpeer"), Some(FILE1)));
+        assert!(!registry.is_denied_for_song(Some(&started("song-1")), Some("wrongpeer"), Some(FILE1)));
+        assert!(!registry.is_denied_for_heart("song-1", &rec, Some("wrongpeer"), Some(FILE1)));
+        assert!(!registry.is_denied_for_song_hearts("song-1", Some("wrongpeer"), Some(FILE1)));
+
+        // Conversely, a strict heart refusal never denies the peer for a shipped import.
+        registry.deny_for_heart("song-1", &rec, Some("heartpeer"), Some(FILE2), "no entry");
+        assert!(!registry.is_denied_for_shipped("song-1", &rec, Some("heartpeer"), Some(FILE2)));
+        assert!(
+            registry
+                .denied_filenames_for_shipped("song-1", &rec, "heartpeer")
+                .is_empty()
+        );
+        assert_eq!(registry.count(), 2);
     }
 
     // ---- The state file and lapsed denials ----------------------------------------------
