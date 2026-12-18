@@ -204,3 +204,220 @@ test('a row says what plays there, paused or reconnecting', () => {
   assert.equal(U.subtitleOf({ playing: true, current: { kind: 'radio', stationName: 'Jazz FM' } }), 'Jazz FM');
   assert.equal(U.subtitleOf({}), 'Idle');
 });
+
+test('Play separately toggles in Devices popover and Settings in sync, moves from active device, and keeps bar Play local', async () => {
+  let settings = { enabled: true, pauseWhenElsewhere: true };
+  let stopReason = '';
+  let status = 'online';
+  const transfers = [];
+  const settingsCheckbox = { checked: false, dataset: { connectSet: 'playSeparately' }, addEventListener(name, fn) { this.onChange = fn; } };
+  const enabledCheckbox = { checked: true, dataset: { connectSet: 'enabled' }, addEventListener() {} };
+  const nestedRows = [{ hidden: false }, { hidden: false }];
+  const settingsGroup = {
+    dataset: {},
+    querySelector: sel => (sel.includes('playSeparately') ? settingsCheckbox : sel.includes('enabled') ? enabledCheckbox : null),
+    querySelectorAll: sel => (sel === '[data-connect-set]' ? [enabledCheckbox, settingsCheckbox] : nestedRows),
+  };
+  let placeCalls = 0;
+  const pop = { hidden: false, innerHTML: '', classList: { remove() {} }, contains: () => false, querySelectorAll: () => [], hasAttribute: () => true, setAttribute() {}, focus() {}, offsetTop: 0, offsetHeight: 100, style: {} };
+  const doc = {
+    hidden: false,
+    activeElement: null,
+    body: { classList: { toggle() {} } },
+    getElementById: id => (id === 'connect-settings' ? settingsGroup : id === 'connect-popover' ? pop : null),
+    addEventListener() {},
+  };
+  let pcPlaying = true;
+  const view = {
+    selfDeviceId: 'me',
+    activeDeviceId: 'pc',
+    get devices() {
+      return [
+        { deviceId: 'me', name: 'Me', playing: true, current: { title: 'Local' } },
+        { deviceId: 'pc', name: 'PC <1>', platform: 'desktop', playing: pcPlaying, current: { title: 'Remote' } },
+      ];
+    },
+  };
+  const ui = U.createConnectUi({
+    doc,
+    connect: {
+      getView: () => view,
+      getStatus: () => status,
+      getStopReason: () => stopReason,
+      transfer: async (to, opts) => { transfers.push({ to, from: opts.fromDeviceId }); return { ok: true }; },
+    },
+    remote: { targetId: () => null, device: () => null, control() {}, release() {}, snapshot: () => null },
+    identity: { name: 'Me', customName: '', fallbackName: 'Me' },
+    getSettings: () => settings,
+    setSettings: next => { settings = next; },
+    localSnapshot: () => ({ playing: true, track: { id: 't1' } }),
+    offers: { offer: () => ({ kind: 'playing', place: { current: { trackId: 't1' } } }), earlier: () => [], startingHere: () => false },
+    supported: () => true,
+    signedIn: () => true,
+    renderChrome() {},
+    renderTick() {},
+    toast() {},
+    esc: s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+    clampPopover: () => { placeCalls += 1; },
+    timers: { setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval: {} },
+  });
+
+  // Default OFF: popover shows unchecked menuitemcheckbox, no Separate badge, bar Play can take offer.
+  const offHtml = ui.popoverHtml();
+  assert.match(offHtml, /role="menuitemcheckbox" aria-checked="false"[^>]*data-connect-act="toggleSeparate"/);
+  assert.doesNotMatch(offHtml, /is-separate/);
+  assert.equal(ui.offerTakesBarPlay('t1'), true);
+  assert.match(ui.settingsHtml(), /Play separately/);
+  assert.match(ui.settingsHtml(), /data-connect-set="playSeparately"/);
+
+  // Toggling in popover flips pauseWhenElsewhere to false, keeps popover open, syncs Settings checkbox,
+  // shows Separate badge and escaped dual-playing header, and stops bar Play from hijacking local play.
+  ui.open({ closest: () => null }, false);
+  const placesBefore = placeCalls;
+  ui.act('toggleSeparate');
+  assert.equal(settings.pauseWhenElsewhere, false);
+  assert.equal(pop.hidden, false, 'toggling Play separately keeps popover open');
+  assert.equal(settingsCheckbox.checked, true, 'Settings switch stays synced live');
+  assert.equal(placeCalls, placesBefore + 1, 'renderPopover re-clamps placement');
+  assert.equal(ui.offerTakesBarPlay('t1'), false, 'bottom-bar Play plays locally while Play separately is ON');
+  assert.match(pop.innerHTML, /aria-checked="true"[^>]*data-connect-act="toggleSeparate"/);
+  assert.match(pop.innerHTML, /class="connect-badge is-separate">Separate<\/span>/);
+  assert.match(pop.innerHTML, /Playing here · Also on PC &lt;1&gt;/);
+
+  // If active device is paused while this browser plays separately, header says Playing here (not Also on PC),
+  // and this browser gets the active checkmark while paused PC does not.
+  pcPlaying = false;
+  const pausedHtml = ui.popoverHtml();
+  assert.match(pausedHtml, /<span class="connect-head-title">Playing here<\/span>/);
+  assert.match(pausedHtml, /connect-row is-active" role="group" aria-label="Me"/);
+  assert.doesNotMatch(pausedHtml, /connect-row is-active" role="group" aria-label="PC/);
+  pcPlaying = true;
+
+  // Clicking Move playback here while both this browser and PC are playing pulls from PC (never self -> self).
+  ui.act('moveHere');
+  await Promise.resolve();
+  assert.deepEqual(transfers, [{ to: 'me', from: 'pc' }]);
+
+  // Settings checkbox includes aria-describedby and flips pauseWhenElsewhere back to true when unchecked.
+  assert.match(ui.settingsHtml(), /aria-describedby="connect-set-separate-note"/);
+  ui.bindSettings({ querySelector: () => settingsGroup });
+  settingsCheckbox.checked = false;
+  settingsCheckbox.onChange();
+  assert.equal(settings.pauseWhenElsewhere, true);
+
+  // Signed-out / revoked / disabled states hide the Play separately toggle.
+  status = 'offline';
+  stopReason = 'revoked';
+  assert.doesNotMatch(ui.popoverHtml(), /data-connect-act="toggleSeparate"/);
+  status = 'online';
+  stopReason = '';
+  settings = { enabled: false, pauseWhenElsewhere: true };
+  assert.doesNotMatch(ui.popoverHtml(), /data-connect-act="toggleSeparate"/);
+});
+
+test('clicking Play separately does not bubble-close popover, releases remote control, updates trigger dot, and app.js wires storage + guards', () => {
+  let settings = { enabled: true, pauseWhenElsewhere: true };
+  let target = 'pc';
+  const toasts = [];
+  const docListeners = {};
+  const popListeners = {};
+  const dockClasses = new Set();
+  const dockAttrs = {};
+  const dockBtn = {
+    hidden: false,
+    dataset: {},
+    classList: { toggle: (name, on) => (on ? dockClasses.add(name) : dockClasses.delete(name)) },
+    setAttribute: (k, v) => { dockAttrs[k] = v; },
+    addEventListener() {},
+    closest: () => null,
+  };
+  const pop = {
+    hidden: false,
+    innerHTML: '',
+    classList: { remove() {} },
+    contains: () => false, // simulates detached ev.target after innerHTML rebuild!
+    querySelectorAll: () => [],
+    hasAttribute: () => true,
+    setAttribute() {},
+    focus() {},
+    style: {},
+    addEventListener: (name, fn) => { (popListeners[name] ||= []).push(fn); },
+  };
+  const doc = {
+    hidden: false,
+    activeElement: null,
+    body: { classList: { toggle() {} } },
+    getElementById: id => (id === 'connect-popover' ? pop : id === 'dock-devices-btn' ? dockBtn : null),
+    addEventListener: (name, fn) => { (docListeners[name] ||= []).push(fn); },
+  };
+  const view = {
+    selfDeviceId: 'me',
+    activeDeviceId: 'me',
+    devices: [
+      { deviceId: 'me', name: 'Me', playing: true, current: { title: 'A' } },
+      { deviceId: 'pc', name: 'PC', playing: true, current: { title: 'B' } },
+    ],
+  };
+  const ui = U.createConnectUi({
+    doc,
+    connect: { getView: () => view, getStatus: () => 'online' },
+    remote: {
+      targetId: () => target,
+      device: () => view.devices.find(d => d.deviceId === target) || null,
+      control: id => { target = id; },
+      release: () => { target = null; },
+      snapshot: () => null,
+    },
+    identity: { name: 'Me', customName: '', fallbackName: 'Me' },
+    getSettings: () => settings,
+    setSettings: next => { settings = next; },
+    localSnapshot: () => ({ playing: true }),
+    supported: () => true,
+    signedIn: () => true,
+    renderChrome() {},
+    renderTick() {},
+    toast: text => toasts.push(text),
+    esc: s => String(s),
+    clampPopover() {},
+    timers: { setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval: () => {} },
+  });
+  ui.bind();
+  ui.open(dockBtn, false);
+
+  // Real bubbling click on toggleSeparate calls stopPropagation and survives onDocClick even when innerHTML detaches target.
+  let stopped = false;
+  const fakeBtn = { dataset: { connectAct: 'toggleSeparate', device: '' }, closest: sel => (sel === '[data-connect-act]' ? fakeBtn : null) };
+  const ev = {
+    target: fakeBtn,
+    preventDefault() {},
+    stopPropagation() { stopped = true; },
+    composedPath: () => [fakeBtn, pop, doc],
+  };
+  for (const fn of popListeners.click || []) fn(ev);
+  for (const fn of docListeners.click || []) fn(ev);
+
+  assert.equal(stopped, true, 'onPopoverClick stops propagation');
+  assert.equal(pop.hidden, false, 'popover stays open after real click on toggleSeparate');
+  assert.equal(settings.pauseWhenElsewhere, false);
+  assert.equal(target, null, 'turning Play separately ON releases active remote control');
+  assert.match(toasts[0] || '', /Stopped controlling PC/);
+  assert.equal(dockClasses.has('is-separate'), true, 'trigger button shows resting separate indicator');
+  assert.match(dockAttrs['aria-label'] || '', /Playing separately/);
+  assert.match(dockAttrs.title || '', /Playing separately/);
+
+  // Explicit Control still works after Play separately is ON.
+  ui.act('control', 'pc');
+  assert.equal(target, 'pc');
+
+  // Dual-playing header detects other playing device even when self is activeDeviceId.
+  assert.match(ui.popoverHtml(), /Playing here · Also on PC/);
+
+  // Guard: an active device with no current track does not offer dead Move playback here.
+  assert.equal(U.rowChoice({ deviceId: 'me' }, ctx({ activeId: 'pc', activeHasMusic: false })).primary, 'none');
+
+  // Guard: app.js binds cross-tab storage sync, guards keydown on open popover, and closes popover on modal/resize.
+  const appSrc = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
+  assert.match(appSrc, /ev\?\.key !== connectKit\.SETTINGS_KEY/);
+  assert.match(appSrc, /if \(typeof connectUi !== 'undefined' && connectUi\?\.isOpen\?\.\(\)\) return;/);
+  assert.match(appSrc, /function openModal[\s\S]{0,240}connectUi\.close/);
+});

@@ -3105,7 +3105,7 @@
     }
 
     function leaveConnect() {
-      connectUi?.close({ restoreFocus: false });
+      if (typeof connectUi !== 'undefined' && connectUi?.close) connectUi.close({ restoreFocus: false });
       connectUi?.clearBlocked();
       remote.release();
       connect.leave();
@@ -3119,6 +3119,19 @@
         connect.leave();
       }
       syncConnect();
+    }
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('storage', ev => {
+        if (ev?.key !== connectKit.SETTINGS_KEY && ev?.key !== null) return;
+        const wasOn = connectSettings.enabled;
+        connectSettings = connectKit.loadSettings(window.localStorage);
+        if (wasOn && !connectSettings.enabled) {
+          remote.release();
+          connect.leave();
+        }
+        syncConnect();
+      });
     }
 
     function labelVolume(snap) {
@@ -3245,6 +3258,7 @@
     }
 
     function openModal(title, html, onMount, { wide = false, onClose = null, cardClass = '', returnFocusTo = null } = {}) {
+      if (typeof connectUi !== 'undefined' && connectUi?.close) connectUi.close({ restoreFocus: false });
       if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
       if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
       if (typeof closeTrackMenu === 'function') closeTrackMenu();
@@ -12004,6 +12018,7 @@
       if (typeof isTrackMenuOpen === 'function' && isTrackMenuOpen()) closeTrackMenu();
       if ($('radio-mix-popover') && !$('radio-mix-popover').hidden) clampPopoverToViewport($('radio-mix-popover'), getRadioMixTrigger(), 320);
       if ($('track-action-menu') && !$('track-action-menu').hidden) setTrackMenuOpen(false);
+      if (typeof connectUi !== 'undefined' && connectUi?.close) connectUi.close({ restoreFocus: false });
       syncResponsiveSidebarRail();
       syncNavThumb(true);
       syncImmTabThumb(true);
@@ -12954,6 +12969,7 @@
       if (typing) return;
 
       if (isOverlayActive($('modal-backdrop'))) return;
+      if (typeof connectUi !== 'undefined' && connectUi?.isOpen?.()) return;
 
       // Cmd/Ctrl+Z puts back this tab's last library change from the library tools, else
       // triggers queue Undo when available

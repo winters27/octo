@@ -2900,3 +2900,172 @@ async fn a_resume_move_is_extended_by_progress_acks() {
     assert_eq!(pause["action"]["reason"], "transferred");
     assert_eq!(hub.devices("sam")["activeDeviceId"], "phone");
 }
+
+#[tokio::test(start_paused = true)]
+async fn two_devices_playing_separately_keep_active_unchanged_and_separate_places() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let mut web = join(&hub, "web").await;
+    let mut phone = join(&hub, "phone").await;
+
+    // Device A (pc) starts playing explicitly and becomes active.
+    report(&hub, "pc", pressed(&["a"], 0));
+    let before = hub.devices("sam");
+    assert_eq!(before["activeDeviceId"], "pc");
+    let rev0 = before["activeRevision"].as_u64().expect("a revision");
+
+    // Device B (web) plays separately (playing: true, explicit_play: false):
+    // active stays pc, activeRevision does NOT advance, ZERO pauseSystem sent to pc,
+    // both appear live & playing in devices and places with separate stored places.
+    report(&hub, "web", playing(&["b"], 0));
+    let web_reported_at = rig.now();
+    assert!(
+        next_named(&mut pc, "command", SOON).await.is_none(),
+        "playing separately must never pause active device"
+    );
+    let view = hub.devices("sam");
+    assert_eq!(view["activeDeviceId"], "pc");
+    assert_eq!(view["activeRevision"].as_u64(), Some(rev0));
+    let devs = view["devices"].as_array().expect("devices");
+    assert!(
+        devs.iter()
+            .any(|d| d["deviceId"] == "pc" && d["playing"] == true && d["isActive"] == true)
+    );
+    assert!(
+        devs.iter()
+            .any(|d| d["deviceId"] == "web" && d["playing"] == true && d["isActive"] == false)
+    );
+    let places = view["places"].as_array().expect("places");
+    assert_eq!(places.len(), 2);
+    assert_eq!(places[0]["deviceId"], "pc");
+    assert_eq!(places[0]["playing"], true);
+    assert_eq!(places[1]["deviceId"], "web");
+    assert_eq!(places[1]["playing"], true);
+    assert_eq!(
+        stored(&rig, "pc").expect("pc place").current.track_id.as_deref(),
+        Some("a")
+    );
+    assert_eq!(
+        stored(&rig, "web")
+            .expect("web place")
+            .current
+            .track_id
+            .as_deref(),
+        Some("b")
+    );
+
+    // If A pauses and immediately plays again (explicit_play: true) before B's heartbeat,
+    // B receives playing_elsewhere (which B ignores when Play separately is ON) while both keep
+    // separate connect_place entries.
+    tokio::time::advance(Duration::from_secs(5)).await;
+    report(&hub, "pc", paused(&["a"], 0, 35_000));
+    report(&hub, "pc", pressed(&["a"], 0));
+    let elsewhere = next_named(&mut web, "command", SOON)
+        .await
+        .expect("web receives playing_elsewhere when active device explicitly plays again");
+    assert_eq!(elsewhere["action"]["type"], "pauseSystem");
+    assert_eq!(elsewhere["action"]["reason"], "playing_elsewhere");
+    assert_eq!(
+        stored(&rig, "pc").expect("pc place").current.track_id.as_deref(),
+        Some("a")
+    );
+    assert_eq!(
+        stored(&rig, "web").expect("web place").position_ms,
+        30_000 + (rig.now() - web_reported_at) as u64,
+        "web's separate place is interpolated and kept"
+    );
+
+    // A 3rd device C (phone) playing explicitly notifies BOTH playing devices (pc and web).
+    report(&hub, "phone", pressed(&["c"], 0));
+    let pc_pause = next_named(&mut pc, "command", SOON).await.expect("pc pauses");
+    let web_pause = next_named(&mut web, "command", SOON)
+        .await
+        .expect("web receives playing_elsewhere");
+    assert_eq!(pc_pause["action"]["reason"], "playing_elsewhere");
+    assert_eq!(web_pause["action"]["reason"], "playing_elsewhere");
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "phone");
+
+    // Explicit Move here from live phone to web pauses phone with reason: transferred.
+    let moving = {
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            hub.transfer(
+                &session("sam", "web"),
+                &TransferRequest {
+                    from_device_id: Some("phone".into()),
+                    to_device_id: "web".into(),
+                    play: true,
+                },
+            )
+            .await
+        })
+    };
+    let load = next_named(&mut web, "command", SOON).await.expect("loadTransfer");
+    assert_eq!(load["action"]["type"], "loadTransfer");
+    let cmd_id = id_of(&load);
+    assert_eq!(
+        hub.ack(&session("sam", "web"), &ack(&cmd_id, true)),
+        AckOutcome::Relayed
+    );
+    let result = moving.await.expect("joined").expect("transferred");
+    assert!(result.ok && result.from_device_paused, "{result:?}");
+    let phone_pause = next_named(&mut phone, "command", SOON)
+        .await
+        .expect("phone paused by explicit transfer");
+    assert_eq!(phone_pause["action"]["reason"], "transferred");
+    assert_eq!(hub.devices("sam")["activeDeviceId"], "web");
+    assert!(stored(&rig, "phone").is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn transfer_from_separate_device_to_third_saves_active_place_before_pausing_it() {
+    let rig = Rig::new();
+    let hub = rig.hub();
+    let mut pc = join(&hub, "pc").await;
+    let mut web = join(&hub, "web").await;
+    let mut tv = join(&hub, "tv").await;
+    report(&hub, "tv", receiver());
+
+    report(&hub, "pc", pressed(&["a"], 0));
+    let pc_reported_at = rig.now();
+    report(&hub, "web", playing(&["b"], 0));
+    tokio::time::advance(Duration::from_secs(6)).await;
+
+    let moving = {
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            hub.transfer(
+                &session("sam", "web"),
+                &TransferRequest {
+                    from_device_id: Some("web".into()),
+                    to_device_id: "tv".into(),
+                    play: true,
+                },
+            )
+            .await
+        })
+    };
+    let load = next_named(&mut tv, "command", SOON).await.expect("loadTransfer");
+    let cmd_id = id_of(&load);
+    assert_eq!(
+        hub.ack(&session("sam", "tv"), &ack(&cmd_id, true)),
+        AckOutcome::Relayed
+    );
+    let result = moving.await.expect("joined").expect("transferred");
+    assert!(result.ok, "{result:?}");
+
+    let web_pause = next_named(&mut web, "command", SOON)
+        .await
+        .expect("web transferred");
+    assert_eq!(web_pause["action"]["reason"], "transferred");
+    let pc_pause = next_named(&mut pc, "command", SOON)
+        .await
+        .expect("pc receives playing_elsewhere");
+    assert_eq!(pc_pause["action"]["reason"], "playing_elsewhere");
+    assert_eq!(
+        stored(&rig, "pc").expect("pc place saved").position_ms,
+        30_000 + (rig.now() - pc_reported_at) as u64,
+        "pc's place is interpolated to the transfer moment before pausing"
+    );
+}

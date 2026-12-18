@@ -855,10 +855,15 @@
       if (!settings.enabled() || !connect.isOnline()) return;
       lastPositionMs = (Number(snap.currentTime) || 0) * 1000;
       lastPositionAt = Date.now();
-      const claimed = claim;
+      const separate = !settings.pauseWhenElsewhere();
+      if (separate) {
+        claim = false;
+        pendingExplicit = false;
+      }
+      const claimed = !separate && claim;
       const offline = playedOffline;
       const offlineAt = playedOfflineAt;
-      const body = report(snap, explicit || claimed);
+      const body = report(snap, !separate && (explicit || claimed));
       if (offline) Object.assign(body, { playedOffline: true, playedOfflineAtServerMs: Math.round(offlineAt + serverOffset) });
       Promise.resolve(connect.publish(body)).then(reply => {
         if (reply?.ok !== true) return;
@@ -875,6 +880,7 @@
     }
 
     function claimPlayback() {
+      if (!settings.pauseWhenElsewhere()) return;
       claim = true;
       const snap = engine.getSnapshot();
       if (snap.playing) send(snap, false);
@@ -919,10 +925,14 @@
       notePlayedOffline(snap);
       const playing = Boolean(snap.playing);
       if (playing !== lastPlaying) {
-        const explicit = playing && !remoteStart;
+        const separate = !settings.pauseWhenElsewhere();
+        const explicit = playing && !remoteStart && !separate;
         lastPlaying = playing;
         if (playing) clearRemoteStart();
-        pendingExplicit = explicit ? !connect.isOnline() : (playing && pendingExplicit);
+        pendingExplicit = separate
+          ? false
+          : (explicit ? !connect.isOnline() : (playing && pendingExplicit));
+        if (separate) claim = false;
         lastKey = keyOf(snap);
         send(snap, explicit);
         if (settings.enabled() && connect.isOnline()) syncHeartbeat(playing);
@@ -970,8 +980,10 @@
       carryQueue = true;
       lastKey = '';
       const snap = engine.getSnapshot();
-      const explicit = pendingExplicit && Boolean(snap.playing);
+      const separate = !settings.pauseWhenElsewhere();
+      const explicit = !separate && pendingExplicit && Boolean(snap.playing);
       pendingExplicit = false;
+      if (separate) claim = false;
       send(snap, explicit);
       syncHeartbeat(Boolean(snap.playing));
       syncFloor(snap);
@@ -984,10 +996,16 @@
         selfActiveRevision = Math.max(selfActiveRevision, Number(view.activeRevision) || 0);
         return;
       }
+      if (!settings.pauseWhenElsewhere()) {
+        if (view.activeDeviceId) {
+          selfActiveRevision = Math.max(selfActiveRevision, Number(view.activeRevision) || 0);
+        }
+        return;
+      }
       if (!view.full || !selfActiveRevision || !view.activeDeviceId || pendingExplicit) return;
       if ((Number(view.activeRevision) || 0) <= selfActiveRevision) return;
       selfActiveRevision = Number(view.activeRevision) || 0;
-      if (!engine.getSnapshot().playing || !settings.pauseWhenElsewhere()) return;
+      if (!engine.getSnapshot().playing) return;
       const by = view.devices?.find(d => d.deviceId === view.activeDeviceId)?.name || 'another device';
       engine.pause();
       onNotice?.(`Paused here. ${by} started playing`, { kind: 'elsewhere', byDeviceName: by });
