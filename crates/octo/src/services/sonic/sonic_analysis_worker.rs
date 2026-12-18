@@ -21,6 +21,7 @@
 //! changed file is read before the songs read again.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -81,6 +82,7 @@ pub trait ISonicLibrary: Send + Sync {
     async fn list_all(&self) -> Result<Vec<LibrarySongRow>, (WalkFailure, bool)>;
     async fn arrived(&self, id: &str) -> Option<LibrarySongRow>;
     fn local_file(&self, row: &LibrarySongRow) -> Option<SonicFile>;
+    fn allows_outside_profiles(&self) -> bool;
 }
 
 /// A song's published tempo by its ISRCs. A trait so the worker can be tested without a
@@ -107,11 +109,20 @@ pub fn file_tempo_tags(path: &str) -> (Option<i32>, Vec<String>) {
 pub struct NavidromeSonicLibrary {
     api: Arc<dyn LibraryApi>,
     resolver: Arc<dyn LibraryApi>,
+    analysis_root: Option<PathBuf>,
 }
 
 impl NavidromeSonicLibrary {
-    pub fn new(api: Arc<dyn LibraryApi>, resolver: Arc<dyn LibraryApi>) -> Self {
-        NavidromeSonicLibrary { api, resolver }
+    pub fn new(
+        api: Arc<dyn LibraryApi>,
+        resolver: Arc<dyn LibraryApi>,
+        analysis_root: Option<PathBuf>,
+    ) -> Self {
+        NavidromeSonicLibrary {
+            api,
+            resolver,
+            analysis_root,
+        }
     }
 }
 
@@ -122,8 +133,11 @@ impl ISonicLibrary for NavidromeSonicLibrary {
     }
 
     /// A song that just arrived, with the BPM tag and ISRC from its file, which the resolver
-    /// does not carry.
+    /// does not carry. Skipped in split-root mode so staging files are never probed.
     async fn arrived(&self, id: &str) -> Option<LibrarySongRow> {
+        if self.analysis_root.is_some() {
+            return None;
+        }
         let file = self.resolver.resolve(id).await?;
         let path = file.absolute_path.clone();
         let (bpm, isrcs) = tokio::task::spawn_blocking(move || file_tempo_tags(&path))
@@ -146,10 +160,17 @@ impl ISonicLibrary for NavidromeSonicLibrary {
         })
     }
 
+    fn allows_outside_profiles(&self) -> bool {
+        self.analysis_root.is_none()
+    }
+
     /// The verified local file of a song from Navidrome's song list; None when Octo cannot read
     /// it here (Sounds alike sends only files it can name to octo-sonic).
     fn local_file(&self, row: &LibrarySongRow) -> Option<SonicFile> {
-        let resolved = self.resolver.verify_row(row)?;
+        let resolved = match &self.analysis_root {
+            Some(root) => self.resolver.verify_row_at_root(row, root),
+            None => self.resolver.verify_row(row),
+        }?;
         SonicFile::stat(&resolved.absolute_path)
     }
 }
@@ -389,6 +410,9 @@ impl SonicAnalysisWorker {
     /// the newest file. Once [`OUTSIDE_PRUNE_AT`] wait, or twice what the last look left, the
     /// ones whose file is gone are looked for on the blocking pool.
     pub fn arrived_outside(&self, key: &str, path: &str) {
+        if !self.library.allows_outside_profiles() {
+            return;
+        }
         let waiting = {
             let mut line = self.outside.lock();
             match line.waiting.iter().position(|(k, _)| k == key) {
@@ -495,8 +519,11 @@ impl SonicAnalysisWorker {
         *self.outside_look.hold.lock() = Some(hold);
     }
 
-    /// Hears every song from outside the library that lands in the music folder.
+    /// Hears new downloads when Octo and Sonic share a music root.
     pub fn listen_to(self: &Arc<Self>, arrivals: &DownloadArrivals) {
+        if !self.library.allows_outside_profiles() {
+            return;
+        }
         let weak: Weak<SonicAnalysisWorker> = Arc::downgrade(self);
         arrivals.subscribe(Arc::new(move |key, path| {
             if let Some(worker) = weak.upgrade() {
@@ -622,10 +649,15 @@ impl SonicAnalysisWorker {
                 return Duration::ZERO;
             }
             // Songs from outside the library reach the worker as their files land; those with a
-            // profile of a lower revision are listed here, once a pass.
-            let outside = revision
-                .map(|r| self.transitions.outside_below(r))
-                .unwrap_or_default();
+            // profile of a lower revision are listed here, once a pass, when outside profiles are
+            // allowed (shared root).
+            let outside = if self.library.allows_outside_profiles() {
+                revision
+                    .map(|r| self.transitions.outside_below(r))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let mut pass = self.pass.lock();
             pass.rows = Some(rows);
             pass.complete = true;
@@ -905,7 +937,7 @@ impl SonicAnalysisWorker {
                 return Some(found);
             }
         }
-        if let Some(transition) = transition {
+        if let Some(transition) = transition.filter(|_| self.library.allows_outside_profiles()) {
             loop {
                 let Some((key, path)) = self.outside.lock().waiting.pop_front() else {
                     break;
@@ -946,7 +978,7 @@ impl SonicAnalysisWorker {
             }
             again_from
         };
-        if let Some(transition) = transition {
+        if let Some(transition) = transition.filter(|_| self.library.allows_outside_profiles()) {
             loop {
                 let Some((key, path)) = self.pass.lock().outside.pop_front() else {
                     break;

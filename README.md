@@ -408,6 +408,8 @@ Octo listens on the port `ASPNETCORE_URLS` names in its unit (5274 there, 8080 w
 
 **Not included:** octo-sonic, which reads songs for Sounds alike radio and the transition profiles, links one FFmpeg version and stays Docker-only for now. Run its image beside a native Octo and point `RadioSources__SonicUrl` at it, or turn Sounds alike off (`RadioSources__SoundsAlike=false`).
 
+If Navidrome's published library is separate from Octo's download folder, set `OCTO_SONIC_LIBRARY_ROOT` in the Octo process environment to the absolute path of the published library. Give Octo and octo-sonic the same read-only mount at that path and set octo-sonic's `MUSIC_ROOT` to match. With Compose, add the variable and mount to the Octo service and replace the sidecar's default music mount in your override. With the override set, Sonic queues indexed tracks and skips raw download arrivals. Leave the variable unset for a shared music folder.
+
 <details>
 <summary>The example units</summary>
 

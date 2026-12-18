@@ -748,6 +748,13 @@ impl NavidromeSongPathResolver {
         self.verify(&row_candidate(row), &self.music_root(), true)
     }
 
+    /// A row verified strictly under a caller-provided read-only absolute root, such as Octo's
+    /// isolated Sonic analysis mount (`OCTO_SONIC_LIBRARY_ROOT`). The normal download/library root
+    /// remains unchanged.
+    pub fn verify_row_at_root(&self, row: &LibrarySongRow, root: &Path) -> Option<ResolvedSongFile> {
+        verify_row_in_root(row, root, |path| self.is_pool_internal(path))
+    }
+
     /// Where a row's file is on disk, whatever size it has now: the same proof as
     /// [`Self::verify_row`] without the size, for a file that was written since the row was read.
     /// Only the row's own folder is tried (a shorter tail of its path is not, since the size is
@@ -1067,11 +1074,100 @@ pub(crate) fn is_inside(full: &str, root: &str) -> bool {
 /// The extension without its dot: the text after the file name's last dot, empty when there is
 /// none or the name ends with it.
 fn extension(path: &str) -> String {
-    let name = path.rsplit('/').next().unwrap_or(path);
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     match name.rfind('.') {
         Some(dot) if dot + 1 < name.len() => name[dot + 1..].trim_start_matches('.').to_string(),
         _ => String::new(),
     }
+}
+
+/// Verifies `row` strictly inside the caller-provided absolute directory `root`.
+///
+/// Candidates are built exclusively under `root` (never probing `row.library_path` or a bare
+/// absolute `row.path`), canonicalized directly on `Path` to reject symlink escapes and `..`
+/// traversals on both Unix and Windows, and returned with `root` as the prefix so container mount
+/// paths (including symlinked mount roots) stay aligned with sidecars like `octo-sonic`.
+pub(crate) fn verify_row_in_root(
+    row: &LibrarySongRow,
+    root: &Path,
+    is_pool_internal: impl Fn(&str) -> bool,
+) -> Option<ResolvedSongFile> {
+    if !root.is_absolute() {
+        return None;
+    }
+    let canonical_root = root.canonicalize().ok()?;
+    if !canonical_root.is_dir() {
+        return None;
+    }
+    let candidate = row_candidate(row);
+    let raw_path = candidate.raw_path.as_deref().filter(|p| !p.trim().is_empty())?;
+    let normalized = raw_path.replace('\\', "/");
+    let segments: Vec<&str> = normalized
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() || segments.contains(&"..") {
+        return None;
+    }
+
+    let mut attempts = Vec::new();
+    attempts.push(root.join(segments.join("/")));
+    if candidate.size > 0 {
+        for start in 1..segments.len() {
+            let tail = root.join(segments[start..].join("/"));
+            if !attempts.contains(&tail) {
+                attempts.push(tail);
+            }
+        }
+    }
+
+    for attempt in attempts {
+        let Ok(canonical) = attempt.canonicalize() else {
+            continue;
+        };
+        let Ok(relative) = canonical.strip_prefix(&canonical_root) else {
+            continue;
+        };
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+        let Some(resolved_path) = root.join(relative).into_os_string().into_string().ok() else {
+            continue;
+        };
+        if is_pool_internal(&resolved_path) {
+            continue;
+        }
+        let Some(metadata) = std::fs::metadata(&canonical).ok().filter(|m| m.is_file()) else {
+            continue;
+        };
+        let length = metadata.len() as i64;
+        if candidate.size > 0 && length != candidate.size {
+            continue;
+        }
+        if !candidate.suffix.is_empty() && !extension(&resolved_path).eq_ignore_ascii_case(&candidate.suffix)
+        {
+            continue;
+        }
+        return Some(ResolvedSongFile {
+            navidrome_id: candidate.id.clone(),
+            absolute_path: resolved_path,
+            size_bytes: length,
+            title: candidate.title.clone(),
+            artist: candidate.artist.clone(),
+            album: candidate.album.clone(),
+            suffix: candidate.suffix.clone(),
+            duration_seconds: candidate.duration,
+            source: candidate.source,
+            album_artist: candidate.album_artist.clone(),
+            raw_path: candidate
+                .raw_path
+                .clone()
+                .filter(|_| candidate.source == PathSource::NativeApi),
+            library_id: candidate.library_id,
+        });
+    }
+    None
 }
 
 #[cfg(test)]

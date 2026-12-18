@@ -948,6 +948,10 @@ impl LibraryApi for OwnLibraryApi {
         })
     }
 
+    fn verify_row_at_root(&self, row: &LibrarySongRow, root: &Path) -> Option<ResolvedSongFile> {
+        super::navidrome_song_path_resolver::verify_row_in_root(row, root, |_| false)
+    }
+
     fn row_path(&self, row: &LibrarySongRow) -> Option<String> {
         let root = row.library_path.as_deref()?;
         let full = get_full_path(&Path::new(root).join(&row.path).to_string_lossy());

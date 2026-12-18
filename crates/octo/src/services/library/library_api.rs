@@ -5,6 +5,7 @@
 //!
 //! Playlist positions are text, counted from 1, as Navidrome numbers them.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -122,6 +123,10 @@ pub trait LibraryApi: Send + Sync {
         absolute_path: &str,
     ) -> Result<Option<bool>, GatedFsError>;
     fn verify_row(&self, row: &LibrarySongRow) -> Option<ResolvedSongFile>;
+    /// Verifies a library row against a separate, read-only analysis root.
+    fn verify_row_at_root(&self, _row: &LibrarySongRow, _root: &Path) -> Option<ResolvedSongFile> {
+        None
+    }
     fn row_path(&self, row: &LibrarySongRow) -> Option<String>;
     fn music_root(&self) -> String;
 }
@@ -342,6 +347,10 @@ impl LibraryApi for NavidromeLibraryApi {
         through!(&self.resolver, None, r => r.verify_row(row))
     }
 
+    fn verify_row_at_root(&self, row: &LibrarySongRow, root: &Path) -> Option<ResolvedSongFile> {
+        through!(&self.resolver, None, r => r.verify_row_at_root(row, root))
+    }
+
     fn row_path(&self, row: &LibrarySongRow) -> Option<String> {
         through!(&self.resolver, None, r => r.row_path(row))
     }
@@ -553,6 +562,10 @@ impl LibraryApi for LibraryApiSlot {
 
     fn verify_row(&self, row: &LibrarySongRow) -> Option<ResolvedSongFile> {
         through!(self.get(), None, api => api.verify_row(row))
+    }
+
+    fn verify_row_at_root(&self, row: &LibrarySongRow, root: &Path) -> Option<ResolvedSongFile> {
+        through!(self.get(), None, api => api.verify_row_at_root(row, root))
     }
 
     fn row_path(&self, row: &LibrarySongRow) -> Option<String> {

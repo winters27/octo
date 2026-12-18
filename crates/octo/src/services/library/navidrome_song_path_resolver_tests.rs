@@ -399,6 +399,98 @@ fn row_of(relative: &str, size: i64) -> LibrarySongRow {
 }
 
 #[test]
+fn analysis_root_uses_published_copy_even_if_the_reported_library_points_to_staging() {
+    use crate::services::library::library_api::{
+        LibraryApi, LibraryApiSlot, LibraryKind, NavidromeLibraryApi,
+    };
+
+    let staging = Fixture::new();
+    let published = Fixture::new();
+    let staged = staging.write_file("song.flac", 4096);
+    let r = Arc::new(resolver_over(&staging.root));
+    let mut row = row_of("song.flac", 4096);
+    row.library_path = Some(staging.root.clone());
+
+    assert_eq!(r.verify_row(&row).expect("staged").absolute_path, staged);
+    let absolute_row = row_of(&staged, 4096);
+    assert!(
+        r.verify_row_at_root(&absolute_row, Path::new(&published.root))
+            .is_none()
+    );
+    // A relative analysis root must be rejected (fail closed).
+    assert!(
+        r.verify_row_at_root(&row, Path::new("relative-published"))
+            .is_none()
+    );
+    // Parent-directory traversal (even resolving back inside root) must be rejected.
+    let traversal = row_of("../staging/song.flac", 4096);
+    assert!(
+        r.verify_row_at_root(&traversal, Path::new(&published.root))
+            .is_none()
+    );
+    let indexed = published.write_file("song.flac", 4096);
+    let in_root_traversal = row_of("sub/../song.flac", 4096);
+    assert!(
+        r.verify_row_at_root(&in_root_traversal, Path::new(&published.root))
+            .is_none()
+    );
+
+    let resolved = r
+        .verify_row_at_root(&row, Path::new(&published.root))
+        .expect("published");
+    assert_eq!(
+        Path::new(&resolved.absolute_path)
+            .canonicalize()
+            .expect("resolved"),
+        Path::new(&indexed).canonicalize().expect("published path")
+    );
+
+    // Verify LibraryApiSlot forwards verify_row_at_root to NavidromeLibraryApi.
+    let slot = LibraryApiSlot::new(LibraryKind::Navidrome);
+    slot.fill(NavidromeLibraryApi::resolver_only(Arc::clone(&r)));
+    let via_slot = slot
+        .verify_row_at_root(&row, Path::new(&published.root))
+        .expect("slot forwards verify_row_at_root");
+    assert_eq!(via_slot.absolute_path, resolved.absolute_path);
+}
+
+#[cfg(unix)]
+#[test]
+fn analysis_root_rejects_a_symlink_into_staging() {
+    let staging = Fixture::new();
+    let published = Fixture::new();
+    let staged = staging.write_file("song.flac", 4096);
+    std::os::unix::fs::symlink(staged, Path::new(&published.root).join("song.flac")).expect("symlink");
+    let row = row_of("song.flac", 4096);
+
+    assert!(
+        resolver_over(&staging.root)
+            .verify_row_at_root(&row, Path::new(&published.root))
+            .is_none()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn analysis_root_preserves_symlinked_root_prefix_for_sidecar() {
+    let staging = Fixture::new();
+    let real_published = Fixture::new();
+    let mount_parent = Fixture::new();
+    let symlink_root = Path::new(&mount_parent.root).join("library");
+    std::os::unix::fs::symlink(&real_published.root, &symlink_root).expect("root symlink");
+    real_published.write_file("Artist/song.flac", 4096);
+    let row = row_of("Artist/song.flac", 4096);
+
+    let resolved = resolver_over(&staging.root)
+        .verify_row_at_root(&row, &symlink_root)
+        .expect("resolves through symlinked root");
+    assert_eq!(
+        Path::new(&resolved.absolute_path),
+        symlink_root.join("Artist/song.flac")
+    );
+}
+
+#[test]
 fn the_native_answer_hands_back_its_own_path_and_library_and_the_subsonic_one_neither() {
     let f = Fixture::new();
     let file = f.write_file("Massive Attack/Mezzanine/Teardrop.flac", 4096);
@@ -511,6 +603,7 @@ fn full_paths_resolve_dots_lexically() {
     assert_eq!(get_full_path("/../.."), "/");
     assert_eq!(extension("/x/Song.FLAC"), "FLAC");
     assert_eq!(extension("/x.d/Song"), "");
+    assert_eq!(extension(r"C:\x.d\Song"), "");
     assert_eq!(extension("/x/Song."), "");
 }
 
