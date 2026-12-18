@@ -1306,6 +1306,7 @@ impl Bucket {
             .and_then(|active| self.devices.get(active))
             .is_none_or(|d| !d.report.playing || d.live.is_none());
         let takes_over = playing && self.active.as_deref() != Some(id) && (explicit || active_idle);
+        let mut previous_active: Option<String> = None;
         if takes_over {
             changed = true;
             let previous = self.active.replace(id.to_string());
@@ -1319,7 +1320,34 @@ impl Bucket {
                 if sounding {
                     self.write_interpolated(&previous, t, effects);
                 }
-                if explicit && let Some(other) = self.devices.get_mut(&previous) {
+                previous_active = Some(previous);
+            }
+        }
+        if playing && explicit {
+            let mut pause_targets: Vec<String> = Vec::new();
+            if let Some(ref prev) = previous_active {
+                pause_targets.push(prev.clone());
+            }
+            for (other_id, other) in &self.devices {
+                if other_id != id
+                    && other.report.playing
+                    && other.live.is_some()
+                    && !pause_targets.iter().any(|known| known == other_id)
+                {
+                    pause_targets.push(other_id.clone());
+                }
+            }
+            for target_id in pause_targets {
+                let already_saved = previous_active.as_deref() == Some(target_id.as_str());
+                let sounding = !already_saved
+                    && self
+                        .devices
+                        .get(&target_id)
+                        .is_some_and(|d| d.report.playing && d.live.is_some());
+                if sounding {
+                    self.write_interpolated(&target_id, t, effects);
+                }
+                if let Some(other) = self.devices.get_mut(&target_id) {
                     *next_id += 1;
                     let event = system_command(
                         format!("s{:x}-{:x}", t.ms, *next_id),
@@ -1500,6 +1528,15 @@ impl Bucket {
         });
         if let Some(base) = source_base {
             self.delete_place(&base, t, effects);
+        }
+        if !same_music
+            && let Some(other) = playing_now.as_deref()
+            && self
+                .devices
+                .get(other)
+                .is_some_and(|d| d.report.playing && d.live.is_some())
+        {
+            self.write_interpolated(other, t, effects);
         }
         let target_base = self.devices.get_mut(&commit.to_id).map(|target| {
             target.played_ms = Some(target.played_ms.map_or(t.ms, |p| p.max(t.ms)));

@@ -1552,3 +1552,78 @@ test('this browser\'s own drop or sign-out never says the controlled device was 
   assert.equal(revoked.remote.targetId(), null);
   assert.equal(revoked.changes.some(c => c.lost), false);
 });
+
+test('Play separately sends explicitPlay false on play, reconnect, and claimPlayback, and avoids stale catch-up pause', async () => {
+  let pauseElsewhere = false;
+  const engine = fakeEngine({ queue: songs(['a']), index: 0, track: songs(['a'])[0], playing: false });
+  const published = [];
+  const notices = [];
+  let online = true;
+  const connect = {
+    isOnline: () => online,
+    publish: async body => { published.push(body); return { ok: true }; },
+  };
+  const bridge = C.createBridge({
+    connect,
+    engine,
+    client: {},
+    identity: { name: 'Browser' },
+    settings: { enabled: () => true, pauseWhenElsewhere: () => pauseElsewhere },
+    onNotice: (msg, info) => notices.push({ msg, info }),
+    timers: fakeClock(),
+  });
+
+  // Normal local play while Play separately is ON sends explicitPlay: false.
+  engine.set({ playing: true });
+  bridge.changed(engine.getSnapshot());
+  assert.equal(published.at(-1).explicitPlay, false);
+
+  // Offline play start followed by reconnect while Play separately is ON sends explicitPlay: false.
+  online = false;
+  engine.set({ playing: false });
+  bridge.changed(engine.getSnapshot());
+  engine.set({ playing: true });
+  bridge.changed(engine.getSnapshot());
+  online = true;
+  bridge.connected();
+  assert.equal(published.at(-1).explicitPlay, false);
+
+  // claimPlayback (taking an offline Earlier place) skips explicitPlay and leaves claim unset while Play separately is ON.
+  const countBeforeClaim = published.length;
+  bridge.claimPlayback();
+  assert.equal(published.length, countBeforeClaim, 'claimPlayback does not publish while Play separately is ON');
+  engine.set({ playing: false });
+  bridge.changed(engine.getSnapshot());
+  bridge.claimPlayback();
+  pauseElsewhere = true;
+  bridge.connected();
+  assert.equal(published.at(-1).explicitPlay, false, 'no stale claim leaks after turning Play separately OFF');
+  pauseElsewhere = false;
+  engine.set({ playing: true });
+  bridge.changed(engine.getSnapshot());
+  assert.equal(published.at(-1).explicitPlay, false);
+
+  // Incoming playing_elsewhere is ignored, while explicit transfer still pauses.
+  await bridge.apply({ commandId: 's1', action: { type: 'pauseSystem', reason: 'playing_elsewhere', byDeviceName: 'PC' } });
+  assert.equal(engine.getSnapshot().playing, true);
+  assert.equal(notices.length, 0);
+
+  // Observing another device become active while Play separately is ON advances selfActiveRevision,
+  // so turning Play separately OFF later does not retroactively pause on that same revision.
+  bridge.viewed({ full: true, selfDeviceId: 'me', activeDeviceId: 'me', activeRevision: 5, devices: [] });
+  bridge.viewed({ full: false, selfDeviceId: 'me', activeDeviceId: 'pc', activeRevision: 6, devices: [{ deviceId: 'pc', name: 'PC' }] });
+  pauseElsewhere = true;
+  bridge.viewed({ full: true, selfDeviceId: 'me', activeDeviceId: 'pc', activeRevision: 6, devices: [{ deviceId: 'pc', name: 'PC' }] });
+  assert.equal(engine.getSnapshot().playing, true, 'already-seen revision does not retroactively pause');
+
+  // A new play elsewhere (higher revision) now pauses once Play separately is OFF.
+  bridge.viewed({ full: true, selfDeviceId: 'me', activeDeviceId: 'pc', activeRevision: 7, devices: [{ deviceId: 'pc', name: 'PC' }] });
+  assert.equal(engine.getSnapshot().playing, false);
+  assert.equal(notices.at(-1).info.kind, 'elsewhere');
+
+  // Explicit transfer still pauses even when Play separately is ON.
+  pauseElsewhere = false;
+  engine.set({ playing: true });
+  await bridge.apply({ commandId: 's2', fromDeviceId: 'pc', action: { type: 'pauseSystem', reason: 'transferred', byDeviceName: 'PC' } });
+  assert.equal(engine.getSnapshot().playing, false);
+});

@@ -54,6 +54,9 @@
     'connect.play_here': 'Play here',
     'connect.move_here': 'Move playback here',
     'connect.control': 'Control',
+    'connect.play_separately': 'Play separately',
+    'connect.play_separately_note': 'Play here without pausing other devices, or being paused by them.',
+    'connect.separate_badge': 'Separate',
     'connect.cant_reach': "Can't reach your server. Try again in a moment.",
     'connect.err_no_place': "The place on {device} isn't saved anymore.",
     'connect.err_target_slow': '{device} took too long to start, so the music stayed where it was.',
@@ -772,12 +775,12 @@
     return { kind: others.length ? 'devices' : 'alone', self, others, active };
   }
 
-  function rowChoice(device, { selfId, activeId, selfPlaying, targetId, startingHere = false }) {
+  function rowChoice(device, { selfId, activeId, activeHasMusic = true, selfPlaying, targetId, startingHere = false }) {
     const isSelf = device.deviceId === selfId;
     if (isSelf) {
       if (startingHere) return { primary: 'none', hint: '' };
       if (targetId) return { primary: 'moveHere', hint: 'Move playback here' };
-      if (activeId && activeId !== selfId) return { primary: 'moveHere', hint: 'Move playback here' };
+      if (activeId && activeId !== selfId && activeHasMusic !== false) return { primary: 'moveHere', hint: 'Move playback here' };
       return { primary: 'none', hint: selfPlaying ? 'Playing here' : '' };
     }
     if (device.online === false) return { primary: 'none', hint: '' };
@@ -829,6 +832,7 @@
     let unlatchedFrom = null;
     let pressing = false;
     let renderLater = false;
+    let syncedCount = 0;
     let announcedId = '';
     const seenLater = [];
     const siblings = new Set();
@@ -901,16 +905,22 @@
 
     function syncButtons() {
       const show = supported() && signedIn();
+      const settings = getSettings();
+      const separate = Boolean(settings.enabled && isSeparate(settings));
       const targetId = remote.targetId();
       const elsewhere = elsewhereWords();
-      const label = targetId ? `Devices. Controlling ${deviceName(targetId)}` : (elsewhere.text ? `Devices. ${elsewhere.text}` : 'Devices');
+      const baseLabel = targetId ? `Devices. Controlling ${deviceName(targetId)}` : (elsewhere.text ? `Devices. ${elsewhere.text}` : 'Devices');
+      const label = separate ? `${baseLabel} · Playing separately` : baseLabel;
+      const baseTitle = elsewhere.text && !targetId ? elsewhere.text : 'Devices';
+      const title = separate ? `${baseTitle} · Playing separately` : baseTitle;
       for (const id of TRIGGERS) {
         const btn = $(id);
         if (!btn) continue;
         btn.hidden = !show;
         btn.classList.toggle('is-active', Boolean(targetId || elsewhere.lit));
+        btn.classList.toggle('is-separate', separate);
         btn.setAttribute('aria-label', label);
-        btn.setAttribute('title', elsewhere.text && !targetId ? elsewhere.text : 'Devices');
+        btn.setAttribute('title', title);
         btn.setAttribute('aria-expanded', String(isOpen() && trigger === btn));
       }
     }
@@ -1051,7 +1061,12 @@
       return offers?.tap() || null;
     }
 
+    function isSeparate(settings = getSettings()) {
+      return settings?.pauseWhenElsewhere === false;
+    }
+
     function offerTakesBarPlay(trackId) {
+      if (isSeparate()) return false;
       const shown = offers?.offer();
       if (!trackId || !shown || !['playing', 'paused', 'last_played'].includes(shown.kind)) return false;
       return String(placeTrackId(shown.place) || '') === String(trackId);
@@ -1101,12 +1116,13 @@
       measureStrips();
     }
 
-    function rowHtml(device, choice, { self = false, active = false } = {}) {
+    function rowHtml(device, choice, { self = false, active = false, separate = false } = {}) {
       const name = esc(device.name || (self ? identity.name : 'Device'));
       const sub = self && !device.current ? '' : esc(subtitleOf(device));
+      const sepBadge = separate ? `<span class="connect-badge is-separate">${esc(words('connect.separate_badge'))}</span>` : '';
       const badge = self
-        ? `<span class="connect-badge">This ${selfWord()}</span>`
-        : (siblings.has(device.deviceId) ? '<span class="connect-badge">Other tab</span>' : '');
+        ? `<span class="connect-badge">This ${selfWord()}</span>${sepBadge}`
+        : (siblings.has(device.deviceId) ? `<span class="connect-badge">Other tab</span>${sepBadge}` : '');
       const check = active ? '<svg class="ic connect-check" aria-hidden="true"><use href="#pi-check"/></svg>' : '';
       const offline = device.online === false;
       const chips = chipsFor(choice).map(([act, label, primary]) => `<button type="button" class="connect-chip${primary ? ' is-primary' : ''}" role="menuitem" data-connect-act="${act}" data-device="${esc(device.deviceId)}">${esc(label)}</button>`);
@@ -1127,16 +1143,28 @@
 
     function popoverHtml() {
       const settings = getSettings();
+      const separate = isSeparate(settings);
       const view = connect.getView();
       const state = deviceState(view, settings, connect.getStatus(), identity.name);
       const targetId = remote.targetId();
       const local = localSnapshot();
+      const stoppedReason = connect.getStopReason?.();
+      const otherPlaying = (state.kind === 'devices' || state.kind === 'alone')
+        ? ((state.active && state.active.deviceId !== view.selfDeviceId && state.active.playing ? state.active : null)
+          || state.others.find(d => d.online !== false && d.playing) || null)
+        : null;
       const head = state.kind === 'devices' || state.kind === 'alone'
-        ? (state.active && state.active.deviceId !== view.selfDeviceId
-          ? `${state.active.playing ? 'Playing' : 'Paused'} ${siblings.has(state.active.deviceId)
+        ? (separate && local.playing && otherPlaying
+          ? `Playing here · Also ${siblings.has(otherPlaying.deviceId)
             ? 'in your other tab'
-            : `on ${esc(state.active.name || 'another device')}`}`
-          : `Ready on this ${selfWord()}`)
+            : `on ${esc(otherPlaying.name || 'another device')}`}`
+          : (separate && local.playing
+            ? 'Playing here'
+            : (state.active && state.active.deviceId !== view.selfDeviceId
+              ? `${state.active.playing ? 'Playing' : 'Paused'} ${siblings.has(state.active.deviceId)
+                ? 'in your other tab'
+                : `on ${esc(state.active.name || 'another device')}`}`
+              : `Ready on this ${selfWord()}`)))
         : 'Octo devices';
       const parts = [`<div class="connect-head"><span class="connect-head-title">${head}</span></div>`];
       const empty = (icon, title, detail, button) => `
@@ -1163,6 +1191,7 @@
         const ctx = {
           selfId: view.selfDeviceId,
           activeId: view.activeDeviceId,
+          activeHasMusic: Boolean(state.active?.playing || state.active?.current),
           selfPlaying: Boolean(local.playing),
           targetId,
           startingHere: Boolean(offers?.startingHere?.()),
@@ -1170,10 +1199,15 @@
         parts.push('<div class="connect-list">');
         parts.push(rowHtml({ ...state.self, name: identity.name }, rowChoice(state.self, ctx), {
           self: true,
-          active: !targetId && (view.activeDeviceId === view.selfDeviceId || (!view.activeDeviceId && local.playing)),
+          active: !targetId && (view.activeDeviceId === view.selfDeviceId || (separate && Boolean(local.playing)) || (!view.activeDeviceId && Boolean(local.playing))),
+          separate,
         }));
         for (const device of state.others) {
-          parts.push(rowHtml(device, rowChoice(device, ctx), { active: device.deviceId === view.activeDeviceId || device.deviceId === targetId }));
+          parts.push(rowHtml(device, rowChoice(device, ctx), {
+            active: device.deviceId === targetId
+              || (device.deviceId === view.activeDeviceId && (!separate || !local.playing || Boolean(device.playing))),
+            separate: separate && siblings.has(device.deviceId),
+          }));
         }
         parts.push('</div>');
         if (state.kind === 'alone') {
@@ -1207,6 +1241,20 @@
             <svg class="ic" aria-hidden="true"><use href="#pi-close"/></svg><span>Stop controlling</span>
           </button>`);
       }
+      const showSeparate = state.kind !== 'disabled'
+        && !(state.kind === 'offline' && ['signed_out', 'revoked'].includes(stoppedReason));
+      if (showSeparate) {
+        parts.push(`
+          <div class="connect-separate-footer">
+            <button type="button" class="connect-separate-row" role="menuitemcheckbox" aria-checked="${separate ? 'true' : 'false'}" aria-labelledby="connect-pop-separate-label" aria-describedby="connect-pop-separate-note" data-connect-act="toggleSeparate">
+              <span class="connect-separate-text">
+                <span class="connect-separate-label" id="connect-pop-separate-label">${esc(words('connect.play_separately'))}</span>
+                <span class="connect-separate-note" id="connect-pop-separate-note">${esc(words('connect.play_separately_note'))}</span>
+              </span>
+              <span class="switch-track${separate ? ' is-checked' : ''}" aria-hidden="true"></span>
+            </button>
+          </div>`);
+      }
       return parts.join('');
     }
 
@@ -1226,11 +1274,12 @@
         ? `${doc.activeElement.dataset?.connectAct || ''}|${doc.activeElement.dataset?.device || ''}`
         : '';
       pop.innerHTML = popoverHtml();
+      if (trigger && typeof clampPopover === 'function') place(pop);
       if (focused) {
         const [act, device] = focused.split('|');
         const again = Array.from(pop.querySelectorAll('[data-connect-act]'))
           .find(el => el.dataset.connectAct === act && (el.dataset.device || '') === device);
-        again?.focus();
+        again?.focus({ preventScroll: true });
       }
     }
 
@@ -1239,16 +1288,43 @@
       return pop ? Array.from(pop.querySelectorAll('button:not([disabled])')) : [];
     }
 
+    function visibleTrigger() {
+      const shown = el => {
+        if (!el || el.hidden) return false;
+        if (typeof el.getBoundingClientRect !== 'function') return true;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 || r.height > 0;
+      };
+      if (shown(trigger)) return trigger;
+      return [$('dock-devices-btn'), $('topbar-devices'), $('imm-devices')].find(shown) || null;
+    }
+
     function place(pop) {
+      const anchor = visibleTrigger();
+      if (!anchor) return;
       const narrow = root.matchMedia?.('(max-width: 768px)').matches;
-      clampPopover(pop, trigger, narrow ? root.innerWidth - 24 : 340);
-      const dock = trigger?.closest?.('#player-dock');
-      if (!dock) return;
-      const top = dock.getBoundingClientRect().top;
-      if (pop.offsetTop + pop.offsetHeight > top - 8) {
-        pop.style.top = `${Math.max(12, Math.round(top - pop.offsetHeight - 8))}px`;
-        pop.style.transformOrigin = 'bottom right';
+      const dock = anchor.closest?.('#player-dock');
+      const rect = typeof anchor.getBoundingClientRect === 'function' ? anchor.getBoundingClientRect() : null;
+      if (dock) {
+        const top = dock.getBoundingClientRect().top;
+        pop.style.maxHeight = `${Math.max(180, Math.round(top - 20))}px`;
+        clampPopover(pop, anchor, narrow ? root.innerWidth - 24 : 340);
+        if (pop.offsetTop + pop.offsetHeight > top - 8) {
+          pop.style.top = `${Math.max(12, Math.round(top - pop.offsetHeight - 8))}px`;
+          pop.style.transformOrigin = 'bottom right';
+        }
+        return;
       }
+      if (rect && typeof root.innerHeight === 'number' && rect.bottom < root.innerHeight / 2) {
+        const below = Math.max(180, Math.round(root.innerHeight - rect.bottom - 20));
+        pop.style.maxHeight = `${below}px`;
+        clampPopover(pop, anchor, narrow ? root.innerWidth - 24 : 340);
+        pop.style.top = `${Math.round(rect.bottom + 8)}px`;
+        pop.style.transformOrigin = 'top right';
+        return;
+      }
+      pop.style.maxHeight = '';
+      clampPopover(pop, anchor, narrow ? root.innerWidth - 24 : 340);
     }
 
     function open(from, viaKeyboard = true) {
@@ -1307,7 +1383,9 @@
       if (moving) return null;
       const view = connect.getView();
       const from = fromId || remote.targetId()
-        || (localSnapshot().playing ? view.selfDeviceId : view.activeDeviceId)
+        || (toId === view.selfDeviceId
+          ? view.activeDeviceId
+          : (localSnapshot().playing ? view.selfDeviceId : view.activeDeviceId))
         || view.selfDeviceId;
       moving = true;
       const here = toId === view.selfDeviceId;
@@ -1334,10 +1412,37 @@
       return move(connect.getView().selfDeviceId);
     }
 
+    function toggleSeparateMode(wantSeparate) {
+      const cur = getSettings();
+      const wasSeparate = isSeparate(cur);
+      const nextSeparate = wantSeparate === undefined ? !wasSeparate : Boolean(wantSeparate);
+      if (nextSeparate && remote.targetId()) {
+        const prevName = deviceName(remote.targetId());
+        remote.release();
+        toast(`Playing separately here. Stopped controlling ${prevName}`, 'info', DEVICE_NOTE);
+      }
+      const before = syncedCount;
+      setSettings({ ...cur, pauseWhenElsewhere: !nextSeparate });
+      if (syncedCount === before) {
+        syncButtons();
+        syncSettings();
+        renderPopover();
+      }
+    }
+
     function act(name, deviceId) {
       if (name === 'turnOn') {
+        const before = syncedCount;
         setSettings({ ...getSettings(), enabled: true });
-        renderPopover();
+        if (syncedCount === before) {
+          syncButtons();
+          syncSettings();
+          renderPopover();
+        }
+        return;
+      }
+      if (name === 'toggleSeparate') {
+        toggleSeparateMode();
         return;
       }
       if (name === 'retry') {
@@ -1378,10 +1483,19 @@
       const btn = ev.target.closest?.('[data-connect-act]');
       if (!btn) return;
       ev.preventDefault();
+      ev.stopPropagation();
       act(btn.dataset.connectAct, btn.dataset.device || '');
     }
 
     function onPopoverKey(ev) {
+      if (ev.key === 'Tab') {
+        close({ restoreFocus: false });
+        return;
+      }
+      if ((ev.key === ' ' || ev.code === 'Space') && ev.target === $('connect-popover')) {
+        ev.preventDefault();
+        return;
+      }
       if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp' && ev.key !== 'Home' && ev.key !== 'End') return;
       const list = items();
       if (!list.length) return;
@@ -1404,7 +1518,7 @@
     function onDocClick(ev) {
       if (!isOpen()) return;
       const pop = $('connect-popover');
-      if (pop.contains(ev.target)) return;
+      if (pop.contains(ev.target) || ev.composedPath?.().includes(pop)) return;
       if (ev.target.closest?.('[data-connect-open]')) return;
       close({ restoreFocus: false });
     }
@@ -1493,12 +1607,14 @@
     }
 
     function sync() {
+      syncedCount += 1;
       announce();
       syncButtons();
       syncBanner();
       syncQueueTitle();
       syncTick();
       syncUnlatch();
+      syncSettings();
       renderPopover();
     }
 
@@ -1541,6 +1657,7 @@
 
     function settingsHtml() {
       const settings = getSettings();
+      const separate = isSeparate(settings);
       const custom = identity.customName;
       return `
         <div class="settings-group" id="connect-settings">
@@ -1549,16 +1666,16 @@
             <div class="settings-row">
               <div class="settings-label-wrap">
                 <div class="settings-label" id="connect-set-enabled-label">Remote control</div>
-                <div class="settings-note">Control playback across your devices signed into this server.</div>
+                <div class="settings-note" id="connect-set-enabled-note">Control playback across your devices signed into this server.</div>
               </div>
-              <label class="switch"><input type="checkbox" data-connect-set="enabled" aria-labelledby="connect-set-enabled-label"${settings.enabled ? ' checked' : ''} /><span class="switch-track"></span></label>
+              <label class="switch"><input type="checkbox" data-connect-set="enabled" aria-labelledby="connect-set-enabled-label" aria-describedby="connect-set-enabled-note"${settings.enabled ? ' checked' : ''} /><span class="switch-track"></span></label>
             </div>
             <div class="settings-row settings-row-nested"${settings.enabled ? '' : ' hidden'}>
               <div class="settings-label-wrap">
-                <div class="settings-label" id="connect-set-pause-label">Pause when another device plays</div>
-                <div class="settings-note">Music stops here when you press play on another device.</div>
+                <div class="settings-label" id="connect-set-separate-label">${esc(words('connect.play_separately'))}</div>
+                <div class="settings-note" id="connect-set-separate-note">${esc(words('connect.play_separately_note'))}</div>
               </div>
-              <label class="switch"><input type="checkbox" data-connect-set="pauseWhenElsewhere" aria-labelledby="connect-set-pause-label"${settings.pauseWhenElsewhere ? ' checked' : ''} /><span class="switch-track"></span></label>
+              <label class="switch"><input type="checkbox" data-connect-set="playSeparately" aria-labelledby="connect-set-separate-label" aria-describedby="connect-set-separate-note"${separate ? ' checked' : ''} /><span class="switch-track"></span></label>
             </div>
             <div class="settings-row settings-row-nested"${settings.enabled ? '' : ' hidden'}>
               <div class="settings-label-wrap">
@@ -1569,6 +1686,17 @@
             </div>
           </div>
         </div>`;
+    }
+
+    function syncSettings() {
+      const group = $('connect-settings');
+      if (!group) return;
+      const settings = getSettings();
+      const enabled = group.querySelector?.('[data-connect-set="enabled"]');
+      if (enabled) enabled.checked = Boolean(settings.enabled);
+      const separate = group.querySelector?.('[data-connect-set="playSeparately"]');
+      if (separate) separate.checked = isSeparate(settings);
+      group.querySelectorAll?.('.settings-row-nested').forEach(row => { row.hidden = !settings.enabled; });
     }
 
     function bindSettings(pane) {
@@ -1588,6 +1716,10 @@
           return;
         }
         input.addEventListener('change', () => {
+          if (key === 'playSeparately') {
+            toggleSeparateMode(Boolean(input.checked));
+            return;
+          }
           setSettings({ ...getSettings(), [key]: Boolean(input.checked) });
           if (key === 'enabled') {
             group.querySelectorAll('.settings-row-nested').forEach(row => { row.hidden = !input.checked; });
