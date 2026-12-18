@@ -170,6 +170,7 @@ impl ISonicClient for Sidecar {
 }
 
 struct Library {
+    indexed_only: AtomicBool,
     directory: std::path::PathBuf,
     rows: Mutex<Vec<LibrarySongRow>>,
     arrivals: Mutex<HashMap<String, LibrarySongRow>>,
@@ -260,6 +261,10 @@ impl Library {
 
 #[async_trait]
 impl ISonicLibrary for Library {
+    fn allows_outside_profiles(&self) -> bool {
+        !self.indexed_only.load(Ordering::SeqCst)
+    }
+
     async fn list_all(&self) -> Result<Vec<LibrarySongRow>, (WalkFailure, bool)> {
         collect_pages(|start, count| async move { self.page(start, count) }).await
     }
@@ -355,11 +360,16 @@ impl T {
 }
 
 fn make(settings: Option<RadioSourceSettings>) -> T {
+    make_worker(settings, false)
+}
+
+fn make_worker(settings: Option<RadioSourceSettings>, indexed_only: bool) -> T {
     let dir = tempfile::tempdir().expect("a temp dir");
     let store = Arc::new(SonicStore::new(dir.path().join("state.json")));
     let transitions = Arc::new(TransitionStore::new(dir.path().join("profiles")));
     let sidecar = Arc::new(Sidecar::default());
     let library = Arc::new(Library {
+        indexed_only: AtomicBool::new(indexed_only),
         directory: dir.path().to_path_buf(),
         rows: Mutex::default(),
         arrivals: Mutex::default(),
@@ -907,6 +917,37 @@ async fn an_outside_song_that_lands_gets_its_profile_under_its_key_first() {
     arrivals.arrived("youtube:abc", &landed);
     t.tick().await;
     assert_eq!(t.sidecar.analysed(), ["landed.mp3", "a.flac"]);
+}
+
+#[tokio::test]
+async fn split_root_analyzes_indexed_songs_and_ignores_outside_files_and_persisted_outside_revisions() {
+    // First run in shared-root mode (rev 1) to persist an outside transition entry pointing to a file.
+    let t = make_worker(None, false);
+    *t.sidecar.transition.lock() = Some(1);
+    t.library.add("indexed", "indexed.flac", Some(200), true);
+    t.lands("youtube:old", "old_outside.mp3");
+    t.ticks_until_pass(1).await;
+    assert_eq!(t.sidecar.analysed(), ["old_outside.mp3", "indexed.flac"]);
+
+    // Switch to split-root mode and bump transition revision to 2: persisted outside entry must
+    // NOT be re-queued, and new download arrivals / on-demand outside requests must be ignored.
+    t.library.indexed_only.store(true, Ordering::SeqCst);
+    *t.sidecar.revision.lock() = Some(2);
+    let staging = tempfile::tempdir().expect("staging");
+    let landed = staging.path().join("landed.mp3");
+    std::fs::write(&landed, b"some sound").expect("writes");
+    let arrivals = DownloadArrivals::default();
+    t.worker.listen_to(&arrivals);
+    arrivals.arrived("youtube:abc", &landed.to_string_lossy());
+    t.worker
+        .arrived_outside("youtube:requested", &landed.to_string_lossy());
+
+    t.ticks_until_pass(2).await;
+
+    assert_eq!(t.sidecar.analysed()[2..], ["indexed.flac"]);
+    assert!(profile_of(&t, "youtube:abc").is_none());
+    assert!(profile_of(&t, "youtube:requested").is_none());
+    assert_eq!(t.transitions.entry("youtube:old").map(|e| e.revision), Some(1));
 }
 
 #[tokio::test]

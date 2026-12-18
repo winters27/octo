@@ -2730,6 +2730,24 @@ impl SoulseekDownloadService {
                 };
 
                 let caller_gave_up = ct.is_cancelled();
+                if caller_gave_up {
+                    if enqueued_here {
+                        self.slskd
+                            .cancel_transfer(&hit.username, &hit.filename, transfer_id.as_deref())
+                            .await;
+                    }
+                    if batched {
+                        self.abandon_album_batch(&job_dir).await;
+                    }
+                    if let Some(held) = slsk.reserve.take() {
+                        discard_rejected_download_with_pass(
+                            download.passes.as_ref(),
+                            &held.path,
+                            held.started_utc,
+                        );
+                    }
+                    return Err(OperationCanceled.into());
+                }
 
                 let max_wait = if state == Some(SoulseekTransferState::Succeeded) {
                     Duration::from_secs(15)
@@ -3447,6 +3465,13 @@ impl SoulseekDownloadService {
                 "Soulseek: the album folder's copy of '{artist} - {title}' did not work out; {} other peers to try",
                 slsk.ranked.len()
             );
+        }
+
+        if ct.is_cancelled() {
+            if let Some(held) = slsk.reserve.take() {
+                discard_rejected_download_with_pass(download.passes.as_ref(), &held.path, held.started_utc);
+            }
+            return Err(OperationCanceled.into());
         }
 
         if let Some(kept) = slsk.reserve.take() {

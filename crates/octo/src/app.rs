@@ -3536,6 +3536,20 @@ impl Radio {
                 registry.stamp_ids(ids);
             }
         }));
+        let sonic_library_root = std::env::var("OCTO_SONIC_LIBRARY_ROOT")
+            .ok()
+            .map(|raw| raw.trim().to_string())
+            .filter(|trimmed| !trimmed.is_empty())
+            .map(|trimmed| {
+                let path = std::path::PathBuf::from(&trimmed);
+                if !path.is_absolute() {
+                    tracing::warn!(
+                        "OCTO_SONIC_LIBRARY_ROOT ({}) is not an absolute path; Sonic analysis will stay disabled until an absolute path is set",
+                        path.display()
+                    );
+                }
+                path
+            });
         let sonic_worker = SonicAnalysisWorker::new(
             sonic_store.clone(),
             transition_store,
@@ -3543,6 +3557,7 @@ impl Radio {
             Arc::new(NavidromeSonicLibrary::new(
                 navidrome.navidrome_playlist_api.clone(),
                 navidrome.navidrome_song_path_resolver.clone(),
+                sonic_library_root,
             )),
             acquisition.acquisition_activity.clone(),
             settings.clone(),

@@ -439,6 +439,11 @@ pub fn acquisition_key(provider: &str, external_id: &str, flac_only: bool) -> St
 #[error("The song was unhearted before it could be downloaded.")]
 pub struct QueueTakenBack;
 
+/// Typed error set on a request's completion when an admin cancels the acquisition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("This download was cancelled.")]
+pub struct QueueCancelled;
+
 /// Typed error set on a play-only request's completion when its target folder is unavailable.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{line}")]
@@ -857,6 +862,10 @@ pub struct AcquisitionRequest {
     dropped: AtomicBool,
     /// Signals `true` when the last active asker leaves while the request is running.
     taken_back: RootSend<bool>,
+    /// Per-request cancellation token wired into `AcquisitionWorker::run_one`.
+    cancel_token: CancellationToken,
+    /// True once explicitly cancelled (by admin cancel).
+    cancelled: AtomicBool,
     /// Find songs pick captured at dequeue for the picking person, with no expiry once dequeued.
     picked_copy: Mutex<Option<(String, Arc<PickedCopy>)>>,
 
@@ -925,6 +934,8 @@ impl AcquisitionRequest {
             running_now: AtomicBool::new(false),
             dropped: AtomicBool::new(false),
             taken_back: root_channel(false).0,
+            cancel_token: CancellationToken::new(),
+            cancelled: AtomicBool::new(false),
             picked_copy: Mutex::new(None),
             completion: Completion::default(),
         }
@@ -1295,6 +1306,24 @@ impl AcquisitionRequest {
     /// this request is running.
     pub fn taken_back_signal(&self) -> RootSignal<bool> {
         self.taken_back.subscribe()
+    }
+
+    /// The per-request cancellation token passed to the download worker.
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel_token.clone()
+    }
+
+    /// Whether this request was explicitly cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Marks this request cancelled, cancels its worker token, and signals taken-back so any
+    /// running transfer or gate wait aborts promptly.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.cancel_token.cancel();
+        self.taken_back.send(true);
     }
 
     /// Attaches a person's live [`HeartRun`] to this request so take-back cleanup waits until
@@ -3000,6 +3029,20 @@ impl TrackAcquisitionQueue {
         let left_runs = request.drain_left_persons();
         drop(left_runs);
 
+        if request.is_cancelled() || request.is_dropped() {
+            drop(ticket);
+            if let Some(cleanup) = on_drop_record {
+                cleanup();
+            }
+            let remaining_runs = request.take_all_heart_runs();
+            request.mark_dropped();
+            self.release(&request);
+            request
+                .completion
+                .try_set_error(anyhow::Error::new(QueueCancelled));
+            drop(remaining_runs);
+            return ParkResult::TakenBack;
+        }
         if !request.has_active_askers() {
             drop(ticket);
             if let Some(cleanup) = on_drop_record {
@@ -3090,6 +3133,7 @@ impl TrackAcquisitionQueue {
         let mut should_notify = false;
         let mut released_at_insert = false;
         let mut abort_result: Option<ParkResult> = None;
+        let mut abort_cancelled = false;
         let mut abort_cleanup = on_drop_record;
 
         {
@@ -3097,7 +3141,12 @@ impl TrackAcquisitionQueue {
             let mut parked = self.parked.lock();
 
             drop_runs.extend(request.drain_left_persons());
-            if !request.has_active_askers() {
+            if request.is_cancelled() || request.is_dropped() {
+                drop_runs.extend(request.take_all_heart_runs());
+                request.mark_dropped();
+                abort_cancelled = true;
+                abort_result = Some(ParkResult::TakenBack);
+            } else if !request.has_active_askers() {
                 drop_runs.extend(request.take_all_heart_runs());
                 request.mark_dropped();
                 abort_result = Some(ParkResult::TakenBack);
@@ -3166,7 +3215,7 @@ impl TrackAcquisitionQueue {
                 {
                     let mut open_idx = None;
                     for (idx, waiting) in song.behind.iter().enumerate() {
-                        if waiting.is_dropped() {
+                        if waiting.is_dropped() || waiting.is_cancelled() {
                             continue;
                         }
                         match parts.gate.read_answers(waiting.live_target_set()) {
@@ -3264,12 +3313,23 @@ impl TrackAcquisitionQueue {
             if let Some(cleanup) = abort_cleanup {
                 cleanup();
             }
+            if abort_cancelled
+                && let Some(store) = self.parked_store()
+                && store
+                    .take_back_song(&request.provider, &request.external_id)
+                    .is_some()
+            {
+                store.trigger_background_flush();
+            }
             self.release(&request);
             match abort {
                 ParkResult::TakenBack => {
-                    request
-                        .completion
-                        .try_set_error(anyhow::Error::new(QueueTakenBack));
+                    let err: anyhow::Error = if abort_cancelled {
+                        anyhow::Error::new(QueueCancelled)
+                    } else {
+                        anyhow::Error::new(QueueTakenBack)
+                    };
+                    request.completion.try_set_error(err);
                 }
                 ParkResult::PlayOnlyClosed => {
                     request
@@ -3314,6 +3374,7 @@ impl TrackAcquisitionQueue {
                         .is_some_and(|song| song.behind.iter().any(|b| Arc::ptr_eq(b, &waiting)));
                     if !still_behind
                         || waiting.is_dropped()
+                        || waiting.is_cancelled()
                         || !waiting.has_active_askers()
                         || !waiting.should_park()
                         || parked.has_entry_for(&waiting)
@@ -3781,6 +3842,106 @@ impl TrackAcquisitionQueue {
     pub fn leave_and_drop(&self, provider: &str, external_id: &str, person: &str) {
         let runs = self.leave(provider, external_id, person);
         drop(runs);
+    }
+
+    /// Whether any queued, running, or parked request (or settle) exists for `provider:external_id`.
+    pub fn has_active(&self, provider: &str, external_id: &str) -> bool {
+        let keys = [
+            acquisition_key(provider, external_id, false),
+            acquisition_key(provider, external_id, true),
+        ];
+        let in_flight = self.in_flight.lock();
+        if keys.iter().any(|k| in_flight.contains_key(k)) {
+            return true;
+        }
+        let parked = self.parked.lock();
+        parked.settles.iter().any(|park| {
+            eq_ignore_case(&park.item().provider, provider)
+                && eq_ignore_case(&park.item().external_id, external_id)
+        })
+    }
+
+    /// Cancels every queued, parked, and actively running request (and settle) for
+    /// `provider:external_id` across both normal and FLAC-only queue keys. Running requests have
+    /// their [`CancellationToken`] cancelled immediately so their active worker aborts transfers
+    /// and releases the slot; idle/parked requests are dropped immediately with [`QueueCancelled`].
+    ///
+    /// Returns detached [`HeartRun`] handles for the caller to drop outside any coordinator lock.
+    pub(crate) fn cancel_song(&self, provider: &str, external_id: &str) -> Vec<HeartRun> {
+        let keys = [
+            acquisition_key(provider, external_id, false),
+            acquisition_key(provider, external_id, true),
+        ];
+
+        let mut removed_runs: Vec<HeartRun> = Vec::new();
+        let mut record_cleanups: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+        let mut completions_to_cancel: Vec<Arc<AcquisitionRequest>> = Vec::new();
+
+        {
+            let mut in_flight = self.in_flight.lock();
+            let mut parked = self.parked.lock();
+
+            for key in &keys {
+                let mut remove_song = false;
+                if let Some(song) = in_flight.get_mut(key) {
+                    let mut remaining_behind = VecDeque::new();
+                    while let Some(req) = song.behind.pop_front() {
+                        req.cancel();
+                        if req.is_running() {
+                            remaining_behind.push_back(req);
+                        } else {
+                            req.mark_dropped();
+                            removed_runs.extend(req.take_all_heart_runs());
+                            Self::drop_parked_for_request(&mut parked, &req, &mut record_cleanups);
+                            completions_to_cancel.push(req);
+                        }
+                    }
+                    song.behind = remaining_behind;
+
+                    let running = Arc::clone(&song.running);
+                    running.cancel();
+                    if !running.is_running() {
+                        running.mark_dropped();
+                        removed_runs.extend(running.take_all_heart_runs());
+                        Self::drop_parked_for_request(&mut parked, &running, &mut record_cleanups);
+                        completions_to_cancel.push(running);
+                        if song.behind.is_empty() {
+                            remove_song = true;
+                        }
+                    }
+                }
+                if remove_song {
+                    in_flight.remove(key);
+                }
+            }
+
+            let mut kept_settles = Vec::with_capacity(parked.settles.len());
+            for mut park in parked.settles.drain(..) {
+                let matches_song = eq_ignore_case(&park.item().provider, provider)
+                    && eq_ignore_case(&park.item().external_id, external_id);
+                if matches_song {
+                    park.item_mut().dropped = true;
+                    let dropped = park.into_item();
+                    removed_runs.extend(dropped.heart_runs.into_iter().map(|(_, run)| run));
+                    continue;
+                }
+                kept_settles.push(park);
+            }
+            parked.settles = kept_settles;
+        }
+
+        for cleanup in record_cleanups {
+            cleanup();
+        }
+        for req in completions_to_cancel {
+            req.completion.try_set_error(anyhow::Error::new(QueueCancelled));
+        }
+        if let Some(store) = self.parked_store()
+            && store.take_back_song(provider, external_id).is_some()
+        {
+            store.trigger_background_flush();
+        }
+        removed_runs
     }
 
     fn drop_parked_for_request(

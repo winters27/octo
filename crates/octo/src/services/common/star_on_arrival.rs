@@ -63,6 +63,9 @@ struct Hold {
     credential: SubsonicCredential,
     who: String,
     held_at: DateTime<Utc>,
+    /// True for an Octo app `+` addition: only favorited while `StarDownloadsForRequester` is on,
+    /// even if the song turns out to be in the library already or was handed to Lidarr.
+    download_setting_only: bool,
 }
 
 /// An outside song someone starred whose download has not landed yet.
@@ -218,6 +221,7 @@ impl StarOnArrival {
             None,
             credential,
             who,
+            false,
         );
     }
 
@@ -237,6 +241,27 @@ impl StarOnArrival {
             Some(song_id.to_string()),
             credential,
             who,
+            false,
+        );
+    }
+
+    /// [`Self::hold_starred_song`] for an Octo app `+` addition: favorited on landing only while
+    /// `StarDownloadsForRequester` stays on.
+    pub fn hold_added_song(
+        &self,
+        provider: &str,
+        external_id: &str,
+        song_id: &str,
+        credential: &SubsonicCredential,
+        who: Option<&str>,
+    ) {
+        self.add(
+            false,
+            acquisition_tracker::key_of(provider, external_id),
+            Some(song_id.to_string()),
+            credential,
+            who,
+            true,
         );
     }
 
@@ -425,6 +450,26 @@ impl StarOnArrival {
         holds.albums.len() != before
     }
 
+    /// Drops every waiting and kept star for `provider:external_id` across all holders (admin cancel).
+    pub fn release_all_for_song(&self, provider: &str, external_id: &str) {
+        let key = acquisition_tracker::key_of(provider, external_id);
+        let mut holds = self.holds.lock();
+        holds.songs.retain(|hold| hold.key != key);
+        holds
+            .kept
+            .retain(|(kind, hold)| !(*kind == KeptKind::Song && hold.key == key));
+    }
+
+    /// Drops every waiting and kept star for album `provider:album_id` across all holders (admin cancel).
+    pub fn release_all_for_album(&self, provider: &str, album_id: &str) {
+        let key = acquisition_tracker::key_of(provider, album_id);
+        let mut holds = self.holds.lock();
+        holds.albums.retain(|hold| hold.key != key);
+        holds
+            .kept
+            .retain(|(kind, hold)| !(*kind == KeptKind::Album && hold.key == key));
+    }
+
     pub fn hold_album(
         &self,
         provider: &str,
@@ -438,6 +483,26 @@ impl StarOnArrival {
             None,
             credential,
             who,
+            false,
+        );
+    }
+
+    /// [`Self::hold_album`] for an Octo app `+` addition: favorited on landing only while
+    /// `StarDownloadsForRequester` stays on.
+    pub fn hold_added_album(
+        &self,
+        provider: &str,
+        album_id: &str,
+        credential: &SubsonicCredential,
+        who: Option<&str>,
+    ) {
+        self.add(
+            true,
+            acquisition_tracker::key_of(provider, album_id),
+            None,
+            credential,
+            who,
+            true,
         );
     }
 
@@ -448,6 +513,7 @@ impl StarOnArrival {
         song_id: Option<String>,
         credential: &SubsonicCredential,
         who: Option<&str>,
+        download_setting_only: bool,
     ) {
         // An API key names nobody until Navidrome says, so part of its fingerprint stands in.
         let name = Self::holder_name(credential, who);
@@ -461,7 +527,11 @@ impl StarOnArrival {
         } else {
             &mut holds.songs
         };
-        // A second star from the same person replaces the first: one favorite each.
+        // A second star from the same person replaces the first: one favorite each. An Octo `+`
+        // never downgrades an unconditional third-party heart from the same person.
+        let was_unconditional = list
+            .iter()
+            .any(|hold| hold.key == key && eq_ignore_case(&hold.who, &name) && !hold.download_setting_only);
         list.retain(|hold| !(hold.key == key && eq_ignore_case(&hold.who, &name)));
         list.push(Hold {
             key,
@@ -469,6 +539,7 @@ impl StarOnArrival {
             credential,
             who: name,
             held_at: now,
+            download_setting_only: download_setting_only && !was_unconditional,
         });
         let over = (holds.songs.len() + holds.albums.len()).saturating_sub(AcquisitionTracker::CAPACITY);
         if over > 0 {
@@ -503,9 +574,22 @@ impl StarOnArrival {
         if songs.len() + albums.len() == 0 {
             return;
         }
+        let favorites_downloads = self.favorites_downloads();
         // A file that was already in the library is a heart on a song you have, which is always
-        // a favorite; a download is one only when the setting says so.
-        if !end.already_there && !self.favorites_downloads() {
+        // a favorite for a third-party heart; a download (or an Octo `+` addition) is one only
+        // when the setting says so.
+        if !end.already_there && !favorites_downloads {
+            return;
+        }
+        let songs: Vec<Hold> = songs
+            .into_iter()
+            .filter(|hold| !hold.download_setting_only || favorites_downloads)
+            .collect();
+        let albums: Vec<Hold> = albums
+            .into_iter()
+            .filter(|hold| !hold.download_setting_only || favorites_downloads)
+            .collect();
+        if songs.len() + albums.len() == 0 {
             return;
         }
         let artist = end.artist.clone().unwrap_or_default();
@@ -648,7 +732,11 @@ impl StarOnArrival {
         path: &str,
     ) -> bool {
         let key = acquisition_tracker::key_of(provider, external_id);
-        let songs = take(&mut self.holds.lock().songs, |hold| hold.key == key);
+        let favorites_downloads = self.favorites_downloads();
+        let songs: Vec<Hold> = take(&mut self.holds.lock().songs, |hold| hold.key == key)
+            .into_iter()
+            .filter(|hold| !hold.download_setting_only || favorites_downloads)
+            .collect();
         if songs.is_empty() {
             return false;
         }
@@ -678,7 +766,11 @@ impl StarOnArrival {
         library_id_of_a_song: &str,
     ) -> bool {
         let key = acquisition_tracker::key_of(provider, album_id);
-        let albums = take(&mut self.holds.lock().albums, |hold| hold.key == key);
+        let favorites_downloads = self.favorites_downloads();
+        let albums: Vec<Hold> = take(&mut self.holds.lock().albums, |hold| hold.key == key)
+            .into_iter()
+            .filter(|hold| !hold.download_setting_only || favorites_downloads)
+            .collect();
         if albums.is_empty() {
             return false;
         }
@@ -723,6 +815,7 @@ impl StarOnArrival {
             credential: credential.clone(),
             who: who.to_string(),
             held_at: self.now(),
+            download_setting_only: false,
         };
         self.watch_then_star(hold, artist.to_string(), title.to_string(), path.to_string());
     }
@@ -851,10 +944,18 @@ impl StarOnArrival {
 #[async_trait]
 impl KeptFavorites for StarOnArrival {
     fn wanted(&self, kind: KeptKind, provider: &str, external_id: &str, user: &str) -> bool {
-        match kind {
-            KeptKind::Album => self.names_album(provider, external_id, user),
-            KeptKind::Song => self.names_song(provider, external_id, user),
-        }
+        let key = acquisition_tracker::key_of(provider, external_id);
+        let favorites_downloads = self.favorites_downloads();
+        let holds = self.holds.lock();
+        let list = match kind {
+            KeptKind::Album => &holds.albums,
+            KeptKind::Song => &holds.songs,
+        };
+        list.iter().any(|hold| {
+            hold.key == key
+                && eq_ignore_case(&hold.who, user.trim())
+                && (!hold.download_setting_only || favorites_downloads)
+        })
     }
 
     fn keep(&self, kind: KeptKind, provider: &str, external_id: &str, user: &str) {
@@ -898,6 +999,13 @@ impl KeptFavorites for StarOnArrival {
                 })
                 .map(|(_, hold)| hold.clone())
         };
+        if held.as_ref().is_some_and(|hold| hold.download_setting_only) && !self.favorites_downloads() {
+            let mut holds = self.holds.lock();
+            holds.kept.retain(|(kind, hold)| {
+                !(*kind == heart.kind && hold.key == key && eq_ignore_case(&hold.who, user))
+            });
+            return Some(true);
+        }
         let credential = sign_in
             .cloned()
             .or_else(|| held.as_ref().map(|hold| hold.credential.clone()))?;

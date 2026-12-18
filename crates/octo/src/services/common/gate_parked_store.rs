@@ -317,6 +317,8 @@ struct StoreState {
     /// Take-back tombstones keyed by `(song_key, person_lower)`, recorded even when memory held
     /// no matching record (because the file itself could not be read at startup).
     taken_back_pairs: HashSet<(String, String)>,
+    /// Whole-song cancel tombstones keyed by `song_key` (admin cancel while memory-only).
+    taken_back_songs: HashSet<String>,
 
     memory_only: bool,
     io_error: Option<String>,
@@ -340,6 +342,7 @@ impl StoreState {
         self.removed_settles.clear();
         self.removed_leftovers.clear();
         self.taken_back_pairs.clear();
+        self.taken_back_songs.clear();
     }
 
     fn snapshot_records(&self) -> Vec<GateParkedRecord> {
@@ -725,6 +728,54 @@ impl GateParkedStore {
         removed_any.then(|| state.mark_dirty())
     }
 
+    /// Removes every record (`armed`, `live`, `pending`, `Request`, and `Settle`) for
+    /// `provider:external_id` across all people (used by admin cancel).
+    pub fn take_back_song(&self, provider: &str, external_id: &str) -> Option<u64> {
+        let song_key = key_of(provider, external_id);
+        let mut state = self.state.lock();
+
+        let mut removed_any = false;
+        state.armed.retain(|k, _| k.song_key != song_key);
+
+        let req_keys: Vec<RequestRecordKey> = state
+            .live_requests
+            .keys()
+            .chain(state.pending_requests.keys())
+            .filter(|k| k.song_key == song_key)
+            .cloned()
+            .collect();
+        for key in req_keys {
+            if state.live_requests.remove(&key).is_some() | state.pending_requests.remove(&key).is_some() {
+                removed_any = true;
+            }
+            if state.memory_only {
+                state.removed_requests.insert(key);
+            }
+        }
+
+        let settle_keys: Vec<SettleRecordKey> = state
+            .live_settles
+            .keys()
+            .chain(state.pending_settles.keys())
+            .filter(|k| k.song_key == song_key)
+            .cloned()
+            .collect();
+        for key in settle_keys {
+            if state.live_settles.remove(&key).is_some() | state.pending_settles.remove(&key).is_some() {
+                removed_any = true;
+            }
+            if state.memory_only {
+                state.removed_settles.insert(key);
+            }
+        }
+
+        if state.memory_only {
+            state.taken_back_songs.insert(song_key);
+            return Some(state.mark_dirty());
+        }
+        removed_any.then(|| state.mark_dirty())
+    }
+
     /// Flushes all changes up through `target_gen`, coalescing concurrent callers behind one
     /// writer. Returns immediately when `target_gen` is already covered or nothing is dirty.
     pub async fn flush_through(&self, target_gen: u64) {
@@ -1081,6 +1132,7 @@ fn merge_late_loaded(state: &mut StoreState, file_records: Vec<GateParkedRecord>
             GateParkedRecord::Request(mut r) => {
                 let key = r.key();
                 if state.removed_requests.contains(&key)
+                    || state.taken_back_songs.contains(&key.song_key)
                     || state
                         .taken_back_pairs
                         .contains(&(key.song_key.clone(), key.person.clone()))
@@ -1101,6 +1153,7 @@ fn merge_late_loaded(state: &mut StoreState, file_records: Vec<GateParkedRecord>
             GateParkedRecord::Settle(s) => {
                 let key = s.key();
                 if state.removed_settles.contains(&key)
+                    || state.taken_back_songs.contains(&key.song_key)
                     || state
                         .taken_back_pairs
                         .contains(&(key.song_key.clone(), key.person.clone()))

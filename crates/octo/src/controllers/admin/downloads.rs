@@ -35,7 +35,9 @@ use crate::http::routes::RouteSet;
 use crate::services::admin::fetched_covers::side_for;
 use crate::services::common::acquisition_tracker::AcquisitionSnapshot;
 use crate::services::common::heart_acquisition_coordinator::KeepAnyway;
-use crate::services::common::heart_remove::{RemoveOutcome, key_songs, remove_heart};
+use crate::services::common::heart_remove::{
+    CancelOutcome, RemoveOutcome, cancel_acquisition, key_songs, remove_heart,
+};
 use crate::services::common::shown_names::shown_one;
 use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::local::DownloadHistoryService;
@@ -54,6 +56,7 @@ pub fn routes() -> RouteSet {
         .route("/api/admin/acquisitions/holders", get(held_for))
         .route("/api/admin/acquisitions/keep", post(keep_anyway))
         .route("/api/admin/acquisitions/remove", post(remove_download))
+        .route("/api/admin/acquisitions/cancel", post(cancel_download))
         .route("/api/admin/lidarr/put-back", post(put_lidarr_back))
         .route("/api/admin/find", post(start_find))
         .route("/api/admin/find/outside", get(outside_songs))
@@ -301,6 +304,48 @@ pub async fn remove_download(State(state): State<AppState>, request: Request) ->
             ok(&json!({ "status": "ok" }))
         }
         RemoveOutcome::NothingToRemove => error(StatusCode::CONFLICT, NOTHING_TO_REMOVE),
+    }
+}
+
+/// `CancelRequest(string? Key)`: an in-progress download's row key (`provider:id`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct CancelRequest {
+    key: Option<String>,
+}
+
+impl FromBody for CancelRequest {
+    const SHAPE: &'static Shape =
+        text_record!("Octo.Controllers.AdminDownloadsController+CancelRequest", "key");
+}
+
+/// What Cancel answers when the row is gone or already finished.
+pub const NOT_IN_PROGRESS: &str = "This download is no longer in progress.";
+
+/// Cancels an in-progress download by row key (`provider:id`): aborts any active transfer or
+/// queued request, clears holds/follows/waiting stars, and removes the row from In progress.
+pub async fn cancel_download(State(state): State<AppState>, request: Request) -> Response {
+    let (parts, body) = split(request).await;
+    let Some(admin) = admin(&state, &parts.headers) else {
+        return sign_in();
+    };
+    let request: Option<CancelRequest> = match bind_optional_body(&parts.headers, &body) {
+        Ok(request) => request,
+        Err(answer) => return answer,
+    };
+    let Some(key) = request
+        .and_then(|request| request.key)
+        .filter(|key| !is_blank(key))
+    else {
+        return error(StatusCode::BAD_REQUEST, "Which download? The key is missing.");
+    };
+    let key = key.trim().to_string();
+    match cancel_acquisition(&state, &key) {
+        CancelOutcome::Cancelled => {
+            info!("{admin} cancelled in-progress download {key} from the dashboard");
+            ok(&json!({ "status": "ok" }))
+        }
+        CancelOutcome::NotInProgress => error(StatusCode::CONFLICT, NOT_IN_PROGRESS),
     }
 }
 

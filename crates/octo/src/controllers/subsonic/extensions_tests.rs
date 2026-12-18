@@ -449,6 +449,14 @@ async fn star_from_the_octo_app_holds_no_sign_in() {
 }
 
 #[tokio::test]
+async fn star_from_the_octo_app_holds_the_sign_in_when_download_favorites_is_on() {
+    for client in ["Octo", "OctoWeb"] {
+        let t = AcquisitionApp::new(|s| s.subsonic.star_downloads_for_requester = true).await;
+        assert_eq!(held_after_star(&t, client).await, 1, "{client}");
+    }
+}
+
+#[tokio::test]
 async fn star_from_another_client_holds_the_sign_in() {
     let t = AcquisitionApp::new(|_| {}).await;
     assert_eq!(held_after_star(&t, "Symfonium").await, 1);

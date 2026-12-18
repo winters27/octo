@@ -422,13 +422,13 @@ pub struct SubsonicSettings {
     /// Octo keeps each person's name with what they ask for either way.
     pub record_requested_by: bool,
 
-    /// Also favorite a hearted outside song or album in Navidrome once it downloads, for the
-    /// person who hearted it (default: false). Off, a heart on a song you do not have only
+    /// Also favorite a hearted or added (`+`) outside song or album once it downloads, for the
+    /// person who requested it (default: false). Off, a heart on a song you do not have only
     /// downloads it; heart it again once it is in the library to make it a favorite. A heart on
     /// a song you already have is always a favorite, whatever this says.
     /// Environment variable: STAR_DOWNLOADS_FOR_REQUESTER
-    /// Octo's own apps are left out: their star is the Add button. The person's sign-in is held
-    /// in memory until the song arrives, and a restart drops it.
+    /// Applies to Octo's own apps (`+`) while enabled as well as hearts from other apps. The
+    /// person's sign-in is held in memory until the song arrives, and a restart drops it.
     pub star_downloads_for_requester: bool,
 
     /// Never download a song already in the library (default: true). A heart, an album walk or a

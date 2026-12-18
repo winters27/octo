@@ -496,3 +496,72 @@ async fn imported_likes_wait_for_their_owner_and_go_in_as_them() {
     );
     assert!(t.state.acquisition_tracker.all().is_empty(), "nothing is fetched");
 }
+
+/// With StarDownloadsForRequester on, songs added with `+` from Octo's own apps (`Octo` and
+/// `OctoWeb`) are favorited for the requester when they land, matching hearts from other apps.
+#[tokio::test]
+async fn adding_with_plus_in_octo_apps_favorites_for_requester_when_setting_is_on() {
+    for client in ["Octo", "OctoWeb"] {
+        let t = Landing::new(true).await;
+        let song = t.teardrop();
+        let alice = auth("alice", "good", client);
+
+        t.star(&alice, &song).await;
+        assert_eq!(t.state.star_on_arrival.held(), 1, "{client}");
+        assert_eq!(
+            t.starred2_ids(&alice).await,
+            std::slice::from_ref(&song),
+            "{client}"
+        );
+
+        t.land(&song);
+        t.until_starred(1).await;
+        assert_eq!(
+            t.calls_to("star").await,
+            [("alice".to_string(), vec![LANDED.to_string()])],
+            "{client}"
+        );
+        assert_eq!(t.starred2_ids(&alice).await, [LANDED], "{client}");
+    }
+}
+
+/// With StarDownloadsForRequester off, songs added with `+` from Octo's own apps hold no sign-in
+/// and are never favorited on landing or when already landed.
+#[tokio::test]
+async fn adding_with_plus_in_octo_apps_does_not_favorite_when_setting_is_off() {
+    for client in ["Octo", "OctoWeb"] {
+        let t = Landing::new(false).await;
+        let song = t.teardrop();
+        let alice = auth("alice", "good", client);
+
+        t.star(&alice, &song).await;
+        assert_eq!(t.state.star_on_arrival.held(), 0, "{client}");
+
+        t.land(&song);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(t.calls_to("star").await.is_empty(), "{client}");
+
+        // A second `+` after it landed still does not favorite while the setting is off.
+        t.star(&alice, &song).await;
+        assert!(t.calls_to("star").await.is_empty(), "{client}");
+    }
+}
+
+/// Toggling StarDownloadsForRequester off after `+` was pressed prevents favoriting on landing.
+#[tokio::test]
+async fn turning_setting_off_after_plus_skips_favorite_on_landing() {
+    let t = Landing::new(true).await;
+    let song = t.teardrop();
+    let alice = auth("alice", "good", "Octo");
+
+    t.star(&alice, &song).await;
+    assert_eq!(t.state.star_on_arrival.held(), 1);
+    let mut settings = (*t.state.settings.current()).clone();
+    settings.subsonic.star_downloads_for_requester = false;
+    t.state.settings.set(settings);
+
+    t.land(&song);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(t.calls_to("star").await.is_empty());
+    assert_eq!(t.state.star_on_arrival.held(), 0);
+}

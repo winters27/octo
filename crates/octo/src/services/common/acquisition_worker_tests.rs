@@ -54,7 +54,7 @@ impl IDownloadService for HeldDownloads {
         _: bool,
         _: bool,
         _: Option<DownloadSource>,
-        _: &CancellationToken,
+        ct: &CancellationToken,
         _: Option<Vec<String>>,
         _: bool,
         _: Option<Arc<ReplacementHandoff>>,
@@ -63,9 +63,12 @@ impl IDownloadService for HeldDownloads {
         let now = self.inside.fetch_add(1, Ordering::SeqCst) + 1;
         self.most.fetch_max(now, Ordering::SeqCst);
         let mut release = self.release.clone();
-        let _ = release.wait_for(|released| *released).await;
+        let outcome = tokio::select! {
+            _ = ct.cancelled() => Err(crate::services::common::OperationCanceled.into()),
+            _ = release.wait_for(|released| *released) => Ok("/music/x.flac".to_string()),
+        };
         self.inside.fetch_sub(1, Ordering::SeqCst);
-        Ok("/music/x.flac".to_string())
+        outcome
     }
 
     async fn download_album_with_source(
@@ -473,5 +476,69 @@ async fn the_worker_takes_nothing_while_saves_are_off_and_runs_both_after() {
         .expect("the request succeeded");
     }
     assert_eq!(running.downloads.started.load(Ordering::SeqCst), 2);
+    running.stopping.cancel();
+}
+
+#[tokio::test]
+async fn cancelling_an_active_acquisition_aborts_its_worker_and_releases_the_slot() {
+    let running = start_worker(1);
+    let first = running.queue.enqueue(
+        "soulseek",
+        "stuck-1",
+        true,
+        false,
+        true,
+        None,
+        true,
+        Some("alice"),
+        false,
+        None,
+    );
+    let second = running.queue.enqueue(
+        "soulseek",
+        "next-2",
+        true,
+        false,
+        true,
+        None,
+        true,
+        Some("alice"),
+        false,
+        None,
+    );
+
+    // Wait until the first request is actively running inside the worker.
+    until(|| running.downloads.inside.load(Ordering::SeqCst) == 1).await;
+
+    // Cancel the running song; its cancellation token aborts the active execution and frees the slot.
+    let detached = running.queue.cancel_song("soulseek", "stuck-1");
+    drop(detached);
+
+    let first_err = tokio::time::timeout(
+        Duration::from_secs(5),
+        first.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked()),
+    )
+    .await
+    .expect("cancelled waiter settles promptly")
+    .expect_err("cancelled request resolves with QueueCancelled");
+    assert!(
+        first_err
+            .downcast_ref::<crate::services::common::QueueCancelled>()
+            .is_some(),
+        "got {first_err:?}"
+    );
+    assert!(!running.queue.is_in_flight("soulseek", "stuck-1"));
+
+    // The next queued song now enters the freed slot and succeeds once released.
+    until(|| running.downloads.started.load(Ordering::SeqCst) == 2).await;
+    running.release.send_replace(true);
+    let second_ok = tokio::time::timeout(
+        Duration::from_secs(5),
+        second.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked()),
+    )
+    .await
+    .expect("second completes")
+    .expect("second succeeds");
+    assert_eq!(second_ok, "/music/x.flac");
     running.stopping.cancel();
 }

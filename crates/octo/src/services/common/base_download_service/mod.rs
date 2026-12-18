@@ -2418,11 +2418,17 @@ impl BaseDownloadService {
             }
             return Err(err);
         }
+        if err.downcast_ref::<OperationCanceled>().is_some() {
+            if let Some(guard) = record {
+                guard.remove();
+            }
+            info!("Download of {song_id} stopped");
+            return Err(err);
+        }
         if err.downcast_ref::<AcquisitionHeld>().is_some()
             || err
                 .downcast_ref::<crate::services::common::HoldRefusalLimit>()
                 .is_some()
-            || err.downcast_ref::<OperationCanceled>().is_some()
             || err.downcast_ref::<ReplacementRejectedException>().is_some()
         {
             if options.prefetch {
@@ -2434,8 +2440,6 @@ impl BaseDownloadService {
             }
             if err.downcast_ref::<ReplacementRejectedException>().is_some() {
                 info!("Replacement download {song_id} refused: {err}");
-            } else if err.downcast_ref::<OperationCanceled>().is_some() {
-                info!("Download of {song_id} stopped");
             }
             return Err(err);
         }
@@ -2778,6 +2782,7 @@ impl BaseDownloadService {
             permit,
             record,
             state,
+            cancellation_token,
         )
         .await
     }
@@ -3414,7 +3419,7 @@ impl BaseDownloadService {
             let acquired = tokio::select! {
                 biased;
                 () = app_token.cancelled() => return Err(GateCancelled::new().into()),
-                () = cancellation_token.cancelled() => return Err(GateCancelled::new().into()),
+                () = cancellation_token.cancelled() => return Err(OperationCanceled.into()),
                 res = locks.download_permit() => {
                     res.map_err(|_| anyhow::anyhow!("the download lock is closed"))?
                 }
@@ -3440,6 +3445,7 @@ impl BaseDownloadService {
         permit: &mut Option<octo_gate_ticket::GatedSemaphorePermit<'l, 'l>>,
         record: &mut Option<DownloadGuard>,
         state: &mut DownloadState,
+        cancellation_token: &CancellationToken,
     ) -> anyhow::Result<LockedStep> {
         let family = self.services.family.as_ref().filter(|f| f.pool_root().is_some());
         let is_cache = state.is_cache;
@@ -3481,6 +3487,17 @@ impl BaseDownloadService {
                 .with_unrooted_paths([PathBuf::from(&landed_path)])
         });
         let finish_passes = landed_unrooted.as_ref().unwrap_or(passes);
+        let discard_temp_if_cancelled = |landed: &str| {
+            let shared_held =
+                options.place.keep_anyway || options.place.held_files.iter().any(|held| held == landed);
+            if !shared_held {
+                let _ = gated_fs::remove_file(finish_passes, Path::new(landed));
+            }
+        };
+        if cancellation_token.is_cancelled() {
+            discard_temp_if_cancelled(&landed_path);
+            return Err(OperationCanceled.into());
+        }
 
         let song = state.song.as_mut().expect("song populated before finish");
         // Asked for a real FLAC copy: anything else, or a FLAC the spectrum check found was made
@@ -3572,6 +3589,11 @@ impl BaseDownloadService {
                 Some(&identified),
             )
         });
+
+        if cancellation_token.is_cancelled() {
+            discard_temp_if_cancelled(&landed_path);
+            return Err(OperationCanceled.into());
+        }
 
         let pool_root = state.pool_root.as_deref();
         let ahead_folder = state.ahead_folder.as_deref();
