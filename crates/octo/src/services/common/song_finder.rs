@@ -31,7 +31,9 @@ use super::gate_parked_store::{ParkedRequestRecord, RequestWait, StoredAcquisiti
 use super::heart_acquisition_coordinator::{GateStart, HeartGates};
 use super::replace_anyway::{self, OtherTake, PickCompare, ReplaceCheck};
 use super::soulseek_hold_store::Holder;
-use super::track_acquisition_queue::{AcquisitionHeld, CompletionLevel, TrackAcquisitionQueue};
+use super::track_acquisition_queue::{
+    AcquisitionHeld, CompletionLevel, QueueCancelled, TrackAcquisitionQueue,
+};
 use crate::controllers::admin::run_caller::DashboardAdmin;
 use crate::services::common::AcquisitionTarget;
 use crate::services::family::{LibraryWriteGate, WriteDecision};
@@ -1742,20 +1744,27 @@ async fn fetch(
                     }
                     return;
                 }
-                // A pick is never held: a file its check could not judge now is thrown away, and
-                // its row ends with the words the check gave.
-                let reason = match e.downcast_ref::<AcquisitionHeld>() {
-                    Some(held) => {
-                        for file in &held.files {
-                            remove_pick_file(Some(&parts_for_task), &mut unlocked, Path::new(file)).await;
+                if e.downcast_ref::<QueueCancelled>().is_none() {
+                    // A pick is never held: a file its check could not judge now is thrown away, and
+                    // its row ends with the words the check gave.
+                    let reason = match e.downcast_ref::<AcquisitionHeld>() {
+                        Some(held) => {
+                            for file in &held.files {
+                                remove_pick_file(Some(&parts_for_task), &mut unlocked, Path::new(file)).await;
+                            }
+                            held.line.clone()
                         }
-                        held.line.clone()
+                        None => e.root_cause().to_string(),
+                    };
+                    if let Some(tracker) = &tracker {
+                        // The pick is the picker's own act: nobody else's want of the song ends with it.
+                        tracker.fail_wants(
+                            provider,
+                            &waited_id,
+                            std::slice::from_ref(&picker),
+                            Some(&reason),
+                        );
                     }
-                    None => e.root_cause().to_string(),
-                };
-                if let Some(tracker) = &tracker {
-                    // The pick is the picker's own act: nobody else's want of the song ends with it.
-                    tracker.fail_wants(provider, &waited_id, std::slice::from_ref(&picker), Some(&reason));
                 }
             }
             if let Some(store) = &store_for_task {
@@ -1788,19 +1797,26 @@ async fn fetch(
                     }
                     return;
                 }
-                let reason = match e.downcast_ref::<AcquisitionHeld>() {
-                    Some(held) => {
-                        for file in &held.files {
-                            let path = Path::new(file);
-                            let _allow = UNROOTED.allow(path);
-                            let _ = gate::unrooted(path, |p| std::fs::remove_file(p)).await;
+                if e.downcast_ref::<QueueCancelled>().is_none() {
+                    let reason = match e.downcast_ref::<AcquisitionHeld>() {
+                        Some(held) => {
+                            for file in &held.files {
+                                let path = Path::new(file);
+                                let _allow = UNROOTED.allow(path);
+                                let _ = gate::unrooted(path, |p| std::fs::remove_file(p)).await;
+                            }
+                            held.line.clone()
                         }
-                        held.line.clone()
+                        None => e.root_cause().to_string(),
+                    };
+                    if let Some(tracker) = &tracker {
+                        tracker.fail_wants(
+                            provider,
+                            &waited_id,
+                            std::slice::from_ref(&picker),
+                            Some(&reason),
+                        );
                     }
-                    None => e.root_cause().to_string(),
-                };
-                if let Some(tracker) = &tracker {
-                    tracker.fail_wants(provider, &waited_id, std::slice::from_ref(&picker), Some(&reason));
                 }
             }
             if let Some(store) = &store_for_task {

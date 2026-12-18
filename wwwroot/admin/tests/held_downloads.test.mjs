@@ -738,3 +738,251 @@ test('a removable row draws its Remove menu, with or without Keep anyway, and ke
   assert.ok(cards.Yesterday.includes('<span class="dl-badge waiting">Waiting</span>'));
   assert.ok(!cards['Help!'].includes('data-acq-menu'));
 });
+
+test('in-progress cards render Log, Find songs, then Cancel; done and failed cards omit Cancel', async () => {
+  const { cards } = await inProgress([
+    { id: 'a', key: 'soulseek:stuck', title: 'Stuck', state: 'downloading', progress: 0.25 },
+    { id: 'b', key: 'soulseek:queued', title: 'Queued', state: 'queued', removable: true },
+    { id: 'c', key: 'soulseek:album', title: 'Album', kind: 'album', state: 'searching' },
+    { id: 'd', key: 'soulseek:failed', title: 'Failed', state: 'failed', error: 'No copy' },
+  ]);
+  const stuck = cards.Stuck;
+  const logAt = stuck.indexOf('data-dlog-toggle="soulseek:stuck"');
+  const findAt = stuck.indexOf('data-find-id="soulseek:stuck"');
+  const cancelAt = stuck.indexOf('data-acq-cancel="soulseek:stuck"');
+  assert.ok(logAt >= 0 && findAt > logAt && cancelAt > findAt, 'order is Log, Find songs, Cancel');
+  assert.ok(stuck.includes('data-icon="i-x-circle"'), 'uses x-circle icon');
+  assert.ok(cards.Queued.includes('data-acq-cancel="soulseek:queued"'));
+  assert.ok(cards.Queued.includes('Cancel download') && cards.Queued.includes('aria-label="Cancel download for everyone"'));
+  assert.ok(cards.Album.includes('data-acq-cancel="soulseek:album"') && !cards.Album.includes('data-find-id'));
+  assert.ok(!cards.Failed.includes('data-acq-cancel'), 'failed rows are already finished');
+});
+
+test('clicking Cancel asks with honest copy, POSTs /api/admin/acquisitions/cancel, isolates auth errors, keeps busy state, and reports ok or persistent error', async () => {
+  const asked = [];
+  let confirmAnswer = false;
+  let resolvePost;
+  let authNoteOnNext401 = '';
+  const answers = {
+    '/api/admin/acquisitions/cancel': new Promise(resolve => { resolvePost = resolve; }),
+  };
+  const page = menusPage(answers);
+  vm.runInContext(actionsBlock, page.context);
+  // Extend said element with role + icon tracking so we verify ok vs error state.
+  let saidRole = 'status';
+  let saidIcon = '#i-check-circle-fill';
+  const saidClasses = new Set(['inline-note', 'ok', 'acq-said']);
+  const saidSpan = { textContent: '' };
+  const saidEl = {
+    classList: {
+      toggle(name, on) { if (on) saidClasses.add(name); else saidClasses.delete(name); },
+      contains(name) { return saidClasses.has(name); },
+    },
+    setAttribute(name, val) { if (name === 'role') saidRole = val; },
+    querySelector(sel) {
+      if (sel === 'span') return saidSpan;
+      if (sel === 'use') return { setAttribute(name, val) { if (name === 'href') saidIcon = val; } };
+      return null;
+    },
+    scrollIntoView() {},
+  };
+  const origGet = page.context.document.getElementById;
+  page.context.document.getElementById = id => (id === 'acq-said' ? saidEl : origGet(id));
+  page.context.document.createElement = () => ({ textContent: '' });
+  page.context.dlogIsOpen = () => false;
+  const openLogs = new Set(['soulseek:stuck']);
+  const logCache = new Map([['soulseek:stuck', { kept: 'live', events: [] }]]);
+  page.context.dlog = { open: openLogs, cache: logCache };
+  page.context.CSS = { escape: s => s };
+  // Wrap parityFetch to simulate browseAuthenticate writing to authHolder on 401.
+  const origFetch = page.context.parityFetch;
+  page.context.parityFetch = async (path, options, holder) => {
+    const res = await origFetch(path, options, holder);
+    if (res.status === 401 && authNoteOnNext401) holder.textContent = authNoteOnNext401;
+    return res;
+  };
+
+  vm.runInContext("acqRows.set('soulseek:stuck', { key: 'soulseek:stuck', title: 'Stuck Song', state: 'downloading', requestedBy: ['alice', 'bob'] })", page.context);
+  page.context.askDialog = async opts => {
+    asked.push(opts);
+    return confirmAnswer;
+  };
+
+  const makeBtn = () => {
+    const classes = new Set(['btn', 'btn-ghost', 'btn-sm', 'btn-danger']);
+    const attrs = { 'aria-disabled': 'false', 'aria-busy': 'false' };
+    return element({
+      dataset: { acqCancel: 'soulseek:stuck' },
+      innerHTML: '<svg data-icon="i-x-circle"></svg><span>Cancel</span>',
+      setAttribute(name, val) { attrs[name] = val; },
+      getAttribute(name) { return attrs[name]; },
+      classList: {
+        add: c => classes.add(c),
+        remove: c => classes.delete(c),
+        contains: c => classes.has(c),
+      },
+    });
+  };
+
+  // Confirmation copy checks for held song and older-server album (heldTracks without kind).
+  assert.ok(page.context.acqCancelWords({ title: 'Held', keepAnyway: true }).includes('waiting copies not yet kept are deleted'));
+  assert.ok(page.context.acqCancelWords({ title: 'Album', heldTracks: 2 }).includes('songs already in the library stay'));
+
+  // Declining confirmation sends nothing and uses distinct confirm/cancel labels.
+  await page.context.acqCancel(makeBtn());
+  assert.equal(asked.length, 1);
+  assert.equal(asked[0].title, 'Stop this download?');
+  assert.equal(asked[0].confirm, 'Stop download');
+  assert.equal(asked[0].cancel, 'Keep going');
+  assert.ok(asked[0].message.includes('for everyone who asked'));
+  assert.equal(page.calls.fetches.length, 0);
+
+  // Confirming POSTs { key }, holds busy state across polling redraws (aria-disabled), reports ok status, clears dlog, and reloads.
+  confirmAnswer = true;
+  const inFlight = page.context.acqCancel(makeBtn());
+  await settle();
+  const busyHtml = page.context.acqActions({ key: 'soulseek:stuck', title: 'Stuck Song', state: 'downloading' });
+  assert.ok(busyHtml.includes('Cancelling…') && busyHtml.includes('aria-disabled="true"'), 'busy state survives 3s polling redraw without dropping focus');
+  resolvePost({ status: 200, body: { status: 'ok' } });
+  await inFlight;
+  assert.deepEqual(page.calls.fetches[0], {
+    path: '/api/admin/acquisitions/cancel',
+    method: 'POST',
+    body: { key: 'soulseek:stuck' },
+  });
+  assert.equal(saidSpan.textContent, 'Cancelled Stuck Song.');
+  assert.equal(saidRole, 'status');
+  assert.equal(saidIcon, '#i-check-circle-fill');
+  assert.ok(saidClasses.has('ok') && !saidClasses.has('error'));
+  assert.equal(openLogs.has('soulseek:stuck'), false, 'dlog open state cleared on cancel');
+  assert.equal(logCache.has('soulseek:stuck'), false, 'dlog cache cleared on cancel');
+  assert.equal(page.calls.reloads, 1);
+  const timersAfterOk = page.timers.length;
+
+  // A 401 auth failure surfaces browseAuthenticate's exact message without overwriting the Cancel button.
+  const authBtn = makeBtn();
+  authNoteOnNext401 = 'Navidrome rejected that username or password.';
+  answers['/api/admin/acquisitions/cancel'] = { status: 401, body: { error: 'Sign in with your Navidrome admin account first.' } };
+  await page.context.acqCancel(authBtn);
+  assert.equal(saidSpan.textContent, 'Navidrome rejected that username or password.');
+  assert.equal(saidRole, 'alert');
+  assert.equal(saidIcon, '#i-x-circle-fill');
+  assert.ok(authBtn.innerHTML.includes('<span>Cancel</span>') && authBtn.getAttribute('aria-disabled') === 'false', 'button restored cleanly');
+  assert.equal(page.timers.length, timersAfterOk, 'error banners do not auto-dismiss');
+
+  // A 409 conflict reports an error alert with x-circle icon (not a green checkmark).
+  authNoteOnNext401 = '';
+  answers['/api/admin/acquisitions/cancel'] = { status: 409, body: { error: 'This download is no longer in progress.' } };
+  await page.context.acqCancel(makeBtn());
+  assert.equal(saidSpan.textContent, 'This download is no longer in progress.');
+  assert.equal(saidRole, 'alert');
+  assert.equal(saidIcon, '#i-x-circle-fill');
+  assert.ok(saidClasses.has('error') && !saidClasses.has('ok'));
+});
+
+test('a network failure in loadAcquisitions preserves existing In progress cards and keeps 3s polling alive', async () => {
+  const wrap = element({ hidden: true });
+  const list = element();
+  const timers = [];
+  let shouldFail = false;
+  const activePane = { classList: { contains: c => c === 'active' } };
+  const context = {
+    document: {
+      getElementById: id => ({ 'acq-wrap': wrap, 'acq-list': list, 'acq-said': saidLine() }[id] ?? null),
+      querySelector: sel => (sel === 'section[data-pane="fetched"]' ? activePane : null),
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+    },
+    addEventListener: () => {},
+    api: async () => {
+      if (shouldFail) throw new TypeError('Failed to fetch');
+      return { ok: true, json: async () => ({ acquisitions: [{ id: 'a', key: 'soulseek:stuck', title: 'Stuck Song', state: 'downloading' }] }) };
+    },
+    escapeHtml,
+    icon: name => `<svg data-icon="${name}"></svg>`,
+    stateBlock: () => '',
+    relTime: () => 'just now',
+    fmtSize: () => '',
+    dlogFocusKey: () => null,
+    dlogIsOpen: () => false,
+    dlogAfterRender: () => {},
+    acqLog: () => '',
+    loadFetched: () => {},
+    setTimeout: (run, ms) => timers.push({ run, ms }),
+    clearTimeout: () => {},
+  };
+  vm.createContext(context);
+  for (const block of [menusBlock, actionsBlock, inProgressBlock]) vm.runInContext(block, context);
+
+  await context.loadAcquisitions();
+  assert.equal(list.hidden, false);
+  assert.ok(list.innerHTML.includes('Stuck Song'));
+  const pollsBefore = timers.length;
+
+  shouldFail = true;
+  await context.loadAcquisitions();
+  assert.equal(list.hidden, false, 'existing cards stay visible on network error');
+  assert.ok(list.innerHTML.includes('Stuck Song'), 'existing card markup is preserved');
+  assert.equal(timers.length, pollsBefore + 1, 'polling stays scheduled to recover');
+  assert.equal(timers.at(-1).ms, 3000);
+});
+
+test('an open modal defers In progress redraws without killing the 3s poll loop', async () => {
+  const wrap = element({ hidden: true });
+  const list = element();
+  const askModal = element({ hidden: true });
+  const signModal = element({ hidden: true });
+  const timers = [];
+  const activePane = { classList: { contains: c => c === 'active' } };
+  let title = 'Stuck Song';
+  const context = {
+    document: {
+      getElementById: id => ({
+        'acq-wrap': wrap,
+        'acq-list': list,
+        'acq-said': saidLine(),
+        'ask-modal': askModal,
+        'signin-modal': signModal,
+      }[id] ?? null),
+      querySelector: sel => (sel === 'section[data-pane="fetched"]' ? activePane : null),
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+    },
+    addEventListener: () => {},
+    api: async () => ({
+      ok: true,
+      json: async () => ({ acquisitions: [{ id: 'a', key: 'soulseek:stuck', title, state: 'downloading' }] }),
+    }),
+    escapeHtml,
+    icon: name => `<svg data-icon="${name}"></svg>`,
+    stateBlock: () => '',
+    relTime: () => 'just now',
+    fmtSize: () => '',
+    dlogFocusKey: () => null,
+    dlogIsOpen: () => false,
+    dlogAfterRender: () => {},
+    acqLog: () => '',
+    loadFetched: () => {},
+    setTimeout: (run, ms) => timers.push({ run, ms }),
+    clearTimeout: () => {},
+  };
+  vm.createContext(context);
+  for (const block of [menusBlock, actionsBlock, inProgressBlock]) vm.runInContext(block, context);
+
+  await context.loadAcquisitions();
+  assert.ok(list.innerHTML.includes('Stuck Song'));
+
+  // Opening a modal (e.g., sign-in or Remove confirmation) defers DOM replacement AND keeps 3s polling alive.
+  signModal.hidden = false;
+  title = 'Updated Title';
+  const pollsBefore = timers.length;
+  await context.loadAcquisitions();
+  assert.ok(list.innerHTML.includes('Stuck Song'), 'DOM stays untouched while modal is open');
+  assert.equal(timers.length, pollsBefore + 1, 'polling stays scheduled while modal is open');
+  assert.equal(timers.at(-1).ms, 3000);
+
+  // Once the modal closes, the scheduled poll renders the latest state cleanly.
+  signModal.hidden = true;
+  await timers.at(-1).run();
+  assert.ok(list.innerHTML.includes('Updated Title'), 'poll resumes and redraws once modal closes');
+});

@@ -38,8 +38,8 @@ use super::heart_take_back::{HeartBook, HeartRun, Pair};
 use super::listening_plays::ListeningPlays;
 use super::soulseek_hold_store::{HeldAlbumTrack, HeldLidarrFile, Holder};
 use super::track_acquisition_queue::{
-    AcquisitionOutcome, AcquisitionRequest, Completion, CompletionLevel, QueueGateClosed, QueueTakenBack,
-    ReentryRunner,
+    AcquisitionOutcome, AcquisitionRequest, Completion, CompletionLevel, QueueCancelled, QueueGateClosed,
+    QueueTakenBack, ReentryRunner,
 };
 use super::{
     AcquisitionHeld, AcquisitionState, AcquisitionTarget, AcquisitionTracker, HeldAcquisition, HeldFiles,
@@ -6264,6 +6264,21 @@ impl HeartAcquisitionCoordinator {
         left
     }
 
+    /// Releases every holder on every hold record of `provider:external_id`, regardless of
+    /// [`super::soulseek_hold_store::HoldRoute`], and lets go of each released holder's copies.
+    /// Used by admin force-cancel so album-routed holds on a song row are never orphaned.
+    pub(super) fn release_all_song_holds(&self, provider: &str, external_id: &str) {
+        let Some(holds) = self.extras.holds.as_ref() else {
+            return;
+        };
+        for record in holds.records_for(&track_base_key(provider, external_id)) {
+            for holder in &record.holders {
+                let _ = holds.release_holder(&record.key(), &holder.user);
+                self.let_go_of_copies(&record.provider, &record.external_id, holder);
+            }
+        }
+    }
+
     /// [`Self::leave_holds`] without the row: they leave the song's Lidarr follow (only one that
     /// follows the song, with `only_followed`) and each hold of it that keeps them in by their heart
     /// of the song. How many holds they left.
@@ -8010,7 +8025,9 @@ impl HeartAcquisitionCoordinator {
                     if is_gate_cancelled(&failure) {
                         return Err(anyhow::Error::new(GateCancelled::new()));
                     }
-                    if failure.downcast_ref::<QueueTakenBack>().is_some() {
+                    if failure.downcast_ref::<QueueTakenBack>().is_some()
+                        || failure.downcast_ref::<QueueCancelled>().is_some()
+                    {
                         return Ok(TrackOutcome::TakenBack);
                     }
                     if let Some(msg) = fatal_storage_message(&failure) {
@@ -8064,7 +8081,11 @@ impl HeartAcquisitionCoordinator {
         let mut lidarr_checked = !lidarr;
         for (index, &step) in steps.iter().enumerate() {
             let is_last = index == steps.len() - 1;
-            if stops && self.taken_back(provider, external_id, requested_by) {
+            if (stops && self.taken_back(provider, external_id, requested_by))
+                || self
+                    .tracker()
+                    .is_some_and(|tracker| tracker.was_cancelled(provider, external_id))
+            {
                 return Ok(TrackOutcome::TakenBack);
             }
             // A real play of the song that came while the chain ran wins over Octo's imitation:
@@ -8375,7 +8396,9 @@ impl HeartAcquisitionCoordinator {
                         if is_gate_cancelled(&failure) {
                             return Err(anyhow::Error::new(GateCancelled::new()));
                         }
-                        if failure.downcast_ref::<QueueTakenBack>().is_some() {
+                        if failure.downcast_ref::<QueueTakenBack>().is_some()
+                            || failure.downcast_ref::<QueueCancelled>().is_some()
+                        {
                             return Ok(TrackOutcome::TakenBack);
                         }
                         if let Some(msg) = fatal_storage_message(&failure) {
@@ -8771,7 +8794,9 @@ impl HeartAcquisitionCoordinator {
                     if is_gate_cancelled(&failure) {
                         return Err(anyhow::Error::new(GateCancelled::new()));
                     }
-                    if failure.downcast_ref::<QueueTakenBack>().is_some() {
+                    if failure.downcast_ref::<QueueTakenBack>().is_some()
+                        || failure.downcast_ref::<QueueCancelled>().is_some()
+                    {
                         return Ok(TrackOutcome::TakenBack);
                     }
                     if let Some(msg) = fatal_storage_message(&failure) {

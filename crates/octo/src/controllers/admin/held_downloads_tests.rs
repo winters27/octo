@@ -906,3 +906,176 @@ async fn removing_from_the_dashboard_needs_a_navidrome_admins_own_sign_in() {
         "nothing was taken back"
     );
 }
+
+#[tokio::test]
+async fn cancelling_an_in_progress_download_clears_row_queue_holds_and_stars() {
+    use octo_subsonic::SubsonicCredential;
+
+    let dash = Dashboard::new();
+    let _song = dash.hold_song();
+    let pairs: [(String, String); 4] = [
+        ("u".into(), "alice".into()),
+        ("t".into(), "tok".into()),
+        ("s".into(), "salt".into()),
+        ("c".into(), "Symfonium".into()),
+    ];
+    let cred = SubsonicCredential::from(pairs.iter().map(|(k, v)| (k, v))).expect("a sign-in");
+    dash.state
+        .star_on_arrival
+        .hold_starred_song("soulseek", "help", "ext-help", &cred, Some("alice"));
+    let completion = dash.state.track_acquisition_queue.enqueue(
+        "soulseek",
+        "help",
+        true,
+        false,
+        true,
+        None,
+        true,
+        Some("alice"),
+        false,
+        None,
+    );
+    // Also seed a non-removable in-progress row (no hold / no heart run).
+    dash.state.acquisition_tracker.begin(
+        "soulseek",
+        "stuck-song",
+        None,
+        Some("alice"),
+        Some("Massive Attack"),
+        Some("Stuck"),
+        None,
+    );
+    // And a failed row (already finished, must answer 409).
+    dash.state.acquisition_tracker.begin(
+        "soulseek",
+        "failed-song",
+        None,
+        Some("alice"),
+        Some("Massive Attack"),
+        Some("Failed"),
+        None,
+    );
+    dash.state
+        .acquisition_tracker
+        .fail("soulseek", "failed-song", Some("No copy"));
+
+    // Missing key -> 400.
+    let missing = dash
+        .post(Some("admin"), "/api/admin/acquisitions/cancel", &json!({}))
+        .await;
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST);
+
+    // Finished/failed row -> 409.
+    let finished = dash
+        .post(
+            Some("admin"),
+            "/api/admin/acquisitions/cancel",
+            &json!({ "key": "soulseek:failed-song" }),
+        )
+        .await;
+    assert_eq!(finished.status, StatusCode::CONFLICT);
+    assert_eq!(
+        finished.json()["error"],
+        "This download is no longer in progress."
+    );
+
+    // Cancel held + queued + starred row -> 200 OK and everything cleaned up.
+    let cancelled = dash
+        .post(
+            Some("admin"),
+            "/api/admin/acquisitions/cancel",
+            &json!({ "key": "soulseek:help" }),
+        )
+        .await;
+    assert_eq!(cancelled.status, StatusCode::OK, "{}", cancelled.text());
+    assert_eq!(cancelled.json(), json!({ "status": "ok" }));
+    assert!(dash.rows().await.get("soulseek:help").is_none());
+    assert!(!dash.state.track_acquisition_queue.has_active("soulseek", "help"));
+    assert_eq!(dash.state.star_on_arrival.held(), 0);
+    assert!(dash.state.soulseek_holds.snapshot().is_empty());
+    let err = completion
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect_err("queued completion fails with QueueCancelled");
+    assert!(
+        err.downcast_ref::<crate::services::common::QueueCancelled>()
+            .is_some(),
+        "got {err:?}"
+    );
+
+    // Cancel a plain stuck row that had no removable hearts -> 200 OK and removed.
+    let stuck = dash
+        .post(
+            Some("admin"),
+            "/api/admin/acquisitions/cancel",
+            &json!({ "key": "soulseek:stuck-song" }),
+        )
+        .await;
+    assert_eq!(stuck.status, StatusCode::OK, "{}", stuck.text());
+    assert!(dash.rows().await.get("soulseek:stuck-song").is_none());
+
+    // Cancelling the same row a second time -> 409.
+    let again = dash
+        .post(
+            Some("admin"),
+            "/api/admin/acquisitions/cancel",
+            &json!({ "key": "soulseek:stuck-song" }),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn cancelling_from_the_dashboard_needs_a_navidrome_admins_own_sign_in() {
+    let dash = Dashboard::new();
+    dash.state.acquisition_tracker.begin(
+        "soulseek",
+        "stuck-auth",
+        None,
+        Some("alice"),
+        Some("Massive Attack"),
+        Some("Auth"),
+        None,
+    );
+    for who in [None, Some("recovery")] {
+        let body = json!({ "key": "soulseek:stuck-auth" });
+        assert_eq!(
+            dash.post(who, "/api/admin/acquisitions/cancel", &body)
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED,
+            "as {who:?}"
+        );
+    }
+    assert!(
+        dash.rows().await.get("soulseek:stuck-auth").is_some(),
+        "unauthenticated or recovery calls never cancel downloads"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_an_album_routed_held_song_releases_the_hold_and_staged_file() {
+    let dash = Dashboard::new();
+    let held_track = dash.hold_track("album-track-1", 1);
+    let staged_file = PathBuf::from(&held_track.held_files[0]);
+    assert!(staged_file.exists(), "staged file starts on disk");
+    assert_eq!(dash.state.soulseek_holds.snapshot().len(), 1);
+
+    let reply = dash
+        .post(
+            Some("admin"),
+            "/api/admin/acquisitions/cancel",
+            &json!({ "key": "soulseek:album-track-1" }),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert!(
+        dash.state.soulseek_holds.snapshot().is_empty(),
+        "cancelling a song row must release album-routed holds too"
+    );
+    assert!(
+        !staged_file.exists(),
+        "cancelling a song row must delete staged files for album-routed holds"
+    );
+    assert!(dash.rows().await.get("soulseek:album-track-1").is_none());
+}

@@ -874,4 +874,108 @@ impl HeartAcquisitionCoordinator {
             self.ensure_cleaner();
         }
     }
+
+    /// Force-cancels an in-progress row for an admin across all origins and holders: cancels live
+    /// runs, stops album walks, releases holds, removes Lidarr follows, clears waiting favorites,
+    /// and cancels queued/active transfers in `direct_queue`.
+    pub(crate) fn cancel_all_for_row(
+        &self,
+        provider: &str,
+        id: &str,
+        is_album: bool,
+        extra_owners: &[String],
+        child_songs: &[(String, String)],
+    ) {
+        let row = key_of(provider, id);
+        let read = self.remove_read();
+        let mut people: Vec<String> = Vec::new();
+        let mut add = |name: &str| {
+            let name = name.trim();
+            if !name.is_empty() && !people.iter().any(|known| eq_ignore_case(known, name)) {
+                people.push(name.to_string());
+            }
+        };
+        for owner in extra_owners {
+            add(owner);
+        }
+        for remover in self.removers_in(&read, &row) {
+            add(&remover);
+        }
+        for record in Self::records_of(&read, &row) {
+            for holder in &record.holders {
+                add(&holder.user);
+            }
+        }
+        if is_album {
+            for record in Self::album_route_records(&read, provider, id) {
+                for holder in &record.holders {
+                    add(&holder.user);
+                }
+            }
+        }
+        let runners = self.book.lock().people_of(&row);
+        for runner in &runners {
+            add(runner);
+        }
+
+        if is_album {
+            for started in self.cancel_album_runs(provider, id) {
+                add(&started);
+            }
+            for person in &people {
+                self.leave_album_holds(provider, id, person);
+                self.lidarr.unhearted(provider, id, person);
+            }
+            if let Some(stars) = &self.extras.stars {
+                stars.release_all_for_album(provider, id);
+            }
+            for (child_provider, child_id) in child_songs {
+                let mut child_owners = people.clone();
+                if let Some(tracker) = self.tracker()
+                    && let Some(cancelled_child) = tracker.cancel_row(&key_of(child_provider, child_id))
+                {
+                    for owner in cancelled_child.owners {
+                        if !child_owners.iter().any(|known| eq_ignore_case(known, &owner)) {
+                            child_owners.push(owner);
+                        }
+                    }
+                }
+                self.cancel_all_for_row(child_provider, child_id, false, &child_owners, &[]);
+            }
+            return;
+        }
+
+        // Raise take-back marks & cancel run stops under book lock, drop runs outside locks.
+        let mut runs_to_drop: Vec<HeartRun> = Vec::new();
+        self.without_locks(|| {
+            let mut book = self.book.lock();
+            let n = book.number();
+            for person in &people {
+                if let Some(pair) = pair_of(provider, id, person) {
+                    book.cancel_stops(&pair);
+                    runs_to_drop.extend(self.take_pending_reentry_runs_for(&pair));
+                    book.set_mark(
+                        pair,
+                        Mark {
+                            n,
+                            provider: provider.to_string(),
+                            external_id: id.to_string(),
+                            who: person.clone(),
+                        },
+                    );
+                }
+            }
+        });
+        drop(runs_to_drop);
+
+        self.release_all_song_holds(provider, id);
+        for person in &people {
+            self.lidarr.unhearted(provider, id, person);
+        }
+        if let Some(stars) = &self.extras.stars {
+            stars.release_all_for_song(provider, id);
+        }
+        let queue_runs = self.direct_queue.cancel_song(provider, id);
+        drop(queue_runs);
+    }
 }

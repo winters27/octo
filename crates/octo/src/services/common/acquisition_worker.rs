@@ -17,7 +17,8 @@ use super::shown_names;
 use super::track_acquisition_queue::SettleMember;
 use super::{
     AcquisitionPlace, AcquisitionRequest, BaseDownloadService, DownloadConcurrency, DownloadGateClosed,
-    DownloadOptions, ParkResult, ParkStage, QueueGateClosed, QueueTakenBack, RunOwner, TrackAcquisitionQueue,
+    DownloadOptions, OperationCanceled, ParkResult, ParkStage, QueueCancelled, QueueGateClosed,
+    QueueTakenBack, RunOwner, TrackAcquisitionQueue,
 };
 use crate::services::family::FamilyPlacement;
 use crate::services::family::pool::PoolMoveOutcome;
@@ -223,8 +224,18 @@ impl AcquisitionWorker {
     }
 
     async fn run_one(&self, request: Arc<AcquisitionRequest>) {
+        if request.is_cancelled() || request.is_dropped() {
+            if let Some(end_rounds) = &self.end_rounds {
+                end_rounds(&request.key());
+            }
+            self.queue.release(&request);
+            request
+                .completion
+                .try_set_error(anyhow::Error::new(QueueCancelled));
+            return;
+        }
         let place = request.place();
-        let token = CancellationToken::new();
+        let token = request.cancel_token();
         let owner = RunOwner::from_request(&request);
         let song_id = format!("ext-{}-{}", request.provider, request.external_id);
 
@@ -323,6 +334,29 @@ impl AcquisitionWorker {
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("the acquisition panicked")))
         };
+
+        // Handle explicit admin cancel before gate-closed, shutdown, or post-download settlement so
+        // completion waiters never deadlock and cancelled downloads never notify as failures.
+        let cancelled = request.is_cancelled()
+            || attempt.as_ref().err().is_some_and(|err| {
+                err.downcast_ref::<QueueCancelled>().is_some()
+                    || (request.cancel_token().is_cancelled()
+                        && (err.downcast_ref::<OperationCanceled>().is_some() || is_gate_cancelled(err)))
+            });
+        if cancelled {
+            info!(
+                "Acquisition cancelled for {}:{}",
+                request.provider, request.external_id
+            );
+            if let Some(end_rounds) = &self.end_rounds {
+                end_rounds(&request.key());
+            }
+            self.queue.release(&request);
+            request
+                .completion
+                .try_set_error(anyhow::Error::new(QueueCancelled));
+            return;
+        }
 
         // Handle gate-closed, shutdown, and take-back outcomes before touching end_rounds or
         // failure notifications.

@@ -110,6 +110,7 @@ pub const LIBRARY_FILE_ROUTES: &[(&str, bool, &str)] = &[
     ("/api/admin/downloads/log", false, SIGN_IN_FIRST),
     ("/api/admin/acquisitions/holders", false, SIGN_IN_FIRST),
     ("/api/admin/acquisitions/keep", false, SIGN_IN_FIRST),
+    ("/api/admin/acquisitions/cancel", false, SIGN_IN_FIRST),
     // Put Lidarr back (places held copies, deletes Octo's own files and adds from Lidarr).
     ("/api/admin/lidarr/put-back", false, SIGN_IN_FIRST),
     ("/api/admin/find", true, SIGN_IN_FIRST),

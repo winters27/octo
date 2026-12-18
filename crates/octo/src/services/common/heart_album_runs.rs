@@ -285,6 +285,32 @@ impl HeartAcquisitionCoordinator {
         }
     }
 
+    /// Cancels every live album walk for `provider:album_external_id`, regardless of owner or
+    /// origin, returning everyone the cancelled runs had started for.
+    pub(super) fn cancel_album_runs(&self, provider: &str, album_external_id: &str) -> Vec<String> {
+        let album = key_of(provider, album_external_id);
+        let mut started: Vec<String> = Vec::new();
+        for run in self
+            .album_runs
+            .lock()
+            .runs
+            .values_mut()
+            .filter(|run| run.album == album)
+        {
+            for person in &run.started_for {
+                if !run.left.contains(person) {
+                    run.left.push(person.clone());
+                }
+                if !started.iter().any(|known| eq_ignore_case(known, person)) {
+                    started.push(person.clone());
+                }
+            }
+            run.people.clear();
+            run.stop.cancel();
+        }
+        started
+    }
+
     /// What `run` filed for someone who took their heart of the album back while it ran goes now,
     /// unless they hearted the album again. `over`: the chain ended, so the songs it fetched for
     /// them go off their list too.

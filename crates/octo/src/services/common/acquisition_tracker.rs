@@ -153,6 +153,16 @@ pub struct OpenRow {
     pub held: bool,
 }
 
+/// Facts of an in-progress row cancelled by an admin, returned so the coordinator can cancel
+/// child tracks and release every owner's holds/follows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelledRow {
+    pub kind: String,
+    pub owners: Vec<String>,
+    /// Child `(provider, external_id)` keys belonging to an album claim (empty for songs).
+    pub album_songs: Vec<(String, String)>,
+}
+
 /// A song of a hearted album whose row has not ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlbumSong {
@@ -490,6 +500,9 @@ struct State {
     albums: DotnetDictionary<AlbumClaim>,
     /// Rows a taken-back heart hides from its person until its cleanup: (row key, lower-case name).
     taken_back: std::collections::HashSet<(String, String)>,
+    /// Row keys explicitly cancelled by an admin with cancellation timestamp, cleared when the row
+    /// is newly started again or pruned after `STALLED_RETENTION`.
+    cancelled_keys: std::collections::HashMap<String, DateTime<Utc>>,
 }
 
 /// Live progress of every hearted download, from the moment the star is accepted until a while
@@ -941,6 +954,7 @@ impl AcquisitionTracker {
         let stamp = self.tick();
         let mut state = self.state.lock();
         let key = key_of(provider, external_id);
+        state.cancelled_keys.remove(&key);
         if fresh_ask && let Some(asker) = requested_by.filter(|user| !blank(user)) {
             state
                 .taken_back
@@ -1189,6 +1203,101 @@ impl AcquisitionTracker {
             owners: entry.owners.clone(),
             held: entry.held,
         })
+    }
+
+    /// Whether `provider:external_id` was explicitly cancelled by an admin and not restarted since.
+    pub fn was_cancelled(&self, provider: &str, external_id: &str) -> bool {
+        if blank(provider) || blank(external_id) {
+            return false;
+        }
+        self.state
+            .lock()
+            .cancelled_keys
+            .contains_key(&key_of(provider, external_id))
+    }
+
+    /// Cancels and removes an in-progress row (or album claim) identified by `key` (`provider:id`).
+    /// Finished rows (`Done` or `Failed`) are never cancelled here and return `None`.
+    pub fn cancel_row(&self, key: &str) -> Option<CancelledRow> {
+        let (provider, external_id) = key.trim().split_once(':')?;
+        if blank(provider) || blank(external_id) {
+            return None;
+        }
+        let now = self.now();
+        let normalized = key_of(provider, external_id);
+        let (cancelled, ended) = {
+            let mut state = self.state.lock();
+            let open_entry = state
+                .entries
+                .get(&normalized)
+                .is_some_and(|entry| !entry.finished());
+            let has_album_claim = state.albums.contains_key(&normalized);
+            if !open_entry && !has_album_claim {
+                return None;
+            }
+            state.cancelled_keys.insert(normalized.clone(), now);
+            state.taken_back.retain(|(k, _)| k != &normalized);
+            let album_keys: Vec<String> = state
+                .albums
+                .iter()
+                .filter(|(_, claim)| claim.track_keys.iter().any(|k| k == &normalized))
+                .map(|(album, _)| album.clone())
+                .collect();
+            let removed = open_entry.then(|| state.entries.remove(&normalized)).flatten();
+            let claim = state.albums.remove(&normalized);
+            let kind = removed
+                .as_ref()
+                .map(|entry| entry.kind.clone())
+                .unwrap_or_else(|| acquisition_kinds::ALBUM.to_string());
+            let mut owners: Vec<String> = Vec::new();
+            if let Some(entry) = &removed {
+                for owner in &entry.owners {
+                    add_owner(&mut owners, Some(owner));
+                }
+            }
+            let mut album_songs = Vec::new();
+            if let Some(claim) = claim {
+                for owner in &claim.owners {
+                    add_owner(&mut owners, Some(owner));
+                }
+                for child_key in claim.track_keys {
+                    if let Some((cp, cid)) = child_key.split_once(':') {
+                        album_songs.push((cp.to_string(), cid.to_string()));
+                    }
+                }
+            }
+            let ended = removed.map(|entry| {
+                let wants = entry
+                    .wants
+                    .iter()
+                    .map(|want| WantEnd {
+                        person: want.person.clone(),
+                        outcome: WantOutcome::Left,
+                    })
+                    .collect();
+                AcquisitionEnd {
+                    key: normalized.clone(),
+                    artist: entry.artist.clone(),
+                    title: entry.title.clone(),
+                    done: false,
+                    library_id: None,
+                    album_keys,
+                    path: None,
+                    already_there: false,
+                    wants,
+                }
+            });
+            (
+                CancelledRow {
+                    kind,
+                    owners,
+                    album_songs,
+                },
+                ended,
+            )
+        };
+        self.raise(ended);
+        Some(cancelled)
     }
 
     /// `user` took back their heart of an acquisition whose row stays held for someone else: they
@@ -1490,6 +1599,7 @@ impl AcquisitionTracker {
         let now = self.now();
         let mut state = self.state.lock();
         let key = key_of(provider, album_id);
+        state.cancelled_keys.remove(&key);
         if !state.albums.contains_key(&key) {
             state.albums.set(
                 key.clone(),
@@ -3409,6 +3519,9 @@ fn prune(state: &mut State, now: DateTime<Utc>) {
     for key in stale {
         state.albums.remove(&key);
     }
+    state
+        .cancelled_keys
+        .retain(|_, cancelled_at| now - *cancelled_at < AcquisitionTracker::STALLED_RETENTION);
 
     if state.entries.len() <= AcquisitionTracker::CAPACITY {
         return;

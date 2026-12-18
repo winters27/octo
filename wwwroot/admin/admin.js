@@ -9233,19 +9233,35 @@ for (const ended of ['pointerup', 'pointercancel']) document.addEventListener?.(
 // A button let go outside the window is only seen when the pointer is back with none held.
 document.addEventListener?.('pointermove', event => { if (event.buttons === 0) acqPressEnded(); });
 globalThis.addEventListener?.('blur', acqPressEnded);
+function acqModalOpen() {
+  const ask = document.getElementById('ask-modal');
+  const sign = document.getElementById('signin-modal');
+  return Boolean((ask && ask.hidden === false) || (sign && sign.hidden === false));
+}
 async function loadAcquisitions() {
   const wrap = document.getElementById('acq-wrap');
   const list = document.getElementById('acq-list');
   if (!wrap || !list) return;
   clearTimeout(acqTimer);
   let rows = [];
+  let loaded = false;
   try {
     const r = await api('/api/admin/acquisitions', { cache: 'no-store' });
     // A done row whose kept copy still waits for Lidarr is still waiting, so it stays.
-    if (r.ok) rows = ((await r.json()).acquisitions || []).filter(a => a.state !== 'done' || a.waitsAside);
-  } catch { /* the log below still loads */ }
-  if (acqPressing) {
+    if (r.ok) {
+      rows = ((await r.json()).acquisitions || []).filter(a => a.state !== 'done' || a.waitsAside);
+      loaded = true;
+    }
+  } catch { /* keep existing cards and retry on the next tick */ }
+  if (!loaded) {
+    const open = document.querySelector('section[data-pane="fetched"]')?.classList.contains('active');
+    if (acqMoving.size && open) acqTimer = setTimeout(loadAcquisitions, 3000);
+    return;
+  }
+  if (acqPressing || acqModalOpen()) {
     acqDrawOwed = true;
+    const open = document.querySelector('section[data-pane="fetched"]')?.classList.contains('active');
+    if (acqModalOpen() && acqMoving.size && open) acqTimer = setTimeout(loadAcquisitions, 3000);
     return;
   }
 
@@ -9828,16 +9844,22 @@ async function dlogLoad(cacheKey, key, at, holder) {
   });
 }
 
-// In progress: Log and Find songs under each card (an album's row is no one song, so it has no
-// Find songs), a held one's Keep anyway, and the log across the panel when open.
+// In progress: Log, Find songs (an album's row is no one song, so it has no Find songs) and
+// Cancel (while still running/queued) under each card, a held one's Keep anyway, and the log
+// across the panel when open.
 function acqActions(a) {
   if (!a.key) return '';
   const open = dlogIsOpen(a.key);
   const album = a.kind === 'album' || a.heldTracks != null;
+  const inProgress = Boolean(a.state && a.state !== 'done' && a.state !== 'failed');
+  const cancelling = typeof acqCancelling !== 'undefined' && acqCancelling.has(a.key);
+  const cancelLabel = cancelling ? 'Cancelling…' : (a.removable ? 'Cancel download' : 'Cancel');
+  const cancel = inProgress ? `
+    <button type="button" class="btn btn-ghost btn-sm btn-danger${cancelling ? ' is-busy' : ''}" data-acq-cancel="${escapeHtml(a.key)}" data-focus-id="cancel:${escapeHtml(a.key)}" aria-disabled="${cancelling ? 'true' : 'false'}" aria-busy="${cancelling ? 'true' : 'false'}"${a.removable ? ' aria-label="Cancel download for everyone"' : ''}>${icon(cancelling ? 'i-circle-notch' : 'i-x-circle')}<span>${cancelLabel}</span></button>` : '';
   const find = album ? '' : `
     <button type="button" class="btn btn-ghost btn-sm" data-find-id="${escapeHtml(a.key)}" data-find-title="${escapeHtml(a.title || '')}" data-find-artist="${escapeHtml(a.artist || '')}" data-focus-id="find:${escapeHtml(a.key)}">${icon('i-magnifying-glass')}<span>Find songs</span></button>`;
   return `<div class="acq-actions">
-    <button type="button" class="btn btn-ghost btn-sm" data-dlog-toggle="${escapeHtml(a.key)}" aria-expanded="${open}" data-focus-id="log:${escapeHtml(a.key)}">${icon(open ? 'i-caret-down' : 'i-caret-right')}<span>Log${a.logLines ? ` (${a.logLines})` : ''}</span></button>${find}
+    <button type="button" class="btn btn-ghost btn-sm" data-dlog-toggle="${escapeHtml(a.key)}" aria-expanded="${open}" data-focus-id="log:${escapeHtml(a.key)}">${icon(open ? 'i-caret-down' : 'i-caret-right')}<span>Log${a.logLines ? ` (${a.logLines})` : ''}</span></button>${find}${cancel}
     ${acqHeldMenus(a)}
   </div>`;
 }
@@ -9892,6 +9914,8 @@ const acqRows = new Map();
 // now; per row: the people read for its menus, and whether they are being read.
 const acqMenu = { open: new Set(), people: new Map(), reading: new Set(), error: new Map(), busy: new Map() };
 const acqMenuId = (kind, key) => `${kind}|${key}`;
+// Row keys currently being cancelled, so 3s polling redraws keep the button busy and disabled.
+const acqCancelling = new Set();
 
 // A menu's person in a sentence: "you" when they are the admin signed in, else their label.
 const acqIsViewer = label => Boolean(label && signedInAs) && label.toLowerCase() === signedInAs.toLowerCase();
@@ -9903,14 +9927,23 @@ const acqName = row => (row.kind === 'album' ? row.album || row.title : row.titl
 // with the next act. Its words stay in place out of sight, so a line longer than the heading's own
 // leaves its room behind and nothing under it moves.
 let acqSaidTimer = null;
-function acqSay(words) {
+function acqSay(words, kind = 'ok') {
   const said = document.getElementById('acq-said');
   if (!said) return;
   clearTimeout(acqSaidTimer);
-  if (words) said.querySelector('span').textContent = words;
+  const isError = kind === 'error';
+  said.classList.toggle('ok', !isError);
+  said.classList.toggle('error', isError);
+  said.setAttribute?.('role', isError ? 'alert' : 'status');
+  said.querySelector('use')?.setAttribute?.('href', isError ? '#i-x-circle-fill' : '#i-check-circle-fill');
+  const span = said.querySelector('span');
+  if (words && span) {
+    span.textContent = '';
+    span.textContent = words;
+  }
   said.classList.toggle('on', Boolean(words));
   acqFitWrap();
-  if (words) acqSaidTimer = setTimeout(() => acqSay(''), 8000);
+  if (words && !isError) acqSaidTimer = setTimeout(() => acqSay(''), 8000);
 }
 
 // The In progress part shows while it has a row, or the line to say.
@@ -10045,7 +10078,13 @@ async function acqMenuAct(button) {
   // Remove takes a heart back, so it asks first, naming the person it acts for.
   if (kind === 'remove') {
     const title = acqIsViewer(label) ? 'Remove your download?' : `Remove this download for ${acqFor(label)}?`;
-    if (!(await askConfirm(title, acqRemoveWords(row, label), 'Remove', true))) return;
+    if (!(await askConfirm(title, acqRemoveWords(row, label), 'Remove', true))) {
+      if (typeof acqDrawOwed !== 'undefined' && acqDrawOwed) {
+        acqDrawOwed = false;
+        setTimeout(loadAcquisitions, 0);
+      }
+      return;
+    }
   }
   const holder = button.closest('[data-acq-menu-body]') || button;
   acqMenu.busy.set(id, label);
@@ -10075,10 +10114,126 @@ async function acqMenuAct(button) {
   await reading;
 }
 
+// Honest confirmation words for cancelling an in-progress row: names household/multi-listener
+// impact, held copies that will be deleted, and preserves songs already in the library for albums.
+function acqCancelWords(row) {
+  const r = row || {};
+  const name = acqName(r) || 'this download';
+  const isAlbum = r.kind === 'album' || r.heldTracks != null;
+  const held = Number(r.heldTracks) || 0;
+  const askers = Array.isArray(r.requestedBy) ? r.requestedBy.filter(Boolean) : [];
+  const hasOthers = askers.some(who => !acqIsViewer(who));
+  const scope = askers.length > 1 || (hasOthers && r.removable)
+    ? ' for everyone who asked'
+    : hasOthers && askers.length === 1
+      ? ` for ${askers[0]}`
+      : r.removable
+        ? ' for everyone who asked'
+        : '';
+  const lead = `Octo stops downloading ${name}${scope} and removes it from In progress.`;
+  if (r.keepAnyway || held > 0) {
+    return `${lead} Any waiting copies not yet kept are deleted; songs already in the library stay.`;
+  }
+  if (isAlbum) {
+    return `${lead} Songs already in the library stay.`;
+  }
+  return lead;
+}
+
+function acqLiveCancelButton(key, fallback) {
+  return document.querySelector?.(`#acq-list [data-acq-cancel="${CSS.escape(key)}"]`) || fallback;
+}
+
+// Cancels a stuck or in-progress download row directly from its In progress card.
+async function acqCancel(button) {
+  const key = button.dataset.acqCancel;
+  if (!key || acqCancelling.has(key)) return;
+  const row = acqRows.get(key) || {};
+  const name = acqName(row) || 'this download';
+  const body = acqCancelWords(row);
+  const confirmed = typeof askDialog === 'function'
+    ? await askDialog({ title: 'Stop this download?', message: body, confirm: 'Stop download', cancel: 'Keep going', danger: true })
+    : await askConfirm('Stop this download?', body, 'Stop download', true);
+  if (!confirmed) {
+    if (button.isConnected === false) {
+      document.querySelector?.(`#acq-list [data-focus-id="cancel:${CSS.escape(key)}"]`)?.focus?.();
+    }
+    if (typeof acqDrawOwed !== 'undefined' && acqDrawOwed) {
+      acqDrawOwed = false;
+      setTimeout(loadAcquisitions, 0);
+    }
+    return;
+  }
+  acqCancelling.add(key);
+  const liveBtn = acqLiveCancelButton(key, button);
+  liveBtn.setAttribute?.('aria-disabled', 'true');
+  liveBtn.setAttribute?.('aria-busy', 'true');
+  liveBtn.classList?.add('is-busy');
+  liveBtn.innerHTML = `${icon('i-circle-notch')}<span>Cancelling…</span>`;
+  acqSay('');
+  // Pass a scratch holder so browseAuthenticate never overwrites the Cancel button's own markup.
+  const authHolder = document.createElement?.('div') || { textContent: '' };
+  let done = false;
+  let errorWords = '';
+  try {
+    const response = await parityFetch('/api/admin/acquisitions/cancel', parityJson({ key }), authHolder);
+    if (!response.ok) {
+      const authNote = response.status === 401 && authHolder.textContent ? authHolder.textContent.trim() : '';
+      if (authNote) errorWords = authNote;
+      else throw await failure(response, "Couldn't cancel this download. Try again in a moment.");
+    } else {
+      done = true;
+      for (const kind of Object.keys(ACQ_MENUS)) acqMenu.open.delete(acqMenuId(kind, key));
+      acqMenu.people.delete(key);
+      if (typeof dlog !== 'undefined' && dlog) {
+        dlog.open?.delete(key);
+        dlog.cache?.delete(key);
+      }
+    }
+  } catch (error) {
+    errorWords = failureWords(error, "Couldn't cancel this download. Try again in a moment.");
+  } finally {
+    acqCancelling.delete(key);
+    if (!done) {
+      const resetBtn = acqLiveCancelButton(key, liveBtn);
+      resetBtn.setAttribute?.('aria-disabled', 'false');
+      resetBtn.setAttribute?.('aria-busy', 'false');
+      resetBtn.classList?.remove?.('is-busy');
+      const label = row.removable ? 'Cancel download' : 'Cancel';
+      resetBtn.innerHTML = `${icon('i-x-circle')}<span>${label}</span>`;
+    }
+  }
+  if (done) acqSay(`Cancelled ${name}.`, 'ok');
+  else if (errorWords) acqSay(errorWords, 'error');
+  await loadAcquisitions();
+  if (done) {
+    const active = document.activeElement;
+    const listEl = document.getElementById('acq-list');
+    const inListOrLost = !active || active === document.body || active === document.documentElement || (listEl?.contains?.(active) ?? false);
+    if (inListOrLost) {
+      const nextBtn = document.querySelector?.('#acq-list .acq-actions button');
+      if (nextBtn) {
+        nextBtn.focus?.();
+      } else {
+        const saidEl = document.getElementById('acq-said');
+        if (saidEl) {
+          saidEl.setAttribute?.('tabindex', '-1');
+          saidEl.focus?.();
+        } else {
+          document.getElementById('fetched-refresh')?.focus?.();
+        }
+      }
+    }
+  }
+  if (done || errorWords) document.getElementById('acq-said')?.scrollIntoView({ block: 'nearest' });
+}
+
 document.getElementById('acq-list')?.addEventListener('toggle', event => {
   if (event.target.matches?.('details.acq-menu')) acqMenuToggled(event.target);
 }, true);
 document.getElementById('acq-list')?.addEventListener('click', event => {
+  const cancelBtn = event.target.closest?.('[data-acq-cancel]');
+  if (cancelBtn && cancelBtn.getAttribute?.('aria-disabled') !== 'true') { acqCancel(cancelBtn); return; }
   const button = event.target.closest?.('[data-acq-act]');
   if (button && !button.disabled) acqMenuAct(button);
 });

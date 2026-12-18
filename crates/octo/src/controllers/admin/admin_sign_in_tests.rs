@@ -1496,6 +1496,7 @@ async fn a_recovery_session_never_reaches_a_library_file_route() {
         (Method::GET, "/api/admin/explicit/backfill"),
         (Method::POST, "/api/admin/explicit/backfill/cancel"),
         (Method::POST, "/api/admin/explicit/backfill"),
+        (Method::POST, "/api/admin/acquisitions/cancel"),
         (Method::GET, "/api/admin/health"),
         (Method::GET, "/api/admin/trash"),
         (Method::GET, "/api/admin/lyrics/choices"),
