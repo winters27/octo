@@ -825,3 +825,51 @@ async fn the_pick_and_the_warmer_pass_over_a_proven_video_youtube_confirmed_gone
         "the take store still names it"
     );
 }
+
+#[tokio::test]
+async fn pick_fallback_skips_dead_pin_without_mutating_and_respects_guarded_choice() {
+    let w = world().await;
+    music(&w.shim, no_rows()).await;
+    search(&w.shim, hit(PICKED)).await;
+    let (id, routing) = song(&w.rig.registry, "Hello");
+    w.rig.registry.set_you_tube_id(&id, DEAD);
+
+    let fallback = w.picker.pick_fallback(&id, &routing, &[DEAD.to_string()]).await;
+    assert!(
+        matches!(&fallback, VideoPick::Picked(found) if found.video_id == PICKED),
+        "{fallback:?}"
+    );
+    assert_eq!(
+        routing.snapshot().you_tube_id.as_deref(),
+        Some(DEAD),
+        "inline fallback must not mutate or drop the stored auto-pin"
+    );
+    let asked = queries(&w.shim, "/search").await;
+    assert!(
+        asked
+            .last()
+            .is_some_and(|q| q.contains(&format!("skip={DEAD}")) && !q.contains("bg=1")),
+        "fallback search runs on the interactive lane skipping the dead pin: {asked:?}"
+    );
+
+    // A guarded person's choice is never bypassed by pick_fallback.
+    let (guarded_id, guarded_routing) = song(&w.rig.registry, "Skyfall");
+    w.rig
+        .registry
+        .choose_stream_video(
+            &guarded_id,
+            StreamChoice {
+                video: DEAD.into(),
+                by: "brandon".into(),
+                at: chrono::Utc::now(),
+                ..Default::default()
+            },
+        )
+        .expect("stored");
+    assert_eq!(
+        w.picker
+            .pick_fallback(&guarded_id, &guarded_routing, &[DEAD.to_string()])
+            .await,
+        VideoPick::None
+    );
+}

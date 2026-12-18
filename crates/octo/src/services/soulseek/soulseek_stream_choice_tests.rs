@@ -458,25 +458,140 @@ async fn a_gone_octo_pin_is_picked_again_for_plays() {
         .await;
     assert_eq!(heard.samples.shim_waits(), 0, "no hold waits, so no round runs");
 
-    // The failed start answers at once, with the pin as it was: the check runs off the request.
-    assert!(
-        open(&walk, &id, None, Some(&device("x_phone", None)))
-            .await
-            .is_none()
-    );
-    assert_eq!(pin_of(&walk, &id).as_deref(), Some("deadvideo-3"));
+    // The first tap immediately falls back inline to a working alternate so the player never
+    // skips, while background check_dead confirms deadvideo-3 gone and re-pins vid123.
+    let first = open(&walk, &id, None, Some(&device("x_phone", None)))
+        .await
+        .expect("inline fallback stream on first tap");
+    assert_eq!(first.video_id.as_deref(), Some("vid123"));
+    drop(first);
 
     // The check confirms the pin gone (a gone answer, a proof, a gone answer) and Octo picks
-    // again; the next play gets that pick.
+    // again; the next play gets that pick directly.
     for _ in 0..1000 {
-        if pin_of(&walk, &id).as_deref() == Some("vid123") {
+        if pin_of(&walk, &id).as_deref() == Some("vid123") && heard.samples.is_gone("deadvideo-3") {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
+    assert!(heard.samples.is_gone("deadvideo-3"));
     assert_eq!(pin_of(&walk, &id).as_deref(), Some("vid123"), "Octo's own pick");
     let answer = open(&walk, &id, None, Some(&device("x_phone", None)))
         .await
         .expect("a stream");
     assert_eq!(answer.video_id.as_deref(), Some("vid123"));
+}
+
+#[tokio::test]
+async fn a_gone_octo_pin_falls_back_inline_without_unpinning_before_confirmation() {
+    let root = Root::new("octo-choice-");
+    let walk = build(&root, false, |_| Arc::new(|_: &str| Vec::new())).await;
+    let id = walk.songs[0].external_id.clone().expect("an id");
+    walk.registry.set_you_tube_id(&id, "deadvideo-4");
+    {
+        let mut state = walk.slskd.state.lock();
+        state.dead_videos.insert("deadvideo-4".into());
+        state.dead_videos.insert("deadvideo-5".into());
+        state.search_videos = vec!["deadvideo-4".into(), "deadvideo-5".into(), "livevid0001".into()];
+    }
+
+    // Unbound HEAD probe (sent by iPhone before GET) falls back inline without mutating the pin.
+    let head = StreamPlay {
+        method: "HEAD".into(),
+        ..device("x_iphone", None)
+    };
+    let peek = open(&walk, &id, None, Some(&head))
+        .await
+        .expect("HEAD inline fallback");
+    assert_eq!(peek.video_id.as_deref(), Some("livevid0001"));
+    drop(peek);
+    assert_eq!(
+        pin_of(&walk, &id).as_deref(),
+        Some("deadvideo-4"),
+        "HEAD fallback must not unpin"
+    );
+
+    // Interactive GET starts on deadvideo-4 (410), skips deadvideo-5 (410), streams livevid0001,
+    // binds the play to livevid0001, and keeps the stored pin intact until check_dead confirms.
+    let play = device("x_iphone", Some("tok-live-1"));
+    let first = open(&walk, &id, Some("bytes=0-1"), Some(&play))
+        .await
+        .expect("GET inline fallback");
+    assert_eq!(first.video_id.as_deref(), Some("livevid0001"));
+    drop(first);
+    assert_eq!(
+        pin_of(&walk, &id).as_deref(),
+        Some("deadvideo-4"),
+        "stored pin stays untouched before background confirmation"
+    );
+
+    // Follow-up range request for the bound play serves livevid0001 directly without re-hitting deadvideo-4.
+    let before_count = streamed(&walk).await.len();
+    let cont = open(&walk, &id, Some("bytes=2-"), Some(&play))
+        .await
+        .expect("bound continuation");
+    assert_eq!(cont.video_id.as_deref(), Some("livevid0001"));
+    let after = streamed(&walk).await;
+    assert_eq!(&after[before_count..], ["livevid0001"]);
+}
+
+#[tokio::test]
+async fn busy_or_transient_stream_failure_never_triggers_inline_fallback_or_unpins() {
+    let root = Root::new("octo-choice-");
+    let walk = build(&root, false, |_| Arc::new(|_: &str| Vec::new())).await;
+    let busy_id = walk.songs[0].external_id.clone().expect("an id");
+    let transient_id = walk.songs[1].external_id.clone().expect("an id");
+    walk.registry.set_you_tube_id(&busy_id, "shimbusy001");
+    walk.registry.set_you_tube_id(&transient_id, "shimerr0502");
+
+    Mock::given(wiremock::matchers::path("/stream"))
+        .and(wiremock::matchers::query_param("id", "shimbusy001"))
+        .respond_with(ResponseTemplate::new(503).set_body_raw(r#"{"error":"busy"}"#, "application/json"))
+        .with_priority(1)
+        .mount(&walk._server)
+        .await;
+    Mock::given(wiremock::matchers::path("/stream"))
+        .and(wiremock::matchers::query_param("id", "shimerr0502"))
+        .respond_with(
+            ResponseTemplate::new(502).set_body_raw(r#"{"error":"no_audio_url"}"#, "application/json"),
+        )
+        .with_priority(1)
+        .mount(&walk._server)
+        .await;
+
+    assert!(
+        open(
+            &walk,
+            &busy_id,
+            Some("bytes=0-"),
+            Some(&device("x_phone", Some("tok-b")))
+        )
+        .await
+        .is_none()
+    );
+    assert!(
+        open(
+            &walk,
+            &transient_id,
+            Some("bytes=0-"),
+            Some(&device("x_phone", Some("tok-t")))
+        )
+        .await
+        .is_none()
+    );
+
+    assert_eq!(pin_of(&walk, &busy_id).as_deref(), Some("shimbusy001"));
+    assert_eq!(pin_of(&walk, &transient_id).as_deref(), Some("shimerr0502"));
+    let paths: Vec<String> = walk
+        ._server
+        .received_requests()
+        .await
+        .expect("recording")
+        .iter()
+        .map(|r| r.url.path().to_string())
+        .collect();
+    assert!(
+        !paths.iter().any(|p| p == "/search"),
+        "503 busy and 502 transient failures must never invoke fallback /search: {paths:?}"
+    );
 }

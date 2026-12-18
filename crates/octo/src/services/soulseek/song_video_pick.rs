@@ -501,6 +501,89 @@ impl VideoPicker {
         None
     }
 
+    /// Picks an alternate playable video on the interactive lane for one play whose auto-pin
+    /// returned HTTP 410, without mutating or dropping the stored pin (background
+    /// [`Self::check_dead`] still decides whether to replace the pin). Returns [`VideoPick::None`]
+    /// when a person's choice guards the song, and [`VideoPick::Busy`] when YouTube's interactive
+    /// cooldown is already running.
+    pub async fn pick_fallback(&self, id: &str, routing: &SharedRouting, skip: &[String]) -> VideoPick {
+        let r = routing.snapshot();
+        if self.registry.pin_guarded(&r) || !r.has_artist_title() {
+            return VideoPick::None;
+        }
+        if self.youtube.rate_limited_for().is_some() {
+            return VideoPick::Busy;
+        }
+        let artist = r.artist.clone().unwrap_or_default();
+        let title = r.title.clone().unwrap_or_default();
+        let hint = ExternalIdRegistry::catalog_of(&r);
+        let song_refuses = self.registry.refusals_for(&r);
+        let takes = self.registry.takes_for(&r);
+        let usable = |video: &str| {
+            !video.is_empty()
+                && !r.refuses_video(video)
+                && !song_refuses.iter().any(|v| v == video)
+                && !skip.iter().any(|v| v == video)
+                && !self.is_gone(video)
+        };
+        if let Some(current) = r.you_tube_id.clone().filter(|v| usable(v) && !takes.marks(v)) {
+            return VideoPick::Picked(YouTubeHit {
+                duration: self.registry.video_seconds_of(id, &current),
+                video_id: current,
+                pick: r.video_pick,
+                ..Default::default()
+            });
+        }
+        let proven = takes
+            .proven
+            .clone()
+            .filter(|video| !takes.is_empty() && usable(video) && !takes.marks(video));
+        let mut failed = false;
+        let mut marked: Option<YouTubeHit> = None;
+        let mut hit = proven.map(|video| YouTubeHit {
+            duration: self.registry.video_seconds_of(id, &video),
+            video_id: video,
+            pick: SoulseekRouting::VIDEO_PICK,
+            ..Default::default()
+        });
+        if hit.is_none() {
+            match self.youtube.music_song_lookup(&artist, &title, hint, false).await {
+                Lookup::Found(found) if usable(&found.video_id) && takes.marks(&found.video_id) => {
+                    marked = Some(found);
+                }
+                Lookup::Found(found) if usable(&found.video_id) => hit = Some(found),
+                Lookup::Failed(_) => failed = true,
+                _ => {}
+            }
+        }
+        if hit.is_none() && marked.is_none() {
+            if self.youtube.rate_limited_for().is_some() {
+                return VideoPick::Busy;
+            }
+            let mut avoid = r.refused_videos.clone();
+            avoid.extend(song_refuses.iter().cloned());
+            avoid.extend(takes.videos.iter().cloned());
+            avoid.extend(skip.iter().cloned());
+            match self
+                .youtube
+                .search_lookup_on(&format!("{artist} {title}"), hint, Lane::Interactive, &avoid)
+                .await
+            {
+                Lookup::Found(found) if usable(&found.video_id) && takes.marks(&found.video_id) => {
+                    marked = Some(found);
+                }
+                Lookup::Found(found) if usable(&found.video_id) => hit = Some(found),
+                Lookup::Failed(_) => failed = true,
+                _ => {}
+            }
+        }
+        match hit.or(marked) {
+            Some(found) => VideoPick::Picked(found),
+            None if failed => VideoPick::Busy,
+            None => VideoPick::None,
+        }
+    }
+
     /// Starts the dead check of Octo's own pin `video` off the request, unless one runs for it.
     fn check_later(self: &Arc<Self>, id: &str, routing: &SharedRouting, video: &str) {
         if !self.checking.lock().insert(video.to_string()) {

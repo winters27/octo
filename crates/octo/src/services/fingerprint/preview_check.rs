@@ -303,7 +303,7 @@ async fn save_preview(
 ) -> Result<(), PreviewFailure> {
     let opened = match opened {
         Ok(opened) => opened,
-        Err(ShimRefused { busy: true }) => return Err(PreviewFailure::Busy),
+        Err(ShimRefused { busy: true, .. }) => return Err(PreviewFailure::Busy),
         Err(_) => return Err(PreviewFailure::NotSent),
     };
     if opened.status_code != 200 {

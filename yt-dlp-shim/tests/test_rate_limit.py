@@ -388,3 +388,149 @@ def test_stream_403_falls_back_to_default_client_and_rests_player_client(monkeyp
     assert app._url_cache_get(vid) == def_url
     assert app._client_args() == []
     assert any("--extractor-args" not in args for args in run_calls)
+
+
+def test_bare_video_not_available_short_circuits_410_while_qualified_and_rate_limit_do_not(shim, monkeypatch):
+    monkeypatch.setattr(app, "_PLAYER_CLIENT", "visionos")
+    monkeypatch.setattr(app, "_PLAYER_CLIENT_RESTING_UNTIL", 0.0)
+
+    # Bare "Video unavailable. This video is not available" short-circuits to 410 in 1 run.
+    shim.fail("ERROR: [youtube] rlvid000841: Video unavailable. This video is not available")
+    first = shim.client.get("/stream?id=rlvid000841")
+    assert first.status_code == 410
+    assert first.get_json() == {"error": "video_unavailable"}
+    assert len(shim.runs()) == 1
+    assert app._unavailable_get("rlvid000841")
+
+    # Qualified client/device restriction must NOT short-circuit: falls through to default client
+    # and rests the player client when default succeeds.
+    live_url = "https://rr1---sn-x.googlevideo.com/videoplayback?itag=140&mime=audio%2Fmp4&clen=4"
+    qualified_runs = []
+
+    def fake_qualified_run(args, **kwargs):
+        qualified_runs.append(list(args))
+        import subprocess
+        if "--extractor-args" in args:
+            return subprocess.CompletedProcess(
+                args,
+                1,
+                "",
+                "ERROR: [youtube] rlvid000842: Video unavailable. This video is not available on this app\n",
+            )
+        return subprocess.CompletedProcess(args, 0, f"140|4|m4a|128|NA|180\n{live_url}\n", "")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(app, "_run", fake_qualified_run)
+        resolved = app._resolve_url("rlvid000842", bg=False)
+    assert resolved == live_url
+    assert len(qualified_runs) == 2
+    assert not app._unavailable_get("rlvid000842")
+    assert app._client_args() == []
+    monkeypatch.setattr(app, "_PLAYER_CLIENT_RESTING_UNTIL", 0.0)
+
+    # Rate limit "This content isn't available, try again later" still returns 503 rate_limited.
+    shim.fail("ERROR: [youtube] rlvid000843: Video unavailable. This content isn't available, try again later.")
+    limited = shim.client.get("/stream?id=rlvid000843")
+    assert limited.status_code == 503
+    assert limited.get_json() == {"error": "rate_limited", "retry_after": 60}
+    assert not app._unavailable_get("rlvid000843")
+
+
+def test_search_with_hint_advances_past_410_and_evicts_dead_cache_but_stops_on_soft_bot(shim, monkeypatch):
+    monkeypatch.setattr(app, "_PLAYER_CLIENT", "visionos")
+    monkeypatch.setattr(app, "_PLAYER_CLIENT_RESTING_UNTIL", 0.0)
+    with app._SEARCH_CACHE_LOCK:
+        app._SEARCH_CACHE.clear()
+
+    search_out = "\n".join([
+        json.dumps({"id": "deadcand001", "title": "Vogue Song", "duration": 180, "channel": "Topic"}),
+        json.dumps({"id": "livecand002", "title": "Vogue Song", "duration": 181, "channel": "Official"}),
+    ]) + "\n"
+    live_url = "https://rr1---sn-x.googlevideo.com/videoplayback?itag=140&mime=audio%2Fmp4&clen=4"
+    resolved_ids = []
+
+    def fake_run(args, **kwargs):
+        label = kwargs.get("label", "")
+        if label == "search5":
+            return search_out
+        vid = args[-1].split("v=")[-1]
+        resolved_ids.append(vid)
+        import subprocess
+        if vid == "deadcand001":
+            return subprocess.CompletedProcess(
+                args, 1, "", "ERROR: [youtube] deadcand001: Video unavailable. This video is not available\n"
+            )
+        return subprocess.CompletedProcess(args, 0, f"140|4|m4a|128|NA|181\n{live_url}\n", "")
+
+    monkeypatch.setattr(app, "_run", fake_run)
+    resp = shim.client.get("/search?q=Vogue+Song&duration=180")
+    assert resp.status_code == 200
+    assert resp.get_json()["video_id"] == "livecand002"
+    assert resolved_ids == ["deadcand001", "livecand002"]
+    assert app._unavailable_get("deadcand001")
+
+    # If the cached winner later becomes unavailable, /search evicts it instead of serving it.
+    app._unavailable_put("livecand002")
+    evicted = shim.client.get("/search?q=Vogue+Song&duration=180")
+    assert evicted.status_code == 404
+    assert evicted.get_json() == {"error": "no_hit"}
+
+    # Hintless /search (_search_single) falls back to _search_with_hint when ytsearch1 returns an
+    # unresolved video already marked unavailable.
+    with app._UNAVAILABLE_LOCK:
+        app._UNAVAILABLE.clear()
+    with app._SEARCH_CACHE_LOCK:
+        app._SEARCH_CACHE.clear()
+    app._unavailable_put("deadcand001")
+
+    def fake_single_run(args, **kwargs):
+        label = kwargs.get("label", "")
+        import subprocess
+        if label.startswith("search+resolve"):
+            meta = json.dumps({"id": "deadcand001", "title": "Vogue Song", "duration": 180, "channel": "Topic"})
+            return subprocess.CompletedProcess(args, 0, f"{meta}\nNA\nNA\n", "")
+        if label == "search5":
+            return search_out
+        return subprocess.CompletedProcess(args, 0, f"140|4|m4a|128|NA|181\n{live_url}\n", "")
+
+    monkeypatch.setattr(app, "_run", fake_single_run)
+    single_resp = shim.client.get("/search?q=Vogue+Song")
+    assert single_resp.status_code == 200
+    assert single_resp.get_json()["video_id"] == "livecand002"
+
+    # Soft bot-check on candidate 0 stops after 1 resolve (returns cold, never trips global cooldown).
+    with app._UNAVAILABLE_LOCK:
+        app._UNAVAILABLE.clear()
+    with app._SEARCH_CACHE_LOCK:
+        app._SEARCH_CACHE.clear()
+    with app._SOFT_BOT_LOCK:
+        app._SOFT_BOT_HITS.clear()
+    bot_ids = []
+
+    def fake_soft_bot_run(args, **kwargs):
+        label = kwargs.get("label", "")
+        if label == "search5":
+            return search_out
+        vid = args[-1].split("v=")[-1]
+        bot_ids.append(vid)
+        limited, scope = app._youtube_said(
+            1,
+            SOFT_BOT + "\n",
+            label,
+            bg=kwargs.get("bg", False),
+            poison_interactive=getattr(app._RUN_OPTS, "poison_interactive", True),
+            video_key=getattr(app._RUN_OPTS, "video_key", None),
+        )
+        if limited:
+            raise app.RateLimited(limited, scope=scope)
+        import subprocess
+        return subprocess.CompletedProcess(args, 1, "", SOFT_BOT + "\n")
+
+    monkeypatch.setattr(app, "_run", fake_soft_bot_run)
+    bot_resp = shim.client.get("/search?q=Vogue+Soft+Bot&duration=180")
+    assert bot_resp.status_code == 200
+    assert bot_resp.get_json()["video_id"] == "deadcand001"
+    assert set(bot_ids) == {"deadcand001"}, f"must not advance to candidate 1 on soft bot: {bot_ids}"
+    assert app._COOLDOWN.remaining() == 0
+    assert app._BG_COOLDOWN.remaining() > 0
+    assert len(app._SOFT_BOT_HITS) == 1

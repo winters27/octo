@@ -894,7 +894,10 @@ async fn named_video(
     };
     // The probe reads the song's own video, which is not the one a running play is bound to once
     // the song has moved on: such a play is left to the direct stream, which keeps its video.
-    if video.as_ref().is_some_and(|video| *video != probed) {
+    // A fresh play start that fell back past a dead pin keeps the opened fallback stream.
+    if !matches!(decision, PlayStart::Start { switch: true })
+        && video.as_ref().is_some_and(|video| *video != probed)
+    {
         return Ok(None);
     }
     let content_type = probe.content_type.clone();

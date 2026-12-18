@@ -400,6 +400,8 @@ pub struct ShimRefused {
     /// `{"error":"busy"}` or `{"error":"rate_limited"}`; a rate limit's wait is kept as
     /// [`YouTubeResolver::rate_limited_for`]).
     pub busy: bool,
+    /// YouTube said this video is permanently unavailable (HTTP 410).
+    pub gone: bool,
 }
 
 /// What a fresh `/facts` answered for one video: its stream's facts, the channel that uploaded
@@ -1538,7 +1540,10 @@ impl YouTubeResolver {
         background: bool,
         extra: &str,
     ) -> Result<ShimStream, ShimRefused> {
-        let refused = ShimRefused { busy: false };
+        let refused = ShimRefused {
+            busy: false,
+            gone: false,
+        };
         if video_id.trim().is_empty() {
             return Err(refused);
         }
@@ -1566,7 +1571,8 @@ impl YouTubeResolver {
         if !matches!(status, 200 | 206 | 416) {
             warn!("shim /stream HTTP {status} for {video_id}");
             let busy = status == 503 && shim_wait_of(&resp.text().await.unwrap_or_default()).is_some();
-            return Err(ShimRefused { busy });
+            let gone = status == 410;
+            return Err(ShimRefused { busy, gone });
         }
         Ok(ShimStream::from_response(resp, status))
     }
@@ -2879,15 +2885,45 @@ mod tests {
             )
             .mount(&shim)
             .await;
+        Mock::given(path("/stream"))
+            .and(query_param("id", "gonevideo01"))
+            .respond_with(ResponseTemplate::new(410).set_body_string(r#"{"error":"video_unavailable"}"#))
+            .mount(&shim)
+            .await;
+        Mock::given(path("/stream"))
+            .and(query_param("id", "badgatevid1"))
+            .respond_with(ResponseTemplate::new(502).set_body_string(r#"{"error":"no_audio_url"}"#))
+            .mount(&shim)
+            .await;
         let resolver = YouTubeResolver::with_base_url(Some(&shim.uri()));
         assert_eq!(
             resolver.try_open_stream("busyvideo01").await.err(),
-            Some(ShimRefused { busy: true })
+            Some(ShimRefused {
+                busy: true,
+                gone: false
+            })
         );
         assert_eq!(resolver.rate_limited_for(), None);
         assert_eq!(
+            resolver.try_open_stream("gonevideo01").await.err(),
+            Some(ShimRefused {
+                busy: false,
+                gone: true
+            })
+        );
+        assert_eq!(
+            resolver.try_open_stream("badgatevid1").await.err(),
+            Some(ShimRefused {
+                busy: false,
+                gone: false
+            })
+        );
+        assert_eq!(
             resolver.try_open_stream("limitedvid1").await.err(),
-            Some(ShimRefused { busy: true })
+            Some(ShimRefused {
+                busy: true,
+                gone: false
+            })
         );
         let left = resolver.rate_limited_for();
         assert!(matches!(left, Some(119..=120)), "{left:?}");
