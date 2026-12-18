@@ -408,12 +408,12 @@ pub(crate) fn requester_for(username: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// `FavoriteCredential`: the sign-in to favorite a hearted outside song or album with, or
-/// `None`. Held for every heart from another app, not only while downloads are favorited: a
-/// song that turns out to be in the library already is always that person's favorite. Octo's
-/// own apps send star for Add, which asks for a copy and not a favorite.
-pub(crate) fn favorite_credential(call: &SubsonicCall) -> Option<SubsonicCredential> {
-    if StarOnArrival::is_octo_app(call.param_opt("c")) {
+/// `FavoriteCredential`: the sign-in to favorite a hearted or added outside song or album with,
+/// or `None`. Held for every heart from another app (even while downloads are not favorited, since
+/// a song already in the library is always that person's favorite), and for Octo's own apps (`+`)
+/// while `StarDownloadsForRequester` is on.
+pub(crate) fn favorite_credential(state: &AppState, call: &SubsonicCall) -> Option<SubsonicCredential> {
+    if StarOnArrival::is_octo_app(call.param_opt("c")) && !state.star_on_arrival.favorites_downloads() {
         return None;
     }
     SubsonicCredential::from(&call.parameters)

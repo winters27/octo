@@ -389,6 +389,8 @@ fn is_octo_app() {
         (Some("Octo"), true),
         (Some("octo"), true),
         (Some(" Octo "), true),
+        (Some("OctoWeb"), true),
+        (Some("octoweb"), true),
         (Some("octo-android"), false),
         (Some("Symfonium"), false),
         (None, false),
@@ -907,4 +909,166 @@ async fn a_failed_kept_favorite_retains_the_held_sign_in_and_song_id_for_retry()
     assert_eq!(stars.give(&heart, "alice", "nd-1", None).await, Some(false));
     assert_eq!(stars.give(&heart, "alice", "nd-1", None).await, Some(true));
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn added_hold_skips_starring_when_setting_turned_off_before_landing_or_kept() {
+    use crate::services::lidarr::{KeptAlbum, KeptKind};
+
+    let f = Fixture::new();
+    let tracker = f.tracker(true);
+    let stars = f.stars(&tracker, Clock::system());
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        subsonic: SubsonicSettings {
+            star_downloads_for_requester: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    let live_stars = StarOnArrival::new(tracker.clone(), None, settings.clone(), Clock::system());
+    let called = Arc::new(Mutex::new(Vec::<String>::new()));
+    let called_in = called.clone();
+    live_stars.configure(|seams| {
+        seams.call = Some(Arc::new(move |endpoint, params| {
+            let called = called_in.clone();
+            async move {
+                if endpoint == "rest/getSong" {
+                    return Ok(
+                        br#"{"subsonic-response":{"status":"ok","song":{"id":"nd-1","albumId":"al-1"}}}"#
+                            .to_vec(),
+                    );
+                }
+                if endpoint == "rest/star"
+                    && let Some(id) = params.get("id").or_else(|| params.get("albumId"))
+                {
+                    called.lock().push(id.clone());
+                }
+                Ok(br#"{"subsonic-response":{"status":"ok"}}"#.to_vec())
+            }
+            .boxed()
+        }));
+    });
+
+    // Added hold while ON, then toggled OFF before favorite_owned / Lidarr kept.
+    live_stars.hold_added_song(
+        "soulseek",
+        "owned-add",
+        "ext-1",
+        &credential("alice"),
+        Some("alice"),
+    );
+    live_stars.hold_added_song(
+        "soulseek",
+        "kept-add",
+        "ext-2",
+        &credential("alice"),
+        Some("alice"),
+    );
+    live_stars.keep(KeptKind::Song, "soulseek", "kept-add", "alice");
+    live_stars.hold_added_song(
+        "soulseek",
+        "unkept-add",
+        "ext-3",
+        &credential("alice"),
+        Some("alice"),
+    );
+    live_stars.hold_added_song(
+        "soulseek",
+        "kept-after-off",
+        "ext-4",
+        &credential("alice"),
+        Some("alice"),
+    );
+
+    settings.set(AppSettings::default());
+    // Keep called after the setting was turned OFF must still preserve the download_setting_only
+    // marker so give(..., Some(sign_in)) does not fall back to starring with the caller credential.
+    live_stars.keep(KeptKind::Song, "soulseek", "kept-after-off", "alice");
+
+    assert!(!live_stars.favorite_owned(
+        "soulseek",
+        "owned-add",
+        Some("nd-1"),
+        "Artist",
+        "Song",
+        "/music/a.flac"
+    ));
+    assert!(!live_stars.wanted(KeptKind::Song, "soulseek", "unkept-add", "alice"));
+    let heart = KeptAlbum {
+        provider: "soulseek".into(),
+        external_id: "kept-add".into(),
+        kind: KeptKind::Song,
+        ..Default::default()
+    };
+    assert_eq!(live_stars.give(&heart, "alice", "nd-1", None).await, Some(true));
+    let heart_after_off = KeptAlbum {
+        provider: "soulseek".into(),
+        external_id: "kept-after-off".into(),
+        kind: KeptKind::Song,
+        ..Default::default()
+    };
+    assert_eq!(
+        live_stars
+            .give(&heart_after_off, "alice", "nd-2", Some(&credential("alice")))
+            .await,
+        Some(true)
+    );
+    assert!(called.lock().is_empty(), "toggling off suppresses + favorites");
+
+    // An Octo `+` hold after a third-party heart from the same person never downgrades the heart.
+    let f2 = Fixture::new();
+    let tracker2 = f2.tracker(true);
+    let settings2 = Arc::new(SettingsStore::for_tests(AppSettings {
+        subsonic: SubsonicSettings {
+            star_downloads_for_requester: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    let stars2 = StarOnArrival::new(tracker2, None, settings2.clone(), Clock::system());
+    let called2 = Arc::new(Mutex::new(Vec::<String>::new()));
+    let called2_in = called2.clone();
+    stars2.configure(|seams| {
+        seams.call = Some(Arc::new(move |endpoint, params| {
+            let called = called2_in.clone();
+            async move {
+                if endpoint == "rest/getSong" {
+                    return Ok(br#"{"subsonic-response":{"status":"ok","song":{"id":"nd-9"}}}"#.to_vec());
+                }
+                if endpoint == "rest/star"
+                    && let Some(id) = params.get("id")
+                {
+                    called.lock().push(id.clone());
+                }
+                Ok(br#"{"subsonic-response":{"status":"ok"}}"#.to_vec())
+            }
+            .boxed()
+        }));
+    });
+    stars2.hold_starred_song(
+        "soulseek",
+        "both",
+        "ext-both",
+        &credential("alice"),
+        Some("alice"),
+    );
+    stars2.hold_added_song(
+        "soulseek",
+        "both",
+        "ext-both",
+        &credential("alice"),
+        Some("alice"),
+    );
+    settings2.set(AppSettings::default());
+    assert!(stars2.favorite_owned(
+        "soulseek",
+        "both",
+        Some("nd-9"),
+        "Artist",
+        "Song",
+        "/music/b.flac"
+    ));
+    until(|| called2.lock().len() == 1).await;
+    assert_eq!(*called2.lock(), ["nd-9"]);
+    let _ = stars;
 }

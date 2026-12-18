@@ -50,7 +50,7 @@ use crate::services::subsonic::CredentialVerdict;
 /// A client that is not one of Octo's own apps: its hearts wait as favorites.
 const OTHER: &str = "Symfonium";
 
-/// Octo's own apps: their hearts hold no favorite.
+/// Octo's own apps: their hearts hold a favorite only while StarDownloadsForRequester is on.
 const OCTO: &str = StarOnArrival::OCTO_APP_CLIENT;
 
 /// The API keys the stand-in knows, with the owner its tokenInfo names (None: nobody).
@@ -198,6 +198,13 @@ impl Rig {
     /// The same with the take-back switched off: today's unstar.
     async fn today() -> Rig {
         Rig::build(true, false).await
+    }
+
+    /// Switches off StarDownloadsForRequester so Octo app `+` requests hold no waiting favorite.
+    fn without_download_favorites(&self) {
+        let mut settings = (*self.state.settings.current()).clone();
+        settings.subsonic.star_downloads_for_requester = false;
+        self.state.settings.set(settings);
     }
 
     /// With Family on: the owner winters, alex a member who downloads into their own library, sam a
@@ -909,8 +916,9 @@ async fn a_good_token_without_a_version_is_accepted_as_today() {
     );
 }
 
-/// An Octo app's heart whose download runs, and an unstar `unstar` of it.
+/// An Octo app's heart whose download runs (with no waiting favorite), and an unstar `unstar` of it.
 async fn chain_only_unstar(rig: &Rig, unstar: &str) -> (Seen, Tune) {
+    rig.without_download_favorites();
     let tune = rig.tune("Teardrop");
     rig.star(&sign_in("alice", OCTO, "star"), &tune.param()).await;
     rig.queued(&tune).await;
@@ -941,6 +949,7 @@ async fn a_forged_unstar_of_a_running_heart_adds_one_ping_and_decides_nothing() 
 /// The unstars with nothing of the caller's to take back: a song nobody runs; a song only bob runs;
 /// alice's request bob joined; and alice's API key in a stated form body on a song only bob runs.
 async fn nothing_to_take_back(rig: &Rig, case: usize) -> Seen {
+    rig.without_download_favorites();
     let tune = rig.tune("Teardrop");
     let fresh = sign_in("alice", OCTO, "fresh");
     let reply = match case {
@@ -1119,11 +1128,12 @@ async fn a_re_heart_before_the_take_back_keeps_the_favorite_hold_and_follow() {
     );
 }
 
-/// From an Octo app there is no waiting favorite, so only the re-heart keeps the outside id from
-/// being relayed.
+/// From an Octo app with download favorites off there is no waiting favorite, so only the re-heart
+/// keeps the outside id from being relayed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_re_heart_from_the_octo_app_before_the_take_back_is_not_relayed() {
     let rig = Rig::new().await;
+    rig.without_download_favorites();
     let tune = rig.tune("Teardrop");
     rig.file_record(&tune, &["alice"], Some("alice"));
 
@@ -1575,6 +1585,7 @@ async fn two_songs_in_one_unstar_are_each_handled_by_their_own_case() {
 /// naming alice: bob's key in a body the serve context cannot read, or a key Navidrome names
 /// nobody for, sent in the query beside a held record of alice's.
 async fn header_named_unstar(rig: &Rig, nameless: bool) -> (Seen, Tune) {
+    rig.without_download_favorites();
     let tune = rig.tune("Teardrop");
     rig.star(&sign_in("alice", OCTO, "star"), &tune.param()).await;
     rig.queued(&tune).await;

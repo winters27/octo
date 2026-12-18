@@ -299,7 +299,7 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
         },
         heart => heart,
     };
-    let holder = match (&heart, who.as_deref(), favorite_credential(&call)) {
+    let holder = match (&heart, who.as_deref(), favorite_credential(&state, &call)) {
         (HeartOutcome::Download(AcquisitionTarget::Shared), Some(who), Some(credential)) => {
             Some(StarOnArrival::holder_name(&credential, Some(who)))
         }
@@ -652,14 +652,21 @@ async fn star_outside_album(
         HeartOutcome::Download(target) => target.clone(),
         HeartOutcome::Save { .. } | HeartOutcome::SaveLink => AcquisitionTarget::Shared,
     };
+    let from_octo_app = StarOnArrival::is_octo_app(call.param_opt("c"));
     // Held before the download is queued, so one that finishes at once still finds it. A
     // member's album songs are starred for them one by one where they land.
     if target == AcquisitionTarget::Shared
-        && let Some(credential) = favorite_credential(call)
+        && let Some(credential) = favorite_credential(state, call)
     {
-        state
-            .star_on_arrival
-            .hold_album(&album_provider, album_id, &credential, Some(who));
+        if from_octo_app {
+            state
+                .star_on_arrival
+                .hold_added_album(&album_provider, album_id, &credential, Some(who));
+        } else {
+            state
+                .star_on_arrival
+                .hold_album(&album_provider, album_id, &credential, Some(who));
+        }
     }
     // Where only the person's own sign-in can say whether the album is theirs, it is asked now,
     // with this call's sign-in, each call within PERSON_WAIT; the chain takes the answer. A
@@ -734,7 +741,8 @@ async fn star_outside_song(
         .external_id_registry
         .resolve_song(&external_id, true)
         .map(|r| r.snapshot());
-    let credential = favorite_credential(call);
+    let from_octo_app = StarOnArrival::is_octo_app(call.param_opt("c"));
+    let credential = favorite_credential(state, call);
     let coordinator = &state.heart_acquisition_coordinator;
     #[cfg(test)]
     crate::services::common::heart_take_back::HeartBook::pause(
@@ -747,9 +755,23 @@ async fn star_outside_song(
         // Held before the download is queued, so one that finishes at once still finds it. The
         // starred id is kept with it, so the caller's starred lists show the song meanwhile.
         if let Some(credential) = &credential {
-            state
-                .star_on_arrival
-                .hold_starred_song(&provider, &external_id, item_id, credential, Some(who));
+            if from_octo_app {
+                state.star_on_arrival.hold_added_song(
+                    &provider,
+                    &external_id,
+                    item_id,
+                    credential,
+                    Some(who),
+                );
+            } else {
+                state.star_on_arrival.hold_starred_song(
+                    &provider,
+                    &external_id,
+                    item_id,
+                    credential,
+                    Some(who),
+                );
+            }
         }
         // A heart asks for the song again, so a Delete that kept it from downloading no longer does.
         if let Some((artist, title)) = routing
