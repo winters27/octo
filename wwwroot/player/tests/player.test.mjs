@@ -1492,7 +1492,7 @@ test('OctoWash Afterglow 3-light ambient handles cover updates, neutral monochro
 });
 
 test('OctoWash Afterglow CSS tokens, initial muted prefs, clearNowPlayingLight race cancellation, Home pill sizing, and desktop Shuffle placement', () => {
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v14';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v15';/);
 
   assert.match(playerCss, /--amb-1:\s*rgb\(42,\s*62,\s*84\);/);
   assert.match(playerCss, /--amb-2:\s*rgb\(30,\s*44,\s*62\);/);
@@ -1996,7 +1996,7 @@ test('Add-to-library controls wire all 4 UI surfaces, polling lifecycle, and Pho
   assert.match(indexHtml, /<symbol id="pi-alert" viewBox="0 0 256 256">/);
   assert.match(indexHtml, /<symbol id="pi-playlist-add" viewBox="0 0 256 256">/);
   assert.match(indexHtml, /id="imm-add-pl"[\s\S]*?<use href="#pi-playlist-add"\/>/);
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v14';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v15';/);
 
   assert.match(appSrc, /const MAX_ACQ_ENTRIES = 500;/);
   assert.match(appSrc, /const ACQ_POLL_MS = 2000;/);
@@ -3060,7 +3060,7 @@ test('OctoWash selects vibrant bottom-quadrant accents, keeps monochrome covers 
 });
 
 test('Smoked frosted glass surface tokens cover Dark, OLED, and Daylight across settings, song lists, reading cards, and manage tables', () => {
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v14';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v15';/);
 
   const rootBlock = sliceBlock(playerCss, ':root {', 'html[data-theme="oled"] {');
   const oledBlock = sliceBlock(playerCss, 'html[data-theme="oled"] {', 'html[data-theme="daylight"] {');
@@ -3797,7 +3797,7 @@ test('prefs edge sanitization, subsonic getSimilarSongs2 params, Navidrome gatin
   assert.match(urls[urls.length - 1], /octoOutsideOnly=true/);
 
   assert.match(indexHtml, /src="\/player\/radio_mix\.js"/);
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v14'/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v15'/);
   assert.match(swSrc, /\/player\/radio_mix\.js/);
   assert.match(indexHtml, /id="radio-mix-popover"/);
   assert.match(indexHtml, /id="track-action-menu"/);
@@ -4562,7 +4562,7 @@ test('T-W1b: engine clearStagedIfSong evicts deck B, updateTrackMetadata patches
 });
 
 test('T-W1c: sw.js v9 bump, Lens markup and layering, mobile imm-actions-bar preservation, and zero-allowlist SONG_FIX_WORDS sweep', () => {
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v14';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v15';/);
 
   const immBarStart = indexHtml.indexOf('<div class="imm-actions-bar');
   const immBarEnd = indexHtml.indexOf('</div>', indexHtml.indexOf('id="imm-more"'));
