@@ -268,12 +268,21 @@ struct YouTubeResume {
     pending: Option<PendingYouTubeAttempt>,
 }
 
+/// Which primary lossless source already failed inside `download_lossless`, so an outer-loop
+/// `Stale`/`NeedsGate` retry inside the second source resumes at the second source directly.
+pub(super) enum FirstLosslessExhausted {
+    Mornye(Option<crate::services::spotiflac::MornyeWaiting>),
+    Soulseek,
+}
+
 /// Backend-owned per-source resume state carried in `TrackDownload.source_state`.
 #[derive(Default)]
 pub(super) struct SourceTransferState {
     soulseek: Option<SoulseekResume>,
     pub(super) spotiflac: Option<SpotiflacResume>,
     youtube: Option<YouTubeResume>,
+    pub(super) lossless_exhausted: bool,
+    pub(super) first_lossless_exhausted: Option<FirstLosslessExhausted>,
 }
 
 pub(super) fn take_source_state(download: &mut TrackDownload) -> SourceTransferState {
@@ -286,7 +295,12 @@ pub(super) fn take_source_state(download: &mut TrackDownload) -> SourceTransferS
 }
 
 pub(super) fn store_source_state(download: &mut TrackDownload, state: SourceTransferState) {
-    if state.soulseek.is_none() && state.spotiflac.is_none() && state.youtube.is_none() {
+    if state.soulseek.is_none()
+        && state.spotiflac.is_none()
+        && state.youtube.is_none()
+        && !state.lossless_exhausted
+        && state.first_lossless_exhausted.is_none()
+    {
         download.source_state = None;
     } else {
         download.source_state = Some(Box::new(state));
@@ -365,6 +379,9 @@ pub struct SoulseekDownloadService {
     // go of what it did not use.
     album_batches: Mutex<HashMap<String, (String, String)>>,
 
+    // Bounded per-path backoff for stubborn stale staging entries (e.g. rclone/pCloud EIO on rmdir).
+    sweep_backoff: Arc<SweepBackoff>,
+
     // Where a play's own pick is registered, so a settle of the same song joins it.
     pick_flights: std::sync::OnceLock<Arc<crate::services::you_tube::PickFlights>>,
     bad_copies: std::sync::OnceLock<Arc<BadCopyRegistry>>,
@@ -401,6 +418,7 @@ impl SoulseekDownloadService {
             slskd_downloads: Mutex::new(None),
             learned_roots: Mutex::new(Vec::new()),
             album_batches: Mutex::new(HashMap::new()),
+            sweep_backoff: Arc::new(SweepBackoff::new()),
             pick_flights: std::sync::OnceLock::new(),
             bad_copies: std::sync::OnceLock::new(),
             fix_specs: std::sync::OnceLock::new(),
@@ -1016,10 +1034,23 @@ impl SoulseekDownloadService {
             )
         });
 
+        // Staged, not written into the library. Writing straight to the layout path let the shim
+        // overwrite a different file that happened to share the name before anything could
+        // protect it. Each file is named for its video and a fresh id, with its format's extension.
+        // Sweep before announcing DownloadStarted so a Stale retry does not double-notify.
+        let incoming = combine(&download_path, INCOMING_FOLDER_NAME);
+        sweep_incoming_with_pass(download.passes.as_ref(), &incoming, &self.sweep_backoff)
+            .map_err(GatedFsError::into_anyhow)?;
+
         let first = checked_snapshot(routing, download);
         let (artist, title) = names(&first);
         let format = base.settings().current().subsonic.you_tube_download_format;
-        if !download.suppress_notify && announce_start {
+        let resuming_youtube = download
+            .source_state
+            .as_ref()
+            .and_then(|s| s.downcast_ref::<SourceTransferState>())
+            .is_some_and(|s| s.youtube.is_some());
+        if !download.suppress_notify && announce_start && !resuming_youtube {
             base.notifications().notify(NotificationEvent {
                 artist: first.artist.clone(),
                 title: first.title.clone(),
@@ -1030,12 +1061,6 @@ impl SoulseekDownloadService {
                 ..NotificationEvent::new(NotificationEventType::DownloadStarted)
             });
         }
-
-        // Staged, not written into the library. Writing straight to the layout path let the shim
-        // overwrite a different file that happened to share the name before anything could
-        // protect it. Each file is named for its video and a fresh id, with its format's extension.
-        let incoming = combine(&download_path, INCOMING_FOLDER_NAME);
-        sweep_incoming_with_pass(download.passes.as_ref(), &incoming).map_err(GatedFsError::into_anyhow)?;
 
         let mut source_state = take_source_state(download);
         let resuming = source_state.youtube.is_some();
@@ -1937,54 +1962,7 @@ impl SoulseekDownloadService {
         if download_path.is_empty() {
             return Ok(());
         }
-        let jobs = combine(&combine(&download_path, INCOMING_FOLDER_NAME), "slskd");
-        let sweep = || -> Result<(), GatedFsError> {
-            if !is_dir_with_pass(passes, &jobs)? {
-                return Ok(());
-            }
-            for dir in subdirs_in_with_pass(passes, &jobs)? {
-                let empty = match read_dir_entries_with_pass(passes, &dir) {
-                    Ok(entries) => entries.is_empty(),
-                    Err(err) if err.is_not_found() => continue,
-                    Err(err) => return Err(err),
-                };
-                let modified = match modified_time_with_pass(passes, &dir) {
-                    Ok(Some(t)) => t,
-                    Ok(None) => continue,
-                    Err(err) => return Err(err),
-                };
-                let age = age_of(&modified);
-                let young = if empty {
-                    age < Duration::from_secs(30 * 60)
-                } else {
-                    age < Duration::from_secs(24 * 3600)
-                };
-                if young {
-                    continue;
-                }
-                if empty {
-                    remove_dir_with_pass(passes, &dir)?;
-                } else {
-                    remove_dir_all_with_pass(passes, &dir)?;
-                    info!("Removed a stale download folder {dir}");
-                }
-            }
-            Ok(())
-        };
-        match sweep() {
-            Ok(()) => Ok(()),
-            Err(err)
-                if err.is_stale()
-                    || err.is_needs_gate()
-                    || err.as_root_file().is_some_and(RootFileError::is_lost_disk) =>
-            {
-                Err(err)
-            }
-            Err(err) => {
-                debug!("Could not sweep {jobs}: {err}");
-                Ok(())
-            }
-        }
+        sweep_job_folders_in_with_pass(passes, &download_path, &self.sweep_backoff)
     }
 
     /// Drops every song still waiting on one album batch and cancels its transfers.
@@ -4799,53 +4777,73 @@ impl DownloadBackend for SoulseekDownloadService {
                     .await
             }
             DownloadSource::SoulseekThenYouTube => {
-                // The filter matters: a canceled token means nobody is waiting for this any more,
-                // so falling back would start a second download only to have it throw on the same
-                // token.
-                let snapshot = checked_snapshot(&routing, download);
-                match self
-                    .lossless_boxed(base, &snapshot, download, &profile, cancellation_token)
-                    .await
-                {
-                    Ok(path) => Ok(path),
-                    // A file that waits in the hold path, a play nothing proved, or a gated
-                    // filesystem failure on the root is no reason to fetch YouTube's copy.
-                    Err(e)
-                        if !cancellation_token.is_cancelled()
-                            && !is_gate_fs_error(&e)
-                            && e.downcast_ref::<AcquisitionHeld>().is_none()
-                            && e.downcast_ref::<crate::services::common::PlayOutcome>().is_none() =>
+                // If an earlier attempt already exhausted lossless and hit a retryable Stale/
+                // NeedsGate exit inside YouTube (for example, during staging sweep), resume
+                // directly at YouTube without re-running Soulseek/Mornye or double-notifying.
+                let lossless_already_exhausted = download
+                    .source_state
+                    .as_ref()
+                    .and_then(|s| s.downcast_ref::<SourceTransferState>())
+                    .is_some_and(|s| s.lossless_exhausted);
+                if lossless_already_exhausted {
+                    lossless = false;
+                    self.you_tube_boxed(base, &routing, download, false, cancellation_token)
+                        .await
+                } else {
+                    // The filter matters: a canceled token means nobody is waiting for this any more,
+                    // so falling back would start a second download only to have it throw on the same
+                    // token.
+                    let snapshot = checked_snapshot(&routing, download);
+                    match self
+                        .lossless_boxed(base, &snapshot, download, &profile, cancellation_token)
+                        .await
                     {
-                        let format = base.settings().current().subsonic.you_tube_download_format;
-                        warn!(
-                            "Lossless download failed ({e}); falling back to YouTube ({})",
-                            format.label()
-                        );
-                        if !download.suppress_notify {
-                            let why = match crate::services::spotiflac::mornye_waited(&e) {
-                                Some(wait) if self.slskd.is_on() => format!(
-                                    "Soulseek brought no FLAC and Mornye could not pass its check for {}",
-                                    octo_core::spotiflac::check::names_list(wait.pause.shared())
-                                ),
-                                _ => e.to_string(),
-                            };
-                            base.notifications().notify(NotificationEvent {
-                                artist: snapshot.artist.clone(),
-                                title: snapshot.title.clone(),
-                                album: snapshot.album.clone(),
-                                source: Some("YouTube".into()),
-                                format: Some(format.label().into()),
-                                detail: Some(why),
-                                ..NotificationEvent::new(NotificationEventType::LosslessFallback)
-                            });
+                        Ok(path) => Ok(path),
+                        // A file that waits in the hold path, a play nothing proved, or a gated
+                        // filesystem failure on the root is no reason to fetch YouTube's copy.
+                        Err(e)
+                            if !cancellation_token.is_cancelled()
+                                && !is_gate_fs_error(&e)
+                                && e.downcast_ref::<AcquisitionHeld>().is_none()
+                                && e.downcast_ref::<crate::services::common::PlayOutcome>().is_none() =>
+                        {
+                            let format = base.settings().current().subsonic.you_tube_download_format;
+                            warn!(
+                                "Lossless download failed ({e}); falling back to YouTube ({})",
+                                format.label()
+                            );
+                            if !download.suppress_notify {
+                                let why = match crate::services::spotiflac::mornye_waited(&e) {
+                                    Some(wait) if self.slskd.is_on() => format!(
+                                        "Soulseek brought no FLAC and Mornye could not pass its check for {}",
+                                        octo_core::spotiflac::check::names_list(wait.pause.shared())
+                                    ),
+                                    _ => e.to_string(),
+                                };
+                                base.notifications().notify(NotificationEvent {
+                                    artist: snapshot.artist.clone(),
+                                    title: snapshot.title.clone(),
+                                    album: snapshot.album.clone(),
+                                    source: Some("YouTube".into()),
+                                    format: Some(format.label().into()),
+                                    detail: Some(why),
+                                    ..NotificationEvent::new(NotificationEventType::LosslessFallback)
+                                });
+                            }
+                            let mut state = take_source_state(download);
+                            state.soulseek = None;
+                            state.spotiflac = None;
+                            state.first_lossless_exhausted = None;
+                            state.lossless_exhausted = true;
+                            store_source_state(download, state);
+                            // announce_start false: the fallback event above already announces
+                            // YouTube's copy, and one gesture should never ping twice.
+                            lossless = false;
+                            self.you_tube_boxed(base, &routing, download, false, cancellation_token)
+                                .await
                         }
-                        // announce_start false: the fallback event above already announces
-                        // YouTube's copy, and one gesture should never ping twice.
-                        lossless = false;
-                        self.you_tube_boxed(base, &routing, download, false, cancellation_token)
-                            .await
+                        Err(e) => Err(e),
                     }
-                    Err(e) => Err(e),
                 }
             }
             _ => {
@@ -5051,68 +5049,8 @@ impl DownloadBackend for SoulseekDownloadService {
         }
         let job_roots = self.job_roots(base).await;
         let gate = Arc::clone(&base.gate_parts().gate);
-        let gate_inner = Arc::clone(&gate);
-        let cancel = GateCancel::none();
-        let outcome = gate
-            .run_root(|mut unlocked| async move {
-                let mut state = (folders, job_roots);
-                gate_inner
-                    .outer_loop(
-                        &mut unlocked,
-                        TargetSet::music_root(),
-                        &cancel,
-                        &mut state,
-                        |_locks, passes, (folders, job_roots)| {
-                            Box::pin(async move {
-                                for job_dir in folders.iter() {
-                                    for root in job_roots.iter() {
-                                        let folder = combine(root, job_dir);
-                                        let path = Path::new(&folder);
-                                        if !matches!(passes.roots().match_path(path), RootMatch::Under { .. })
-                                        {
-                                            continue;
-                                        }
-                                        let is_dir = match gated_fs::is_dir(passes, path) {
-                                            Ok(v) => v,
-                                            Err(err) if err.is_stale() || err.is_needs_gate() => {
-                                                return Err(Exit::from(err));
-                                            }
-                                            Err(err) => {
-                                                debug!("Could not inspect album job folder {folder}: {err}");
-                                                continue;
-                                            }
-                                        };
-                                        if !is_dir {
-                                            continue;
-                                        }
-                                        let empty = match gated_fs::read_dir(passes, path) {
-                                            Ok(entries) => entries.is_empty(),
-                                            Err(err) if err.is_stale() || err.is_needs_gate() => {
-                                                return Err(Exit::from(err));
-                                            }
-                                            Err(_) => false,
-                                        };
-                                        if empty && let Err(err) = gated_fs::remove_dir(passes, path) {
-                                            if err.is_stale() || err.is_needs_gate() {
-                                                return Err(Exit::from(err));
-                                            }
-                                            debug!("Could not remove album job folder {folder}: {err}");
-                                        }
-                                    }
-                                }
-                                Ok(())
-                            })
-                        },
-                    )
-                    .await
-            })
-            .await;
-        if let LoopOutcome::GateClosed(wait) = outcome {
-            debug!(
-                "Skipping album job folder cleanup while {} is closed: {}",
-                wait.target, wait.line
-            );
-        }
+        let backoff = Arc::clone(&self.sweep_backoff);
+        clean_album_job_folders_in(&gate, folders, job_roots, &backoff).await;
     }
 }
 
@@ -5744,31 +5682,237 @@ fn give_back_or_remove_with_pass(passes: Option<&PassSet>, path: &str, back: Opt
     let _ = remove_file_with_pass(passes, path);
 }
 
+fn sweep_job_folders_in_with_pass(
+    passes: Option<&PassSet>,
+    download_path: &str,
+    backoff: &SweepBackoff,
+) -> Result<(), GatedFsError> {
+    let jobs = combine(&combine(download_path, INCOMING_FOLDER_NAME), "slskd");
+    if backoff.is_parent_backed_off(&jobs) {
+        return Ok(());
+    }
+    let has_pass = passes.is_some();
+    let sweep = || -> Result<(), GatedFsError> {
+        if !is_dir_with_pass(passes, &jobs)? {
+            return Ok(());
+        }
+        for (dir, kind) in read_dir_entries_with_pass(passes, &jobs)? {
+            if backoff.is_backed_off(&dir) {
+                continue;
+            }
+            let is_dir = match kind {
+                Some(crate::services::gate::gated_fs::EntryKind::Dir) => true,
+                Some(_) => false,
+                None => match is_dir_with_pass(passes, &dir) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        backoff.handle_entry_error(&jobs, &dir, "download folder", has_pass, err)?;
+                        continue;
+                    }
+                },
+            };
+            if !is_dir {
+                continue;
+            }
+            let empty = match read_dir_entries_with_pass(passes, &dir) {
+                Ok(entries) => entries.is_empty(),
+                Err(err) => {
+                    backoff.handle_entry_error(&jobs, &dir, "download folder", has_pass, err)?;
+                    continue;
+                }
+            };
+            let modified = match modified_time_with_pass(passes, &dir) {
+                Ok(Some(t)) => t,
+                Ok(None) => continue,
+                Err(err) => {
+                    backoff.handle_entry_error(&jobs, &dir, "download folder", has_pass, err)?;
+                    continue;
+                }
+            };
+            let age = age_of(&modified);
+            let young = if empty {
+                age < Duration::from_secs(30 * 60)
+            } else {
+                age < Duration::from_secs(24 * 3600)
+            };
+            if young {
+                continue;
+            }
+            if empty {
+                if let Err(err) = remove_dir_with_pass(passes, &dir) {
+                    backoff.handle_entry_error(&jobs, &dir, "download folder", has_pass, err)?;
+                }
+            } else {
+                match remove_dir_all_with_pass(passes, &dir) {
+                    Ok(()) => info!("Removed a stale download folder {dir}"),
+                    Err(err) => {
+                        backoff.handle_entry_error(&jobs, &dir, "download folder", has_pass, err)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    match sweep() {
+        Ok(()) => Ok(()),
+        Err(err)
+            if err.is_stale()
+                || err.is_needs_gate()
+                || err.as_root_file().is_some_and(RootFileError::is_lost_disk) =>
+        {
+            Err(err)
+        }
+        Err(err) => {
+            debug!("Could not sweep {jobs}: {err}");
+            Ok(())
+        }
+    }
+}
+
+async fn clean_album_job_folders_in(
+    gate: &Arc<crate::services::gate::PlacementGate>,
+    folders: Vec<String>,
+    job_roots: Vec<String>,
+    backoff: &Arc<SweepBackoff>,
+) {
+    let gate_inner = Arc::clone(gate);
+    let backoff = Arc::clone(backoff);
+    let cancel = GateCancel::none();
+    let outcome = gate
+        .run_root(|mut unlocked| async move {
+            let mut state = (folders, job_roots, backoff);
+            gate_inner
+                .outer_loop(
+                    &mut unlocked,
+                    TargetSet::music_root(),
+                    &cancel,
+                    &mut state,
+                    |_locks, passes, (folders, job_roots, backoff)| {
+                        Box::pin(async move {
+                            for root in job_roots.iter() {
+                                if backoff.is_parent_backed_off(root) {
+                                    continue;
+                                }
+                                for job_dir in folders.iter() {
+                                    let folder = combine(root, job_dir);
+                                    if backoff.is_backed_off(&folder) {
+                                        continue;
+                                    }
+                                    let path = Path::new(&folder);
+                                    if !matches!(passes.roots().match_path(path), RootMatch::Under { .. }) {
+                                        continue;
+                                    }
+                                    let is_dir = match gated_fs::is_dir(passes, path) {
+                                        Ok(v) => v,
+                                        Err(err) => {
+                                            backoff
+                                                .handle_entry_error(
+                                                    root,
+                                                    &folder,
+                                                    "album job folder",
+                                                    true,
+                                                    err,
+                                                )
+                                                .map_err(Exit::from)?;
+                                            continue;
+                                        }
+                                    };
+                                    if !is_dir {
+                                        continue;
+                                    }
+                                    let empty = match gated_fs::read_dir(passes, path) {
+                                        Ok(entries) => entries.is_empty(),
+                                        Err(err) => {
+                                            backoff
+                                                .handle_entry_error(
+                                                    root,
+                                                    &folder,
+                                                    "album job folder",
+                                                    true,
+                                                    err,
+                                                )
+                                                .map_err(Exit::from)?;
+                                            continue;
+                                        }
+                                    };
+                                    if empty && let Err(err) = gated_fs::remove_dir(passes, path) {
+                                        backoff
+                                            .handle_entry_error(root, &folder, "album job folder", true, err)
+                                            .map_err(Exit::from)?;
+                                    }
+                                }
+                            }
+                            Ok(())
+                        })
+                    },
+                )
+                .await
+        })
+        .await;
+    if let LoopOutcome::GateClosed(wait) = outcome {
+        debug!(
+            "Skipping album job folder cleanup while {} is closed: {}",
+            wait.target, wait.line
+        );
+    }
+}
+
 #[cfg(test)]
 fn sweep_incoming(incoming: &str) {
-    let _ = sweep_incoming_with_pass(None, incoming);
+    let _ = sweep_incoming_with_pass(None, incoming, &SweepBackoff::new());
 }
 
 /// Clear what a crash or a failed download left in the staging folder. A day old is long past
 /// any download still in flight, and nothing outside this one folder is touched.
-fn sweep_incoming_with_pass(passes: Option<&PassSet>, incoming: &str) -> Result<(), GatedFsError> {
+fn sweep_incoming_with_pass(
+    passes: Option<&PassSet>,
+    incoming: &str,
+    backoff: &SweepBackoff,
+) -> Result<(), GatedFsError> {
+    if backoff.is_parent_backed_off(incoming) {
+        return Ok(());
+    }
+    let has_pass = passes.is_some();
     let sweep = || -> Result<(), GatedFsError> {
         if !is_dir_with_pass(passes, incoming)? {
             return Ok(());
         }
         let root = format!("{}/", get_full_path(incoming).trim_end_matches('/'));
-        for file in files_in_with_pass(passes, incoming)? {
-            if !get_full_path(&file).starts_with(&root) {
+        for (file, kind) in read_dir_entries_with_pass(passes, incoming)? {
+            if !get_full_path(&file).starts_with(&root) || backoff.is_backed_off(&file) {
                 continue;
             }
-            let Some(modified) = modified_time_with_pass(passes, &file)? else {
+            let is_file = match kind {
+                Some(crate::services::gate::gated_fs::EntryKind::File) => true,
+                Some(crate::services::gate::gated_fs::EntryKind::Dir) => false,
+                _ => match file_exists_with_pass(passes, &file) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        backoff.handle_entry_error(incoming, &file, "staged download", has_pass, err)?;
+                        continue;
+                    }
+                },
+            };
+            if !is_file {
                 continue;
+            }
+            let modified = match modified_time_with_pass(passes, &file) {
+                Ok(Some(t)) => t,
+                Ok(None) => continue,
+                Err(err) => {
+                    backoff.handle_entry_error(incoming, &file, "staged download", has_pass, err)?;
+                    continue;
+                }
             };
             if age_of(&modified) < Duration::from_secs(24 * 3600) {
                 continue;
             }
-            remove_file_with_pass(passes, &file)?;
-            info!("Removed a stale staged download {file}");
+            match remove_file_with_pass(passes, &file) {
+                Ok(()) => info!("Removed a stale staged download {file}"),
+                Err(err) => {
+                    backoff.handle_entry_error(incoming, &file, "staged download", has_pass, err)?;
+                }
+            }
         }
         Ok(())
     };
@@ -6228,24 +6372,6 @@ pub(super) fn read_dir_entries_with_pass(
     }
 }
 
-pub(super) fn subdirs_in_with_pass(
-    passes: Option<&PassSet>,
-    folder: &str,
-) -> Result<Vec<String>, GatedFsError> {
-    let mut dirs = Vec::new();
-    for (path, kind) in read_dir_entries_with_pass(passes, folder)? {
-        let is_dir = match kind {
-            Some(crate::services::gate::gated_fs::EntryKind::Dir) => true,
-            Some(_) => false,
-            None => is_dir_with_pass(passes, &path)?,
-        };
-        if is_dir {
-            dirs.push(path);
-        }
-    }
-    Ok(dirs)
-}
-
 /// The files directly in a folder.
 fn files_in(folder: &str) -> std::io::Result<Vec<String>> {
     let mut files = Vec::new();
@@ -6359,6 +6485,11 @@ pub(crate) fn is_fan_edit_title(title: &str) -> bool {
 
 #[path = "spotiflac_download.rs"]
 mod spotiflac_download;
+
+#[path = "sweep_backoff.rs"]
+mod sweep_backoff;
+
+use sweep_backoff::SweepBackoff;
 
 #[path = "soulseek_gate.rs"]
 mod soulseek_gate;

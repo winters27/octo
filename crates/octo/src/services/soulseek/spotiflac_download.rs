@@ -146,6 +146,27 @@ impl SoulseekDownloadService {
         let mornye_first = download.lossless_member == Some(LosslessMember::SoulseekAsianFirst)
             || client.settings().goes_first(&names);
         if !soulseek_on || mornye_first {
+            // If an earlier attempt already exhausted Mornye and hit a retryable Stale/NeedsGate
+            // exit inside Soulseek, resume directly at Soulseek without re-running Mornye.
+            let resumed_after_mornye = download
+                .source_state
+                .as_ref()
+                .and_then(|s| s.downcast_ref::<SourceTransferState>())
+                .and_then(|s| match &s.first_lossless_exhausted {
+                    Some(FirstLosslessExhausted::Mornye(waited)) => Some(waited.clone()),
+                    _ => None,
+                });
+            if let Some(waited) = resumed_after_mornye
+                && soulseek_on
+            {
+                return match self.soulseek_boxed(base, routing, download, profile, ct).await {
+                    Err(other) if !ct.is_cancelled() && goes_on(&other) => match waited {
+                        Some(wait) => Err(wait.over(other)),
+                        None => Err(other),
+                    },
+                    result => result,
+                };
+            }
             let first = self.spotiflac_boxed(base, &client, routing, download, ct).await;
             return match first {
                 Err(e) if soulseek_on && !ct.is_cancelled() && goes_on(&e) => {
@@ -157,6 +178,10 @@ impl SoulseekDownloadService {
                         user_safe(Some(&e.to_string())).as_deref(),
                     );
                     let waited = mornye_waited(&e).cloned();
+                    let mut state = take_source_state(download);
+                    state.spotiflac = None;
+                    state.first_lossless_exhausted = Some(FirstLosslessExhausted::Mornye(waited.clone()));
+                    store_source_state(download, state);
                     match self.soulseek_boxed(base, routing, download, profile, ct).await {
                         // Soulseek had none either: the song is still one Mornye's check keeps. A
                         // file that waits in the hold path, or a play nothing proved, keeps its own.
@@ -170,6 +195,14 @@ impl SoulseekDownloadService {
                 other => other,
             };
         }
+        let resumed_after_soulseek = download
+            .source_state
+            .as_ref()
+            .and_then(|s| s.downcast_ref::<SourceTransferState>())
+            .is_some_and(|s| matches!(s.first_lossless_exhausted, Some(FirstLosslessExhausted::Soulseek)));
+        if resumed_after_soulseek {
+            return self.spotiflac_boxed(base, &client, routing, download, ct).await;
+        }
         match self.soulseek_boxed(base, routing, download, profile, ct).await {
             Err(e) if !ct.is_cancelled() && goes_on(&e) => {
                 info!("Soulseek brought nothing ({e}); asking Mornye");
@@ -179,6 +212,10 @@ impl SoulseekDownloadService {
                     "Soulseek brought no copy; asking Mornye",
                     user_safe(Some(&e.to_string())).as_deref(),
                 );
+                let mut state = take_source_state(download);
+                state.soulseek = None;
+                state.first_lossless_exhausted = Some(FirstLosslessExhausted::Soulseek);
+                store_source_state(download, state);
                 self.spotiflac_boxed(base, &client, routing, download, ct).await
             }
             other => other,
@@ -215,7 +252,7 @@ impl SoulseekDownloadService {
                 None,
             )
         });
-        sweep_spotiflac_folders_with_pass(download.passes.as_ref(), &download_path)
+        sweep_spotiflac_folders_with_pass(download.passes.as_ref(), &download_path, &self.sweep_backoff)
             .map_err(GatedFsError::into_anyhow)?;
 
         let mut source_state = take_source_state(download);
@@ -970,27 +1007,56 @@ fn audio_in_with_pass(
 /// and any a day old. Only inside Octo's own Mornye folder.
 #[cfg(test)]
 pub(super) fn sweep_spotiflac_folders(download_path: &str) {
-    let _ = sweep_spotiflac_folders_with_pass(None, download_path);
+    let _ = sweep_spotiflac_folders_with_pass(None, download_path, &SweepBackoff::new());
 }
 
 pub(super) fn sweep_spotiflac_folders_with_pass(
     passes: Option<&PassSet>,
     download_path: &str,
+    backoff: &SweepBackoff,
 ) -> Result<(), GatedFsError> {
     let jobs = combine(download_path, SPOTIFLAC_FOLDER);
+    if backoff.is_parent_backed_off(&jobs) {
+        return Ok(());
+    }
+    let has_pass = passes.is_some();
     let sweep = || -> Result<(), GatedFsError> {
         if !is_dir_with_pass(passes, &jobs)? {
             return Ok(());
         }
-        for dir in subdirs_in_with_pass(passes, &jobs)? {
+        for (dir, kind) in read_dir_entries_with_pass(passes, &jobs)? {
             // Mornye's own downloads may share this folder: only Octo's job and check folders go.
-            let named_by_octo = octo_folder_name(file_name(&dir));
-            if !named_by_octo {
+            if !octo_folder_name(file_name(&dir)) || backoff.is_backed_off(&dir) {
                 continue;
             }
-            let empty = audio_in_with_pass(passes, &dir)?.is_none();
-            let Some(modified) = modified_time_with_pass(passes, &dir)? else {
+            let is_dir = match kind {
+                Some(crate::services::gate::gated_fs::EntryKind::Dir) => true,
+                Some(_) => false,
+                None => match is_dir_with_pass(passes, &dir) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        backoff.handle_entry_error(&jobs, &dir, "Mornye folder", has_pass, err)?;
+                        continue;
+                    }
+                },
+            };
+            if !is_dir {
                 continue;
+            }
+            let empty = match audio_in_with_pass(passes, &dir) {
+                Ok(found) => found.is_none(),
+                Err(err) => {
+                    backoff.handle_entry_error(&jobs, &dir, "Mornye folder", has_pass, err)?;
+                    continue;
+                }
+            };
+            let modified = match modified_time_with_pass(passes, &dir) {
+                Ok(Some(t)) => t,
+                Ok(None) => continue,
+                Err(err) => {
+                    backoff.handle_entry_error(&jobs, &dir, "Mornye folder", has_pass, err)?;
+                    continue;
+                }
             };
             let age = age_of(&modified);
             let young = if empty {
@@ -999,8 +1065,12 @@ pub(super) fn sweep_spotiflac_folders_with_pass(
                 age < Duration::from_secs(24 * 3600)
             };
             if !young {
-                remove_dir_all_with_pass(passes, &dir)?;
-                debug!("Removed an old Mornye folder {dir}");
+                match remove_dir_all_with_pass(passes, &dir) {
+                    Ok(()) => debug!("Removed an old Mornye folder {dir}"),
+                    Err(err) => {
+                        backoff.handle_entry_error(&jobs, &dir, "Mornye folder", has_pass, err)?;
+                    }
+                }
             }
         }
         Ok(())
