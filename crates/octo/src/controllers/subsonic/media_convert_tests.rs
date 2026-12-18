@@ -1097,6 +1097,32 @@ async fn a_new_play_takes_the_better_video_waiting_for_it() {
     assert_eq!(record.source.video_id(), Some(OTHER_VIDEO));
 }
 
+#[tokio::test]
+async fn a_new_converted_play_keeps_an_inline_fallback_stream_in_one_open() {
+    let m4a = made_or_skip!(&steps(4), M4A, "m4a");
+    let w = world(Setup {
+        copies: vec![(OTHER_VIDEO, m4a.clone())],
+        runner: TestRunner::open(),
+        ..Default::default()
+    })
+    .await;
+    // The song is pinned to VIDEO with no copy or cached facts; the direct stream falls back
+    // inline to OTHER_VIDEO on a fresh play start, so conversion keeps that opened stream
+    // instead of dropping it and re-opening raw M4A.
+    w.shim_answers(OTHER_VIDEO, &m4a);
+
+    let reply = w
+        .ask(
+            &format!("format=mp3&maxBitRate=128&estimateContentLength=true&{SIGNED}"),
+            &[],
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(is_mp3(&reply.body));
+    assert_eq!(reply.header("x-octo-video"), Some(OTHER_VIDEO));
+    assert_eq!(w.downloads.stream_calls.lock().len(), 1);
+}
+
 // ---- Time seeks ----------------------------------------------------------------------------
 
 #[tokio::test]

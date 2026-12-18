@@ -231,6 +231,10 @@ def _cache_put(key: str, value: dict):
         while len(_SEARCH_CACHE) > _SEARCH_CACHE_MAX:
             _SEARCH_CACHE.popitem(last=False)
 
+def _cache_evict(key: str) -> None:
+    with _SEARCH_CACHE_LOCK:
+        _SEARCH_CACHE.pop(key, None)
+
 def _url_cache_get(video_id: str):
     with _URL_CACHE_LOCK:
         entry = _URL_CACHE.get(video_id)
@@ -299,6 +303,9 @@ _PERMANENTLY_REMOVED_SIGNS = (
     "this video is private",
     "account associated with this video has been terminated",
 )
+# Matches bare "This video is not available" at end-of-line without matching qualified client/geo
+# messages like "This video is not available on this app" or "... in your country".
+_BARE_UNAVAILABLE_RE = re.compile(r"this video is not available\.?(?:\s*$|\s*\n)")
 
 
 def _unavailable_get(video_id: str) -> bool:
@@ -326,8 +333,12 @@ def _unavailable_put(video_id: str) -> None:
 
 
 def _permanently_removed_in(stderr: Optional[str]) -> bool:
+    if _rate_limit_in(stderr):
+        return False
     text = (stderr or "").replace("’", "'").lower()
-    return any(sign in text for sign in _PERMANENTLY_REMOVED_SIGNS)
+    return any(sign in text for sign in _PERMANENTLY_REMOVED_SIGNS) or bool(
+        _BARE_UNAVAILABLE_RE.search(text)
+    )
 
 
 # Until when the player client is left out after it gave no URL where yt-dlp's own client did.
@@ -997,7 +1008,10 @@ def search():
     cache_key = f"{q.lower()}|{duration_hint or ''}|{','.join(sorted(skip))}"
     cached = None if uncached else _cache_get(cache_key)
     if cached is not None:
-        return jsonify(**_answer_payload(cached))
+        if _unavailable_get(cached.get("video_id") or ""):
+            _cache_evict(cache_key)
+        else:
+            return jsonify(**_answer_payload(cached))
 
     if duration_hint is not None or skip or not resolve:
         payload = _search_with_hint(q, duration_hint, bg, skip, resolve=resolve)
@@ -1055,6 +1069,8 @@ def _search_single(q: str, bg: bool = False) -> Optional[dict]:
     if _rank_key(data, core, extra, _takes(q), None)[:3] != (0, 0, 0):
         return _search_with_hint(q, None, bg)
     payload = _payload_from(data)
+    if not stream_url and _unavailable_get(payload.get("video_id") or ""):
+        return _search_with_hint(q, None, bg)
     if payload.get("video_id") and stream_url:
         # Warm the URL cache from the SAME extraction. This used to be a second
         # `yt-dlp -g` on a detached daemon thread; folding it in removes an
@@ -1213,21 +1229,32 @@ def _search_with_hint(q: str, duration_hint: Optional[int], bg: bool = False, sk
             candidates.append(json.loads(ln))
         except json.JSONDecodeError:
             pass
-    candidates = [c for c in candidates if c.get("id") not in skip]
+    candidates = [
+        c for c in candidates
+        if c.get("id") and c.get("id") not in skip and not _unavailable_get(c.get("id"))
+    ]
     if not candidates:
         return {}
     # Ranked by the words they name, then other takes, then length; candidates without a duration
     # sort last so a hint never drags us onto an entry we can't length-match.
     candidates = _rank_by_length(candidates, q, duration_hint)
-    payload = _payload_from(candidates[0])
-    if payload.get("video_id") and resolve:
-        # Warm the URL cache for the coming /stream (single-flight + cached). A full gate leaves
-        # it cold; the search itself still answers.
+    if not resolve:
+        return _with_facts(_payload_from(candidates[0]))
+    for candidate in candidates[:3]:
+        payload = _payload_from(candidate)
+        # Warm the URL cache for the coming /stream (single-flight + cached). Advance only when
+        # YouTube confirms a candidate is permanently unavailable (410); a full gate, rate limit,
+        # or unresolved None stops immediately so soft bot-checks never cascade across videos.
         try:
             _resolve_url(payload["video_id"], bg)
-        except (GateFull, VideoUnavailable):
-            pass
-    return _with_facts(payload)
+            return _with_facts(payload)
+        except VideoUnavailable:
+            continue
+        except GateFull:
+            return _with_facts(payload)
+    if len(candidates) > 3:
+        return _with_facts(_payload_from(candidates[3]))
+    return {}
 
 
 @app.get("/candidates")

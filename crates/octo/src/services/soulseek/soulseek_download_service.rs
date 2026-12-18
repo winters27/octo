@@ -4163,22 +4163,69 @@ impl SoulseekDownloadService {
 
     /// The video a play starts on would not open. When YouTube says it is gone (a person's choice
     /// at once, Octo's own pin once confirmed), the song's own pick is found and opened in its
-    /// place, for this very request ([`VideoPicker::after_dead`]). None otherwise, and for a
-    /// request that is not a play's start.
+    /// place, for this very request ([`VideoPicker::after_dead`]). When an auto-pin fails with
+    /// HTTP 410 before background confirmation finishes, this immediately falls back inline to a
+    /// working alternate via [`VideoPicker::pick_fallback`] without mutating the stored pin. None
+    /// otherwise, and for requests that cannot safely switch videos.
     async fn after_dead_pick(
         &self,
         external_id: &str,
         routing: &SharedRouting,
         video: &str,
-        at_start: bool,
+        can_mutate: bool,
+        can_fallback: bool,
+        gone: bool,
         range_header: Option<&str>,
     ) -> Option<(String, ShimStream)> {
-        if !at_start {
+        const MAX_DEAD_FALLBACKS: usize = 2;
+
+        if !can_fallback {
             return None;
         }
-        let found = self.picker().after_dead(external_id, routing, video).await?;
-        let opened = self.youtube.open_stream(&found, range_header).await?;
-        Some((found, opened))
+        let mut tried = vec![video.to_string()];
+        let mut last_gone = gone;
+        if can_mutate
+            && let Some(found) = self.picker().after_dead(external_id, routing, video).await
+            && !tried.iter().any(|v| v == &found)
+        {
+            match self.youtube.try_open_stream_at(&found, range_header).await {
+                Ok(opened) => return Some((found, opened)),
+                Err(refused)
+                    if refused.busy || self.youtube.rate_limited_for().is_some() || !refused.gone =>
+                {
+                    return None;
+                }
+                Err(_) => {
+                    tried.push(found.clone());
+                    last_gone = true;
+                    let _ = self.picker().after_dead(external_id, routing, &found).await;
+                }
+            }
+        }
+        if !last_gone || self.youtube.rate_limited_for().is_some() {
+            return None;
+        }
+        for _ in 0..MAX_DEAD_FALLBACKS {
+            if self.youtube.rate_limited_for().is_some() {
+                return None;
+            }
+            let candidate = match self.picker().pick_fallback(external_id, routing, &tried).await {
+                VideoPick::Picked(hit) if !tried.iter().any(|v| v == &hit.video_id) => hit.video_id,
+                _ => return None,
+            };
+            match self.youtube.try_open_stream_at(&candidate, range_header).await {
+                Ok(opened) => return Some((candidate, opened)),
+                Err(refused)
+                    if refused.busy || self.youtube.rate_limited_for().is_some() || !refused.gone =>
+                {
+                    return None;
+                }
+                Err(_) => {
+                    tried.push(candidate);
+                }
+            }
+        }
+        None
     }
 
     /// The answer of an opened shim stream: its true size kept for the song's video, a whole copy
@@ -4536,17 +4583,23 @@ impl DownloadBackend for SoulseekDownloadService {
                     _ = cancellation_token.cancelled() => return Ok(DirectStream::Unplayable),
                     opened = self.youtube.try_open_stream_at(&video_id, range_header) => opened,
                 };
+                let can_mutate = held.is_none() && switches;
+                let head_peek = decision == PlayStart::Peek
+                    && held.is_none()
+                    && play.is_some_and(|p| p.method.eq_ignore_ascii_case("HEAD"));
                 let opened = match opened {
                     Ok(opened) => Some((video_id.clone(), opened)),
                     Err(refused) if refused.busy || self.youtube.rate_limited_for().is_some() => None,
-                    Err(_) => tokio::select! {
+                    Err(refused) => tokio::select! {
                         biased;
                         _ = cancellation_token.cancelled() => return Ok(DirectStream::Unplayable),
                         fallback = self.after_dead_pick(
                             external_id,
                             &routing,
                             &video_id,
-                            held.is_none() && switches,
+                            can_mutate,
+                            can_mutate || head_peek,
+                            refused.gone,
                             range_header,
                         ) => fallback,
                     },
