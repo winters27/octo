@@ -1301,3 +1301,161 @@ test('a phone song row is cover, title, length and dots; the liked mark and the 
   assert.doesNotMatch(rows()[1], /track-loved/);
   page.manage.destroy();
 });
+
+test('desktop songs table defaults album art ON with CSP-safe fallback, playing overlay, and inline bars when toggled OFF', async () => {
+  const store = new Map();
+  const page = listPage({
+    list: () => Promise.resolve({
+      libraryList: {
+        total: 2,
+        items: [
+          { id: 's1', title: 'Midnight Drift', artist: 'Kestrel', album: 'Solar', duration: 244, coverArt: 'cov-1' },
+          { id: 's2', title: 'No Cover Track', artist: 'Field Notes', album: 'Demos', duration: 164 },
+        ],
+        next: null,
+      },
+    }),
+    rowHeight: () => 52,
+    deps: {
+      coverArtUrl: (id, size) => `/rest/getCoverArt?id=${id}&size=${size}`,
+      nowPlaying: () => ({ id: 's1', playing: true }),
+    },
+  });
+  page.winTarget.localStorage = {
+    getItem: k => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+  };
+  page.manage.renderRoute({ name: 'songs' });
+  await flush();
+
+  const listEl = page.parts['[data-m-list]'];
+  assert.equal(listEl.dataset.mArt, 'on', 'album art is ON by default');
+  const rows = page.paints.at(-1).map(r => r.chunk);
+  assert.match(rows[0], /class="m-row[^"]* is-playing"/);
+  assert.match(rows[0], /class="m-row-art"/);
+  assert.match(rows[0], /data-art-img="1"/);
+  assert.match(rows[0], /class="art-fallback"/);
+  assert.match(rows[0], /class="ic ic-pause"/);
+  assert.doesNotMatch(rows[0], /onerror=/i, 'CSP-safe: zero inline onerror handlers');
+  assert.match(rows[1], /class="art-fallback"/);
+  assert.doesNotMatch(rows[1], /<img /, 'missing cover renders fallback without empty img');
+
+  // Toggle album art OFF via Columns popover -> inline equalizer remains on playing row
+  const opener = { dataset: { mOpen: 'columns' }, setAttribute() {}, closest: sel => (sel === '[data-m-open]' ? opener : null) };
+  for (const fn of page.parts['[data-m-controls]'].listeners.get('click') || []) fn({ target: opener });
+  const popEl = page.hosts.pop.children.at(-1);
+  assert.ok(popEl, 'columns popover mounted');
+  assert.match(popEl.innerHTML, /data-m-art checked/);
+  for (const fn of popEl.listeners.get('change') || []) fn({ target: { dataset: { mArt: '' }, checked: false } });
+  assert.equal(listEl.dataset.mArt, 'off');
+  const offRows = page.paints.at(-1).map(r => r.chunk);
+  assert.doesNotMatch(offRows[0], /class="m-row-art"/);
+  assert.match(offRows[0], /class="m-row-now-inline"/, 'playing equalizer stays visible when art is OFF');
+  assert.equal(JSON.parse(store.get('octo.manage.tablePrefs.v1')).art.song, false);
+  page.manage.destroy();
+});
+
+test('column resize drag adjusts adjacent pair, cancels on Escape without clearing selection, suppresses sort click, and resets on dblclick', async () => {
+  const store = new Map();
+  const page = listPage({ list: songPages(5), rowHeight: () => 52 });
+  page.winTarget.localStorage = {
+    getItem: k => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+  };
+  page.parts['[data-m-grid]'].clientWidth = 1000;
+  page.parts['[data-m-headrow]'].querySelector = sel => {
+    if (sel === '[data-m-col-cell="title"]') return { getBoundingClientRect: () => ({ width: 320 }) };
+    if (sel === '[data-m-col-cell="artist"]') return { getBoundingClientRect: () => ({ width: 220 }) };
+    return null;
+  };
+  page.manage.renderRoute({ name: 'songs' });
+  await flush();
+
+  const headHtml = page.parts['[data-m-headrow]'].innerHTML;
+  assert.match(headHtml, /data-m-resize="title"/);
+  assert.match(headHtml, /role="checkbox" aria-checked="false"/);
+  assert.doesNotMatch(headHtml, /data-m-resize="duration"/, 'last column omits trailing divider');
+
+  const grid = page.parts['[data-m-grid]'];
+  const listEl = page.parts['[data-m-list]'];
+  const handle = {
+    dataset: { mResize: 'title' },
+    classList: { add() {}, remove() {} },
+    setAttribute() {},
+    closest: sel => (sel === '[data-m-resize]' ? handle : null),
+  };
+
+  // Sub-threshold 1px micro-move must not dirty colWidths or save
+  for (const fn of grid.listeners.get('pointerdown') || []) fn({ button: 0, clientX: 300, target: handle, preventDefault() {}, stopPropagation() {} });
+  for (const fn of page.winTarget.listeners.get('pointermove') || []) fn({ clientX: 301 });
+  for (const fn of page.winTarget.listeners.get('pointerup') || []) fn({});
+  assert.equal(store.get('octo.manage.tablePrefs.v1'), undefined, '1px tremor does not persist or lock columns');
+
+  // Drag title +80px -> artist shrinks -80px, persists on pointerup, suppresses next sort click
+  for (const fn of grid.listeners.get('pointerdown') || []) fn({ button: 0, clientX: 300, target: handle, preventDefault() {}, stopPropagation() {} });
+  for (const fn of page.winTarget.listeners.get('pointermove') || []) fn({ clientX: 380 });
+  assert.match(listEl.style['--m-cols'], /^44px 400px 140px /);
+  for (const fn of page.winTarget.listeners.get('pointerup') || []) fn({});
+  const saved = JSON.parse(store.get('octo.manage.tablePrefs.v1'));
+  assert.equal(saved.widths.song.title, 400);
+  assert.equal(saved.widths.song.artist, 140);
+
+  // Immediate click after drag is suppressed (must not trigger sort)
+  const sortCallsBefore = page.calls.length;
+  const sortTarget = { dataset: { mSortcol: 'title' }, closest: sel => (sel === '[data-m-sortcol]' ? sortTarget : null) };
+  for (const fn of grid.listeners.get('click') || []) fn({ target: sortTarget, preventDefault() {}, stopPropagation() {} });
+  assert.equal(page.calls.length, sortCallsBefore, 'sort click suppressed immediately after resize');
+
+  // Start second drag and press Escape -> restores previous widths without clearing selection
+  const row0 = { dataset: { mIndex: '0' }, closest: sel => (sel === '[data-m-index]' || sel === '[data-m-check]' ? row0 : null) };
+  await page.timers.runAll();
+  for (const fn of grid.listeners.get('click') || []) fn({ target: row0 });
+  assert.equal(page.manage.selectionCount(), 1);
+  for (const fn of grid.listeners.get('pointerdown') || []) fn({ button: 0, clientX: 400, target: handle, preventDefault() {}, stopPropagation() {} });
+  for (const fn of page.winTarget.listeners.get('pointermove') || []) fn({ clientX: 440 });
+  assert.equal(page.manage.handleEscape({}), true);
+  assert.equal(page.manage.selectionCount(), 1, 'Escape during resize keeps row selection intact');
+  assert.match(listEl.style['--m-cols'], /^44px 400px 140px /);
+
+  // Double-click resets that column width back to default
+  for (const fn of grid.listeners.get('dblclick') || []) fn({ target: handle, preventDefault() {}, stopPropagation() {} });
+  assert.equal(JSON.parse(store.get('octo.manage.tablePrefs.v1')).widths.song.title, undefined);
+
+  // Keyboard ArrowRight steps column width and Backspace resets it
+  for (const fn of grid.listeners.get('keydown') || []) fn({ key: 'ArrowRight', target: handle, preventDefault() {}, stopPropagation() {} });
+  assert.equal(JSON.parse(store.get('octo.manage.tablePrefs.v1')).widths.song.title, 336);
+  for (const fn of grid.listeners.get('keydown') || []) fn({ key: 'Backspace', target: handle, preventDefault() {}, stopPropagation() {} });
+  assert.equal(JSON.parse(store.get('octo.manage.tablePrefs.v1')).widths.song.title, undefined);
+  page.manage.destroy();
+});
+
+test('clicking active playing song artwork toggles play/pause instead of restarting, and Escape exits empty Select mode', async () => {
+  let toggleHits = 0;
+  let playTrackHits = 0;
+  const page = listPage({
+    list: songPages(3),
+    rowHeight: () => 52,
+    deps: {
+      nowPlaying: () => ({ id: 's0', playing: true }),
+      togglePlayPause: () => { toggleHits += 1; },
+      playTracks: () => { playTrackHits += 1; },
+    },
+  });
+  page.manage.renderRoute({ name: 'songs' });
+  await flush();
+
+  const grid = page.parts['[data-m-grid]'];
+  const artPlay = { dataset: { mArtPlay: '0' }, closest: sel => (sel === '[data-m-art-play]' ? artPlay : null) };
+  for (const fn of grid.listeners.get('click') || []) fn({ target: artPlay });
+  assert.equal(toggleHits, 1, 'clicking active song art toggles play/pause');
+  assert.equal(playTrackHits, 0, 'does not restart track or overwrite queue');
+
+  // Enter Select mode with 0 items selected, then press Escape -> exits cleanly
+  const selToggle = { dataset: { mToggleSelect: '' }, closest: sel => (sel === '[data-m-toggle-select]' ? selToggle : null) };
+  for (const fn of page.parts['[data-m-controls]'].listeners.get('click') || []) fn({ target: selToggle });
+  page.doc.activeElement = grid;
+  assert.equal(page.parts['[data-m-list]'].classList.contains('is-select-mode'), true);
+  assert.equal(page.manage.handleEscape({}), true, 'Escape exits empty Select mode');
+  assert.equal(page.parts['[data-m-list]'].classList.contains('is-select-mode'), false);
+  page.manage.destroy();
+});

@@ -111,6 +111,11 @@
     const phoneMq = win && typeof win.matchMedia === 'function' ? win.matchMedia('(max-width: 768px)') : null;
     const isPhone = () => Boolean(phoneMq && phoneMq.matches);
 
+    function tableStorage() {
+      if (deps.storage) return deps.storage;
+      try { return win?.localStorage || null; } catch { return null; }
+    }
+
     // ── Shared helpers ──────────────────────────────────────────────
     function confirmAsk(title, body, buttons, fallback) {
       return new Promise(resolve => {
@@ -569,15 +574,29 @@
       if (!isPhone() && anchor?.getBoundingClientRect) {
         const r = anchor.getBoundingClientRect();
         const width = el.offsetWidth || 320;
-        const left = Math.max(12, Math.min(r.left, (win.innerWidth || 1280) - width - 12));
+        const winW = win.innerWidth || 1280;
+        const winH = win.innerHeight || 800;
+        const left = Math.max(12, Math.min(r.left, winW - width - 12));
         const below = r.bottom + 8;
-        const room = (win.innerHeight || 800) - below - 12;
+        const dockEl = doc.querySelector?.('.dock');
+        const dockRect = dockEl && typeof dockEl.getBoundingClientRect === 'function' ? dockEl.getBoundingClientRect() : null;
+        const bottomReserve = dockRect && dockRect.height > 0 && dockRect.top > 0 && dockRect.top < winH
+          ? Math.max(12, Math.ceil(winH - dockRect.top + 12))
+          : 12;
+        const room = winH - below - bottomReserve;
+        const openUp = kind === 'bar' || room < 220;
+        const alignRight = r.left + width > winW - 12;
+        const avail = Math.max(80, Math.floor(openUp ? r.top - 20 : room));
+        const maxH = Math.min(620, avail);
+        el.style.maxHeight = `${maxH}px`;
         el.style.left = `${Math.round(left)}px`;
-        if (kind === 'bar' || room < 220) {
-          el.style.bottom = `${Math.round((win.innerHeight || 800) - r.top + 8)}px`;
+        if (openUp) {
+          el.style.bottom = `${Math.round(winH - r.top + 8)}px`;
+          el.classList.add('is-up');
         } else {
           el.style.top = `${Math.round(below)}px`;
         }
+        el.style.transformOrigin = `${openUp ? 'bottom' : 'top'} ${alignRight ? 'right' : 'left'}`;
       }
       const cleanup = onMount ? onMount(el) : null;
       if (typeof cleanup === 'function') pop.cleanup = cleanup;
@@ -1058,6 +1077,232 @@
       let pendingScroll = null;
       let comingBack = false;
       let alive = true;
+      const initialTablePrefs = core.readTablePrefs(tableStorage());
+      let showArt = core.showArtFor(initialTablePrefs, kind);
+      let colWidths = core.sanitizeColumnWidths(kind, initialTablePrefs.widths?.[kind], isAdmin);
+      let activeResize = null;
+      let suppressSortClick = false;
+      let suppressSortTimer = null;
+
+      function saveTablePrefs() {
+        const storage = tableStorage();
+        const current = core.readTablePrefs(storage);
+        const next = core.setShowArt(current, kind, showArt);
+        next.widths[kind] = { ...colWidths };
+        core.writeTablePrefs(storage, next);
+      }
+
+      function widthsSignature() {
+        const keys = Object.keys(colWidths).sort();
+        return keys.map(k => `${k}:${colWidths[k]}`).join(',');
+      }
+
+      function clearSuppressSortTimer() {
+        if (suppressSortTimer !== null) clearT(suppressSortTimer);
+        suppressSortTimer = null;
+      }
+
+      function armSuppressSortClick() {
+        suppressSortClick = true;
+        clearSuppressSortTimer();
+        suppressSortTimer = setT(() => {
+          suppressSortTimer = null;
+          suppressSortClick = false;
+        }, 0);
+      }
+
+      function consumeResizeClick(ev) {
+        if (ev.target?.closest?.('[data-m-resize]')) return true;
+        if (suppressSortClick) {
+          suppressSortClick = false;
+          clearSuppressSortTimer();
+          return true;
+        }
+        return false;
+      }
+
+      function detachResizeListeners(drag) {
+        if (win?.removeEventListener) {
+          win.removeEventListener('pointermove', onResizeMove);
+          win.removeEventListener('pointerup', onResizeUp);
+          win.removeEventListener('pointercancel', onResizeCancel);
+          win.removeEventListener('blur', onResizeCancel);
+        }
+        if (drag?.handle) {
+          drag.handle.classList?.remove?.('is-active-resize');
+          if (drag.pointerId !== undefined && typeof drag.handle.releasePointerCapture === 'function') {
+            try { drag.handle.releasePointerCapture(drag.pointerId); } catch { }
+          }
+        }
+        listEl.classList.remove('is-resizing');
+        if (doc.body?.classList) doc.body.classList.remove('is-resizing');
+      }
+
+      function tableInnerWidth() {
+        const gw = gridEl?.clientWidth || 0;
+        if (gw > 12) return gw - 12;
+        return headRow?.clientWidth || gw;
+      }
+
+      function applyColumnTrackTemplate() {
+        listEl.style.setProperty('--m-cols', core.gridTemplateForColumns(columns(), colWidths, kind, tableInnerWidth()));
+      }
+
+      function measuredColWidth(colKey) {
+        const cell = headRow?.querySelector?.(`[data-m-col-cell="${colKey}"]`);
+        const rectW = typeof cell?.getBoundingClientRect === 'function' ? cell.getBoundingClientRect().width : 0;
+        if (rectW > 0) return rectW;
+        return colWidths[colKey] || core.columnBounds(kind, colKey).min;
+      }
+
+      function onResizeMove(ev) {
+        if (!activeResize) return;
+        const dx = (Number(ev.clientX) || 0) - activeResize.startX;
+        if (!activeResize.moved) {
+          if (Math.abs(dx) < 2) return;
+          activeResize.moved = true;
+        }
+        const pair = core.resizePairWidths(kind, activeResize.colKey, activeResize.nextKey, activeResize.startLeft, activeResize.startRight, dx);
+        if (!pair) return;
+        if (pair.left === colWidths[activeResize.colKey] && pair.right === colWidths[activeResize.nextKey]) return;
+        colWidths[activeResize.colKey] = pair.left;
+        colWidths[activeResize.nextKey] = pair.right;
+        activeResize.handle?.setAttribute?.('aria-valuenow', String(pair.left));
+        applyColumnTrackTemplate();
+      }
+
+      function finishResize(commit) {
+        if (!activeResize) return false;
+        const drag = activeResize;
+        activeResize = null;
+        detachResizeListeners(drag);
+        if (!commit || !drag.moved) {
+          if (drag.prevLeft === undefined) delete colWidths[drag.colKey];
+          else colWidths[drag.colKey] = drag.prevLeft;
+          if (drag.prevRight === undefined) delete colWidths[drag.nextKey];
+          else colWidths[drag.nextKey] = drag.prevRight;
+          applyColumnTrackTemplate();
+          return true;
+        }
+        saveTablePrefs();
+        readRowHeight();
+        version += 1;
+        paint(true);
+        armSuppressSortClick();
+        return true;
+      }
+
+      function onResizeUp() { finishResize(true); }
+      function onResizeCancel() { finishResize(false); }
+      function cancelResize() { return finishResize(false); }
+
+      function onGridPointerDown(ev) {
+        if (isPhone() || state.view !== 'table') return;
+        const handle = ev.target?.closest?.('[data-m-resize]');
+        if (!handle) return;
+        if (ev.button !== undefined && ev.button !== 0) return;
+        const colKey = handle.dataset.mResize;
+        const cols = columns();
+        const idx = cols.findIndex(c => c.key === colKey);
+        const nextCol = idx >= 0 ? cols[idx + 1] : null;
+        if (!colKey || !nextCol) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (activeResize) finishResize(false);
+        const startLeft = measuredColWidth(colKey);
+        const startRight = measuredColWidth(nextCol.key);
+        activeResize = {
+          colKey,
+          nextKey: nextCol.key,
+          handle,
+          pointerId: ev.pointerId,
+          startX: Number(ev.clientX) || 0,
+          startLeft,
+          startRight,
+          prevLeft: colWidths[colKey],
+          prevRight: colWidths[nextCol.key],
+          moved: false,
+        };
+        handle.classList?.add?.('is-active-resize');
+        if (ev.pointerId !== undefined && typeof handle.setPointerCapture === 'function') {
+          try { handle.setPointerCapture(ev.pointerId); } catch { }
+        }
+        listEl.classList.add('is-resizing');
+        if (doc.body?.classList) doc.body.classList.add('is-resizing');
+        if (win?.addEventListener) {
+          win.addEventListener('pointermove', onResizeMove);
+          win.addEventListener('pointerup', onResizeUp);
+          win.addEventListener('pointercancel', onResizeCancel);
+          win.addEventListener('blur', onResizeCancel);
+        }
+      }
+
+      function stepColumnResize(colKey, delta) {
+        const cols = columns();
+        const idx = cols.findIndex(c => c.key === colKey);
+        const col = idx >= 0 ? cols[idx] : null;
+        const nextCol = idx >= 0 ? cols[idx + 1] : null;
+        if (!col || !nextCol) return;
+        const pair = core.resizePairWidths(kind, col.key, nextCol.key, measuredColWidth(col.key), measuredColWidth(nextCol.key), delta);
+        if (!pair || pair.dx === 0) return;
+        colWidths[col.key] = pair.left;
+        colWidths[nextCol.key] = pair.right;
+        saveTablePrefs();
+        applyLayout();
+        renderHeadRow();
+        version += 1;
+        paint(true);
+        announce(`${col.label} column ${pair.left} pixels`);
+      }
+
+      function resetColumnWidth(colKey) {
+        if (!colKey || colWidths[colKey] === undefined) return;
+        const col = columns().find(c => c.key === colKey);
+        delete colWidths[colKey];
+        saveTablePrefs();
+        applyLayout();
+        renderHeadRow();
+        version += 1;
+        paint(true);
+        if (col) announce(`${col.label} column reset to default width`);
+      }
+
+      function resetAllWidths(withUndo = false) {
+        if (!Object.keys(colWidths).length) return;
+        const prev = { ...colWidths };
+        colWidths = {};
+        saveTablePrefs();
+        applyLayout();
+        renderHeadRow();
+        version += 1;
+        paint(true);
+        announce('Column widths reset to default');
+        if (withUndo) {
+          deps.toast?.('Column widths reset.', 'info', {
+            showArt: false,
+            actionLabel: 'Undo',
+            onAction: () => {
+              if (!alive) return;
+              colWidths = { ...prev };
+              saveTablePrefs();
+              applyLayout();
+              renderHeadRow();
+              version += 1;
+              paint(true);
+            },
+          });
+        }
+      }
+
+      function onGridDblClick(ev) {
+        if (isPhone() || state.view !== 'table') return;
+        const handle = ev.target?.closest?.('[data-m-resize]');
+        if (!handle) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        armSuppressSortClick();
+        resetColumnWidth(handle.dataset.mResize);
+      }
 
       stage.innerHTML = `
         ${headHtml(route.name, '<div class="m-controls" data-m-controls></div>')}
@@ -1132,25 +1377,61 @@
           </div>`;
       }
 
+      function syncStickyHead() {
+        if (!headRow || state.view !== 'table' || headRow.hidden) {
+          headRow?.classList?.remove?.('is-stuck');
+          return;
+        }
+        const scrollY = Number(win?.scrollY) || 0;
+        if (scrollY <= 4) {
+          headRow.classList?.remove?.('is-stuck');
+          return;
+        }
+        const headRect = typeof headRow.getBoundingClientRect === 'function' ? headRow.getBoundingClientRect() : null;
+        const gridRect = typeof gridEl.getBoundingClientRect === 'function' ? gridEl.getBoundingClientRect() : null;
+        const stickyTop = typeof getComputedStyle === 'function' ? parseFloat(getComputedStyle(headRow).top) : NaN;
+        const threshold = Number.isFinite(stickyTop) ? stickyTop : 44;
+        const stuck = Boolean(headRect && gridRect && gridRect.top < threshold - 1 && headRect.top <= threshold + 2);
+        if (stuck) headRow.classList?.add?.('is-stuck');
+        else headRow.classList?.remove?.('is-stuck');
+      }
+
       function renderHeadRow() {
         if (state.view !== 'table') {
           headRow.hidden = true;
+          syncStickyHead();
           return;
+        }
+        let restoreSel = '';
+        const ae = doc.activeElement;
+        if (ae && typeof headRow.contains === 'function' && headRow.contains(ae)) {
+          if (ae.dataset?.mHeadcheck !== undefined) restoreSel = '[data-m-headcheck]';
+          else if (ae.dataset?.mSortcol) restoreSel = `[data-m-sortcol="${ae.dataset.mSortcol}"]`;
+          else if (ae.dataset?.mResize) restoreSel = `[data-m-resize="${ae.dataset.mResize}"]`;
         }
         headRow.hidden = false;
         const loaded = model.loadedItems();
         const allOn = loaded.length > 0 && loaded.every(i => sel.has(i.id));
         const someOn = !allOn && loaded.some(i => sel.has(i.id));
+        const checkedState = allOn ? 'true' : someOn ? 'mixed' : 'false';
         const sortKey = state.sort.split(',')[0] || '';
+        const cols = columns();
         headRow.innerHTML = `
-          <div class="m-cell m-c-check" role="columnheader"><button type="button" class="m-check${allOn ? ' is-on' : someOn ? ' is-some' : ''}" data-m-headcheck aria-label="${allOn ? 'Clear the selection' : `Select the loaded ${esc(nouns[1])}`}"><svg class="ic" aria-hidden="true"><use href="#pi-check"/></svg></button></div>
-          ${columns().map(col => {
+          <div class="m-cell m-c-check" role="columnheader"><button type="button" role="checkbox" aria-checked="${checkedState}" class="m-check${allOn ? ' is-on' : someOn ? ' is-some' : ''}" data-m-headcheck aria-label="${allOn ? 'Clear the selection' : `Select the loaded ${esc(nouns[1])}`}"><svg class="ic" aria-hidden="true"><use href="#pi-check"/></svg></button></div>
+          ${cols.map((col, idx) => {
             const sorted = col.sort && (sortKey === col.sort || sortKey === `-${col.sort}`);
             const dir = sorted ? (sortKey.startsWith('-') ? 'descending' : 'ascending') : 'none';
             const label = col.sort ? `<button type="button" class="m-colhead" data-m-sortcol="${col.key}">${esc(col.label)}${sorted ? `<svg class="ic m-sort-dir${dir === 'descending' ? ' is-down' : ''}" aria-hidden="true"><use href="#pi-chev-up"/></svg>` : ''}</button>` : `<span class="m-colhead">${esc(col.label)}</span>`;
-            return `<div class="m-cell m-c-${col.key}${col.num ? ' is-num' : ''}" role="columnheader" aria-sort="${dir}">${label}</div>`;
+            const bounds = core.columnBounds(kind, col.key);
+            const curW = colWidths[col.key] || bounds.min;
+            const resizer = idx < cols.length - 1
+              ? `<span class="m-col-resize" role="separator" aria-orientation="vertical" aria-label="Resize ${esc(col.label)} column" aria-valuemin="${bounds.min}" aria-valuemax="${bounds.max}" aria-valuenow="${curW}" tabindex="0" data-m-resize="${col.key}" title="Drag to resize · Double-click to reset"></span>`
+              : '';
+            return `<div class="m-cell m-c-${col.key}${col.num ? ' is-num' : ''}" role="columnheader" data-m-col-cell="${col.key}" aria-sort="${dir}">${label}${resizer}</div>`;
           }).join('')}
           <div class="m-cell m-c-act" role="columnheader"><span class="sr-only">Play</span></div>`;
+        if (restoreSel) headRow.querySelector?.(restoreSel)?.focus?.({ preventScroll: true });
+        syncStickyHead();
       }
 
       function renderStatus() {
@@ -1229,7 +1510,20 @@
 
       function thumbHtml(item, size) {
         const url = item.coverArt ? deps.coverArtUrl(item.coverArt, size) : '';
-        return url ? `<img src="${esc(url)}" alt="" loading="lazy" decoding="async" />` : `<svg class="ic" aria-hidden="true"><use href="#${kind === 'artist' ? 'pi-users' : 'pi-note'}"/></svg>`;
+        const icon = kind === 'artist' ? 'pi-users' : 'pi-note';
+        const fallback = `<span class="art-fallback" aria-hidden="true"><svg class="ic"><use href="#${icon}"/></svg></span>`;
+        return `${fallback}${url ? `<img src="${esc(url)}" alt="" data-art-img="1" loading="lazy" decoding="async" />` : ''}`;
+      }
+
+      function rowArtHtml(item, i) {
+        const url = item.coverArt ? deps.coverArtUrl(item.coverArt, 80) : '';
+        const icon = kind === 'artist' ? 'pi-users' : 'pi-note';
+        const fallback = `<span class="art-fallback" aria-hidden="true"><svg class="ic"><use href="#${icon}"/></svg></span>`;
+        const img = url ? `<img src="${esc(url)}" alt="" data-art-img="1" loading="lazy" decoding="async" />` : '';
+        const songFx = kind === 'song'
+          ? `<span class="m-row-now" aria-hidden="true"><span class="eq-bars"><i></i><i></i><i></i></span></span><span class="m-art-play" data-m-art-play="${i}" aria-hidden="true"><svg class="ic ic-play"><use href="#pi-play"/></svg><svg class="ic ic-pause"><use href="#pi-pause"/></svg></span>`
+          : '';
+        return `<span class="m-row-art${kind === 'artist' ? ' is-round' : ''}">${fallback}${img}${songFx}</span>`;
       }
 
       const rowId = i => `m-row-${i}`;
@@ -1264,12 +1558,20 @@
             ${end}
           </div>`;
         }
+        const now = kind === 'song' ? deps.nowPlaying?.() : null;
+        const playingCls = now && String(now.id) === id ? ` is-playing${now.playing ? '' : ' is-paused'}` : '';
         const cells = columns().map(col => {
           const text = cellText(col.key, item);
           const extra = col.key === 'title' ? flagsHtml(item) : '';
+          if (col.key === 'title' && showArt) {
+            return `<div class="m-cell m-c-${col.key}" role="gridcell" title="${esc(text)}"><span class="m-title-wrap">${rowArtHtml(item, i)}<span class="m-title-text">${esc(text)}${extra}</span></span></div>`;
+          }
+          if (col.key === 'title' && kind === 'song') {
+            return `<div class="m-cell m-c-${col.key}" role="gridcell" title="${esc(text)}"><span class="m-title-wrap"><span class="m-row-now-inline" aria-hidden="true"><span class="eq-bars"><i></i><i></i><i></i></span></span><span class="m-title-text">${esc(text)}${extra}</span></span></div>`;
+          }
           return `<div class="m-cell m-c-${col.key}${col.num ? ' is-num' : ''}" role="gridcell" title="${esc(text)}">${esc(text)}${extra}</div>`;
         }).join('');
-        return `<div class="${cls}" role="row" id="${rowId(i)}" aria-rowindex="${i + 2}" aria-selected="${on}" data-m-index="${i}" data-m-id="${esc(id)}" data-m-measure style="transform:translateY(${top}px)">${check}${cells}${play}</div>`;
+        return `<div class="${cls}${playingCls}" role="row" id="${rowId(i)}" aria-rowindex="${i + 2}" aria-selected="${on}" data-m-index="${i}" data-m-id="${esc(id)}" data-m-measure style="transform:translateY(${top}px)">${check}${cells}${play}</div>`;
       }
 
       function cardHtml(i) {
@@ -1327,7 +1629,7 @@
           const value = typeof getComputedStyle === 'function' ? parseFloat(getComputedStyle(listEl).getPropertyValue('--m-row-h')) : NaN;
           rowH = Number.isFinite(value) && value > 0 ? value : 44;
         }
-        const next = `${state.view}:${perRow}:${Math.round(width)}:${isPhone()}:${state.cols.join(',')}`;
+        const next = `${state.view}:${perRow}:${Math.round(width)}:${isPhone()}:${showArt ? 1 : 0}:${state.cols.join(',')}:${widthsSignature()}`;
         if (next !== layoutKey) {
           layoutKey = next;
           heights.reset(rowH);
@@ -1336,10 +1638,11 @@
 
       function applyLayout() {
         listEl.dataset.mView = state.view;
+        listEl.dataset.mArt = showArt ? 'on' : 'off';
         listEl.classList.toggle('is-select-mode', selectMode || sel.count() > 0);
-        const cols = columns().map(c => c.width).join(' ');
-        listEl.style.setProperty('--m-cols', `44px ${cols} 76px`);
+        applyColumnTrackTemplate();
         readRowHeight();
+        syncStickyHead();
       }
 
       // Drawn rows are measured. When one is taller or shorter than its estimate, the rows below
@@ -1352,7 +1655,7 @@
         for (let k = 0; k < drawn.length; k += 1) {
           const el = drawn[k];
           if (!el.hasAttribute('data-m-measure')) continue;
-          if (heights.measure(first + k, el.getBoundingClientRect().height)) moved = true;
+          if (heights.measure(first + k, el.offsetHeight || el.getBoundingClientRect().height)) moved = true;
         }
         if (!moved) return;
         for (let k = 0; k < drawn.length; k += 1) {
@@ -1365,6 +1668,7 @@
 
       function paint(force) {
         if (!alive) return;
+        syncStickyHead();
         const rows = rowCount();
         heights.setCount(rows);
         spacer.style.height = `${heights.total()}px`;
@@ -2030,6 +2334,24 @@
 
       function onGridKey(ev) {
         const k = ev.key;
+        const resizer = ev.target?.closest?.('[data-m-resize]');
+        if (resizer) {
+          const colKey = resizer.dataset?.mResize;
+          if (k === 'ArrowRight' || k === 'ArrowLeft') {
+            const stepPx = (ev.shiftKey ? 48 : 16) * (k === 'ArrowRight' ? 1 : -1);
+            stepColumnResize(colKey, stepPx);
+            ev.preventDefault();
+            ev.stopPropagation();
+            return;
+          }
+          if (k === 'Enter' || k === 'Backspace' || k === '0') {
+            resetColumnWidth(colKey);
+            ev.preventDefault();
+            ev.stopPropagation();
+            return;
+          }
+          return;
+        }
         const mod = ev.ctrlKey || ev.metaKey;
         const step = state.view === 'grid' ? perRow : 1;
         let handled = true;
@@ -2061,8 +2383,21 @@
         }
       }
 
+      function playOrToggleAt(i) {
+        const item = model.itemAt(i);
+        if (kind === 'song' && item) {
+          const now = deps.nowPlaying?.();
+          if (now && String(now.id) === String(item.id) && typeof deps.togglePlayPause === 'function') {
+            deps.togglePlayPause();
+            return;
+          }
+        }
+        playAt(i);
+      }
+
       function onGridClick(ev) {
-        if (ev.target.closest('[data-m-headcheck]')) {
+        if (consumeResizeClick(ev)) return;
+        if (ev.target.closest('[data-m-headcheck], .m-headrow .m-c-check')) {
           toggleLoaded();
           return;
         }
@@ -2084,9 +2419,15 @@
           openContextMenuForIndex(Number(menuBtn.dataset.mRowMenu), rect, menuBtn);
           return;
         }
-        const playBtn = ev.target.closest('[data-m-play]');
+        const inSelect = selectMode || sel.count() > 0;
+        const artPlay = !inSelect ? ev.target.closest('[data-m-art-play]') : null;
+        if (artPlay) {
+          playOrToggleAt(Number(artPlay.dataset.mArtPlay));
+          return;
+        }
+        const playBtn = !inSelect ? ev.target.closest('[data-m-play]') : null;
         if (playBtn) {
-          playAt(Number(playBtn.dataset.mPlay));
+          playOrToggleAt(Number(playBtn.dataset.mPlay));
           return;
         }
         const cell = ev.target.closest('[data-m-index]');
@@ -2293,22 +2634,71 @@
 
       function openColumns(anchorBtn) {
         const all = core.columnsFor(kind, isAdmin);
-        const html = `<div class="m-pop-h">Columns</div><div class="m-pop-list">${all.map(c => `
-          <label class="m-pop-check"><input type="checkbox" data-m-col="${c.key}"${state.cols.includes(c.key) ? ' checked' : ''}${c.fixed ? ' disabled' : ''} />${esc(c.label)}</label>`).join('')}</div>`;
+        const artLabel = kind === 'artist' ? 'Artwork' : 'Album art';
+        const hasVisibleCustomWidths = () => columns().some(c => colWidths[c.key] !== undefined);
+        const relayoutAnchored = mutate => {
+          let anchorId = null;
+          let anchorTop = 0;
+          if ((win?.scrollY || 0) > 40 && typeof spacer.getBoundingClientRect === 'function') {
+            const sr = spacer.getBoundingClientRect();
+            const topIdx = heights.indexAt(Math.max(0, -sr.top));
+            const topItem = model.itemAt(topIdx);
+            if (topItem) {
+              anchorId = topItem.id;
+              anchorTop = sr.top + heights.topOf(topIdx);
+            }
+          }
+          mutate();
+          applyLayout();
+          renderHeadRow();
+          version += 1;
+          paint(true);
+          if (anchorId !== null) bringTo(anchorId, anchorTop);
+        };
+        const html = `
+          <div class="m-pop-scroll">
+            <div class="m-pop-h">Display</div>
+            <div class="m-pop-list">
+              <label class="m-pop-check"><input type="checkbox" data-m-art${showArt ? ' checked' : ''} /><span>${esc(artLabel)}</span></label>
+            </div>
+            <div class="m-pop-sep" role="separator"></div>
+            <div class="m-pop-h">Columns</div>
+            <div class="m-pop-list">${all.map(c => `
+              <label class="m-pop-check${c.fixed ? ' is-disabled' : ''}"><input type="checkbox" data-m-col="${c.key}"${state.cols.includes(c.key) ? ' checked' : ''}${c.fixed ? ' disabled' : ''} /><span>${esc(c.label)}</span></label>`).join('')}</div>
+          </div>
+          <div class="m-pop-foot m-pop-col-foot" data-m-widths-foot${hasVisibleCustomWidths() ? '' : ' hidden'}>
+            <button type="button" class="btn btn-ghost btn-sm" data-m-reset-widths>Reset column widths</button>
+          </div>`;
         openPop('columns', anchorBtn, html, el => {
+          const syncFoot = () => {
+            const foot = el.querySelector('[data-m-widths-foot]');
+            if (foot) foot.hidden = !hasVisibleCustomWidths();
+          };
           el.addEventListener('change', ev => {
+            if (ev.target.dataset.mArt !== undefined) {
+              relayoutAnchored(() => {
+                showArt = Boolean(ev.target.checked);
+                saveTablePrefs();
+              });
+              return;
+            }
             const k = ev.target.dataset.mCol;
             if (!k) return;
-            const order = all.map(c => c.key);
-            const set = new Set(state.cols);
-            if (ev.target.checked) set.add(k);
-            else set.delete(k);
-            state.cols = order.filter(x => set.has(x));
-            writeHash();
-            applyLayout();
-            renderHeadRow();
-            version += 1;
-            paint(true);
+            relayoutAnchored(() => {
+              const order = all.map(c => c.key);
+              const set = new Set(state.cols);
+              if (ev.target.checked) set.add(k);
+              else set.delete(k);
+              state.cols = order.filter(x => set.has(x));
+              writeHash();
+            });
+            syncFoot();
+          });
+          el.addEventListener('click', ev => {
+            if (!ev.target.closest('[data-m-reset-widths]')) return;
+            el.querySelector('input:not([disabled])')?.focus?.({ preventScroll: true });
+            resetAllWidths(true);
+            syncFoot();
           });
         });
       }
@@ -2379,6 +2769,8 @@
       controlsEl.addEventListener('click', onControlsClick);
       gridEl.addEventListener('keydown', onGridKey);
       gridEl.addEventListener('mousedown', onGridMouseDown);
+      gridEl.addEventListener('pointerdown', onGridPointerDown);
+      gridEl.addEventListener('dblclick', onGridDblClick);
       gridEl.addEventListener('click', onGridClick);
       gridEl.addEventListener('contextmenu', onGridContextMenu);
       statusEl.addEventListener('click', onStatusClick);
@@ -2426,6 +2818,7 @@
         barAction,
         clearSelection,
         selectionCount: () => sel.count(),
+        inSelectMode: () => selectMode || sel.count() > 0,
         songStarred: (ids, stamp) => {
           if (kind !== 'song') return;
           const hit = model.loadedItems().filter(item => ids.has(String(item.id)));
@@ -2448,10 +2841,18 @@
           );
         },
         bringTo,
+        cancelResize,
         memory: () => ({ scrollY: win.scrollY || 0, selection: sel.save(), active, layout: layoutKey, heights: heights.snapshot() }),
         teardown() {
           alive = false;
           gen += 1;
+          cancelResize();
+          clearSuppressSortTimer();
+          suppressSortClick = false;
+          if (gridEl?.removeEventListener) {
+            gridEl.removeEventListener('pointerdown', onGridPointerDown);
+            gridEl.removeEventListener('dblclick', onGridDblClick);
+          }
           if (ctl) ctl.abort();
           if (textTimer !== null) clearT(textTimer);
           if (widthWatch) widthWatch.disconnect();
@@ -2473,13 +2874,14 @@
     // builder, an edited field, the inspector, then the selection (only from the list)
     function handleEscape(ev) {
       if (destroyed) return false;
+      if (list?.cancelResize?.()) return true;
       if (pop) {
         closePop(true);
         return true;
       }
       if (smart?.isOpen()) return smart.handleEscape(ev);
       if (inspector?.isOpen()) return inspector.handleEscape(ev);
-      if (list && list.selectionCount() && list.hasFocus()) {
+      if (list && (list.selectionCount() || list.inSelectMode?.()) && list.hasFocus()) {
         list.clearSelection();
         return true;
       }

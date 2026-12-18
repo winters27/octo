@@ -792,3 +792,73 @@ test('a list that comes back knows the row heights it had, so the same offset is
   after.reset(48);
   assert.equal(after.topOf(40), 40 * 48, 'another width forgets them');
 });
+
+test('table prefs default album art ON, survive corrupt or throwing storage, and round-trip per kind', () => {
+  const store = new Map();
+  const storage = {
+    getItem: k => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+  };
+  const initial = Core.readTablePrefs(storage);
+  assert.equal(Core.showArtFor(initial, 'song'), true);
+  assert.equal(Core.showArtFor(initial, 'album'), true);
+  assert.equal(Core.showArtFor(initial, 'artist'), true);
+
+  const toggled = Core.setShowArt(initial, 'song', false);
+  assert.equal(Core.showArtFor(toggled, 'song'), false);
+  assert.equal(Core.showArtFor(toggled, 'album'), true);
+  assert.equal(Core.writeTablePrefs(storage, { ...toggled, widths: { song: { title: 420 } } }), true);
+  const reread = Core.readTablePrefs(storage);
+  assert.equal(Core.showArtFor(reread, 'song'), false);
+  assert.equal(reread.widths.song.title, 420);
+
+  // Corrupt JSON and throwing storage never crash
+  store.set(Core.TABLE_PREFS_KEY, '{not-json');
+  assert.equal(Core.showArtFor(Core.readTablePrefs(storage), 'song'), true);
+  const broken = {
+    getItem() { throw new Error('denied'); },
+    setItem() { throw new Error('quota'); },
+  };
+  assert.equal(Core.showArtFor(Core.readTablePrefs(broken), 'song'), true);
+  assert.equal(Core.writeTablePrefs(broken, toggled), false);
+});
+
+test('column bounds, pair splitter resizing, and narrow-viewport fitting prevent overflow and keep track chrome', () => {
+  assert.equal(Core.clampColumnWidth('song', 'title', 9999), Core.columnBounds('song', 'title').max);
+  assert.equal(Core.clampColumnWidth('song', 'title', 10), Core.columnBounds('song', 'title').min);
+  assert.equal(Core.clampColumnWidth('song', 'title', 'bad'), null);
+
+  const sanitizedNonAdmin = Core.sanitizeColumnWidths('song', { title: 350, path: 500, bogus: 200 }, false);
+  deepEqual(sanitizedNonAdmin, { title: 350 });
+
+  // Two-column splitter conserves combined width and clamps against both neighbors
+  const pair = Core.resizePairWidths('song', 'title', 'artist', 320, 220, 60);
+  deepEqual(pair, { left: 380, right: 160, dx: 60 });
+  const clampedRight = Core.resizePairWidths('song', 'title', 'artist', 320, 140, 100);
+  assert.equal(clampedRight.right, Core.columnBounds('song', 'artist').min);
+  assert.equal(clampedRight.left + clampedRight.right, 460);
+
+  // Wide desktop flex columns (starting wider than nominal max) still drag smoothly without jumping backwards or freezing
+  const wideArtistDrag = Core.resizePairWidths('artist', 'title', 'albums', 1100, 76, -40);
+  deepEqual(wideArtistDrag, { left: 1060, right: 116, dx: -40 });
+  const wideAlbumDrag = Core.resizePairWidths('album', 'title', 'artist', 809, 539, -40);
+  deepEqual(wideAlbumDrag, { left: 769, right: 579, dx: -40 });
+  const ultraWideClamp = Core.resizePairWidths('artist', 'title', 'albums', 1800, 76, 10);
+  deepEqual(ultraWideClamp, { left: 1800, right: 76, dx: 0 });
+  const ultraWideShrink = Core.resizePairWidths('artist', 'title', 'albums', 1800, 76, -40);
+  deepEqual(ultraWideShrink, { left: 1760, right: 116, dx: -40 });
+
+  // Narrow viewport proportionally scales custom widths and uncustomized floors so grid fits cleanly
+  const cols = Core.columnsFor('song', false).filter(c => ['title', 'artist', 'album', 'year', 'duration'].includes(c.key));
+  const wideTpl = Core.gridTemplateForColumns(cols, { title: 480, artist: 320 }, 'song', 1200);
+  assert.match(wideTpl, /^44px 480px 320px .* 76px$/);
+  const narrowTpl = Core.gridTemplateForColumns(cols, { title: 480, artist: 320 }, 'song', 740);
+  assert.match(narrowTpl, /^44px .* 76px$/);
+  const pxTracks = [...narrowTpl.matchAll(/(\d+)px/g)].map(m => Number(m[1]));
+  const totalPx = pxTracks.reduce((a, b) => a + b, 0);
+  assert.ok(totalPx <= 740, `expected narrow tracks (${totalPx}px) to fit inside 740px (${narrowTpl})`);
+
+  // When every column is customized, title pins flex via minmax(..., 1fr) so no right-side void appears
+  const allCustom = Core.gridTemplateForColumns(cols, { title: 300, artist: 200, album: 200, year: 70, duration: 70 }, 'song', 1100);
+  assert.match(allCustom, /^44px minmax\(300px, 1fr\) 200px 200px 70px 70px 76px$/);
+});

@@ -59,10 +59,12 @@
   --tile-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.062), rgba(255, 255, 255, 0.026));
   --tile-bg-hover: linear-gradient(180deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.045));
   --surface-glass-bg: linear-gradient(180deg, rgba(22, 22, 27, 0.82), rgba(14, 14, 18, 0.76));
-  --list-glass-bg: linear-gradient(180deg, rgba(18, 18, 22, 0.74), rgba(12, 12, 16, 0.70));
+  --list-glass-bg: linear-gradient(180deg, rgba(16, 16, 19, 0.30), rgba(11, 11, 14, 0.22));
+  --table-head-bg: rgba(16, 16, 19, 0.88);
   --surface-glass-blur: blur(24px) saturate(135%);
-  --surface-glass-depth: inset 0 1px 0 rgba(255, 255, 255, 0.09), inset 0 0 0 1px rgba(255, 255, 255, 0.065), 0 16px 36px -18px rgba(0, 0, 0, 0.68), 0 2px 6px rgba(0, 0, 0, 0.28);
-  --sheet-bg: rgb(16 16 19 / 0.80);
+  --surface-glass-depth: inset 0 1px 0 rgba(255, 255, 255, 0.08), inset 0 0 0 1px rgba(255, 255, 255, 0.055), 0 14px 34px -20px rgba(0, 0, 0, 0.56), 0 1px 4px rgba(0, 0, 0, 0.22);
+  --sheet-bg: linear-gradient(180deg, rgba(22, 23, 28, 0.84), rgba(14, 15, 19, 0.82));
+  --menu-glass-depth: inset 0 1px 0 rgba(255, 255, 255, 0.12), inset 0 0 0 1px rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.24), 0 18px 44px -14px rgba(0, 0, 0, 0.74);
   --dock-bg: var(--glaze-frost);
   --modal-bg: rgba(17, 19, 22, 0.94);
   --selected: #3c474a;
@@ -162,10 +164,12 @@ html[data-theme="oled"] {
   --tile-bg: linear-gradient(180deg, #14171b, #0d0f12);
   --tile-bg-hover: linear-gradient(180deg, #1a1e23, #111418);
   --surface-glass-bg: linear-gradient(180deg, rgba(16, 17, 21, 0.90), rgba(10, 10, 13, 0.86));
-  --list-glass-bg: linear-gradient(180deg, rgba(13, 14, 17, 0.86), rgba(8, 9, 11, 0.82));
+  --list-glass-bg: linear-gradient(180deg, rgba(16, 16, 19, 0.44), rgba(10, 10, 13, 0.36));
+  --table-head-bg: rgba(12, 12, 14, 0.92);
   --surface-glass-blur: blur(24px) saturate(130%);
-  --surface-glass-depth: inset 0 1px 0 rgba(255, 255, 255, 0.11), inset 0 0 0 1px rgba(255, 255, 255, 0.085), 0 18px 40px -18px rgba(0, 0, 0, 0.88);
-  --sheet-bg: rgba(12, 14, 17, 0.94);
+  --surface-glass-depth: inset 0 1px 0 rgba(255, 255, 255, 0.10), inset 0 0 0 1px rgba(255, 255, 255, 0.075), 0 16px 36px -18px rgba(0, 0, 0, 0.82);
+  --sheet-bg: linear-gradient(180deg, rgba(16, 18, 22, 0.94), rgba(10, 11, 14, 0.92));
+  --menu-glass-depth: inset 0 1px 0 rgba(255, 255, 255, 0.13), inset 0 0 0 1px rgba(255, 255, 255, 0.09), 0 20px 48px -16px rgba(0, 0, 0, 0.88);
   --shade: rgba(255, 255, 255, 0.08);
   --shade-hover: rgba(255, 255, 255, 0.13);
   --shade-depth: inset 0 0 0 1px rgba(255, 255, 255, 0.09);
@@ -207,10 +211,12 @@ html[data-theme="daylight"] {
   --tile-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.92), rgba(255, 255, 255, 0.66));
   --tile-bg-hover: linear-gradient(180deg, #ffffff, rgba(255, 255, 255, 0.86));
   --surface-glass-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.88), rgba(248, 247, 244, 0.80));
-  --list-glass-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.84), rgba(250, 249, 246, 0.76));
+  --list-glass-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.46), rgba(250, 249, 246, 0.36));
+  --table-head-bg: rgba(250, 249, 246, 0.90);
   --surface-glass-blur: blur(24px) saturate(165%);
-  --surface-glass-depth: inset 0 1px 0 rgba(255, 255, 255, 0.96), inset 0 0 0 1px rgba(24, 32, 38, 0.08), 0 14px 32px -18px rgba(24, 32, 38, 0.22), 0 2px 6px rgba(24, 32, 38, 0.06);
-  --sheet-bg: rgba(252, 251, 249, 0.96);
+  --surface-glass-depth: inset 0 1px 0 rgba(255, 255, 255, 0.92), inset 0 0 0 1px rgba(24, 32, 38, 0.075), 0 12px 28px -18px rgba(24, 32, 38, 0.18), 0 1px 4px rgba(24, 32, 38, 0.05);
+  --sheet-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.90), rgba(250, 249, 246, 0.86));
+  --menu-glass-depth: inset 0 1px 0 rgba(255, 255, 255, 0.96), inset 0 0 0 1px rgba(24, 32, 38, 0.10), 0 18px 42px -14px rgba(24, 32, 38, 0.26), 0 2px 6px rgba(24, 32, 38, 0.07);
   /* Light glass. A white floor on a pale page is paper, so the glass here stays thin and
      reads through three cues: what is behind it shows through brighter and more saturated,
      its rim and specular catch the light, and a soft darkening just inside the edge plus a
@@ -334,6 +340,9 @@ html[data-motion="reduced"] .cmd-palette-backdrop.is-closing .cmd-palette-card,
 html[data-motion="reduced"] .ambient-light,
 html[data-motion="reduced"] .menu,
 html[data-motion="reduced"] .menu.is-closing,
+html[data-motion="reduced"] .m-pop,
+html[data-motion="reduced"] .radio-mix-popover,
+html[data-motion="reduced"] .filter-menu,
 html[data-motion="reduced"] .stage.is-entering,
 html[data-motion="reduced"] .imm-panel.is-panel-in,
 html[data-motion="reduced"] .settings-pane.is-panel-in,
@@ -387,6 +396,9 @@ html[data-motion="reduced"] .sidebar .nav-list.has-thumb .sidebar-pl-btn.active 
   html:not([data-motion="full"]) .ambient-light,
   html:not([data-motion="full"]) .menu,
   html:not([data-motion="full"]) .menu.is-closing,
+  html:not([data-motion="full"]) .m-pop,
+  html:not([data-motion="full"]) .radio-mix-popover,
+  html:not([data-motion="full"]) .filter-menu,
   html:not([data-motion="full"]) .stage.is-entering,
   html:not([data-motion="full"]) .imm-panel.is-panel-in,
   html:not([data-motion="full"]) .settings-pane.is-panel-in,
@@ -1685,25 +1697,39 @@ body.is-scrolled .topbar {
   z-index: var(--z-menu);
   min-width: 248px;
   padding: 6px;
-  border-radius: 22px;
+  border-radius: 20px;
   background: var(--sheet-bg);
   backdrop-filter: blur(40px) saturate(160%);
   -webkit-backdrop-filter: blur(40px) saturate(160%);
-  box-shadow: var(--float-depth);
+  box-shadow: var(--menu-glass-depth);
   transform-origin: top right;
-  animation: menuIn 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: menuIn 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.menu.is-up {
+  animation: menuInUp 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 .menu.is-closing {
   pointer-events: none;
-  animation: menuOut 150ms cubic-bezier(0.32, 0.72, 0, 1) forwards;
+  animation: menuOut 140ms cubic-bezier(0.32, 0.72, 0, 1) forwards;
+}
+.menu.is-up.is-closing {
+  animation: menuOutUp 140ms cubic-bezier(0.32, 0.72, 0, 1) forwards;
 }
 @keyframes menuIn {
-  from { opacity: 0; transform: translateY(-6px) scale(0.98); }
+  from { opacity: 0; transform: translateY(-6px) scale(0.96); }
   to { opacity: 1; transform: none; }
 }
 @keyframes menuOut {
   from { opacity: 1; transform: none; }
-  to { opacity: 0; transform: translateY(-6px) scale(0.97); }
+  to { opacity: 0; transform: translateY(-5px) scale(0.97); }
+}
+@keyframes menuInUp {
+  from { opacity: 0; transform: translateY(6px) scale(0.96); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes menuOutUp {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateY(5px) scale(0.97); }
 }
 .menu-head {
   display: flex;
@@ -1733,8 +1759,9 @@ body.is-scrolled .topbar {
   text-align: left;
   text-decoration: none;
   cursor: pointer;
-  transition: background var(--t-fast) ease, color var(--t-fast) ease;
+  transition: background var(--t-fast) ease, color var(--t-fast) ease, transform 90ms ease;
 }
+.menu-item:active, .foot-link:active { transform: scale(0.985); }
 .menu-item .ic, .foot-link .ic { width: 16px; height: 16px; color: var(--ink-3); }
 .menu-item:hover, .foot-link:hover,
 .menu-item:focus-visible, .foot-link:focus-visible { background: var(--shade); color: var(--ink); text-decoration: none; outline: none; }
@@ -1779,6 +1806,13 @@ html[data-theme="daylight"] .menu-item.is-danger:focus-visible .ic {
   max-height: calc(100vh - 24px);
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+body.has-track .item-context-menu {
+  max-height: calc(100vh - var(--dock-h) - var(--dock-gap) - 36px);
+}
+.item-context-menu .menu-item {
+  min-height: 32px;
+  border-radius: 10px;
 }
 .item-context-menu .menu-head {
   padding: 8px 10px 8px 8px;
@@ -1933,10 +1967,10 @@ html[data-theme="daylight"] .topbar-actions .btn-round.active {
   outline: none;
 }
 .stage.is-entering {
-  animation: stageIn 250ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: stageIn 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 @keyframes stageIn {
-  from { opacity: 0; transform: translateY(14px) scale(0.994); }
+  from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: none; }
 }
 
@@ -3634,7 +3668,7 @@ html[data-theme="daylight"] .range-bar:active { --fill: #12161a; }
   .lib-tabs { display: none; }
   html body .m-bar-host {
     left: calc(var(--sidebar-cur-w) + (100vw - var(--sidebar-cur-w)) / 2);
-    width: min(1040px, calc(100vw - var(--sidebar-cur-w) - 48px));
+    width: min(var(--dock-w), calc(100vw - var(--sidebar-cur-w) - 48px));
   }
   @container dock (max-width: 900px) {
     #dock-lyrics-btn { display: none; }
@@ -3668,7 +3702,7 @@ html[data-theme="daylight"] .range-bar:active { --fill: #12161a; }
   }
   html body.inspector-open .m-bar-host {
     left: calc(var(--sidebar-cur-w) + (100vw - var(--sidebar-cur-w) - var(--inspector-w, 0px) - var(--dock-gap)) / 2);
-    width: min(1040px, calc(100vw - var(--sidebar-cur-w) - var(--inspector-w, 0px) - var(--dock-gap) - 48px));
+    width: min(var(--dock-w), calc(100vw - var(--sidebar-cur-w) - var(--inspector-w, 0px) - var(--dock-gap) - 48px));
   }
 }
 
@@ -5235,9 +5269,197 @@ html[data-theme="daylight"] .settings-select { background-color: #ffffff; }
 .signal-node-stage { font-size: 11.5px; font-weight: 600; color: var(--ink-3); }
 .signal-node-title { font-size: 13.5px; font-weight: 650; color: var(--ink); margin-top: 2px; }
 .signal-node-detail { font-size: 12.5px; color: var(--ink-2); margin-top: 2px; line-height: 1.4; }
-.signal-actions { display: flex; flex-direction: column; gap: 8px; }
+.signal-actions { display: flex; flex-direction: column; gap: 10px; }
 .signal-actions-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-.signal-actions-cta { width: 100%; }
+.signal-actions-cta { width: 100%; margin-top: 4px; min-height: 36px; }
+
+/* Elevated Audio Quality & Signal Path sheet */
+.modal-card.modal-audio-quality {
+  width: min(440px, 100%);
+  background: var(--sheet-bg);
+  box-shadow: var(--menu-glass-depth), 0 30px 80px -20px rgba(0, 0, 0, 0.65);
+}
+.modal-card.modal-audio-quality .modal-head {
+  background: transparent;
+}
+.modal-card.modal-audio-quality .settings-group-title {
+  font-size: 11px;
+  font-weight: 660;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+  margin-bottom: 4px;
+}
+.sp-group-hint {
+  margin: 0 0 10px;
+  font-size: 12px;
+  color: var(--ink-3);
+  line-height: 1.35;
+}
+.sp-idle-strip {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  background: var(--glass);
+  box-shadow: inset 0 0 0 1px var(--hairline);
+}
+.sp-idle-strip .sp-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  margin-top: 5px;
+  background: var(--ink-3);
+  opacity: 0.6;
+}
+.sp-idle-copy { min-width: 0; }
+.sp-idle-title { font-size: 13.5px; font-weight: 620; color: var(--ink); line-height: 1.3; }
+.sp-idle-sub { margin-top: 2px; font-size: 12px; color: var(--ink-3); line-height: 1.4; }
+.sp-cap-note {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: var(--r-sm);
+  background: rgba(245, 158, 11, 0.10);
+  box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.24);
+  font-size: 12.5px;
+  color: var(--ink-1);
+  line-height: 1.35;
+}
+.sp-cap-note .ic { flex: 0 0 auto; width: 15px; height: 15px; color: var(--sp-standard); }
+.sp-section { margin-top: 16px; }
+.sp-quality-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sp-quality-opt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 11px 13px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: var(--glass);
+  box-shadow: inset 0 0 0 1px var(--hairline);
+  color: var(--ink-1);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--t-fast) ease, box-shadow var(--t-fast) ease, transform 90ms ease;
+}
+.sp-quality-opt:hover {
+  background: var(--glass-hover);
+  box-shadow: inset 0 0 0 1px var(--rim);
+}
+.sp-quality-opt:active { transform: scale(0.99); }
+.sp-quality-opt:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--accent-rim); }
+.sp-quality-opt.is-active {
+  background: var(--accent-wash);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), inset 0 0 0 1px var(--accent-rim);
+}
+html[data-theme="daylight"] .sp-quality-opt.is-active {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), inset 0 0 0 1px var(--accent-rim);
+}
+.sp-quality-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.sp-quality-name { font-size: 13.5px; font-weight: 620; color: var(--ink); line-height: 1.25; }
+.sp-quality-sub { font-size: 12px; color: var(--ink-3); line-height: 1.3; }
+.sp-quality-right { display: flex; align-items: center; gap: 9px; flex: 0 0 auto; }
+.sp-quality-badge {
+  min-width: 44px;
+  text-align: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--shade);
+  box-shadow: inset 0 0 0 1px var(--hairline);
+  font-size: 10.5px;
+  font-weight: 680;
+  letter-spacing: 0.04em;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-2);
+}
+.sp-quality-opt.is-active .sp-quality-badge {
+  background: var(--accent-wash);
+  box-shadow: inset 0 0 0 1px var(--accent-rim);
+  color: var(--ink);
+}
+.sp-quality-check {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1.5px solid var(--rim-strong);
+  background: transparent;
+  color: var(--accent-ink);
+  transition: background var(--t-fast) ease, border-color var(--t-fast) ease, transform 120ms var(--ease);
+}
+.sp-quality-check .ic { width: 11px; height: 11px; opacity: 0; transition: opacity var(--t-fast) ease; }
+.sp-quality-opt.is-active .sp-quality-check {
+  border-color: transparent;
+  background: var(--accent);
+}
+.sp-quality-opt.is-active .sp-quality-check .ic { opacity: 1; }
+.sp-toggle-tile {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: var(--glass);
+  box-shadow: inset 0 0 0 1px var(--hairline);
+  color: var(--ink-1);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--t-fast) ease, box-shadow var(--t-fast) ease, transform 90ms ease;
+}
+.sp-toggle-tile:hover { background: var(--glass-hover); box-shadow: inset 0 0 0 1px var(--rim); }
+.sp-toggle-tile:active { transform: scale(0.985); }
+.sp-toggle-tile:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--accent-rim); }
+.sp-toggle-tile.is-on {
+  background: var(--accent-wash);
+  box-shadow: inset 0 0 0 1px var(--accent-rim);
+}
+.sp-tile-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.sp-tile-label { font-size: 11.5px; font-weight: 600; color: var(--ink-3); letter-spacing: 0.01em; }
+.sp-tile-state { font-size: 13.5px; font-weight: 640; color: var(--ink); }
+.sp-toggle-tile.is-on .sp-tile-state { color: var(--accent-bright); }
+html[data-theme="daylight"] .sp-toggle-tile.is-on .sp-tile-state { color: var(--accent); }
+.sp-tile-switch {
+  position: relative;
+  flex: 0 0 auto;
+  width: 30px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--shade);
+  box-shadow: inset 0 0 0 1px var(--rim);
+  transition: background var(--t-fast) ease, box-shadow var(--t-fast) ease;
+}
+.sp-tile-switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--ink-2);
+  transition: transform 160ms var(--ease), background var(--t-fast) ease;
+}
+.sp-toggle-tile.is-on .sp-tile-switch {
+  background: var(--accent);
+  box-shadow: none;
+}
+.sp-toggle-tile.is-on .sp-tile-switch::after {
+  transform: translateX(12px);
+  background: var(--accent-ink);
+}
 
 /* Shortcuts and roles */
 .shortcut-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 14px; }
@@ -6714,13 +6936,15 @@ html[data-theme="daylight"] .filter-menu-check {
   flex-direction: column;
   gap: 12px;
   padding: 16px;
-  border-radius: 22px;
+  border-radius: 20px;
   background: var(--sheet-bg);
   backdrop-filter: blur(40px) saturate(160%);
   -webkit-backdrop-filter: blur(40px) saturate(160%);
-  box-shadow: var(--float-depth);
-  border: 1px solid var(--rim);
-  animation: menuIn 180ms var(--ease-out);
+  box-shadow: var(--menu-glass-depth);
+  animation: menuIn 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.radio-mix-popover.is-up {
+  animation: menuInUp 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 .radio-mix-popover[hidden] { display: none; }
 .radio-mix-head {

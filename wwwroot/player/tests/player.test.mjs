@@ -6059,3 +6059,119 @@ test('external track HTTP 429 reports Retry-After wait without firing a forceFal
   assert.equal(streamCalls.length, 5);
   assert.equal(streamCalls[4].forceFallback, true);
 });
+
+test('songs table, bespoke checkboxes, smoked-glass menus, and pure-translate stage transitions keep design and motion invariants', () => {
+  const manageCss = readFileSync(new URL('../manage.css', import.meta.url), 'utf8');
+  // Bespoke pure-CSS checkboxes & radios (zero native accent-color boxes left)
+  assert.match(manageCss, /\.m-pop-check input\[type="checkbox"\][\s\S]*?appearance:\s*none;/);
+  assert.doesNotMatch(manageCss, /accent-color\s*:/, 'no native browser accent-color checkboxes remain');
+  // Header checkbox centered to match row checkbox column & desktop-only full-height row hit target
+  assert.match(manageCss, /\.m-row:not\(\.is-two\) \.m-c-check,\s*\.m-headrow \.m-cell\.m-c-check\s*\{[^}]*align-self:\s*stretch;[^}]*height:\s*100%;/);
+  // Grid card overlays stay above img[data-art-img] (z-index: 1) and .m-thumb isolates its stacking context
+  assert.match(manageCss, /\.m-card-art \.m-check\s*\{[^}]*z-index:\s*2;/);
+  assert.match(manageCss, /\.m-card-menu\s*\{[^}]*z-index:\s*2;/);
+  assert.match(manageCss, /\.m-card-play\s*\{[^}]*z-index:\s*2;/);
+  assert.match(manageCss, /\.m-thumb\s*\{[^}]*isolation:\s*isolate;/);
+  // Seamless transparent header at rest, opaque scrim only when stuck
+  assert.match(manageCss, /\.m-headrow\s*\{[^}]*background:\s*transparent;/);
+  assert.match(manageCss, /\.m-headrow\.is-stuck\s*\{[^}]*background:\s*var\(--table-head-bg\);/);
+  // Selection bar matches Dock width token
+  assert.match(manageCss, /width:\s*min\(var\(--dock-w\),/);
+  assert.doesNotMatch(manageCss, /min\(1040px,/);
+
+  // player.css tokens, pure-translate stageIn (no scale() to poison virtual row measurement), menuInUp, reduced motion
+  assert.match(playerCss, /--table-head-bg:/);
+  assert.match(playerCss, /--menu-glass-depth:/);
+  const stageInMatch = playerCss.match(/@keyframes stageIn\s*\{([\s\S]*?)\n\}/);
+  assert.ok(stageInMatch, 'stageIn keyframes exist');
+  assert.doesNotMatch(stageInMatch[1], /scale\(/, 'stageIn must not apply scale() transform');
+  assert.match(playerCss, /@keyframes menuInUp\s*\{/);
+  assert.match(playerCss, /html\[data-motion="reduced"\] \.m-pop,/);
+  assert.match(playerCss, /html\[data-motion="reduced"\] \.radio-mix-popover,/);
+  assert.match(playerCss, /html:not\(\[data-motion="full"\]\) \.m-pop,/);
+  assert.match(playerCss, /body\.has-track \.item-context-menu\s*\{[^}]*max-height:\s*calc\(100vh - var\(--dock-h\) - var\(--dock-gap\) - 36px\);/);
+
+  // Manage routes trigger animateStage() and skip transform when restoring Back scroll
+  assert.match(appSrc, /function manageTakesRoute\([\s\S]*?animateStage\(\);/);
+  assert.match(appSrc, /function animateStage\(\)[\s\S]*?ui\.pages\?\.target\?\.\(\)/);
+});
+
+test('openSignalPathModal guards duplicate quality clicks, preserves ReplayGain album preference, and exposes radiogroup ARIA', () => {
+  const signalModalBlock = sliceBlock(appSrc, '    function openSignalPathModal()', '    const KEYBOARD_SHORTCUTS');
+  let quality = { key: 'original', shortLabel: 'Original', format: 'raw', maxBitRate: 0 };
+  const presets = [
+    { key: 'original', shortLabel: 'Original', format: 'raw', maxBitRate: 0 },
+    { key: 'opus-192', shortLabel: 'Opus 192k', format: 'opus', maxBitRate: 192 },
+    { key: 'mp3-320', shortLabel: 'MP3 320k', format: 'mp3', maxBitRate: 320 },
+  ];
+  const setQualityCalls = [];
+  const toasts = [];
+  const userPrefs = { replayGainMode: 'album', eqEnabled: false, eqPreset: 'Flat' };
+  let modalHtml = '';
+  let modalOpts = null;
+  const modalBody = {
+    onclick: null,
+    onkeydown: null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const sandbox = {
+    root: { OctoSubsonic: { QUALITY_PRESETS: presets } },
+    ui: { userProfile: { maxBitRate: 0 }, spFocusSel: '' },
+    acq: { landed: new Map(), phases: new Map() },
+    engine: {
+      getSnapshot: () => ({ track: null, quality, dspActive: false, signalPath: { status: 'idle', nodes: [] } }),
+      getSignalPath: () => ({ status: 'idle', nodes: [] }),
+      setQuality: k => {
+        setQualityCalls.push(k);
+        quality = presets.find(p => p.key === k) || quality;
+      },
+    },
+    client: { getQuality: () => quality },
+    prefs: {
+      getUser: () => userPrefs,
+      setUser: patch => Object.assign(userPrefs, patch),
+    },
+    esc: s => String(s ?? ''),
+    toast: msg => toasts.push(msg),
+    isExternalLive: () => false,
+    isExternalItem: () => false,
+    openSettingsModal: () => {},
+    openModal: (title, html, onMount, opts) => {
+      modalHtml = html;
+      modalOpts = opts;
+      if (onMount) onMount(modalBody);
+    },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(`${signalModalBlock}\nthis.openSignalPathModal = openSignalPathModal;`, sandbox);
+
+  sandbox.openSignalPathModal();
+  assert.equal(modalOpts?.cardClass, 'modal-audio-quality');
+  assert.match(modalHtml, /role="radiogroup"/);
+  assert.match(modalHtml, /role="radio" aria-checked="true" tabindex="0" data-sp-quality="original"/);
+  assert.match(modalHtml, /role="radio" aria-checked="false" tabindex="-1" data-sp-quality="opus-192"/);
+  assert.match(modalHtml, /class="sp-tile-switch"/);
+  assert.match(modalHtml, /class="btn btn-ghost btn-sm signal-actions-cta" id="sp-open-settings"/);
+
+  // Clicking already-active quality preset must NOT reload engine or toast
+  modalBody.onclick({ target: { closest: sel => (sel === '[data-sp-quality]' ? { dataset: { spQuality: 'original' } } : null) } });
+  assert.equal(setQualityCalls.length, 0, 'duplicate click on active quality is a no-op');
+  assert.equal(toasts.length, 0);
+
+  // ArrowRight inside radiogroup advances to the next quality option
+  const radioEls = presets.map(p => ({ dataset: { spQuality: p.key }, focus() {}, closest(sel) { return sel === '[data-sp-quality]' ? this : null; } }));
+  modalBody.querySelectorAll = sel => (sel === '[data-sp-quality]' ? radioEls : []);
+  modalBody.onkeydown({ key: 'ArrowRight', target: radioEls[0], preventDefault() {} });
+  assert.deepEqual(setQualityCalls, ['opus-192']);
+  assert.equal(toasts.at(-1), 'Quality set to Opus 192k.');
+
+  // closeModal clears body.onkeydown immediately alongside body.onclick
+  assert.match(appSrc, /function closeModal\(\)[\s\S]*?closingBody\.onkeydown = null;/);
+
+  // Toggling ReplayGain Off then On restores Album mode instead of overwriting with Smart
+  modalBody.onclick({ target: { closest: sel => (sel === '#sp-toggle-rg' ? {} : null) } });
+  assert.equal(userPrefs.replayGainMode, 'off');
+  modalBody.onclick({ target: { closest: sel => (sel === '#sp-toggle-rg' ? {} : null) } });
+  assert.equal(userPrefs.replayGainMode, 'album', 'restores previous non-off ReplayGain mode');
+});

@@ -289,37 +289,219 @@
 
   const COLUMNS = {
     song: [
-      { key: 'title', label: 'Title', sort: 'title', width: 'minmax(220px, 3fr)', fixed: true },
-      { key: 'artist', label: 'Artist', sort: 'artist', width: 'minmax(140px, 2fr)' },
-      { key: 'album', label: 'Album', sort: 'album', width: 'minmax(140px, 2fr)' },
-      { key: 'albumartist', label: 'Album artist', sort: 'albumartist', width: 'minmax(130px, 1.5fr)' },
-      { key: 'genre', label: 'Genre', width: 'minmax(100px, 1fr)' },
-      { key: 'year', label: 'Year', sort: 'year', width: '64px', num: true },
-      { key: 'track', label: 'Track', width: '60px', num: true },
-      { key: 'duration', label: 'Time', sort: 'duration', width: '68px', num: true },
-      { key: 'playcount', label: 'Plays', sort: 'playcount', width: '68px', num: true },
-      { key: 'rating', label: 'Rating', sort: 'rating', width: '88px' },
-      { key: 'added', label: 'Added', sort: 'added', width: '108px' },
-      { key: 'format', label: 'Format', width: '128px' },
-      { key: 'path', label: 'File', width: 'minmax(220px, 2fr)', admin: true },
+      { key: 'title', label: 'Title', sort: 'title', width: 'minmax(220px, 3fr)', min: 180, max: 1600, fixed: true },
+      { key: 'artist', label: 'Artist', sort: 'artist', width: 'minmax(140px, 2fr)', min: 100, max: 960 },
+      { key: 'album', label: 'Album', sort: 'album', width: 'minmax(140px, 2fr)', min: 100, max: 960 },
+      { key: 'albumartist', label: 'Album artist', sort: 'albumartist', width: 'minmax(130px, 1.5fr)', min: 100, max: 960 },
+      { key: 'genre', label: 'Genre', width: 'minmax(100px, 1fr)', min: 80, max: 480 },
+      { key: 'year', label: 'Year', sort: 'year', width: '64px', min: 56, max: 160, num: true },
+      { key: 'track', label: 'Track', width: '60px', min: 56, max: 140, num: true },
+      { key: 'duration', label: 'Time', sort: 'duration', width: '68px', min: 56, max: 160, num: true },
+      { key: 'playcount', label: 'Plays', sort: 'playcount', width: '68px', min: 56, max: 160, num: true },
+      { key: 'rating', label: 'Rating', sort: 'rating', width: '88px', min: 76, max: 180 },
+      { key: 'added', label: 'Added', sort: 'added', width: '108px', min: 92, max: 220 },
+      { key: 'format', label: 'Format', width: '128px', min: 96, max: 260 },
+      { key: 'path', label: 'File', width: 'minmax(220px, 2fr)', min: 160, max: 1200, admin: true },
     ],
     album: [
-      { key: 'title', label: 'Album', sort: 'album', width: 'minmax(220px, 3fr)', fixed: true },
-      { key: 'artist', label: 'Album artist', sort: 'albumartist', width: 'minmax(160px, 2fr)' },
-      { key: 'year', label: 'Year', sort: 'year', width: '64px', num: true },
-      { key: 'genre', label: 'Genre', width: 'minmax(100px, 1fr)' },
-      { key: 'songs', label: 'Songs', width: '68px', num: true },
-      { key: 'duration', label: 'Time', sort: 'duration', width: '76px', num: true },
-      { key: 'rating', label: 'Rating', sort: 'albumrating', width: '88px' },
-      { key: 'added', label: 'Added', sort: 'added', width: '108px' },
+      { key: 'title', label: 'Album', sort: 'album', width: 'minmax(220px, 3fr)', min: 180, max: 1600, fixed: true },
+      { key: 'artist', label: 'Album artist', sort: 'albumartist', width: 'minmax(160px, 2fr)', min: 110, max: 960 },
+      { key: 'year', label: 'Year', sort: 'year', width: '64px', min: 56, max: 160, num: true },
+      { key: 'genre', label: 'Genre', width: 'minmax(100px, 1fr)', min: 80, max: 480 },
+      { key: 'songs', label: 'Songs', width: '68px', min: 56, max: 160, num: true },
+      { key: 'duration', label: 'Time', sort: 'duration', width: '76px', min: 60, max: 160, num: true },
+      { key: 'rating', label: 'Rating', sort: 'albumrating', width: '88px', min: 76, max: 180 },
+      { key: 'added', label: 'Added', sort: 'added', width: '108px', min: 92, max: 220 },
     ],
     artist: [
-      { key: 'title', label: 'Artist', sort: 'artist', width: 'minmax(220px, 3fr)', fixed: true },
-      { key: 'albums', label: 'Albums', width: '76px', num: true },
-      { key: 'rating', label: 'Rating', sort: 'artistrating', width: '88px' },
-      { key: 'added', label: 'Added', sort: 'added', width: '108px' },
+      { key: 'title', label: 'Artist', sort: 'artist', width: 'minmax(220px, 3fr)', min: 180, max: 1600, fixed: true },
+      { key: 'albums', label: 'Albums', width: '76px', min: 60, max: 220, num: true },
+      { key: 'rating', label: 'Rating', sort: 'artistrating', width: '88px', min: 76, max: 180 },
+      { key: 'added', label: 'Added', sort: 'added', width: '108px', min: 92, max: 220 },
     ],
   };
+
+  const TABLE_PREFS_KEY = 'octo.manage.tablePrefs.v1';
+  const TABLE_CHROME_PX = 44 + 76;
+
+  function readTablePrefs(storage) {
+    const empty = { art: {}, widths: {} };
+    if (!storage || typeof storage.getItem !== 'function') return empty;
+    try {
+      const raw = storage.getItem(TABLE_PREFS_KEY);
+      if (!raw) return empty;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return empty;
+      const art = parsed.art && typeof parsed.art === 'object' && !Array.isArray(parsed.art) ? { ...parsed.art } : {};
+      const widths = parsed.widths && typeof parsed.widths === 'object' && !Array.isArray(parsed.widths) ? { ...parsed.widths } : {};
+      return { art, widths };
+    } catch {
+      return empty;
+    }
+  }
+
+  function writeTablePrefs(storage, prefs) {
+    if (!storage || typeof storage.setItem !== 'function') return false;
+    try {
+      const payload = {
+        art: prefs?.art && typeof prefs.art === 'object' ? prefs.art : {},
+        widths: prefs?.widths && typeof prefs.widths === 'object' ? prefs.widths : {},
+      };
+      storage.setItem(TABLE_PREFS_KEY, JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function showArtFor(prefs, kind) {
+    const map = prefs && typeof prefs.art === 'object' ? prefs.art : null;
+    if (!map || map[kind] === undefined) return true;
+    return map[kind] !== false;
+  }
+
+  function setShowArt(prefs, kind, on) {
+    const base = prefs && typeof prefs === 'object' ? prefs : { art: {}, widths: {} };
+    return {
+      art: { ...(base.art && typeof base.art === 'object' ? base.art : {}), [kind]: Boolean(on) },
+      widths: { ...(base.widths && typeof base.widths === 'object' ? base.widths : {}) },
+    };
+  }
+
+  function columnBounds(kind, key) {
+    const col = (COLUMNS[kind] || []).find(c => c.key === key);
+    if (!col) return { min: 64, max: 600 };
+    return { min: Number(col.min) || 64, max: Number(col.max) || 600 };
+  }
+
+  function clampColumnWidth(kind, key, px) {
+    const n = Number(px);
+    if (!Number.isFinite(n)) return null;
+    const { min, max } = columnBounds(kind, key);
+    return Math.round(Math.max(min, Math.min(max, n)));
+  }
+
+  function sanitizeColumnWidths(kind, raw, isAdmin = true) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const valid = new Set(columnsFor(kind, isAdmin).map(c => c.key));
+    const out = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (!valid.has(k)) continue;
+      const clamped = clampColumnWidth(kind, k, v);
+      if (clamped !== null) out[k] = clamped;
+    }
+    return out;
+  }
+
+  function baseTrackMin(col) {
+    const m = String(col?.width || '').match(/(\d+)px/);
+    if (m) return Number(m[1]);
+    return Number.isFinite(col?.min) ? col.min : 80;
+  }
+
+  // Scales customized column widths down toward their min bounds when the table narrows,
+  // so rows stay inside .m-grid without breaking sticky headers or overflowing horizontally.
+  function fitColumnWidths(cols, customWidths, availableWidth, kind) {
+    const custom = customWidths && typeof customWidths === 'object' ? customWidths : {};
+    const out = {};
+    const customKeys = [];
+    let fixedSum = 0;
+    let uncustomMinSum = 0;
+    for (const col of cols) {
+      const clamped = custom[col.key] !== undefined ? clampColumnWidth(kind, col.key, custom[col.key]) : null;
+      if (clamped !== null) {
+        out[col.key] = clamped;
+        customKeys.push(col);
+        fixedSum += clamped;
+      } else {
+        uncustomMinSum += baseTrackMin(col);
+      }
+    }
+    const budget = Number(availableWidth) > 0 ? Math.max(0, Math.floor(Number(availableWidth) - TABLE_CHROME_PX)) : 0;
+    if (!budget || !customKeys.length || fixedSum + uncustomMinSum <= budget) return out;
+    const customBudget = Math.max(0, budget - uncustomMinSum);
+    let minSum = 0;
+    let slackSum = 0;
+    for (const col of customKeys) {
+      const lo = columnBounds(kind, col.key).min;
+      minSum += lo;
+      slackSum += Math.max(0, out[col.key] - lo);
+    }
+    if (customBudget <= minSum || slackSum <= 0) {
+      for (const col of customKeys) out[col.key] = columnBounds(kind, col.key).min;
+      return out;
+    }
+    const keepRatio = (customBudget - minSum) / slackSum;
+    for (const col of customKeys) {
+      const lo = columnBounds(kind, col.key).min;
+      const hi = columnBounds(kind, col.key).max;
+      out[col.key] = Math.round(Math.max(lo, Math.min(hi, lo + (out[col.key] - lo) * keepRatio)));
+    }
+    return out;
+  }
+
+  function resizePairWidths(kind, leftKey, rightKey, startLeft, startRight, dx) {
+    const lo = columnBounds(kind, leftKey);
+    const hi = columnBounds(kind, rightKey);
+    const sL = Number(startLeft);
+    const sR = Number(startRight);
+    const delta = Number(dx) || 0;
+    if (!Number.isFinite(sL) || !Number.isFinite(sR)) return null;
+    const loMin = Math.min(lo.min, sL);
+    const loMax = Math.max(lo.max, sL);
+    const hiMin = Math.min(hi.min, sR);
+    const hiMax = Math.max(hi.max, sR);
+    const minDx = Math.max(loMin - sL, sR - hiMax);
+    const maxDx = Math.min(loMax - sL, sR - hiMin);
+    const clampedDx = minDx <= maxDx
+      ? Math.round(Math.max(minDx, Math.min(maxDx, delta)))
+      : 0;
+    return {
+      left: Math.round(sL + clampedDx),
+      right: Math.round(sR - clampedDx),
+      dx: clampedDx,
+    };
+  }
+
+  function gridTemplateForColumns(cols, customWidths, kind, availableWidth = 0) {
+    const fitted = fitColumnWidths(cols, customWidths, availableWidth, kind);
+    const hasFlex = cols.some(col => fitted[col.key] === undefined && String(col.width || '').includes('fr'));
+    const budget = Number(availableWidth) > 0 ? Math.max(120, Math.floor(Number(availableWidth) - TABLE_CHROME_PX)) : 0;
+    let totalFloor = 0;
+    for (const col of cols) {
+      totalFloor += fitted[col.key] !== undefined ? fitted[col.key] : baseTrackMin(col);
+    }
+    const narrowScale = budget > 0 && totalFloor > budget ? Math.max(0, budget / totalFloor) : 1;
+    const tracks = cols.map(col => {
+      if (fitted[col.key] !== undefined) {
+        const px = narrowScale < 1 ? Math.max(44, Math.floor(fitted[col.key] * narrowScale)) : fitted[col.key];
+        return `${px}px`;
+      }
+      const w = String(col.width || '');
+      if (narrowScale < 1) {
+        const mm = w.match(/^minmax\(\s*(\d+)px\s*,\s*([^)]+)\)$/);
+        if (mm) {
+          const scaledMin = Math.floor(Number(mm[1]) * narrowScale);
+          return `minmax(${scaledMin < 72 ? 0 : scaledMin}px, ${mm[2].trim()})`;
+        }
+        const fixedPx = w.match(/^(\d+)px$/);
+        if (fixedPx) {
+          return `${Math.max(44, Math.floor(Number(fixedPx[1]) * narrowScale))}px`;
+        }
+      }
+      return w;
+    });
+    if (!hasFlex && cols.length) {
+      const flexIdx = cols.findIndex(col => col.key === 'title');
+      const idx = flexIdx >= 0 ? flexIdx : 0;
+      const px = fitted[cols[idx].key];
+      if (px !== undefined) {
+        const floor = narrowScale < 1 ? Math.max(44, Math.floor(px * narrowScale)) : px;
+        tracks[idx] = `minmax(${floor}px, 1fr)`;
+      }
+    }
+    return `44px ${tracks.join(' ')} 76px`;
+  }
 
   const DEFAULT_COLUMNS = {
     song: ['title', 'artist', 'album', 'year', 'duration'],
@@ -1318,6 +1500,17 @@
     ROUTE_KIND,
     COLUMNS,
     DEFAULT_COLUMNS,
+    TABLE_PREFS_KEY,
+    readTablePrefs,
+    writeTablePrefs,
+    showArtFor,
+    setShowArt,
+    columnBounds,
+    clampColumnWidth,
+    sanitizeColumnWidths,
+    fitColumnWidths,
+    resizePairWidths,
+    gridTemplateForColumns,
     SORTS,
     CHIPS,
     FIELDS,
