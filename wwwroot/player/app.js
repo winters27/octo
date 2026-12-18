@@ -2546,16 +2546,22 @@
       if (typeof ui !== 'undefined') {
         if (ui.stageEntered) return;
         ui.stageEntered = true;
+        if ((Number(ui.pages?.target?.()) || 0) > 0) return;
       }
       if (prefersReducedMotion() || !stage) return;
       stage.classList.remove('is-entering');
       void stage.offsetWidth;
       stage.classList.add('is-entering');
+      let fallbackTimer = null;
       const onEnd = ev => {
         if (ev && ev.target !== stage) return;
         cleanup();
       };
       const cleanup = () => {
+        if (fallbackTimer !== null && typeof clearTimeout === 'function') {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = null;
+        }
         stage.classList.remove('is-entering');
         stage.removeEventListener('animationend', onEnd);
         stage.removeEventListener('animationcancel', onEnd);
@@ -2564,6 +2570,9 @@
       stage._octoStageAnimCleanup = cleanup;
       stage.addEventListener('animationend', onEnd);
       stage.addEventListener('animationcancel', onEnd);
+      if (typeof setTimeout === 'function') {
+        fallbackTimer = setTimeout(cleanup, 260);
+      }
     }
 
     function animatePanelIn(panelEl) {
@@ -3262,17 +3271,22 @@
       ui.modalSessionId = sessionId;
       if (replaced) replaced();
       const card = $('modal-card');
+      const wasOpen = isOverlayActive(bd);
+      let sameCard = false;
+      let savedScroll = 0;
       if (card) {
         const prevClass = String(card.dataset?.modalCardClass || ui.modalCardClass || '').trim();
-        if (prevClass) {
+        const nextClass = String(cardClass || '').trim();
+        sameCard = wasOpen && Boolean(nextClass) && prevClass === nextClass;
+        if (sameCard && typeof card.scrollTop === 'number') savedScroll = card.scrollTop;
+        if (prevClass && prevClass !== nextClass) {
           for (const cls of prevClass.split(/\s+/).filter(Boolean)) {
             card.classList.remove(cls);
           }
         }
-        const nextClass = String(cardClass || '').trim();
         ui.modalCardClass = nextClass;
         if (card.dataset) card.dataset.modalCardClass = nextClass;
-        if (nextClass) {
+        if (nextClass && prevClass !== nextClass) {
           for (const cls of nextClass.split(/\s+/).filter(Boolean)) {
             card.classList.add(cls);
           }
@@ -3282,8 +3296,10 @@
       $('modal-title').textContent = title;
       const body = $('modal-body');
       body.onclick = null;
+      body.onkeydown = null;
       body.innerHTML = html;
       openOverlay(bd);
+      if (card && typeof card.scrollTop === 'number') card.scrollTop = sameCard ? savedScroll : 0;
       syncOverlayScrollLock();
       if (typeof onMount === 'function') onMount(body, sessionId);
       const focusables = getFocusable(bd);
@@ -3302,6 +3318,12 @@
       const activeCardClass = String($('modal-card')?.dataset?.modalCardClass || ui.modalCardClass || '').trim();
       const closedSessionId = (Number(ui.modalSessionId) || 0) + 1;
       ui.modalSessionId = closedSessionId;
+      ui.spFocusSel = '';
+      const closingBody = $('modal-body');
+      if (closingBody) {
+        closingBody.onclick = null;
+        closingBody.onkeydown = null;
+      }
       if (onClose) onClose();
       closeOverlay(bd, 190, () => {
         if (ui.modalSessionId !== closedSessionId) return;
@@ -3318,6 +3340,7 @@
         ui.modalCardClass = '';
         const body = $('modal-body');
         body.onclick = null;
+        body.onkeydown = null;
         body.innerHTML = '';
         syncOverlayScrollLock();
       });
@@ -3583,7 +3606,7 @@
           }
         }
       });
-      doc.querySelectorAll('.m-row[data-m-id]').forEach(row => {
+      doc.querySelectorAll('.m-list[data-m-kind="song"] .m-row[data-m-id]').forEach(row => {
         const active = Boolean(track && row.dataset.mId === String(track.id));
         row.classList.toggle('is-playing', active);
         row.classList.toggle('is-paused', active && !isPlaying);
@@ -4608,6 +4631,7 @@
       if (updateHash) pushHash(routeHash(route));
       setNavActive(route.name);
       if (!manage.renderRoute(route)) return false;
+      if (typeof animateStage === 'function') animateStage();
       return true;
     }
 
@@ -4819,6 +4843,7 @@
         stageEl: () => $('main-stage'),
         returnScroll: () => ui.pages?.target(),
         playTracks: (tracks, startIndex) => playTracksWithUndo(tracks, startIndex),
+        togglePlayPause: () => engine.togglePlay(),
         playItems: playManagedItems,
         playNextItems,
         enqueueItems,
@@ -7565,6 +7590,8 @@
     }
 
     function openSignalPathModal() {
+      const restoreFocusSel = typeof ui !== 'undefined' && ui ? (ui.spFocusSel || '') : '';
+      if (typeof ui !== 'undefined' && ui) ui.spFocusSel = '';
       const snap = engine.getSnapshot();
       const spTrack = snap.track || null;
       const spTrackId = String(spTrack?.id || '');
@@ -7607,15 +7634,41 @@
                 <div class="signal-node-detail">${esc(n.detail)}</div>
               </div>`).join('')}
           </div>`
-        : '<div class="state-card" style="padding:26px 18px"><h3>Nothing playing yet</h3><p>Start a track to inspect its live source, transport, DSP, and output pipeline.</p></div>';
+        : `<div class="sp-idle-strip">
+            <span class="sp-dot is-idle" aria-hidden="true"></span>
+            <div class="sp-idle-copy">
+              <div class="sp-idle-title">Nothing playing yet</div>
+              <div class="sp-idle-sub">Start a track to inspect its live source, transport, DSP, and output pipeline.</div>
+            </div>
+          </div>`;
 
       const capHtml = capKbps > 0
-        ? `<div class="settings-note" style="padding:8px 12px;border-radius:10px;background:var(--card-bg);border:1px solid var(--rim)">Your account has a server bitrate cap of <strong>${esc(capKbps)} kbps</strong>.</div>`
+        ? `<div class="sp-cap-note"><svg class="ic" aria-hidden="true"><use href="#pi-info"/></svg><span>Your account has a server bitrate cap of <strong>${esc(capKbps)} kbps</strong>.</span></div>`
         : '';
 
-      const presetPills = root.OctoSubsonic.QUALITY_PRESETS.map(q => `
-        <button type="button" class="pill${q.key === currentQ ? ' active' : ''}" data-sp-quality="${esc(q.key)}">${esc(q.shortLabel)}</button>
-      `).join('');
+      const qualityMeta = {
+        original: { sub: 'Direct stream · untouched studio file', badge: 'RAW', kbps: 0 },
+        'opus-192': { sub: 'Transparent audio · efficient bandwidth', badge: 'OPUS', kbps: 192 },
+        'mp3-320': { sub: 'High bitrate · widest compatibility', badge: '320k', kbps: 320 },
+        'mp3-128': { sub: 'Data saver · lighter mobile playback', badge: '128k', kbps: 128 },
+      };
+      const presetRows = root.OctoSubsonic.QUALITY_PRESETS.map(q => {
+        const active = q.key === currentQ;
+        const meta = qualityMeta[q.key] || { sub: q.label || '', badge: q.maxBitRate ? `${q.maxBitRate}k` : 'AUTO', kbps: Number(q.maxBitRate) || 0 };
+        const isCapped = capKbps > 0 && (meta.kbps === 0 || meta.kbps > capKbps);
+        const subText = isCapped ? `Capped to ${capKbps}k by server` : meta.sub;
+        return `
+          <button type="button" class="sp-quality-opt${active ? ' is-active' : ''}" role="radio" aria-checked="${active}" tabindex="${active ? '0' : '-1'}" data-sp-quality="${esc(q.key)}">
+            <span class="sp-quality-copy">
+              <span class="sp-quality-name">${esc(q.shortLabel)}</span>
+              <span class="sp-quality-sub">${esc(subText)}</span>
+            </span>
+            <span class="sp-quality-right">
+              <span class="sp-quality-badge">${esc(meta.badge)}</span>
+              <span class="sp-quality-check" aria-hidden="true"><svg class="ic"><use href="#pi-check"/></svg></span>
+            </span>
+          </button>`;
+      }).join('');
 
       const spShowAdd = Boolean(spTrack && (isExternalLive(spTrack) || (isExternalItem(spTrack) && spLanded)));
       let spAddHtml = '';
@@ -7631,28 +7684,74 @@
         spAddHtml = `<button type="button" class="btn btn-sm signal-actions-cta signal-add-btn${spCls}" id="sp-add-library" data-add-library-song="${esc(spTrackId)}" data-song-title="${esc(spTrack.title || '')}" data-render-sig="${esc(spSig)}" aria-label="${esc(spLabel)}" title="${esc(spLabel)}">${renderDetailAddAlbumContent(spEntry)}</button>`;
       }
 
+      const rgOn = Boolean(u.replayGainMode && u.replayGainMode !== 'off');
+      if (rgOn && typeof ui !== 'undefined' && ui) ui.lastReplayGainMode = u.replayGainMode;
+      const rgVal = rgOn ? u.replayGainMode.toUpperCase() : 'Off';
+      const eqOn = Boolean(u.eqEnabled);
+      const eqVal = eqOn ? (u.eqPreset || 'On') : 'Off';
+      const qualityHint = spTrack
+        ? 'Changes apply right away and briefly reload the current track.'
+        : 'Applies to playback on this device.';
+
       openModal('Audio Signal Path', `
         ${statusHtml}
         ${capHtml}
-        <div class="settings-group">
+        <div class="settings-group sp-section">
           <div class="settings-group-title">Streaming Quality</div>
-          <div class="pill-bar" style="margin:0">${presetPills}</div>
+          <p class="sp-group-hint">${esc(qualityHint)}</p>
+          <div class="sp-quality-list" role="radiogroup" aria-label="Streaming quality">${presetRows}</div>
         </div>
-        <div class="settings-group">
+        <div class="settings-group sp-section">
           <div class="settings-group-title">Quick Sound Controls</div>
+          <p class="sp-group-hint">Applied live without interrupting playback.</p>
           <div class="signal-actions">
             ${spAddHtml}
             <div class="signal-actions-row">
-              <button type="button" class="btn btn-ghost btn-sm" id="sp-toggle-rg">
-                ReplayGain: ${esc(u.replayGainMode && u.replayGainMode !== 'off' ? u.replayGainMode.toUpperCase() : 'Off')}
+              <button type="button" class="sp-toggle-tile${rgOn ? ' is-on' : ''}" id="sp-toggle-rg" aria-pressed="${rgOn}">
+                <span class="sp-tile-copy">
+                  <span class="sp-tile-label">ReplayGain</span>
+                  <span class="sp-tile-state">${esc(rgVal)}</span>
+                </span>
+                <span class="sp-tile-switch" aria-hidden="true"></span>
               </button>
-              <button type="button" class="btn btn-ghost btn-sm" id="sp-toggle-eq">
-                10-Band EQ: ${u.eqEnabled ? esc(u.eqPreset || 'On') : 'Off'}
+              <button type="button" class="sp-toggle-tile${eqOn ? ' is-on' : ''}" id="sp-toggle-eq" aria-pressed="${eqOn}">
+                <span class="sp-tile-copy">
+                  <span class="sp-tile-label">10-Band EQ</span>
+                  <span class="sp-tile-state">${esc(eqVal)}</span>
+                </span>
+                <span class="sp-tile-switch" aria-hidden="true"></span>
               </button>
             </div>
-            <button type="button" class="btn btn-primary btn-sm signal-actions-cta" id="sp-open-settings">All Audio Settings</button>
+            <button type="button" class="btn btn-ghost btn-sm signal-actions-cta" id="sp-open-settings">All Audio Settings</button>
           </div>
         </div>`, body => {
+        if (restoreFocusSel) body.querySelector?.(restoreFocusSel)?.focus?.({ preventScroll: true });
+        const selectQuality = qKey => {
+          if (!qKey || qKey === currentQ) return;
+          engine.setQuality(qKey);
+          const nextQ = client.getQuality();
+          const msg = capKbps > 0 && (!nextQ.maxBitRate || nextQ.maxBitRate > capKbps)
+            ? `Quality set to ${nextQ.shortLabel} (server capped at ${capKbps}k).`
+            : `Quality set to ${nextQ.shortLabel}.`;
+          toast(msg);
+          if (typeof ui !== 'undefined' && ui) ui.spFocusSel = `[data-sp-quality="${qKey}"]`;
+          openSignalPathModal();
+        };
+        body.onkeydown = ev => {
+          const isNext = ev.key === 'ArrowDown' || ev.key === 'ArrowRight';
+          const isPrev = ev.key === 'ArrowUp' || ev.key === 'ArrowLeft';
+          if (!isNext && !isPrev) return;
+          const activeOpt = ev.target?.closest?.('[data-sp-quality]');
+          if (!activeOpt || typeof body.querySelectorAll !== 'function') return;
+          const opts = Array.from(body.querySelectorAll('[data-sp-quality]'));
+          const idx = opts.indexOf(activeOpt);
+          if (idx < 0 || opts.length < 2) return;
+          ev.preventDefault();
+          const nextIdx = (idx + (isNext ? 1 : -1) + opts.length) % opts.length;
+          const targetOpt = opts[nextIdx];
+          targetOpt?.focus?.({ preventScroll: true });
+          if (targetOpt?.dataset?.spQuality) selectQuality(targetOpt.dataset.spQuality);
+        };
         body.onclick = ev => {
           if (ev.target.closest('#sp-add-library') && spTrack) {
             requestAddSong(spTrack.id, spTrack.title || '');
@@ -7660,16 +7759,20 @@
           }
           const qBtn = ev.target.closest('[data-sp-quality]');
           if (qBtn) {
-            engine.setQuality(qBtn.dataset.spQuality);
-            toast(`Quality set to ${client.getQuality().shortLabel}.`);
-            openSignalPathModal();
+            selectQuality(qBtn.dataset.spQuality);
             return;
           }
           if (ev.target.closest('#sp-toggle-rg') && prefs) {
             const cur = prefs.getUser().replayGainMode;
-            const nextMode = cur === 'off' ? 'smart' : 'off';
+            const preferred = (typeof ui !== 'undefined' && ui && ui.lastReplayGainMode && ui.lastReplayGainMode !== 'off')
+              ? ui.lastReplayGainMode
+              : 'smart';
+            if (cur && cur !== 'off' && typeof ui !== 'undefined' && ui) ui.lastReplayGainMode = cur;
+            const nextMode = cur === 'off' || !cur ? preferred : 'off';
             prefs.setUser({ replayGainMode: nextMode });
-            toast(`ReplayGain ${nextMode === 'off' ? 'turned off' : 'set to Smart'}.`);
+            const modeLabel = nextMode === 'off' ? 'turned off' : `set to ${nextMode.charAt(0).toUpperCase()}${nextMode.slice(1)}`;
+            toast(`ReplayGain ${modeLabel}.`);
+            if (typeof ui !== 'undefined' && ui) ui.spFocusSel = '#sp-toggle-rg';
             openSignalPathModal();
             return;
           }
@@ -7677,6 +7780,7 @@
             const nextEq = !prefs.getUser().eqEnabled;
             prefs.setUser({ eqEnabled: nextEq });
             toast(`Equalizer ${nextEq ? 'enabled' : 'disabled'}.`);
+            if (typeof ui !== 'undefined' && ui) ui.spFocusSel = '#sp-toggle-eq';
             openSignalPathModal();
             return;
           }
@@ -7684,7 +7788,7 @@
             openSettingsModal('playback');
           }
         };
-      });
+      }, { cardClass: 'modal-audio-quality' });
     }
 
     const KEYBOARD_SHORTCUTS = [
@@ -7912,7 +8016,8 @@
     }
 
     function placeTrackMenu(menu, trigger) {
-      openOverlay(menu);
+      menu.classList?.remove?.('is-open', 'is-closing', 'is-up');
+      menu.hidden = false;
       const rect = trigger && typeof trigger.getBoundingClientRect === 'function'
         ? trigger.getBoundingClientRect()
         : { left: 16, right: 260, top: 16, bottom: 48 };
@@ -7928,6 +8033,9 @@
       menu.style.top = `${pos.top}px`;
       menu.style.transformOrigin = pos.transformOrigin;
       menu.dataset.flipped = pos.flippedUp ? 'up' : 'down';
+      if (pos.flippedUp) menu.classList?.add?.('is-up');
+      else menu.classList?.remove?.('is-up');
+      openOverlay(menu);
 
       const firstItem = menu.querySelector('.menu-item:not([hidden])');
       if (firstItem && typeof firstItem.focus === 'function') firstItem.focus({ preventScroll: true });
@@ -10761,12 +10869,14 @@
         if (roleEl) roleEl.textContent = $('sidebar-role')?.textContent || 'Listener';
         const avEl = $('account-menu-avatar');
         if (avEl) avEl.textContent = $('sidebar-avatar')?.textContent || '';
-        openOverlay(menu);
+        menu.classList?.remove?.('is-open', 'is-closing', 'is-up');
+        menu.hidden = false;
         const r = trigger.getBoundingClientRect();
         const winW = window.innerWidth || 1280;
         const winH = window.innerHeight || 800;
         const menuW = menu.offsetWidth || 248;
         const menuH = menu.offsetHeight || 260;
+        let openedUp = false;
         menu.style.width = '';
         if (trigger === $('sidebar-account') && winW > 768) {
           const isRail = doc.body.classList.contains('sidebar-rail');
@@ -10811,6 +10921,7 @@
             menu.style.left = `${Math.round(left)}px`;
             menu.style.top = `${top}px`;
             menu.style.transformOrigin = 'bottom left';
+            openedUp = true;
           }
         } else {
           const top = Math.max(12, Math.min(Math.round(r.bottom + 10), Math.max(12, winH - menuH - 12)));
@@ -10821,6 +10932,9 @@
           menu.style.right = `${right}px`;
           menu.style.transformOrigin = 'top right';
         }
+        if (openedUp) menu.classList?.add?.('is-up');
+        else menu.classList?.remove?.('is-up');
+        openOverlay(menu);
         const first = menu.querySelector('.menu-item:not([hidden])');
         if (first) first.focus();
       } else {
@@ -11173,7 +11287,11 @@
         }
         if (manageItems.length > 0) {
           rows.push('<div class="menu-sep" role="separator"></div><div class="menu-section-label">Octo library</div>');
-          for (const [id, label, icon, handler, itemOpts] of manageItems) {
+          for (let idx = 0; idx < manageItems.length; idx += 1) {
+            const [id, label, icon, handler, itemOpts] = manageItems[idx];
+            if (itemOpts?.danger && idx > 0) {
+              rows.push('<div class="menu-sep" role="separator"></div>');
+            }
             addItem(id, label, icon, handler, itemOpts);
           }
         }
@@ -11198,35 +11316,48 @@
         lost: () => closeItemContextMenu(),
       });
 
-      openOverlay(menu);
+      menu.classList?.remove?.('is-open', 'is-closing', 'is-up');
+      menu.hidden = false;
       const winW = window.innerWidth || 1280;
       const winH = window.innerHeight || 800;
       const pad = 10;
+      const docRef = typeof doc !== 'undefined' ? doc : (typeof document !== 'undefined' ? document : null);
+      const dockEl = docRef?.querySelector?.('.dock');
+      const dockRect = dockEl && typeof dockEl.getBoundingClientRect === 'function' ? dockEl.getBoundingClientRect() : null;
+      const bottomReserve = dockRect && dockRect.height > 0 && dockRect.top > 0 && dockRect.top < winH
+        ? Math.max(pad, Math.ceil(winH - dockRect.top + 12))
+        : pad;
       const menuW = menu.offsetWidth || 256;
       const menuH = menu.offsetHeight || 320;
       const a = opts.anchor || { x: pad, y: pad };
       let rawX;
       let rawY;
+      let flippedUp = false;
       if (typeof a.left === 'number' && typeof a.bottom === 'number') {
         rawX = (typeof a.right === 'number' ? a.right : a.left) - menuW;
         if (rawX < pad) rawX = a.left;
         rawY = a.bottom + 6;
-        if (rawY + menuH > winH - pad && typeof a.top === 'number' && (a.top - 6 - menuH) >= pad) {
+        if (rawY + menuH > winH - bottomReserve && typeof a.top === 'number' && (a.top - 6 - menuH) >= pad) {
           rawY = a.top - 6 - menuH;
+          flippedUp = true;
         }
       } else {
         rawX = Number(a.x) || pad;
         rawY = Number(a.y) || pad;
       }
       const maxLeft = Math.max(pad, winW - menuW - pad);
-      const maxTop = Math.max(pad, winH - menuH - pad);
+      const maxTop = Math.max(pad, winH - menuH - bottomReserve);
+      if (!flippedUp && rawY > maxTop) flippedUp = true;
       const left = Math.round(Math.max(pad, Math.min(rawX, maxLeft)));
       const top = Math.round(Math.max(pad, Math.min(rawY, maxTop)));
       menu.style.right = '';
       menu.style.bottom = '';
       menu.style.left = `${left}px`;
       menu.style.top = `${top}px`;
-      menu.style.transformOrigin = `${rawX > maxLeft ? 'right' : 'left'} ${rawY > maxTop ? 'bottom' : 'top'}`;
+      menu.style.transformOrigin = `${rawX > maxLeft ? 'right' : 'left'} ${flippedUp ? 'bottom' : 'top'}`;
+      if (flippedUp) menu.classList?.add?.('is-up');
+      else menu.classList?.remove?.('is-up');
+      openOverlay(menu);
 
       const firstItem = menu.querySelector('.menu-item:not([hidden])');
       if (firstItem && typeof firstItem.focus === 'function') firstItem.focus({ preventScroll: true });
@@ -11298,11 +11429,15 @@
       const left = Math.max(12, Math.min(window.innerWidth - popW - 12, Math.round(rect.right - popW)));
       const estH = el.offsetHeight || 220;
       const belowTop = Math.round(rect.bottom + 8);
-      const top = belowTop + estH <= window.innerHeight - 12
-        ? belowTop
-        : Math.max(12, Math.round(rect.top - estH - 8));
+      const flippedUp = belowTop + estH > window.innerHeight - 12;
+      const top = flippedUp
+        ? Math.max(12, Math.round(rect.top - estH - 8))
+        : belowTop;
       el.style.left = `${left}px`;
       el.style.top = `${top}px`;
+      el.style.transformOrigin = `${rect.right - popW < 12 ? 'left' : 'right'} ${flippedUp ? 'bottom' : 'top'}`;
+      if (flippedUp) el.classList?.add?.('is-up');
+      else el.classList?.remove?.('is-up');
     }
 
     function buildRadioMixPopoverShell(pop, mix, rs, pct, differs) {
