@@ -431,6 +431,9 @@ impl ExternalIdRegistry {
                     if r.pin_video(&record.video) {
                         r.merge_stream_facts(&StreamFacts::default().with_listed_seconds(record.seconds));
                     }
+                    if !record.artists.is_empty() {
+                        r.video_artists.clone_from(&record.artists);
+                    }
                     r.video_pick = SoulseekRouting::VIDEO_PICK;
                     r.pending = None;
                     if r.served_snapshot() != served {
@@ -496,8 +499,12 @@ impl ExternalIdRegistry {
             let mut r = routing.lock();
             let current = r.you_tube_id.clone().filter(|video| !video.is_empty());
             if current.as_deref() == Some(target.video.as_str()) {
-                let changed = r.video_pick != mark || r.pending.is_some();
+                let new_credits = !target.artists.is_empty() && target.artists != r.video_artists;
+                let changed = r.video_pick != mark || r.pending.is_some() || new_credits;
                 let served = r.served_snapshot();
+                if new_credits {
+                    r.video_artists = target.artists;
+                }
                 r.video_pick = mark;
                 r.pending = None;
                 if r.served_snapshot() != served {
@@ -513,6 +520,7 @@ impl ExternalIdRegistry {
                 // written as the song's length.
                 if r.pin_video(&target.video) {
                     r.video_pick = mark;
+                    r.video_artists = target.artists;
                     r.merge_stream_facts(&StreamFacts::default().with_listed_seconds(target.seconds));
                 }
                 r.pending = None;
@@ -857,6 +865,11 @@ impl ExternalIdRegistry {
         {
             let seconds = Self::seconds_on(r, &record.video).or(record.seconds.filter(|s| *s > 0));
             return Some(NextVideo {
+                artists: if record.artists.is_empty() && r.you_tube_id.as_ref() == Some(&record.video) {
+                    r.video_artists.clone()
+                } else {
+                    record.artists
+                },
                 video: record.video,
                 seconds,
                 from: NextFrom::Choice,
@@ -870,6 +883,7 @@ impl ExternalIdRegistry {
             && !self.pending_marked(r, &pending.video)
         {
             return Some(NextVideo {
+                artists: pending.artists.clone(),
                 video: pending.video.clone(),
                 seconds: Self::seconds_on(r, &pending.video),
                 from: NextFrom::Pending,
@@ -881,6 +895,7 @@ impl ExternalIdRegistry {
             .filter(|video| !video.is_empty() && !self.refused_for(r, video))?;
         Some(NextVideo {
             seconds: Self::seconds_on(r, &pin),
+            artists: r.video_artists.clone(),
             video: pin,
             from: NextFrom::Pin,
         })

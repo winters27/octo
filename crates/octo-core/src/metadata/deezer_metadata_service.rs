@@ -5,12 +5,36 @@
 use std::sync::LazyLock;
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
-use crate::common::dotnet;
+use crate::common::{SongIdentity, dotnet};
+use crate::metadata::apple_as_deezer;
+
+/// The catalog record a listing named. Its ISRC is a hint for credits, not proof of the audio.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct DeezerRecording {
+    pub id: Option<i64>,
+    pub isrc: Option<String>,
+}
+
+impl DeezerRecording {
+    pub fn new(id: Option<i64>, isrc: Option<&str>) -> Option<Self> {
+        if id.is_some_and(apple_as_deezer::is_apple_number) {
+            return None;
+        }
+        let id = id.filter(|n| *n > 0);
+        let isrc = isrc.and_then(SongIdentity::normalize_isrc);
+        (id.is_some() || isrc.is_some()).then_some(Self { id, isrc })
+    }
+}
 
 /// What a track search tells about one song.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TrackMeta {
+    pub recording: Option<DeezerRecording>,
+    /// This hit's own rating. The song can be explicit even when this hit is its clean edit.
+    pub recording_explicit_content: Option<i32>,
     /// The catalog id of the album the track was found on, when it said.
     pub album_id: Option<i64>,
     pub album_title: Option<String>,
@@ -103,6 +127,7 @@ pub struct AlbumHit {
 /// score, which picks an album's best songs for New Releases.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AlbumTrack {
+    pub deezer_id: Option<i64>,
     pub title: String,
     pub artist: String,
     pub duration: Option<i32>,

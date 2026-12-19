@@ -710,6 +710,7 @@ pub fn served_row_facts(
         (served, tempo) => served.or(tempo),
     };
     let mut facts = RowFacts {
+        credited_artists: raw.credited_artists.clone(),
         catalog: raw.catalog,
         bpm: bpm.map(|(bpm, _)| bpm),
         changed_at,

@@ -84,6 +84,7 @@ impl VersionSource {
 /// One video a song can play from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VersionRow {
+    pub artists: Vec<String>,
     pub video_id: String,
     pub title: String,
     pub channel: Option<String>,
@@ -281,6 +282,9 @@ pub fn merge(
     rows.retain(|row| row.seconds.is_none() || SongLength::sane_video_length(row.seconds).is_some());
     for row in &mut rows {
         row.same = same_song(song, row);
+        if !row.same {
+            row.artists.clear();
+        }
     }
     rows
 }
@@ -300,6 +304,7 @@ fn from_music(row: &YtmRow, songs: bool) -> Option<VersionRow> {
     };
     Some(VersionRow {
         video_id: row.video_id.clone(),
+        artists: if songs { row.credited_artists() } else { Vec::new() },
         title: row.title.clone(),
         channel: Some(row.artists.join(", ")).filter(|channel| !channel.is_empty()),
         seconds: row.duration_seconds,
@@ -320,6 +325,7 @@ fn from_hit(hit: &YouTubeHit) -> Option<VersionRow> {
     }
     Some(VersionRow {
         video_id: hit.video_id.clone(),
+        artists: Vec::new(),
         title: title.to_string(),
         channel: hit.channel.clone(),
         seconds: hit.duration,
@@ -516,6 +522,30 @@ mod tests {
         {"video_id":"omv","title":"Massive Attack - Teardrop (Official Video)","duration":null,"channel":"MassiveAttackVEVO"},
         {"video_id":"topic","title":"Teardrop","duration":329,"channel":"Massive Attack - Topic"}
     ],"rank":3}"#;
+
+    #[test]
+    fn only_a_matching_song_version_carries_separate_credits() {
+        let song = ListedSong {
+            artist: "Massive Attack, Elizabeth Fraser".into(),
+            ..teardrop()
+        };
+        let row = YtmRow {
+            video_id: "release".into(),
+            title: song.title.clone(),
+            artists: vec!["Massive Attack".into(), "Elizabeth Fraser".into()],
+            album: None,
+            duration_seconds: song.seconds,
+            video_type: Some(RELEASE.into()),
+        };
+        let other = YtmRow {
+            video_id: "other".into(),
+            duration_seconds: Some(451),
+            ..row.clone()
+        };
+        let versions = merge(&song, &[row, other], &[], &[]);
+        assert_eq!(versions[0].artists, ["Massive Attack", "Elizabeth Fraser"]);
+        assert!(versions[1].artists.is_empty());
+    }
 
     fn teardrop() -> ListedSong {
         ListedSong {
@@ -738,6 +768,7 @@ mod tests {
                     by: "alice".into(),
                     at: Utc::now(),
                     auto: false,
+                    artists: Vec::new(),
                     overrides_imported: false,
                     seq: 0,
                 },

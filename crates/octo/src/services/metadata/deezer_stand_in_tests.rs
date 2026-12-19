@@ -1125,6 +1125,29 @@ async fn a_song_lookup_miss_while_apple_stands_in_asks_only_its_searches() {
 }
 
 #[tokio::test]
+async fn a_song_from_the_stand_in_starts_no_credit_search_or_detail() {
+    let world = World::new().await;
+    closed_with_song_search(&world).await;
+    let deezer = service(&world);
+    let rows = deezer.search_tracks("hans zimmer stay", 60).await.unwrap();
+    let hit = rows.iter().find(|row| row.title == "Stay").unwrap();
+    assert!(hit.recording.is_none());
+    assert!(hit.seconds.is_some());
+    let song = octo_core::soulseek::SoulseekRouting {
+        artist: Some(hit.artist.clone()),
+        title: Some(hit.title.clone()),
+        duration: hit.seconds,
+        ..Default::default()
+    };
+    let before = world.deezer.received_requests().await.unwrap().len();
+    let apple = world.apple_asked().await;
+    deezer.load_song_credits("stay", &song).await;
+    let after = world.deezer.received_requests().await.unwrap().len();
+    assert_eq!(after, before);
+    assert_eq!(world.apple_asked().await, apple);
+}
+
+#[tokio::test]
 async fn the_querys_own_song_search_fills_the_rows_it_lists() {
     let world = World::new().await;
     closed_with_song_search(&world).await;

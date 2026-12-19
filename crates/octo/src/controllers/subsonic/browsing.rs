@@ -196,13 +196,20 @@ pub async fn get_song(State(state): State<AppState>, req: Request) -> AppResult 
             .create_error(&format, 70, "Song not found")
             .into_response());
     };
-    // The next play's pick is settled now, within the wait for exact song lengths (no wait while
-    // that setting is off), so the length this answers with is the length of what plays.
+    // The next play's length and the recording's credits share one wait. Both can finish
+    // in the background when the wait runs out or is turned off.
     let wait = state.settings.current().subsonic.effective_search_duration_wait();
+    let deadline = tokio::time::Instant::now() + wait;
+    let credits = state.music_metadata.artist_credit_lookup(&song.id);
     state.stream_size_warmer.settle_now(&song.id, wait).await;
     let mut song = song;
     // A search answers before its rows' album years; this one song gets its year now.
     state.music_metadata.complete_song_year(&mut song).await;
+    if let Some(lookup) = credits
+        && tokio::time::Instant::now() < deadline
+    {
+        let _ = tokio::time::timeout_at(deadline, lookup).await;
+    }
     let seconds = state.row_facts(&song.id).seconds;
     Ok(builder
         .create_song_response_with(&format, &song, seconds)

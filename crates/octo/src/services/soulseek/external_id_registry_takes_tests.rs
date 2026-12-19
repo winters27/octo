@@ -273,6 +273,7 @@ fn a_marked_video_never_waits_and_a_waiting_video_never_replaces_a_marked_pin() 
 
     let routing = registry.peek(&other).expect("known");
     routing.lock().pending = Some(PendingVideo {
+        artists: Vec::new(),
         video: MARKED.into(),
         seconds: None,
     });
@@ -289,6 +290,7 @@ fn a_marked_video_never_waits_and_a_waiting_video_never_replaces_a_marked_pin() 
 
     let held = registry.peek(&marked).expect("known");
     held.lock().pending = Some(PendingVideo {
+        artists: Vec::new(),
         video: "other0002".into(),
         seconds: None,
     });

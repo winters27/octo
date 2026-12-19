@@ -9,6 +9,8 @@ use crate::soulseek::stream_facts::DeclaredStream;
 /// What an outside song's row carries, for the play it would start now.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RowFacts {
+    /// Separate names from the song's source or the video its next play starts.
+    pub credited_artists: Vec<String>,
     /// The length the next play serves, in whole seconds: a held file's, the video's, or the
     /// catalog's while the lossless file a wait serves is not held yet.
     pub seconds: Option<i32>,

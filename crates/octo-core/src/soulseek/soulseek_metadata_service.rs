@@ -10,6 +10,7 @@ use serde_repr::{Deserialize_repr, Serialize_repr};
 
 use crate::common::dotnet::eq_ignore_case;
 use crate::fingerprint::heart_gate::{AlbumContext, HeardBy, HeardRecord, PlayedMark};
+use crate::metadata::deezer_metadata_service::DeezerRecording;
 use crate::soulseek::catalog_length::CatalogSource;
 use crate::soulseek::song_length::LengthSource;
 use crate::soulseek::stream_facts::{DeclaredStream, LoudnessState, SecondsFrom, StreamFacts};
@@ -52,6 +53,7 @@ pub struct PlayBinding {
 /// at its first byte, with that video's length when known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingVideo {
+    pub artists: Vec<String>,
     pub video: String,
     pub seconds: Option<i32>,
 }
@@ -60,6 +62,7 @@ pub struct PendingVideo {
 /// ([`SoulseekRouting::served_snapshot`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServedValues {
+    pub video_artists: Vec<String>,
     /// The video the song's next play starts.
     pub video: Option<String>,
     /// That video's length.
@@ -110,6 +113,8 @@ pub struct SoulseekRouting {
     /// Deezer album id, when an album search resolved one. Absent on album
     /// routings minted from a song row, which fall back to a name lookup.
     pub external_album_id: Option<String>,
+    /// A track listing's identifiers for credits. Neither participates in the short id or video pick.
+    pub deezer_recording: Option<DeezerRecording>,
 
     /// Deezer artist id behind an artist routing, once an artist search or an artist
     /// page settled on one. The id itself is minted from the name alone, and two artists can
@@ -245,6 +250,8 @@ pub struct SoulseekRouting {
     /// song's length for a lyrics lookup. It belongs to [`SoulseekRouting::you_tube_id`]: pinning
     /// another video clears it. Written only when true.
     pub song_row_video: bool,
+    /// Names credited by the pinned YouTube Music row, separate from the source's artists.
+    pub video_artists: Vec<String>,
 
     /// What is known of the pinned video's loudness that a stored gain does not say: queued for a
     /// measurement, or a measurement that failed. Not persisted.
@@ -256,6 +263,19 @@ pub struct SoulseekRouting {
 impl Eq for SoulseekRouting {}
 
 impl SoulseekRouting {
+    /// An album or import's own code takes precedence over a different edition in search.
+    pub fn credit_recording(&self) -> Option<DeezerRecording> {
+        let Some(listed) = DeezerRecording::new(None, self.isrc.as_deref()) else {
+            return self.deezer_recording.clone();
+        };
+        match &self.deezer_recording {
+            Some(hit) if hit.isrc.is_none() || hit.isrc == listed.isrc => {
+                Some(DeezerRecording { id: hit.id, ..listed })
+            }
+            _ => Some(listed),
+        }
+    }
+
     /// How many refused videos a song remembers; the oldest goes first.
     pub const MAX_REFUSED_VIDEOS: usize = 5;
 
@@ -529,6 +549,7 @@ impl SoulseekRouting {
         self.fill_plays_of_pin();
         self.video_pick = 0;
         self.song_row_video = false;
+        self.video_artists.clear();
         self.store_stream_facts(StreamFacts::default());
         if self.shown_duration_source == LengthSource::Video {
             self.shown_duration = None;
@@ -638,6 +659,7 @@ impl SoulseekRouting {
         match &self.pending {
             Some(pending) => ServedValues {
                 video: Some(pending.video.clone()),
+                video_artists: pending.artists.clone(),
                 seconds: pending.seconds,
                 declared: None,
                 gain: None,
@@ -648,6 +670,7 @@ impl SoulseekRouting {
             None => ServedValues {
                 video: self.you_tube_id.clone().filter(|video| !video.is_empty()),
                 seconds: self.stream_seconds,
+                video_artists: self.video_artists.clone(),
                 declared: self.stream_facts().declared(),
                 gain: self.track_gain.map(|gain| (gain, self.track_peak)),
                 not_provable: self.not_provable,
@@ -705,6 +728,8 @@ impl Serialize for SoulseekRouting {
             self.not_provable,
             self.song_row_video,
             !self.artists.is_empty(),
+            !self.video_artists.is_empty(),
+            self.deezer_recording.is_some(),
         ]
         .into_iter()
         .filter(|known| *known)
@@ -719,6 +744,9 @@ impl Serialize for SoulseekRouting {
         s.serialize_field("Album", &self.album)?;
         s.serialize_field("Duration", &self.duration)?;
         s.serialize_field("ExternalAlbumId", &self.external_album_id)?;
+        if let Some(recording) = &self.deezer_recording {
+            s.serialize_field("DeezerRecording", recording)?;
+        }
         s.serialize_field("ExternalArtistId", &self.external_artist_id)?;
         s.serialize_field("Track", &self.track)?;
         s.serialize_field("DiscNumber", &self.disc_number)?;
@@ -797,6 +825,9 @@ impl Serialize for SoulseekRouting {
         }
         if self.song_row_video {
             s.serialize_field("SongRowVideo", &true)?;
+        }
+        if !self.video_artists.is_empty() {
+            s.serialize_field("VideoArtists", &self.video_artists)?;
         }
         if !self.artists.is_empty() {
             s.serialize_field("Artists", &self.artists)?;
@@ -928,9 +959,17 @@ mod tests {
         assert!(none.get("Artists").is_none());
         let older: SoulseekRouting = serde_json::from_value(none).expect("reads back");
         assert!(older.artists.is_empty());
+        assert!(older.video_artists.is_empty());
+        assert!(older.deezer_recording.is_none());
 
         let routing = SoulseekRouting {
             artists: vec!["A".into(), "B".into()],
+            you_tube_id: Some("video".into()),
+            video_artists: vec!["A".into(), "C".into()],
+            deezer_recording: Some(DeezerRecording {
+                id: Some(19),
+                isrc: Some("USUM72214830".into()),
+            }),
             ..Default::default()
         };
         let json = crate::json::to_string(&routing);
@@ -938,6 +977,17 @@ mod tests {
         assert_eq!(value["Artists"], serde_json::json!(["A", "B"]));
         let back: SoulseekRouting = serde_json::from_str(&json).expect("reads back");
         assert_eq!(back.artists, ["A", "B"]);
+        assert_eq!(back.video_artists, ["A", "C"]);
+        assert_eq!(back.deezer_recording, routing.deezer_recording);
+        let mut changed = back;
+        assert!(changed.pin_video("other"));
+        assert!(changed.video_artists.is_empty());
+        assert_eq!(changed.artists, ["A", "B"]);
+        changed.isrc = Some("USUM72214829".into());
+        assert_eq!(
+            changed.credit_recording(),
+            DeezerRecording::new(None, Some("USUM72214829"))
+        );
     }
 
     #[test]

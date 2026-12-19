@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+use octo_core::metadata::deezer_metadata_service::DeezerRecording;
 use octo_core::models::domain::{Album, Artist, Song};
 use octo_core::models::search::SearchResult;
 use octo_core::models::subsonic::ExternalPlaylist;
@@ -17,6 +18,7 @@ use crate::services::metadata::Raced;
 /// One hit of the catalog's own track search: its artist, title and the catalog's length of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CatalogHit {
+    pub recording: Option<DeezerRecording>,
     pub artist: String,
     pub title: String,
     pub seconds: Option<i32>,
@@ -88,6 +90,9 @@ pub trait IMusicMetadataService: Send + Sync {
     /// otherwise go out with no length) from a metadata provider. Bounded, cached,
     /// best-effort; does not block or fail the search if the provider is down.
     async fn enrich_external_songs(&self, _songs: &mut [Song]) {}
+
+    /// Keep the exact recording of the hit that survived search ranking and deduplication.
+    fn remember_recording(&self, _id: &str, _recording: DeezerRecording) {}
 
     /// The catalog's own track search for free text: each hit's artist, title and length, in the
     /// catalog's order, at most `limit`. Rows built from them need no lookup of their own. None

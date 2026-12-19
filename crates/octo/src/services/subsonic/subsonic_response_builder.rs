@@ -845,6 +845,7 @@ mod tests {
             heard_video_id: Some("v0".into()),
             busy: false,
             versions: vec![VersionRow {
+                artists: Vec::new(),
                 video_id: "v2".into(),
                 title: "Song (Live)".into(),
                 channel: Some("Artist".into()),

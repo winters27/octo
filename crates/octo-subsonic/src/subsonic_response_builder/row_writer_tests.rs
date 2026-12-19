@@ -329,6 +329,56 @@ fn an_outside_rows_length_is_what_its_next_play_serves_else_the_catalogs() {
 }
 
 #[test]
+fn the_next_videos_credits_reach_fresh_and_stored_rows_in_the_callers_shape() {
+    let song = outside();
+    let (_, plain) = builder_over(Facts::default());
+    let stored = plain.convert_song_to_json_stored(&song);
+    assert_eq!(stored["artists"].as_array().unwrap().len(), 1);
+    let expected = json!([
+        {"id": "Artist:Massive Attack", "name": "Massive Attack"},
+        {"id": "Artist:Elizabeth Fraser", "name": "Elizabeth Fraser"}
+    ]);
+    for shape in [
+        ServeShape::Full,
+        ServeShape::NumericLength,
+        ServeShape::Legacy,
+        ServeShape::Minimal,
+    ] {
+        let mut facts = Facts {
+            song_shape: Some(shape),
+            ..Default::default()
+        };
+        facts.rows.insert(
+            song.id.clone(),
+            RowFacts {
+                credited_artists: vec!["Massive Attack".into(), "Elizabeth Fraser".into()],
+                ..video_row(331)
+            },
+        );
+        let (_, builder) = builder_over(facts);
+        let fresh = builder.convert_song_to_json(&song);
+        let xml = builder.convert_song_to_xml(&song, NS);
+        let reply = builder.create_stored_chart_playlist_response(
+            "json",
+            Fields::new(),
+            &[Value::Object(stored.clone())],
+        );
+        let playlist = json_of(&reply);
+        let entry = &playlist["subsonic-response"]["playlist"]["entry"][0];
+        if shape.is_full() {
+            assert_eq!(fresh["artists"], expected);
+            assert_eq!(entry["artists"], expected);
+            assert_eq!(xml.elements_named(NS, "artists").count(), 2);
+            assert_eq!(entry["albumArtists"], stored["albumArtists"]);
+        } else {
+            assert!(!fresh.contains_key("artists"));
+            assert!(entry.get("artists").is_none());
+            assert_eq!(xml.elements_named(NS, "artists").count(), 0);
+        }
+    }
+}
+
+#[test]
 fn a_stored_row_loses_what_is_no_longer_known() {
     let mut facts = Facts::default();
     facts.rows.insert(

@@ -502,6 +502,7 @@ impl IMusicMetadataService for FakeMetadata {
             rows.into_iter()
                 .map(
                     |(artist, title)| crate::services::i_music_metadata_service::CatalogHit {
+                        recording: None,
                         artist,
                         title,
                         seconds: None,
