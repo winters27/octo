@@ -43,6 +43,7 @@ pub mod playlist_files;
 pub mod playlists;
 pub mod prefetch;
 pub mod radio;
+pub mod sendspin;
 pub mod sonic;
 pub mod soulseek;
 pub mod spotiflac;

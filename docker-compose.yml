@@ -39,6 +39,10 @@ services:
       # Only to use a music graph other than the image's: a path inside the container, such as
       # /app/config/my-graph.octograph. Blank uses the image's.
       OCTO_MUSIC_GRAPH_FILE: ${OCTO_MUSIC_GRAPH_FILE:-}
+      # Music Assistant's address, to play Octo on its speakers over Sendspin (for example
+      # 192.168.1.10). Blank leaves it off. See "Play on Music Assistant speakers" in the README.
+      OCTO_SENDSPIN_SERVER: ${OCTO_SENDSPIN_SERVER:-}
+      OCTO_SENDSPIN_NAME: ${OCTO_SENDSPIN_NAME:-}
 
       # ----- Music server mode -----
       # Octo runs as its own OpenSubsonic server and web player when set to Octo

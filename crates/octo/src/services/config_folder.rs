@@ -72,6 +72,7 @@ pub const ENTRIES: &[Entry] = &[
     file("accounts.key", KeptSecret),
     file("family.key", KeptSecret),
     file("acoustid-link.json", KeptSecret),
+    file("sendspin.json", KeptSecret),
     file("family-requests.json", Kept),
     file("family-saved.json", Kept),
     file("family-playlists.json", Kept),

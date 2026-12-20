@@ -145,6 +145,7 @@ test('every row that can act shows its action as a chip, with the device\'s own 
   assert.equal(U.platformIcon('desktop'), 'pi-monitor');
   assert.equal(U.platformIcon('android'), 'pi-phone');
   assert.equal(U.platformIcon('ios'), 'pi-phone');
+  assert.equal(U.platformIcon('speaker'), 'pi-volume');
   assert.equal(U.platformIcon(undefined), 'pi-device');
 
   const h = uiHarness({ activeId: 'pc', devices: [{ deviceId: 'pc', name: 'PC', platform: 'desktop', playing: true, current: { title: 'Song' } }] });
@@ -191,6 +192,7 @@ test('each answer to a move has its own plain words', () => {
   assert.match(U.moveWords('autoplay_blocked', 'Kitchen', 'PC'), /needs a click before it plays/);
   assert.equal(U.moveWords('something_new', 'Phone', 'PC'), "Playback couldn't move to Phone.");
   assert.equal(U.commandWords('stale_revision', 'PC'), 'Queue updated on PC. Try again.');
+  assert.equal(U.commandWords('input_off', 'Octo'), "Octo isn't on a speaker yet. Play the Octo input in Music Assistant.");
   assert.equal(U.commandWords('timeout', 'PC'), "PC didn't respond. It may be asleep or offline.");
   for (const code of ['target_unresponsive', 'target_offline', 'all_tracks_local', 'outside_music_disabled', 'radio_not_transferable', 'transfer_expired']) {
     assert.doesNotMatch(U.moveWords(code, 'A', 'B'), /[—–]/);

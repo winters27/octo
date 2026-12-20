@@ -709,6 +709,7 @@
     source_offline: (to, from) => `${from} went offline.`,
     transfer_expired: to => `${to} answered too late, so the music stayed where it was.`,
     target_slow: to => words('connect.err_target_slow', { device: to }),
+    input_off: to => `${to} isn't on a speaker yet. Play the ${to} input in Music Assistant, then try again.`,
     not_connected: () => 'Octo is reconnecting. Try again in a moment.',
     rate_limited: () => 'Too many taps. Try again in a moment.',
     unreachable: () => "Octo isn't answering. Check your connection.",
@@ -726,6 +727,7 @@
     if (code === 'remote_off') return `Remote control is off on ${device}.`;
     if (code === 'station_not_found' || code === 'radio_not_transferable') return `This station can't play on ${device}.`;
     if (code === 'not_found') return `${device} couldn't find those songs.`;
+    if (code === 'input_off') return `${device} isn't on a speaker yet. Play the ${device} input in Music Assistant.`;
     if (code === 'rate_limited') return 'Too many taps. Try again in a moment.';
     return `${device} couldn't do that.`;
   }
@@ -756,6 +758,7 @@
     if (platform === 'web') return 'pi-globe';
     if (platform === 'desktop') return 'pi-monitor';
     if (platform === 'android' || platform === 'ios') return 'pi-phone';
+    if (platform === 'speaker') return 'pi-volume';
     return 'pi-device';
   }
 

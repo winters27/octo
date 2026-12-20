@@ -229,6 +229,9 @@ pub async fn run() -> anyhow::Result<()> {
     // First-run automation, in the background while the host starts.
     tokio::spawn(first_run(state.clone()));
 
+    // Octo's input in Music Assistant, when OCTO_SENDSPIN_SERVER names a Sendspin server.
+    crate::services::sendspin::start(&state);
+
     tokio::spawn({
         let validation = state.startup_validation.clone();
         async move { validation.start().await }

@@ -112,6 +112,23 @@ Open `http://<your-host>:5274/player/` in any browser and press play. Nothing to
 
 Editing tags and covers, smart playlists and Needs attention need Octo's own server.
 
+### Play on Music Assistant speakers (Sendspin)
+
+Octo can play into [Music Assistant](https://music-assistant.io/) as one of its audio inputs over [Sendspin](https://www.sendspin-audio.com/). Music Assistant then plays it on any speaker, group or stereo pair. Octo's server decodes the songs itself, so the music keeps playing after you close the browser or lock your phone.
+
+1. Set `OCTO_SENDSPIN_SERVER` to Music Assistant's address (`192.168.1.10` for port 8927, `host:port`, or a whole `ws://host:8927/sendspin` address) and restart Octo.
+2. In Music Assistant, find the Sendspin client called **Octo**. Approve it, or pair it with the pairing token below. Then play its input on a speaker.
+3. In the Octo player, open the devices list. **Octo** now sits beside your other devices. Move playback there, or control it from any of them.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `OCTO_SENDSPIN_SERVER` | off | The Sendspin server to connect to. |
+| `OCTO_SENDSPIN_NAME` | `Octo` | The name Music Assistant and the device list show. |
+| `OCTO_SENDSPIN_UNPAIRED_ACCESS` | `true` | Lets Music Assistant use the input once its operator approves it. Set it to `false` to require pairing. |
+| `OCTO_SENDSPIN_USERS` | everyone | Comma-separated usernames that see the input in their device list. |
+
+Octo keeps its Sendspin identity in `sendspin.json` in its config folder, and backups keep it too. To pair, enter its `pairing_token` (it starts with `SP:0`) into Music Assistant. Anyone with that token can pair with Octo's input, so treat it and the file like a password. One person plays to the input at a time: whoever starts playing there last takes it over. Radio stations stay on the device that plays them. The input needs Octo's own music server, not Navidrome.
+
 ## Move to Octo
 
 **Move to Octo** on the dashboard takes you from Navidrome to Octo's own server when you're ready. Nothing moves until you ask, and you see what it found before it imports anything.
