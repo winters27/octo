@@ -41,6 +41,9 @@ use crate::services::subsonic::{CredentialVerdict, IncomingRequest, navidrome_ad
 /// bare status for `install.sh` and the app's Octo check.
 pub const OPEN_ENDPOINTS: &[(Method, &str)] = &[
     (Method::POST, "/api/admin/accounts/bootstrap"),
+    (Method::GET, "/api/admin/auth/oidc/callback"),
+    (Method::GET, "/api/admin/auth/oidc/login"),
+    (Method::GET, "/api/admin/auth/oidc/status"),
     (Method::POST, "/api/admin/auth/recovery"),
     (Method::POST, "/api/admin/browse/auth"),
     (Method::GET, "/api/admin/browse/session"),

@@ -435,6 +435,17 @@ services:
       # that signs people in itself. ADMIN_PORT gives the dashboard a port of its own.
       Admin__SignIn: ${ADMIN_SIGN_IN:-required}
       Admin__Port: ${ADMIN_PORT:-0}
+      # ----- Optional OpenID Connect (OIDC) / SSO (Authelia, Authentik, Keycloak, ...) -----
+      Oidc__Enabled: ${OIDC_ENABLED:-false}
+      Oidc__ProviderName: ${OIDC_PROVIDER_NAME:-SSO}
+      Oidc__IssuerUrl: ${OIDC_ISSUER_URL:-}
+      Oidc__ClientId: ${OIDC_CLIENT_ID:-}
+      Oidc__ClientSecret: ${OIDC_CLIENT_SECRET:-}
+      Oidc__RedirectUri: ${OIDC_REDIRECT_URI:-}
+      Oidc__Scopes: ${OIDC_SCOPES:-openid profile email groups}
+      Oidc__UsernameClaim: ${OIDC_USERNAME_CLAIM:-preferred_username}
+      Oidc__GroupsClaim: ${OIDC_GROUPS_CLAIM:-groups}
+      Oidc__AdminGroups: ${OIDC_ADMIN_GROUPS:-}
       # ----- Family -----
       # Accounts for the people you share your music with, each with a library of their
       # own. Their music is kept next to yours, in a .octo-family folder inside the music

@@ -37,6 +37,7 @@ pub mod listening;
 pub mod logs;
 pub mod lyrics_admin;
 pub mod migration;
+pub mod oidc;
 pub mod own_library;
 pub mod plumbing;
 pub mod prefetch;
@@ -115,6 +116,9 @@ pub fn admin_controller_routes() -> RouteSet {
         .route("/api/admin/library-scan", get(system::library_scan))
         .route("/api/admin/browse/auth", post(browse::browse_auth))
         .route("/api/admin/auth/recovery", post(browse::recovery_sign_in))
+        .route("/api/admin/auth/oidc/status", get(oidc::oidc_status))
+        .route("/api/admin/auth/oidc/login", get(oidc::oidc_login))
+        .route("/api/admin/auth/oidc/callback", get(oidc::oidc_callback))
         .route("/api/admin/browse", get(browse::browse))
         .route(
             "/api/admin/test-notification",

@@ -29,6 +29,7 @@ pub const SECRET_FIELDS: &[(&str, &str, &str)] = &[
     ("Notifications", "DiscordWebhookUrl", "Discord webhook address"),
     ("ListenBrainz", "Token", "ListenBrainz token"),
     ("Spotiflac", "Token", "Mornye web token"),
+    ("Oidc", "ClientSecret", "OIDC client secret"),
 ];
 
 /// Credentials that are sent to an address the settings also hold: section, address, key, and
@@ -39,6 +40,7 @@ pub const SECRET_ADDRESSES: &[(&str, &str, &str, &str)] = &[
     ("Lidarr", "BaseUrl", "ApiKey", "Lidarr API key"),
     ("Notifications", "NtfyUrl", "NtfyToken", "ntfy token"),
     ("Spotiflac", "Url", "Token", "Mornye web token"),
+    ("Oidc", "IssuerUrl", "ClientSecret", "OIDC client secret"),
 ];
 
 /// Credentials kept one per listener: section, map, and the field inside each entry, or None
