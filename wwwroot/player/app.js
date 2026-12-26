@@ -10562,6 +10562,14 @@
       if (typeof connectStore === 'function') connectOffers?.forget(connectStore());
       if (typeof engine?.setSleepTimer === 'function') engine.setSleepTimer('off');
       engine.clearQueue();
+      const curSession = client.getSession?.();
+      if (typeof fetch === 'function' && curSession?.mode === 'apiKey' && curSession.apiKey) {
+        fetch('/api/auth/me/api-keys/current', {
+          method: 'DELETE',
+          credentials: 'same-origin',
+          headers: { 'X-Octo-Api-Key': curSession.apiKey },
+        }).catch(() => {});
+      }
       client.signOut();
       showAuthScreen();
     }

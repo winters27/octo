@@ -607,6 +607,12 @@ pub async fn me_create_api_key(
             ));
         }
     };
+    if req.label.trim().eq_ignore_ascii_case(OIDC_API_KEY_LABEL) {
+        return no_store(error_json(
+            StatusCode::BAD_REQUEST,
+            "The label 'OIDC SSO' is reserved for SSO browser sessions.",
+        ));
+    }
     match state.accounts.create_api_key(&user.id, &req.label).await {
         Ok(created) => {
             info!(
@@ -620,6 +626,8 @@ pub async fn me_create_api_key(
 }
 
 /// `DELETE /api/auth/me/api-keys/{keyId}`: revokes one of the signed-in user's own API keys.
+/// Passing `keyId = "current"` revokes the active session key only when it is an `"OIDC SSO"`
+/// browser session key (leaving manually created API keys untouched on sign-out).
 pub async fn me_revoke_api_key(
     State(state): State<AppState>,
     client: Option<Extension<ClientAddress>>,
@@ -630,10 +638,31 @@ pub async fn me_revoke_api_key(
         Ok(u) => u,
         Err(res) => return res,
     };
-    match state.accounts.revoke_api_key(&user.id, &key_id).await {
+    let target_id = if key_id == "current" {
+        let Some(ref current_id) = user.api_key_id else {
+            return no_store(ok(&json!({ "ok": true, "revoked": false })));
+        };
+        let keys = match state.accounts.list_api_keys(&user.id).await {
+            Ok(k) => k,
+            Err(err) => return account_err(&err),
+        };
+        let is_oidc_key = keys
+            .iter()
+            .any(|k| k.id == *current_id && k.revoked_utc.is_none() && k.label == OIDC_API_KEY_LABEL);
+        if !is_oidc_key {
+            return no_store(ok(&json!({ "ok": true, "revoked": false })));
+        }
+        current_id.clone()
+    } else {
+        key_id
+    };
+    match state.accounts.revoke_api_key(&user.id, &target_id).await {
         Ok(()) => {
-            info!("User '{}' revoked self-service API key {}", user.username, key_id);
-            no_store(ok(&json!({ "ok": true })))
+            info!(
+                "User '{}' revoked self-service API key {}",
+                user.username, target_id
+            );
+            no_store(ok(&json!({ "ok": true, "revoked": true })))
         }
         Err(err) => account_err(&err),
     }
@@ -820,7 +849,19 @@ mod tests {
         .await;
         assert_eq!(set_pw.status, axum::http::StatusCode::OK);
 
-        // Bob (non-SSO API key) CANNOT set a password via /api/auth/me/password.
+        // Reserved "OIDC SSO" label cannot be forged manually.
+        let reserved = send(
+            &router,
+            Method::POST,
+            "/api/auth/me/api-keys",
+            &alice_hdrs,
+            Some(r#"{"label":"oidc sso"}"#),
+        )
+        .await;
+        assert_eq!(reserved.status, axum::http::StatusCode::BAD_REQUEST);
+
+        // Bob (non-SSO API key) CANNOT set a password via /api/auth/me/password, and
+        // DELETE /current leaves his manual API key intact.
         let bob_hdrs = [("x-octo-api-key", normal_key.raw_key.as_str())];
         let bob_pw = send(
             &router,
@@ -831,5 +872,29 @@ mod tests {
         )
         .await;
         assert_eq!(bob_pw.status, axum::http::StatusCode::FORBIDDEN);
+        let bob_signout = send(
+            &router,
+            Method::DELETE,
+            "/api/auth/me/api-keys/current",
+            &bob_hdrs,
+            None,
+        )
+        .await;
+        assert_eq!(bob_signout.status, axum::http::StatusCode::OK);
+        assert_eq!(bob_signout.json()["revoked"], false);
+
+        // Alice (SSO session) signing out via DELETE /current revokes her SSO session key.
+        let alice_signout = send(
+            &router,
+            Method::DELETE,
+            "/api/auth/me/api-keys/current",
+            &alice_hdrs,
+            None,
+        )
+        .await;
+        assert_eq!(alice_signout.status, axum::http::StatusCode::OK);
+        assert_eq!(alice_signout.json()["revoked"], true);
+        let after_signout = send(&router, Method::GET, "/api/auth/me/api-keys", &alice_hdrs, None).await;
+        assert_eq!(after_signout.status, axum::http::StatusCode::UNAUTHORIZED);
     }
 }
