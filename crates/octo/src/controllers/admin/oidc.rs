@@ -55,12 +55,7 @@ fn no_store(mut res: Response) -> Response {
     res
 }
 
-fn error_response_for(
-    headers: &HeaderMap,
-    base_path: &str,
-    status: StatusCode,
-    message: &str,
-) -> Response {
+fn error_response_for(headers: &HeaderMap, base_path: &str, status: StatusCode, message: &str) -> Response {
     let wants_html = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
@@ -138,7 +133,11 @@ async fn start_login(
 ) -> Response {
     let settings = state.settings.current();
     let fallback = default_redirect_uri(headers, scheme, fallback_path);
-    match state.oidc.begin_login_for(&settings.oidc, &fallback, target).await {
+    match state
+        .oidc
+        .begin_login_for(&settings.oidc, &fallback, target)
+        .await
+    {
         Ok(url) => match HeaderValue::from_str(url.as_str()) {
             Ok(location) => no_store((StatusCode::FOUND, [(header::LOCATION, location)]).into_response()),
             Err(_) => no_store(error_json(
@@ -146,7 +145,9 @@ async fn start_login(
                 "Invalid authorization URL returned by OIDC provider.",
             )),
         },
-        Err(OidcError::Disabled) => no_store(error_json(StatusCode::NOT_FOUND, "OIDC sign-in is not enabled.")),
+        Err(OidcError::Disabled) => {
+            no_store(error_json(StatusCode::NOT_FOUND, "OIDC sign-in is not enabled."))
+        }
         Err(err) => {
             warn!("OIDC login start failed: {err}");
             no_store(error_json(StatusCode::BAD_GATEWAY, &err.to_string()))
@@ -333,10 +334,8 @@ async fn finish_admin_login(
     info!("OIDC admin sign-in accepted for '{}'", identity.username);
     let token = state.browse_sessions.create(&identity.username);
     let mut res = Redirect::to("/admin/").into_response();
-    res.headers_mut().append(
-        header::SET_COOKIE,
-        browse_cookie(&token, is_https(scheme)),
-    );
+    res.headers_mut()
+        .append(header::SET_COOKIE, browse_cookie(&token, is_https(scheme)));
     no_store(res)
 }
 
@@ -439,7 +438,10 @@ async fn finish_player_login(
             }
         }
         None => {
-            warn!("OIDC player sign-in denied: no Octo account for '{}'", identity.username);
+            warn!(
+                "OIDC player sign-in denied: no Octo account for '{}'",
+                identity.username
+            );
             return error_response_for(
                 headers,
                 "/player/",
@@ -467,7 +469,12 @@ async fn finish_player_login(
     // Use the URL fragment (#) so the key is never sent back to servers or logged by proxies.
     let encoded_user = url::form_urlencoded::byte_serialize(user.username.as_bytes()).collect::<String>();
     let encoded_key = url::form_urlencoded::byte_serialize(api_key.raw_key.as_bytes()).collect::<String>();
-    no_store(Redirect::to(&format!("/player/#oidc=1&user={encoded_user}&apiKey={encoded_key}")).into_response())
+    no_store(
+        Redirect::to(&format!(
+            "/player/#oidc=1&user={encoded_user}&apiKey={encoded_key}"
+        ))
+        .into_response(),
+    )
 }
 
 // ---- Self-service user App keys & SSO app-password (`/api/auth/me/*`) ---------------------------

@@ -75,11 +75,9 @@ pub struct OidcIdentity {
 impl OidcIdentity {
     /// True if any of the user's groups matches one of `required_groups` (ASCII case-insensitive).
     pub fn has_any_group(&self, required_groups: &[String]) -> bool {
-        required_groups.iter().any(|needed| {
-            self.groups
-                .iter()
-                .any(|have| have.eq_ignore_ascii_case(needed))
-        })
+        required_groups
+            .iter()
+            .any(|needed| self.groups.iter().any(|have| have.eq_ignore_ascii_case(needed)))
     }
 }
 
@@ -160,8 +158,7 @@ impl OidcService {
             let guard = self.discovery_cache.lock();
             if let Some(cached) = guard.as_ref()
                 && cached.issuer_url == normalized
-                && now.signed_duration_since(cached.fetched_at)
-                    < TimeDelta::seconds(DISCOVERY_TTL_SECONDS)
+                && now.signed_duration_since(cached.fetched_at) < TimeDelta::seconds(DISCOVERY_TTL_SECONDS)
             {
                 return Ok(cached.doc.clone());
             }
@@ -291,9 +288,7 @@ impl OidcService {
         let flow = self.take_pending(state)?;
         let discovery = self.discover(&flow.issuer_url).await?;
 
-        let tokens = self
-            .exchange_code(settings, &discovery, code, &flow)
-            .await?;
+        let tokens = self.exchange_code(settings, &discovery, code, &flow).await?;
 
         let id_claims = match tokens.id_token.as_deref() {
             Some(jwt) if !jwt.is_empty() => {
@@ -374,12 +369,26 @@ impl OidcService {
 
         match mode {
             "basic" => {
-                self.post_token_form(&discovery.token_endpoint, client_id, Some(secret), code, flow, true)
-                    .await
+                self.post_token_form(
+                    &discovery.token_endpoint,
+                    client_id,
+                    Some(secret),
+                    code,
+                    flow,
+                    true,
+                )
+                .await
             }
             "post" => {
-                self.post_token_form(&discovery.token_endpoint, client_id, Some(secret), code, flow, false)
-                    .await
+                self.post_token_form(
+                    &discovery.token_endpoint,
+                    client_id,
+                    Some(secret),
+                    code,
+                    flow,
+                    false,
+                )
+                .await
             }
             _ => {
                 // "auto": follow RFC 6749 §2.3.1 (client_secret_basic first when supported) and
@@ -387,7 +396,14 @@ impl OidcService {
                 // and explicit client_secret_post registrations work without extra config.
                 if discovery_supports_basic {
                     match self
-                        .post_token_form(&discovery.token_endpoint, client_id, Some(secret), code, flow, true)
+                        .post_token_form(
+                            &discovery.token_endpoint,
+                            client_id,
+                            Some(secret),
+                            code,
+                            flow,
+                            true,
+                        )
                         .await
                     {
                         Ok(tokens) => Ok(tokens),
@@ -407,8 +423,15 @@ impl OidcService {
                         Err(err) => Err(err),
                     }
                 } else {
-                    self.post_token_form(&discovery.token_endpoint, client_id, Some(secret), code, flow, false)
-                        .await
+                    self.post_token_form(
+                        &discovery.token_endpoint,
+                        client_id,
+                        Some(secret),
+                        code,
+                        flow,
+                        false,
+                    )
+                    .await
                 }
             }
         }
