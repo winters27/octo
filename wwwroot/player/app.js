@@ -6568,8 +6568,10 @@
         const artId = album.coverArt || album.id;
         applyPageLight(doc, client.coverArtUrl(artId, 160));
 
+        const isExternalPlaylist = /^pl-[a-z0-9]+-/i.test(String(album.id || ''))
+          || String(album.genre || '').toLowerCase() === 'playlist';
         const discs = new Set(songs.map(s => Number(s.discNumber) || 1));
-        const multiDisc = discs.size > 1;
+        const multiDisc = !isExternalPlaylist && discs.size > 1;
         let lastDisc = null;
         const rows = songs.map((s, idx) => {
           let prefix = '';
@@ -6578,7 +6580,9 @@
             lastDisc = d;
             prefix = `<div class="disc-header">Disc ${d}</div>`;
           }
-          return prefix + trackRowHtml(s, idx, { showThumb: false, showNumber: true, hideAlbum: true, useListIndex: false, albumArtist: album.artist || '' });
+          return prefix + trackRowHtml(s, idx, isExternalPlaylist
+            ? { showThumb: true, showNumber: true, hideAlbum: false, useListIndex: true, albumArtist: '' }
+            : { showThumb: false, showNumber: true, hideAlbum: true, useListIndex: false, albumArtist: album.artist || '' });
         }).join('');
 
         const discCount = discs.size;
@@ -6600,7 +6604,7 @@
           : [];
         const existingTrackedIds = !albumIsExternal ? (acq.albumTracks.get(String(album.id || '')) || []) : [];
         const activeMissingIds = missingTrackIds.length > 0 ? missingTrackIds : existingTrackedIds;
-        const albumShowAdd = albumIsExternal || activeMissingIds.length > 0 || albumNeedsLibraryAdd(album);
+        const albumShowAdd = !isExternalPlaylist && (albumIsExternal || activeMissingIds.length > 0 || albumNeedsLibraryAdd(album));
         const defaultDetailLabel = isPartialLocalAlbum
           ? (missingTrackIds.length === 1 ? 'Add missing song' : `Add ${missingTrackIds.length} missing songs`)
           : 'Add to library';
@@ -6647,7 +6651,7 @@
                 <div class="detail-eyebrow">${esc(eyebrow)}</div>
                 <h1>${esc(album.name || album.title || 'Untitled Album')}</h1>
                 <div class="detail-byline">
-                  ${album.artistId
+                  ${album.artistId && !isExternalPlaylist
                     ? `<button type="button" class="detail-artist-link" data-open-artist="${esc(album.artistId)}">${esc(album.artist || 'Unknown artist')}</button>`
                     : `<strong>${esc(album.artist || 'Unknown artist')}</strong>`}
                 </div>
@@ -7409,6 +7413,12 @@
         const res = await client.search3(query, reqOpts);
         if (nonce !== ui.viewNonce) return;
         ui.detailSongs = res.songs;
+        const isPlaylistAlbum = a => Boolean(a && (
+          /^pl-[a-z0-9]+-/i.test(String(a.id || ''))
+          || String(a.genre || '').toLowerCase() === 'playlist'
+        ));
+        const searchPlaylists = res.albums.filter(isPlaylistAlbum);
+        const searchAlbums = res.albums.filter(a => !isPlaylistAlbum(a));
         const empty = !res.artists.length && !res.albums.length && !res.songs.length;
         $('main-stage').innerHTML = `
           <header class="page-head">
@@ -7417,7 +7427,8 @@
           </header>
           ${empty ? stateCard(`Nothing matches “${query}”`, 'Check the spelling, or try part of an artist, album or song name.', { icon: 'pi-search' }) : ''}
           ${res.songs.length ? `<section class="shelf"><div class="shelf-head"><h2>Songs</h2></div><section class="track-table">${res.songs.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: false })).join('')}</section></section>` : ''}
-          ${res.albums.length ? `<section class="shelf"><div class="shelf-head"><h2>Albums</h2></div><div class="album-grid">${res.albums.map(albumCardHtml).join('')}</div></section>` : ''}
+          ${searchPlaylists.length ? `<section class="shelf"><div class="shelf-head"><h2>Playlists</h2></div><div class="album-grid">${searchPlaylists.map(albumCardHtml).join('')}</div></section>` : ''}
+          ${searchAlbums.length ? `<section class="shelf"><div class="shelf-head"><h2>Albums</h2></div><div class="album-grid">${searchAlbums.map(albumCardHtml).join('')}</div></section>` : ''}
           ${res.artists.length ? `<section class="shelf"><div class="shelf-head"><h2>Artists</h2></div><div class="artist-grid">${res.artists.map(a => artistCardHtml(a, { showAlbumCount: false })).join('')}</div></section>` : ''}`;
         if (typeof animateStage === 'function') animateStage();
       } catch (err) {
