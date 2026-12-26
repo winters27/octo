@@ -441,12 +441,14 @@ services:
       Oidc__IssuerUrl: ${OIDC_ISSUER_URL:-}
       Oidc__ClientId: ${OIDC_CLIENT_ID:-}
       Oidc__ClientSecret: ${OIDC_CLIENT_SECRET:-}
+      Oidc__ClientAuthMethod: ${OIDC_CLIENT_AUTH_METHOD:-auto}
       Oidc__RedirectUri: ${OIDC_REDIRECT_URI:-}
       Oidc__Scopes: ${OIDC_SCOPES:-openid profile email groups}
       Oidc__UsernameClaim: ${OIDC_USERNAME_CLAIM:-preferred_username}
       Oidc__GroupsClaim: ${OIDC_GROUPS_CLAIM:-groups}
       Oidc__AdminGroups: ${OIDC_ADMIN_GROUPS:-}
       Oidc__AutoCreateUsers: ${OIDC_AUTO_CREATE_USERS:-false}
+      Oidc__DisablePasswordLogin: ${OIDC_DISABLE_PASSWORD_LOGIN:-false}
       # ----- Family -----
       # Accounts for the people you share your music with, each with a library of their
       # own. Their music is kept next to yours, in a .octo-family folder inside the music

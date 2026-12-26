@@ -77,6 +77,18 @@
 
           <div class="set-row">
             <div class="set-info">
+              <div class="set-info-t">Client auth method</div>
+              <div class="set-info-d"><code>Auto</code> tries HTTP Basic (RFC 6749 default) and falls back to POST body.</div>
+            </div>
+            <select class="set-input" id="oidc-client-auth-method">
+              <option value="auto">Auto (Basic → POST)</option>
+              <option value="basic">HTTP Basic (client_secret_basic)</option>
+              <option value="post">POST body (client_secret_post)</option>
+            </select>
+          </div>
+
+          <div class="set-row">
+            <div class="set-info">
               <div class="set-info-t">Redirect URI (optional)</div>
               <div class="set-info-d">Defaults to <code>${esc(callbackUrl())}</code>.</div>
             </div>
@@ -132,6 +144,18 @@
 
           <div class="set-row">
             <div class="set-info">
+              <div class="set-info-t">Disable password login</div>
+              <div class="set-info-d">Hide username/password fields on the web player and admin login screens while SSO is active. Recovery code and API-key sign-in stay available.</div>
+            </div>
+            <label class="switch" aria-label="Disable password login while SSO is active">
+              <input type="checkbox" id="oidc-disable-password" />
+              <span class="sw-track"></span>
+              <span class="sw-thumb"></span>
+            </label>
+          </div>
+
+          <div class="set-row">
+            <div class="set-info">
               <div class="set-info-d" id="oidc-status-msg" role="status" aria-live="polite"></div>
             </div>
             <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; flex-shrink:0;">
@@ -160,6 +184,7 @@
     set('oidc-issuer-url', v.issuerUrl ?? v.IssuerUrl ?? '');
     set('oidc-client-id', v.clientId ?? v.ClientId ?? '');
     set('oidc-client-secret', v.clientSecret ?? v.ClientSecret ?? '');
+    set('oidc-client-auth-method', v.clientAuthMethod ?? v.ClientAuthMethod ?? 'auto');
     set('oidc-redirect-uri', v.redirectUri ?? v.RedirectUri ?? '');
     set('oidc-scopes', v.scopes ?? v.Scopes ?? 'openid profile email groups');
     set('oidc-username-claim', v.usernameClaim ?? v.UsernameClaim ?? 'preferred_username');
@@ -167,6 +192,8 @@
     set('oidc-admin-groups', v.adminGroups ?? v.AdminGroups ?? '');
     const autoCreate = document.getElementById('oidc-auto-create');
     if (autoCreate) autoCreate.checked = Boolean(v.autoCreateUsers ?? v.AutoCreateUsers);
+    const disablePwd = document.getElementById('oidc-disable-password');
+    if (disablePwd) disablePwd.checked = Boolean(v.disablePasswordLogin ?? v.DisablePasswordLogin);
   }
 
   async function load() {
@@ -203,12 +230,14 @@
       IssuerUrl: val('oidc-issuer-url'),
       ClientId: val('oidc-client-id'),
       ClientSecret: secretRaw === MASKED ? MASKED : secretRaw.trim(),
+      ClientAuthMethod: val('oidc-client-auth-method') || 'auto',
       RedirectUri: val('oidc-redirect-uri'),
       Scopes: val('oidc-scopes') || 'openid profile email groups',
       UsernameClaim: val('oidc-username-claim') || 'preferred_username',
       GroupsClaim: val('oidc-groups-claim') || 'groups',
       AdminGroups: val('oidc-admin-groups'),
       AutoCreateUsers: Boolean(document.getElementById('oidc-auto-create')?.checked),
+      DisablePasswordLogin: Boolean(document.getElementById('oidc-disable-password')?.checked),
     };
     const r = await fetch(SETTINGS_API, {
       method: 'POST',
@@ -262,6 +291,26 @@
     });
     const refreshBtn = document.getElementById('users-refresh');
     refreshBtn?.addEventListener('click', load);
+    document.querySelector('[data-tab="users"]')?.addEventListener('click', load);
+
+    const secretInput = document.getElementById('oidc-client-secret');
+    if (secretInput) {
+      let hadSavedSecret = false;
+      secretInput.addEventListener('focus', () => {
+        if (secretInput.value === MASKED) {
+          hadSavedSecret = true;
+          secretInput.value = '';
+          secretInput.placeholder = 'Saved — enter a new secret to replace, or leave blank to keep';
+        }
+      });
+      secretInput.addEventListener('blur', () => {
+        if (hadSavedSecret && secretInput.value === '') {
+          secretInput.value = MASKED;
+          secretInput.placeholder = 'Optional';
+        }
+        hadSavedSecret = false;
+      });
+    }
     load();
   }
 

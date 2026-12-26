@@ -159,6 +159,7 @@ function signInGate(opts = {}) {
     const oidcBtn = document.getElementById('gate-oidc-btn');
     let oidcEnabled = false;
     let oidcProviderName = 'SSO';
+    let oidcDisablePassword = false;
     const isOcto = (opts.serverMode || currentServerMode) === 'octo';
     let bootstrapMode = Boolean(opts.needsBootstrap);
     // No saved Navidrome address: the code is the only way in, so the way back is not offered.
@@ -182,13 +183,16 @@ function signInGate(opts = {}) {
       const where = document.getElementById('gate-where');
       if (bootBox) bootBox.hidden = !bootstrapMode;
       if (bootHint) bootHint.hidden = !bootstrapMode;
-      document.getElementById('gate-navidrome').hidden = bootstrapMode || useCode;
+      const ssoOnly = oidcEnabled && oidcDisablePassword && !bootstrapMode && !useCode;
+      document.getElementById('gate-navidrome').hidden = bootstrapMode || useCode || ssoOnly;
       document.getElementById('gate-recovery').hidden = bootstrapMode || !useCode;
       document.getElementById('gate-recovery-text').hidden = bootstrapMode || !useCode;
       if (toggle) toggle.hidden = bootstrapMode || navidromeUnset;
+      if (submit) submit.hidden = ssoOnly;
       if (oidcBtn) {
         oidcBtn.hidden = !oidcEnabled || bootstrapMode || useCode;
         oidcBtn.textContent = `Sign in with ${oidcProviderName}`;
+        oidcBtn.className = ssoOnly ? 'hz-go' : 'hz-quiet';
       }
       if (title) {
         title.textContent = bootstrapMode || navidromeUnset ? 'Welcome to Octo' : useCode ? 'Recovery code' : 'Welcome back';
@@ -240,6 +244,7 @@ function signInGate(opts = {}) {
           if (info?.enabled) {
             oidcEnabled = true;
             oidcProviderName = String(info.providerName || 'SSO').trim() || 'SSO';
+            oidcDisablePassword = Boolean(info.disablePasswordLogin);
             show();
           }
         })

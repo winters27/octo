@@ -20,7 +20,12 @@ use crate::app::AppState;
 use crate::http::routes::RouteSet;
 use crate::middleware::forwarded::RequestScheme;
 use crate::services::accounts::{CreateUserInput, UserRoles};
-use crate::services::admin::oidc::{OidcError, OidcIdentity, OidcTarget};
+use crate::services::admin::oidc::{OidcError, OidcIdentity, OidcTarget, validate_http_url};
+
+/// Label used for web-player API keys minted by OIDC sign-in.
+const OIDC_API_KEY_LABEL: &str = "OIDC SSO";
+/// Maximum active `"OIDC SSO"` keys kept per user (oldest excess keys are revoked automatically).
+const MAX_OIDC_API_KEYS_PER_USER: usize = 5;
 
 /// Public OIDC endpoints used by the web player (`/player/`) and as the single shared callback URL.
 pub fn public_routes() -> RouteSet {
@@ -28,6 +33,14 @@ pub fn public_routes() -> RouteSet {
         .route("/api/auth/oidc/status", get(oidc_status))
         .route("/api/auth/oidc/login", get(player_oidc_login))
         .route("/api/auth/oidc/callback", get(player_oidc_callback))
+}
+
+fn no_store(mut res: Response) -> Response {
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    res
 }
 
 fn error_response_for(
@@ -42,9 +55,9 @@ fn error_response_for(
         .is_some_and(|accept| accept.contains("text/html"));
     if wants_html {
         let encoded = url::form_urlencoded::byte_serialize(message.as_bytes()).collect::<String>();
-        return Redirect::to(&format!("{base_path}?oidc_error={encoded}")).into_response();
+        return no_store(Redirect::to(&format!("{base_path}?oidc_error={encoded}")).into_response());
     }
-    error_json(status, message)
+    no_store(error_json(status, message))
 }
 
 #[derive(Debug, Deserialize)]
@@ -65,6 +78,9 @@ pub async fn oidc_test_discovery(State(state): State<AppState>, body: Bytes) -> 
     if issuer.trim().is_empty() {
         return error_json(StatusCode::BAD_REQUEST, "Enter an Issuer URL first.");
     }
+    if let Err(err) = validate_http_url(&issuer, "Issuer URL") {
+        return error_json(StatusCode::BAD_REQUEST, &err.to_string());
+    }
     match state.oidc.discover(&issuer).await {
         Ok(doc) => ok(&json!({
             "ok": true,
@@ -81,10 +97,11 @@ pub async fn oidc_test_discovery(State(state): State<AppState>, body: Bytes) -> 
 /// screens know whether to offer an SSO button without exposing any secrets or endpoints.
 pub async fn oidc_status(State(state): State<AppState>) -> Response {
     let oidc = &state.settings.current().oidc;
-    ok(&json!({
+    no_store(ok(&json!({
         "enabled": oidc.is_configured(),
         "providerName": oidc.effective_provider_name(),
-    }))
+        "disablePasswordLogin": oidc.effective_disable_password_login(),
+    })))
 }
 
 fn default_redirect_uri(headers: &HeaderMap, scheme: Option<&RequestScheme>, callback_path: &str) -> String {
@@ -111,16 +128,16 @@ async fn start_login(
     let fallback = default_redirect_uri(headers, scheme, fallback_path);
     match state.oidc.begin_login_for(&settings.oidc, &fallback, target).await {
         Ok(url) => match HeaderValue::from_str(url.as_str()) {
-            Ok(location) => (StatusCode::FOUND, [(header::LOCATION, location)]).into_response(),
-            Err(_) => error_json(
+            Ok(location) => no_store((StatusCode::FOUND, [(header::LOCATION, location)]).into_response()),
+            Err(_) => no_store(error_json(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Invalid authorization URL returned by OIDC provider.",
-            ),
+            )),
         },
-        Err(OidcError::Disabled) => error_json(StatusCode::NOT_FOUND, "OIDC sign-in is not enabled."),
+        Err(OidcError::Disabled) => no_store(error_json(StatusCode::NOT_FOUND, "OIDC sign-in is not enabled.")),
         Err(err) => {
             warn!("OIDC login start failed: {err}");
-            error_json(StatusCode::BAD_GATEWAY, &err.to_string())
+            no_store(error_json(StatusCode::BAD_GATEWAY, &err.to_string()))
         }
     }
 }
@@ -131,7 +148,14 @@ pub async fn oidc_login(
     scheme: Option<Extension<RequestScheme>>,
     headers: HeaderMap,
 ) -> Response {
-    start_login(&state, scheme.as_deref(), &headers, OidcTarget::Admin, "/api/admin/auth/oidc/callback").await
+    start_login(
+        &state,
+        scheme.as_deref(),
+        &headers,
+        OidcTarget::Admin,
+        "/api/auth/oidc/callback",
+    )
+    .await
 }
 
 /// `GET /api/auth/oidc/login`: starts an OIDC login targeting the web player (`/player/`).
@@ -140,7 +164,14 @@ pub async fn player_oidc_login(
     scheme: Option<Extension<RequestScheme>>,
     headers: HeaderMap,
 ) -> Response {
-    start_login(&state, scheme.as_deref(), &headers, OidcTarget::Player, "/api/auth/oidc/callback").await
+    start_login(
+        &state,
+        scheme.as_deref(),
+        &headers,
+        OidcTarget::Player,
+        "/api/auth/oidc/callback",
+    )
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -294,7 +325,25 @@ async fn finish_admin_login(
         header::SET_COOKIE,
         browse_cookie(&token, is_https(scheme)),
     );
-    res
+    no_store(res)
+}
+
+async fn prune_old_oidc_keys(state: &AppState, user_id: &str) {
+    let Ok(keys) = state.accounts.list_api_keys(user_id).await else {
+        return;
+    };
+    let mut active: Vec<_> = keys
+        .into_iter()
+        .filter(|k| k.revoked_utc.is_none() && k.label == OIDC_API_KEY_LABEL)
+        .collect();
+    if active.len() < MAX_OIDC_API_KEYS_PER_USER {
+        return;
+    }
+    active.sort_by(|a, b| a.created_utc.cmp(&b.created_utc));
+    let excess = active.len() + 1 - MAX_OIDC_API_KEYS_PER_USER;
+    for old in active.into_iter().take(excess) {
+        let _ = state.accounts.revoke_api_key(user_id, &old.id).await;
+    }
 }
 
 async fn finish_player_login(
@@ -388,7 +437,8 @@ async fn finish_player_login(
         }
     };
 
-    let api_key = match state.accounts.create_api_key(&user.id, "OIDC SSO").await {
+    prune_old_oidc_keys(state, &user.id).await;
+    let api_key = match state.accounts.create_api_key(&user.id, OIDC_API_KEY_LABEL).await {
         Ok(k) => k,
         Err(err) => {
             warn!("OIDC API key creation failed for '{}': {err}", user.username);
@@ -404,5 +454,5 @@ async fn finish_player_login(
     info!("OIDC player sign-in accepted for '{}'", user.username);
     // Use the URL fragment (#) so the key is never sent back to servers or logged by proxies.
     let encoded_key = url::form_urlencoded::byte_serialize(api_key.raw_key.as_bytes()).collect::<String>();
-    Redirect::to(&format!("/player/#oidc=1&apiKey={encoded_key}")).into_response()
+    no_store(Redirect::to(&format!("/player/#oidc=1&apiKey={encoded_key}")).into_response())
 }

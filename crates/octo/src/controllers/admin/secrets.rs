@@ -70,6 +70,19 @@ pub fn normalize_saved_addresses(patch: &mut JsonObject) {
         let trimmed = url.trim().to_string();
         soulseek.insert(key, Node::String(trimmed));
     }
+    if let Some(oidc) = child_mut(patch, "Oidc") {
+        if let Some(key) = key_of(oidc, "IssuerUrl")
+            && let Some(url) = string_value(oidc.get(&key))
+        {
+            let normalized = octo_core::settings::normalize_server_url(url);
+            oidc.insert(key, Node::String(normalized));
+        }
+        if let Some(key) = key_of(oidc, "RedirectUri")
+            && let Some(url) = string_value(oidc.get(&key))
+        {
+            oidc.insert(key, Node::String(url.trim().to_string()));
+        }
+    }
 }
 
 /// The text of a JSON string that starts with the placeholder.
