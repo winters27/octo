@@ -6,6 +6,7 @@
 
   const SETTINGS_API = '/api/admin/settings';
   const TEST_API = '/api/admin/auth/oidc/test';
+  const STATUS_API = '/api/admin/auth/oidc/status';
   const MASKED = '(saved, not shown)';
 
   function esc(value) {
@@ -23,110 +24,123 @@
 
   function render(slot) {
     slot.innerHTML = `
-      <form class="set-card" id="oidc-settings-form" style="margin-top: 18px;" autocomplete="off">
-        <div class="set-card-head">
-          <div>
-            <h2>Single Sign-On (OIDC)</h2>
-            <p class="set-card-desc">Sign in to the admin dashboard through Authelia, Authentik, Keycloak, Pocket ID, or any OpenID Connect provider using Authorization Code Flow with PKCE.</p>
-          </div>
-          <label class="switch" aria-label="Enable OIDC sign-in">
-            <input type="checkbox" id="oidc-enabled" />
-            <span class="switch-track"></span>
-          </label>
+      <div class="set-section" style="margin-top: 28px;">
+        <div class="set-head">
+          <h3 class="set-title">Single Sign-On (OIDC)</h3>
+          <p class="set-desc">Sign in to the web player and admin dashboard through Authelia, Authentik, Keycloak, Pocket ID, or any OpenID Connect provider using Authorization Code Flow with PKCE.</p>
         </div>
 
-        <div class="set-row">
-          <div class="set-label">
-            <label for="oidc-provider-name">Provider name</label>
-            <div class="set-hint">Shown on the sign-in button (e.g. Authelia, Authentik).</div>
+        <form class="set-card" id="oidc-settings-form" autocomplete="off">
+          <div class="set-row">
+            <div class="set-info">
+              <div class="set-info-t">Enable OIDC sign-in</div>
+              <div class="set-info-d">Shows the SSO button on both the web player and admin sign-in screens.</div>
+            </div>
+            <label class="switch" aria-label="Enable OIDC sign-in">
+              <input type="checkbox" id="oidc-enabled" />
+              <span class="sw-track"></span>
+              <span class="sw-thumb"></span>
+            </label>
           </div>
-          <input class="set-input" id="oidc-provider-name" type="text" placeholder="SSO" />
-        </div>
 
-        <div class="set-row">
-          <div class="set-label">
-            <label for="oidc-issuer-url">Issuer URL</label>
-            <div class="set-hint">Base URL serving <code>/.well-known/openid-configuration</code>.</div>
+          <div class="set-row">
+            <div class="set-info">
+              <div class="set-info-t">Provider name</div>
+              <div class="set-info-d">Shown on the sign-in button (e.g. Authelia, Authentik).</div>
+            </div>
+            <input class="set-input" id="oidc-provider-name" type="text" placeholder="SSO" />
           </div>
-          <input class="set-input" id="oidc-issuer-url" type="url" placeholder="https://auth.example.com" />
-        </div>
 
-        <div class="set-row">
-          <div class="set-label">
-            <label for="oidc-client-id">Client ID</label>
-            <div class="set-hint">OAuth2 / OIDC client identifier configured in your provider.</div>
+          <div class="set-row">
+            <div class="set-info">
+              <div class="set-info-t">Issuer URL</div>
+              <div class="set-info-d">Base URL serving <code>/.well-known/openid-configuration</code>.</div>
+            </div>
+            <input class="set-input" id="oidc-issuer-url" type="url" placeholder="https://auth.example.com" />
           </div>
-          <input class="set-input" id="oidc-client-id" type="text" placeholder="octo" />
-        </div>
 
-        <div class="set-row">
-          <div class="set-label">
-            <label for="oidc-client-secret">Client secret</label>
-            <div class="set-hint">Leave blank for public PKCE clients. Saved secrets are never shown.</div>
+          <div class="set-row">
+            <div class="set-info">
+              <div class="set-info-t">Client ID</div>
+              <div class="set-info-d">OAuth2 / OIDC client identifier configured in your provider.</div>
+            </div>
+            <input class="set-input" id="oidc-client-id" type="text" placeholder="octo" />
           </div>
-          <input class="set-input" id="oidc-client-secret" type="password" placeholder="Optional" />
-        </div>
 
-        <div class="set-row">
-          <div class="set-label">
-            <label for="oidc-redirect-uri">Redirect URI (optional)</label>
-            <div class="set-hint">Defaults to <code>${esc(callbackUrl())}</code>.</div>
+          <div class="set-row">
+            <div class="set-info">
+              <div class="set-info-t">Client secret</div>
+              <div class="set-info-d">Leave blank for public PKCE clients. Saved secrets are never shown.</div>
+            </div>
+            <input class="set-input" id="oidc-client-secret" type="password" placeholder="Optional" />
           </div>
-          <div style="display:flex; gap:8px; width:100%;">
-            <input class="set-input" id="oidc-redirect-uri" type="url" placeholder="${esc(callbackUrl())}" style="flex:1;" />
-            <button type="button" class="btn btn-ghost btn-sm" id="oidc-copy-callback">Copy callback</button>
-          </div>
-        </div>
 
-        <div class="set-row">
-          <div class="set-label">
-            <label for="oidc-scopes">Scopes</label>
-            <div class="set-hint">Space-separated scopes requested from the provider.</div>
+          <div class="set-row">
+            <div class="set-info">
+              <div class="set-info-t">Redirect URI (optional)</div>
+              <div class="set-info-d">Defaults to <code>${esc(callbackUrl())}</code>.</div>
+            </div>
+            <div style="display:flex; gap:8px; align-items:center; width:100%; max-width:420px;">
+              <input class="set-input" id="oidc-redirect-uri" type="url" placeholder="${esc(callbackUrl())}" style="flex:1; min-width:0;" />
+              <button type="button" class="btn btn-ghost" id="oidc-copy-callback" style="flex-shrink:0;">Copy callback</button>
+            </div>
           </div>
-          <input class="set-input" id="oidc-scopes" type="text" placeholder="openid profile email groups" />
-        </div>
 
-        <div class="set-row">
-          <div class="set-label">
-            <label for="oidc-username-claim">Username claim</label>
-            <div class="set-hint">Falls back to <code>preferred_username</code>, <code>email</code>, then <code>sub</code>.</div>
+          <div class="set-row">
+            <div class="set-info">
+              <div class="set-info-t">Scopes</div>
+              <div class="set-info-d">Space-separated scopes requested from the provider.</div>
+            </div>
+            <input class="set-input" id="oidc-scopes" type="text" placeholder="openid profile email groups" />
           </div>
-          <input class="set-input" id="oidc-username-claim" type="text" placeholder="preferred_username" />
-        </div>
 
-        <div class="set-row">
-          <div class="set-label">
-            <label for="oidc-groups-claim">Groups claim</label>
-            <div class="set-hint">Claim carrying group memberships (usually <code>groups</code>).</div>
+          <div class="set-row">
+            <div class="set-info">
+              <div class="set-info-t">Username claim</div>
+              <div class="set-info-d">Falls back to <code>preferred_username</code>, <code>email</code>, then <code>sub</code>.</div>
+            </div>
+            <input class="set-input" id="oidc-username-claim" type="text" placeholder="preferred_username" />
           </div>
-          <input class="set-input" id="oidc-groups-claim" type="text" placeholder="groups" />
-        </div>
 
-        <div class="set-row">
-          <div class="set-label">
-            <label for="oidc-admin-groups">Admin groups</label>
-            <div class="set-hint">Comma-separated groups allowed to open the dashboard. If empty, only matching Octo admin accounts are allowed.</div>
+          <div class="set-row">
+            <div class="set-info">
+              <div class="set-info-t">Groups claim</div>
+              <div class="set-info-d">Claim carrying group memberships (usually <code>groups</code>).</div>
+            </div>
+            <input class="set-input" id="oidc-groups-claim" type="text" placeholder="groups" />
           </div>
-          <input class="set-input" id="oidc-admin-groups" type="text" placeholder="admins" />
-        </div>
 
-        <div class="set-row">
-          <div class="set-label">
-            <label for="oidc-auto-create">Auto-create user accounts</label>
-            <div class="set-hint">Automatically create an Octo account on first web-player SSO sign-in (Octo server mode). Admin rights still require matching Admin groups.</div>
+          <div class="set-row">
+            <div class="set-info">
+              <div class="set-info-t">Admin groups</div>
+              <div class="set-info-d">Comma-separated groups allowed to open the dashboard. If empty, only matching Octo admin accounts are allowed.</div>
+            </div>
+            <input class="set-input" id="oidc-admin-groups" type="text" placeholder="admins" />
           </div>
-          <label class="switch" aria-label="Auto-create user accounts on first SSO sign-in">
-            <input type="checkbox" id="oidc-auto-create" />
-            <span class="switch-track"></span>
-          </label>
-        </div>
 
-        <div class="set-card-foot" style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:12px;">
-          <button type="submit" class="btn btn-primary btn-sm" id="oidc-save-btn">Save SSO settings</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="oidc-test-btn">Test discovery</button>
-          <span id="oidc-status-msg" role="status" aria-live="polite" style="font-size:13px; opacity:0.85;"></span>
-        </div>
-      </form>
+          <div class="set-row">
+            <div class="set-info">
+              <div class="set-info-t">Auto-create user accounts</div>
+              <div class="set-info-d">Automatically create an Octo account on first web-player SSO sign-in (Octo server mode). Admin rights still require matching Admin groups.</div>
+            </div>
+            <label class="switch" aria-label="Auto-create user accounts on first SSO sign-in">
+              <input type="checkbox" id="oidc-auto-create" />
+              <span class="sw-track"></span>
+              <span class="sw-thumb"></span>
+            </label>
+          </div>
+
+          <div class="set-row">
+            <div class="set-info">
+              <div class="set-info-d" id="oidc-status-msg" role="status" aria-live="polite"></div>
+            </div>
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; flex-shrink:0;">
+              <button type="button" class="btn btn-ghost" id="oidc-test-btn">Test discovery</button>
+              <button type="submit" class="btn btn-primary" id="oidc-save-btn">Save SSO settings</button>
+            </div>
+          </div>
+        </form>
+      </div>
     `;
   }
 
@@ -141,26 +155,41 @@
     const v = oidc || {};
     const set = (id, val) => { const el = document.getElementById(id); if (el) el.value = val ?? ''; };
     const enabled = document.getElementById('oidc-enabled');
-    if (enabled) enabled.checked = Boolean(v.enabled);
-    set('oidc-provider-name', v.providerName || 'SSO');
-    set('oidc-issuer-url', v.issuerUrl || '');
-    set('oidc-client-id', v.clientId || '');
-    set('oidc-client-secret', v.clientSecret || '');
-    set('oidc-redirect-uri', v.redirectUri || '');
-    set('oidc-scopes', v.scopes || 'openid profile email groups');
-    set('oidc-username-claim', v.usernameClaim || 'preferred_username');
-    set('oidc-groups-claim', v.groupsClaim || 'groups');
-    set('oidc-admin-groups', v.adminGroups || '');
+    if (enabled) enabled.checked = Boolean(v.enabled ?? v.Enabled);
+    set('oidc-provider-name', v.providerName ?? v.ProviderName ?? 'SSO');
+    set('oidc-issuer-url', v.issuerUrl ?? v.IssuerUrl ?? '');
+    set('oidc-client-id', v.clientId ?? v.ClientId ?? '');
+    set('oidc-client-secret', v.clientSecret ?? v.ClientSecret ?? '');
+    set('oidc-redirect-uri', v.redirectUri ?? v.RedirectUri ?? '');
+    set('oidc-scopes', v.scopes ?? v.Scopes ?? 'openid profile email groups');
+    set('oidc-username-claim', v.usernameClaim ?? v.UsernameClaim ?? 'preferred_username');
+    set('oidc-groups-claim', v.groupsClaim ?? v.GroupsClaim ?? 'groups');
+    set('oidc-admin-groups', v.adminGroups ?? v.AdminGroups ?? '');
     const autoCreate = document.getElementById('oidc-auto-create');
-    if (autoCreate) autoCreate.checked = Boolean(v.autoCreateUsers);
+    if (autoCreate) autoCreate.checked = Boolean(v.autoCreateUsers ?? v.AutoCreateUsers);
   }
 
   async function load() {
     const r = await fetch(SETTINGS_API, { credentials: 'same-origin' }).catch(() => null);
-    if (!r?.ok) return;
-    const data = await r.json().catch(() => ({}));
-    const section = data?.oidc || data?.settings?.oidc || data?.Oidc || null;
-    if (section) fillForm(section);
+    if (r?.ok) {
+      const data = await r.json().catch(() => ({}));
+      const section = data?.Oidc || data?.oidc || data?.settings?.oidc || null;
+      if (section) {
+        fillForm(section);
+        return;
+      }
+    }
+    const sr = await fetch(STATUS_API, { credentials: 'same-origin' }).catch(() => null);
+    if (sr?.ok) {
+      const info = await sr.json().catch(() => ({}));
+      const enabled = document.getElementById('oidc-enabled');
+      if (enabled && typeof info.enabled === 'boolean') enabled.checked = info.enabled;
+      const name = document.getElementById('oidc-provider-name');
+      if (name && info.providerName) name.value = info.providerName;
+      if (info.enabled) {
+        say(`Active via environment config (${info.providerName || 'SSO'}).`, false);
+      }
+    }
   }
 
   async function save(event) {
