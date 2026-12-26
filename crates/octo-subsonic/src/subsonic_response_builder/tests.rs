@@ -1329,7 +1329,7 @@ fn a_playlist_as_an_album_carries_its_curator_in_both_formats() {
         builder()
             .create_playlist_as_album_response("json", &playlist(Some("Top Hits"), false, true), &[])
             .text(),
-        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","album":{"id":"pl-deezer-1","name":"Mix","artist":"\uD83C\uDFB5 Deezer Top Hits","artistId":"curator-deezer-top-hits","coverArt":"pl-deezer-1","songCount":0,"duration":0,"year":0,"genre":"Playlist","isCompilation":false,"created":null,"song":[]}}}"#
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","album":{"id":"pl-deezer-1","name":"Mix","artist":"\uD83C\uDFB5 Deezer Top Hits","artistId":"curator-deezer-top-hits","coverArt":"pl-deezer-1","songCount":0,"duration":0,"year":0,"genre":"Playlist","isCompilation":false,"isExternal":true,"created":null,"song":[]}}}"#
     );
     let xml = builder().create_playlist_as_album_response("xml", &playlist(None, true, false), &tracks);
     let root = xml_of(&xml);
@@ -1350,6 +1350,7 @@ fn a_playlist_as_an_album_carries_its_curator_in_both_formats() {
             ("duration", "100"),
             ("genre", "Playlist"),
             ("coverArt", "pl-deezer-1"),
+            ("isExternal", "true"),
             ("year", "2024"),
             ("created", "2024-05-06T07:08:09"),
         ]

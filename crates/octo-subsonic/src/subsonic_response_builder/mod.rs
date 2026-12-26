@@ -1097,6 +1097,7 @@ impl SubsonicResponseBuilder {
                     "year": playlist.created_date.map(|d| year_of(&d)).unwrap_or(0),
                     "genre": "Playlist",
                     "isCompilation": false,
+                    "isExternal": true,
                     "created": playlist.created_date.map(|d| seconds(&d)),
                     "song": rows.into_iter().map(|(row, song)| Value::Object(self.song_json(song, row))).collect::<Vec<_>>(),
                 }
@@ -1111,7 +1112,8 @@ impl SubsonicResponseBuilder {
             .attr("songCount", tracks.len())
             .attr("duration", total_duration)
             .attr("genre", "Playlist")
-            .attr("coverArt", &playlist.id);
+            .attr("coverArt", &playlist.id)
+            .attr("isExternal", true);
 
         if let Some(created) = &playlist.created_date {
             album.set_attr("year", year_of(created));

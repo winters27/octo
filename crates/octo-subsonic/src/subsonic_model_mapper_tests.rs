@@ -604,7 +604,7 @@ fn playlists_join_the_albums_as_playlist_rows() {
     );
     assert_eq!(
         octo_core::json::to_string(merged.1[0].as_json().expect("json")),
-        r#"{"id":"pl-deezer-9","name":"Chill","artist":"\uD83C\uDFB5 Deezer Deezer Team","artistId":"curator-deezer-deezer-team","genre":"Playlist","songCount":12,"duration":3000,"coverArt":"pl-deezer-9"}"#
+        r#"{"id":"pl-deezer-9","name":"Chill","artist":"\uD83C\uDFB5 Deezer Deezer Team","artistId":"curator-deezer-deezer-team","genre":"Playlist","songCount":12,"duration":3000,"coverArt":"pl-deezer-9","isExternal":true}"#
     );
     let merged = mapper().merge_search_results(
         vec![],
@@ -618,7 +618,7 @@ fn playlists_join_the_albums_as_playlist_rows() {
     );
     assert_eq!(
         merged.1[0].as_xml().expect("xml").to_xml_string(),
-        "<album id=\"pl-deezer-9\" name=\"Chill\" artist=\"\u{1F3B5} Deezer Deezer Team\" artistId=\"curator-deezer-deezer-team\" genre=\"Playlist\" songCount=\"12\" duration=\"3000\" coverArt=\"pl-deezer-9\" xmlns=\"http://subsonic.org/restapi\" />"
+        "<album id=\"pl-deezer-9\" name=\"Chill\" artist=\"\u{1F3B5} Deezer Deezer Team\" artistId=\"curator-deezer-deezer-team\" genre=\"Playlist\" songCount=\"12\" duration=\"3000\" coverArt=\"pl-deezer-9\" isExternal=\"true\" xmlns=\"http://subsonic.org/restapi\" />"
     );
 }
 
