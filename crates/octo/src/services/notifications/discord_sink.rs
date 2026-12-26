@@ -52,6 +52,9 @@ impl INotificationSink for DiscordSink {
         settings: &NotificationSettings,
         message: &NotificationMessage,
     ) -> anyhow::Result<()> {
+        if crate::services::address_guard::is_blocked_url(&settings.discord_webhook_url) {
+            anyhow::bail!("refused blocked Discord webhook host");
+        }
         let body = octo_core::json::to_string(&build_payload(message, chrono::Utc::now()));
         let response = self
             .http

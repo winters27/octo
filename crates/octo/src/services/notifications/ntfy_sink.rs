@@ -58,6 +58,9 @@ impl INotificationSink for NtfySink {
         message: &NotificationMessage,
     ) -> anyhow::Result<()> {
         let (server_root, topic) = parse_topic_url(&settings.ntfy_url)?;
+        if crate::services::address_guard::is_blocked_url(&server_root) {
+            anyhow::bail!("refused blocked ntfy host");
+        }
 
         let mut payload = Map::new();
         payload.insert("topic".into(), json!(topic));
