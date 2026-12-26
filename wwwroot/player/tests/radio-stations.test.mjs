@@ -99,7 +99,7 @@ test("an admin sees every station with Listen, Edit and Delete, and the playing 
   const { OctoRadioStationsPage: R } = load();
   const stations = [
     { id: 'ir_1', name: 'Night jazz', streamUrl: 'https://radio.test/jazz', homePageUrl: 'https://www.radio.test' },
-    { id: 'ir_2', name: 'Morning news', streamUrl: 'https://news.test/live' },
+    { id: 'ir_2', name: 'Morning news', streamUrl: 'https://news.test/live', homePageUrl: 'javascript:alert(1)' },
   ];
   const stage = fakeStage();
   const { ctx, calls, played } = pageCtx(stage, { stations, profile: { adminRole: true }, live: { url: 'https://news.test/live', playing: true } });
@@ -113,6 +113,7 @@ test("an admin sees every station with Listen, Edit and Delete, and the playing 
   assert.match(html, /data-rs-edit="ir_1"/);
   assert.match(html, /data-rs-delete="ir_2"/);
   assert.match(html, /href="https:\/\/www\.radio\.test" target="_blank" rel="noopener noreferrer">radio\.test</);
+  assert.doesNotMatch(html, /javascript:/i);
   assert.match(html, /Morning news <span class="pp-chip">Playing now<\/span>/);
 
   const onClick = stage.listeners.find(([type]) => type === 'click')[1];

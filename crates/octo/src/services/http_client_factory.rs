@@ -25,9 +25,16 @@ pub fn streaming_client() -> reqwest::Client {
     builder().build().expect("the streaming HTTP client builds")
 }
 
-/// The builder every named client starts from: no decompression.
+/// The builder every named client starts from: no decompression, and cloud-metadata /
+/// link-local addresses refused on DNS lookup and redirects.
 pub fn builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().no_gzip().no_deflate()
+    reqwest::Client::builder()
+        .no_gzip()
+        .no_deflate()
+        .dns_resolver(std::sync::Arc::new(
+            crate::services::address_guard::GuardedResolver,
+        ))
+        .redirect(crate::services::address_guard::guarded_redirect_policy())
 }
 
 /// What a call that gave up waiting says.

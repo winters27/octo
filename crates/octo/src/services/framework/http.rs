@@ -90,10 +90,17 @@ pub fn parse_json(bytes: &[u8]) -> serde_json::Result<Value> {
     serde_json::from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes))
 }
 
-/// A client builder with no automatic decompression (so no Accept-Encoding header); only the
-/// AcoustID client turns it on.
+/// A client builder with no automatic decompression (so no Accept-Encoding header), refusing
+/// cloud-metadata and link-local hosts on DNS lookup and redirects; only the AcoustID client
+/// turns decompression on.
 pub fn client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().no_gzip().no_deflate()
+    reqwest::Client::builder()
+        .no_gzip()
+        .no_deflate()
+        .dns_resolver(std::sync::Arc::new(
+            crate::services::address_guard::GuardedResolver,
+        ))
+        .redirect(crate::services::address_guard::guarded_redirect_policy())
 }
 
 /// A relative request resolved against a client's base address.

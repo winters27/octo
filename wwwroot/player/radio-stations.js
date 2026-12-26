@@ -121,7 +121,8 @@
     const id = String(station.id || '');
     const state = stateOf(live, station);
     const made = isMadeByOcto(station);
-    const home = station.homePageUrl || station.homepageUrl || '';
+    const rawHome = station.homePageUrl || station.homepageUrl || '';
+    const home = kit.webAddress(rawHome) ? String(rawHome).trim() : '';
     const name = station.name || 'this station';
     const where = made
       ? `<span>${esc(WORDS.madeByOcto)}</span>`

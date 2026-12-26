@@ -202,6 +202,12 @@ pub async fn test_navidrome(State(state): State<AppState>, headers: HeaderMap, b
         .trim()
         .trim_end_matches('/')
         .to_string();
+    if crate::services::address_guard::is_blocked_url(&url) {
+        return object_result(
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": "That address is not allowed." }),
+        );
+    }
     let username = request.admin_username.as_deref().unwrap_or("").trim().to_string();
     let saved = state.settings.current().subsonic.clone();
     let Some(password) = saved_secret(
@@ -364,6 +370,12 @@ pub async fn test_soulseek(State(state): State<AppState>, headers: HeaderMap, bo
         .trim()
         .trim_end_matches('/')
         .to_string();
+    if crate::services::address_guard::is_blocked_url(&base) {
+        return object_result(
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": "That address is not allowed." }),
+        );
+    }
     let username = request.username.as_deref().unwrap_or("").trim().to_string();
     let saved = state.settings.current().soulseek.clone();
     let Some(password) = saved_secret(

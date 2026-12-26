@@ -80,6 +80,32 @@ pub fn names_blocked_host(address: &url::Url) -> bool {
     }
 }
 
+/// Redirect policy matching reqwest's default hop limit while refusing any hop to a blocked host.
+pub fn guarded_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        if names_blocked_host(attempt.url()) {
+            warn!(
+                "Refused redirect to blocked host '{}'",
+                attempt.url().host_str().unwrap_or("")
+            );
+            return attempt.error(BlockedAddress);
+        }
+        attempt.follow()
+    })
+}
+
+/// Whether `raw` parses as an http/https URL whose host is blocked (e.g. cloud metadata or
+/// link-local). Used at entry points for literal IP addresses, since reqwest only calls
+/// [`GuardedResolver`] for domain names.
+pub fn is_blocked_url(raw: &str) -> bool {
+    url::Url::parse(raw.trim())
+        .ok()
+        .is_some_and(|u| names_blocked_host(&u))
+}
+
 fn is_blocked_host(host: &str) -> bool {
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
     lower == "metadata.google.internal"
@@ -151,5 +177,40 @@ mod tests {
             .await
             .expect_err("the name is refused");
         assert!(was_blocked(&error));
+    }
+
+    #[tokio::test]
+    async fn guarded_redirect_policy_refuses_hop_to_metadata_ip() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::builder().start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", "http://169.254.169.254/latest/meta-data/"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = crate::services::http_client_factory::builder()
+            .build()
+            .expect("builder succeeds");
+        let error = client
+            .get(server.uri())
+            .send()
+            .await
+            .expect_err("redirect to IMDS must be refused");
+        assert!(was_blocked(&error));
+    }
+
+    #[test]
+    fn is_blocked_url_catches_literal_metadata_and_allows_home_urls() {
+        assert!(is_blocked_url("http://169.254.169.254/latest/meta-data"));
+        assert!(is_blocked_url("http://[fd00:ec2::254]/latest"));
+        assert!(is_blocked_url("http://metadata.google.internal/"));
+        assert!(!is_blocked_url("http://127.0.0.1:4533"));
+        assert!(!is_blocked_url("http://192.168.1.10:5030"));
+        assert!(!is_blocked_url("https://ntfy.sh/octo"));
     }
 }

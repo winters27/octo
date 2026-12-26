@@ -2902,16 +2902,13 @@ impl UserDataStore {
     ) -> Result<InternetRadioRecord, UserDataError> {
         let name = name.trim();
         let stream_url = stream_url.trim();
-        if name.is_empty() || stream_url.is_empty() {
-            return Err(UserDataError::InvalidInput(
-                "Station name and streamUrl are required.".to_string(),
-            ));
-        }
+        let homepage_url = homepage_url.trim();
+        validate_internet_radio_fields(name, stream_url, homepage_url)?;
         let store = self.ensure_open().await?;
         let id = generate_id("ir");
         let name = name.to_string();
         let stream_url = stream_url.to_string();
-        let homepage_url = homepage_url.trim().to_string();
+        let homepage_url = homepage_url.to_string();
         let now = now_utc.to_string();
         let rec = store
             .write(move |tx| {
@@ -2944,16 +2941,13 @@ impl UserDataStore {
     ) -> Result<(), UserDataError> {
         let name = name.trim();
         let stream_url = stream_url.trim();
-        if name.is_empty() || stream_url.is_empty() {
-            return Err(UserDataError::InvalidInput(
-                "Station name and streamUrl are required.".to_string(),
-            ));
-        }
+        let homepage_url = homepage_url.trim();
+        validate_internet_radio_fields(name, stream_url, homepage_url)?;
         let store = self.ensure_open().await?;
         let id = id.to_string();
         let name = name.to_string();
         let stream_url = stream_url.to_string();
-        let homepage_url = homepage_url.trim().to_string();
+        let homepage_url = homepage_url.to_string();
         let now = now_utc.to_string();
         let outcome = store
             .write(move |tx| {
@@ -2988,7 +2982,38 @@ impl UserDataStore {
         self.drop_pictures(PictureOf::Station, vec![gone]).await;
         Ok(())
     }
+}
 
+fn is_http_url(raw: &str) -> bool {
+    url::Url::parse(raw)
+        .ok()
+        .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some())
+}
+
+fn validate_internet_radio_fields(
+    name: &str,
+    stream_url: &str,
+    homepage_url: &str,
+) -> Result<(), UserDataError> {
+    if name.is_empty() || stream_url.is_empty() {
+        return Err(UserDataError::InvalidInput(
+            "Station name and streamUrl are required.".to_string(),
+        ));
+    }
+    if !is_http_url(stream_url) {
+        return Err(UserDataError::InvalidInput(
+            "streamUrl must be an http:// or https:// address.".to_string(),
+        ));
+    }
+    if !homepage_url.is_empty() && !is_http_url(homepage_url) {
+        return Err(UserDataError::InvalidInput(
+            "homepageUrl must be an http:// or https:// address.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+impl UserDataStore {
     // -------------------------------------------------------------------------
     // Per-player bitrate / format caps
     // -------------------------------------------------------------------------
