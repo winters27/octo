@@ -52,6 +52,11 @@ pub struct OidcSettings {
     /// Claim name holding the user's groups (usually `groups`).
     /// Environment variable: `OIDC__GROUPSCLAIM` (docker-compose maps `OIDC_GROUPS_CLAIM`)
     pub groups_claim: String,
+
+    /// Automatically create an Octo account on first web-player OIDC sign-in when `Server:Mode`
+    /// is `Octo`. Grants admin only if `admin_groups` matches the user's groups.
+    /// Environment variable: `OIDC__AUTOCREATEUSERS` (docker-compose maps `OIDC_AUTO_CREATE_USERS`)
+    pub auto_create_users: bool,
 }
 
 impl Default for OidcSettings {
@@ -67,6 +72,7 @@ impl Default for OidcSettings {
             username_claim: "preferred_username".to_string(),
             admin_groups: String::new(),
             groups_claim: "groups".to_string(),
+            auto_create_users: false,
         }
     }
 }

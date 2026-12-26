@@ -10825,6 +10825,50 @@
     }
     fillSignInFromLink();
 
+    async function handleOidcPlayerLogin() {
+      const rawHash = String(window.location?.hash || '');
+      if (rawHash.startsWith('#oidc=1&')) {
+        const params = new URLSearchParams(rawHash.slice(1));
+        const apiKey = params.get('apiKey') || '';
+        window.history?.replaceState(null, '', `${window.location.pathname}${window.location.search}#/`);
+        if (apiKey) {
+          try {
+            await client.signIn({ mode: 'apiKey', apiKey });
+            await enterApp();
+            return true;
+          } catch (e) {
+            showAuthScreen(signInWords(e));
+            return false;
+          }
+        }
+      }
+      try {
+        const qs = new URLSearchParams(window.location?.search || '');
+        const oidcErr = qs.get('oidc_error');
+        if (oidcErr) {
+          qs.delete('oidc_error');
+          const next = qs.toString();
+          window.history?.replaceState(null, '', `${window.location.pathname}${next ? `?${next}` : ''}${window.location.hash}`);
+          showAuthScreen(oidcErr);
+        }
+      } catch {}
+      const oidcBtn = $('auth-oidc-btn');
+      if (oidcBtn) {
+        fetch('/api/auth/oidc/status', { credentials: 'same-origin' })
+          .then(r => (r.ok ? r.json() : null))
+          .then(info => {
+            if (info?.enabled) {
+              const label = String(info.providerName || 'SSO').trim() || 'SSO';
+              oidcBtn.textContent = `Sign in with ${label}`;
+              oidcBtn.hidden = false;
+            }
+          })
+          .catch(() => {});
+      }
+      return false;
+    }
+    handleOidcPlayerLogin();
+
     function setAuthMode(mode) {
       const byKey = mode === 'apiKey';
       ui.authMode = mode;

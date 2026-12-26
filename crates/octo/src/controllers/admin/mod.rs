@@ -119,6 +119,7 @@ pub fn admin_controller_routes() -> RouteSet {
         .route("/api/admin/auth/oidc/status", get(oidc::oidc_status))
         .route("/api/admin/auth/oidc/login", get(oidc::oidc_login))
         .route("/api/admin/auth/oidc/callback", get(oidc::oidc_callback))
+        .route("/api/admin/auth/oidc/test", post(oidc::oidc_test_discovery))
         .route("/api/admin/browse", get(browse::browse))
         .route(
             "/api/admin/test-notification",

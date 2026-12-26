@@ -79,12 +79,19 @@ impl OidcIdentity {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OidcTarget {
+    Admin,
+    Player,
+}
+
 #[derive(Debug, Clone)]
 struct PendingFlow {
     nonce: String,
     code_verifier: String,
     redirect_uri: String,
     issuer_url: String,
+    target: OidcTarget,
     created_at: DateTime<Utc>,
 }
 
@@ -175,11 +182,23 @@ impl OidcService {
         Ok(doc)
     }
 
-    /// Starts an Authorization Code + PKCE flow and returns the URL to redirect the browser to.
+    /// Starts an Authorization Code + PKCE flow for the admin dashboard.
     pub async fn begin_login(
         &self,
         settings: &OidcSettings,
         fallback_redirect_uri: &str,
+    ) -> Result<Url, OidcError> {
+        self.begin_login_for(settings, fallback_redirect_uri, OidcTarget::Admin)
+            .await
+    }
+
+    /// Starts an Authorization Code + PKCE flow for `target` (Admin dashboard or Web player)
+    /// and returns the URL to redirect the browser to.
+    pub async fn begin_login_for(
+        &self,
+        settings: &OidcSettings,
+        fallback_redirect_uri: &str,
+        target: OidcTarget,
     ) -> Result<Url, OidcError> {
         if !settings.is_configured() {
             return Err(OidcError::Disabled);
@@ -219,6 +238,7 @@ impl OidcService {
                 code_verifier,
                 redirect_uri: redirect_uri.to_string(),
                 issuer_url,
+                target,
                 created_at: Utc::now(),
             },
         );
@@ -233,6 +253,19 @@ impl OidcService {
         code: &str,
         state: &str,
     ) -> Result<OidcIdentity, OidcError> {
+        self.complete_login_with_target(settings, code, state)
+            .await
+            .map(|(identity, _)| identity)
+    }
+
+    /// Same as [`Self::complete_login`], also returning which surface (`Admin` or `Player`)
+    /// initiated the flow so a single callback URL can serve both.
+    pub async fn complete_login_with_target(
+        &self,
+        settings: &OidcSettings,
+        code: &str,
+        state: &str,
+    ) -> Result<(OidcIdentity, OidcTarget), OidcError> {
         if !settings.is_configured() {
             return Err(OidcError::Disabled);
         }
@@ -307,7 +340,7 @@ impl OidcService {
             ));
         }
 
-        Ok(extract_identity(settings, &userinfo, userinfo_sub))
+        Ok((extract_identity(settings, &userinfo, userinfo_sub), flow.target))
     }
 
     fn store_pending(&self, state: String, flow: PendingFlow) {

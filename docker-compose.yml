@@ -446,6 +446,7 @@ services:
       Oidc__UsernameClaim: ${OIDC_USERNAME_CLAIM:-preferred_username}
       Oidc__GroupsClaim: ${OIDC_GROUPS_CLAIM:-groups}
       Oidc__AdminGroups: ${OIDC_ADMIN_GROUPS:-}
+      Oidc__AutoCreateUsers: ${OIDC_AUTO_CREATE_USERS:-false}
       # ----- Family -----
       # Accounts for the people you share your music with, each with a library of their
       # own. Their music is kept next to yours, in a .octo-family folder inside the music
