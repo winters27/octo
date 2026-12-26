@@ -341,6 +341,7 @@
         </div>
 
         <div id="users-caps-slot"></div>
+        <div id="users-oidc-slot"></div>
       </section>
 
       <!-- ─── SMART PLAYLISTS: wired by /admin/smart-playlists.js ─ -->
@@ -4884,6 +4885,7 @@
         <p class="hz-hint" id="gate-boot-hint" hidden>At least 8 characters.</p>
         <p class="hz-error" id="gate-error" role="alert"></p>
         <button type="submit" class="hz-go" id="gate-submit">Sign in</button>
+        <a class="hz-quiet" id="gate-oidc-btn" href="/api/admin/auth/oidc/login" hidden>Sign in with SSO</a>
         <button type="button" class="hz-quiet" id="gate-use-code">Use the recovery code</button>
       </form>
       <p class="hz-help" id="gate-desc">Sign in with your Navidrome admin account (the first account you made in Navidrome). Octo checks it with Navidrome and never keeps the password.</p>
@@ -5179,6 +5181,7 @@
   <script src="/admin/own-library.js"></script>
   <script src="/admin/backup.js"></script>
   <script src="/admin/users.js"></script>
+  <script src="/admin/oidc.js"></script>
   <script src="/admin/libraries.js"></script>
   <script src="/admin/smart-playlists.js"></script>
   <script src="/admin/server-mode.js"></script>

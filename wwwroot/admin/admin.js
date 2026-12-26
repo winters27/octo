@@ -156,6 +156,10 @@ function signInGate(opts = {}) {
     const bootConfirm = document.getElementById('gate-boot-confirm');
     const err = document.getElementById('gate-error');
     const toggle = document.getElementById('gate-use-code');
+    const oidcBtn = document.getElementById('gate-oidc-btn');
+    let oidcEnabled = false;
+    let oidcProviderName = 'SSO';
+    let oidcDisablePassword = false;
     const isOcto = (opts.serverMode || currentServerMode) === 'octo';
     let bootstrapMode = Boolean(opts.needsBootstrap);
     // No saved Navidrome address: the code is the only way in, so the way back is not offered.
@@ -179,10 +183,17 @@ function signInGate(opts = {}) {
       const where = document.getElementById('gate-where');
       if (bootBox) bootBox.hidden = !bootstrapMode;
       if (bootHint) bootHint.hidden = !bootstrapMode;
-      document.getElementById('gate-navidrome').hidden = bootstrapMode || useCode;
+      const ssoOnly = oidcEnabled && oidcDisablePassword && !bootstrapMode && !useCode;
+      document.getElementById('gate-navidrome').hidden = bootstrapMode || useCode || ssoOnly;
       document.getElementById('gate-recovery').hidden = bootstrapMode || !useCode;
       document.getElementById('gate-recovery-text').hidden = bootstrapMode || !useCode;
       if (toggle) toggle.hidden = bootstrapMode || navidromeUnset;
+      if (submit) submit.hidden = ssoOnly;
+      if (oidcBtn) {
+        oidcBtn.hidden = !oidcEnabled || bootstrapMode || useCode;
+        oidcBtn.textContent = `Sign in with ${oidcProviderName}`;
+        oidcBtn.className = ssoOnly ? 'hz-go' : 'hz-quiet';
+      }
       if (title) {
         title.textContent = bootstrapMode || navidromeUnset ? 'Welcome to Octo' : useCode ? 'Recovery code' : 'Welcome back';
       }
@@ -215,7 +226,30 @@ function signInGate(opts = {}) {
       window.OctoAdminQuickJump?.onGateChange?.(true);
     }
     say('');
+    try {
+      const qs = new URLSearchParams(location.search);
+      const oidcErr = qs.get('oidc_error');
+      if (oidcErr) {
+        say(oidcErr);
+        qs.delete('oidc_error');
+        const nextQuery = qs.toString();
+        history.replaceState(null, '', `${location.pathname}${nextQuery ? `?${nextQuery}` : ''}${location.hash}`);
+      }
+    } catch {}
     show();
+    if (oidcBtn) {
+      fetch('/api/admin/auth/oidc/status', { credentials: 'same-origin' })
+        .then(r => (r.ok ? r.json() : null))
+        .then(info => {
+          if (info?.enabled) {
+            oidcEnabled = true;
+            oidcProviderName = String(info.providerName || 'SSO').trim() || 'SSO';
+            oidcDisablePassword = Boolean(info.disablePasswordLogin);
+            show();
+          }
+        })
+        .catch(() => {});
+    }
     toggle.onclick = () => { useCode = !useCode; say(''); show(); };
     form.onsubmit = async event => {
       event.preventDefault();

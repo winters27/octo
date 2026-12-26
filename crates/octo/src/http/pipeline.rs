@@ -51,6 +51,7 @@ pub fn app_routes(assets: &StaticAssets) -> RouteSet {
         .merge(player_root::routes(assets))
         .merge(crate::controllers::subsonic::routes())
         .merge(crate::controllers::admin::routes())
+        .merge(crate::controllers::admin::oidc::public_routes())
         .merge(crate::controllers::lidarr_webhook::routes())
         .merge(crate::controllers::family::routes())
         .merge(crate::controllers::crash_reports::routes())

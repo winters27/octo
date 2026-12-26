@@ -857,6 +857,25 @@ pub fn render(
             ]),
         );
     }
+    let oidc = &current.oidc;
+    doc.insert(
+        "Oidc".into(),
+        n_obj([
+            ("Enabled", Node::Bool(oidc.enabled)),
+            ("ProviderName", n_str(&oidc.provider_name)),
+            ("IssuerUrl", n_str(&oidc.issuer_url)),
+            ("ClientId", n_str(&oidc.client_id)),
+            ("ClientSecret", n_str(&mask_secret(Some(&oidc.client_secret)))),
+            ("ClientAuthMethod", n_str(&oidc.client_auth_method)),
+            ("RedirectUri", n_str(&oidc.redirect_uri)),
+            ("Scopes", n_str(&oidc.scopes)),
+            ("UsernameClaim", n_str(&oidc.username_claim)),
+            ("GroupsClaim", n_str(&oidc.groups_claim)),
+            ("AdminGroups", n_str(&oidc.admin_groups)),
+            ("AutoCreateUsers", Node::Bool(oidc.auto_create_users)),
+            ("DisablePasswordLogin", Node::Bool(oidc.disable_password_login)),
+        ]),
+    );
     let artist_info = &current.artist_info;
     if *artist_info != ArtistInfoSettings::default()
         || file.keys().any(|key| key.eq_ignore_ascii_case("ArtistInfo"))
@@ -1390,6 +1409,54 @@ pub fn validate_backup(patch: &JsonObject) -> Result<Option<String>, AppError> {
     Ok(None)
 }
 
+/// Validates `Oidc` settings before saving: URLs must use http:// or https://, and turning OIDC
+/// on requires both `IssuerUrl` and `ClientId`.
+fn validate_oidc(patch: &JsonObject, current: &octo_core::settings::OidcSettings) -> Option<String> {
+    let enabled = key_of(patch, "Enabled")
+        .and_then(|k| match patch.get(&k) {
+            Some(Node::Bool(b)) => Some(*b),
+            _ => None,
+        })
+        .unwrap_or(current.enabled);
+    let issuer = key_of(patch, "IssuerUrl")
+        .and_then(|k| string_value(patch.get(&k)).map(str::to_string))
+        .unwrap_or_else(|| current.issuer_url.clone());
+    let client_id = key_of(patch, "ClientId")
+        .and_then(|k| string_value(patch.get(&k)).map(str::to_string))
+        .unwrap_or_else(|| current.client_id.clone());
+    let redirect = key_of(patch, "RedirectUri")
+        .and_then(|k| string_value(patch.get(&k)).map(str::to_string))
+        .unwrap_or_else(|| current.redirect_uri.clone());
+
+    if !issuer.trim().is_empty()
+        && let Err(err) = crate::services::admin::oidc::validate_http_url(&issuer, "Issuer URL")
+    {
+        return Some(err.to_string());
+    }
+    if !redirect.trim().is_empty()
+        && let Err(err) = crate::services::admin::oidc::validate_http_url(&redirect, "Redirect URI")
+    {
+        return Some(err.to_string());
+    }
+    if let Some(key) = key_of(patch, "ClientAuthMethod")
+        && let Some(method) = string_value(patch.get(&key))
+    {
+        let normalized = method.trim().to_ascii_lowercase();
+        if !normalized.is_empty()
+            && !matches!(
+                normalized.as_str(),
+                "auto" | "basic" | "post" | "client_secret_basic" | "client_secret_post"
+            )
+        {
+            return Some("Client auth method must be auto, basic, or post.".to_string());
+        }
+    }
+    if enabled && (issuer.trim().is_empty() || client_id.trim().is_empty()) {
+        return Some("Issuer URL and Client ID are required when OIDC sign-in is enabled.".to_string());
+    }
+    None
+}
+
 pub fn validate_radio_sources(patch: &JsonObject) -> Result<Option<String>, AppError> {
     if let Some(key) = key_of(patch, "OpenMusicGraphWeight")
         && let Some(node) = patch.get(&key)
@@ -1616,6 +1683,11 @@ pub async fn save_settings(
     }
     if let Some(backup_patch) = child(&patch, "Backup")
         && let Some(message) = validate_backup(backup_patch)?
+    {
+        return Ok(error_json(StatusCode::BAD_REQUEST, &message));
+    }
+    if let Some(oidc_patch) = child(&patch, "Oidc")
+        && let Some(message) = validate_oidc(oidc_patch, &current.oidc)
     {
         return Ok(error_json(StatusCode::BAD_REQUEST, &message));
     }

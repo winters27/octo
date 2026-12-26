@@ -21,6 +21,7 @@ pub mod listening;
 pub mod metadata;
 pub mod mornye_place;
 pub mod notification;
+pub mod oidc;
 pub mod own_library;
 pub mod prefetch;
 pub mod radio_source;
@@ -60,6 +61,7 @@ pub use listening::ListeningSettings;
 pub use metadata::{AnimatedArtMode, LyricsSaveTo, MetadataSettings};
 pub use mornye_place::{MornyePlace, MornyeWrite, finish_mornye_write, prepare_mornye_write};
 pub use notification::NotificationSettings;
+pub use oidc::OidcSettings;
 pub use own_library::OwnLibrarySettings;
 pub use prefetch::{PrefetchScope, PrefetchSettings};
 pub use radio_source::RadioSourceSettings;
@@ -104,11 +106,12 @@ pub struct AppSettings {
     pub gate: GateSettings,
     pub backup: BackupSettings,
     pub artist_info: ArtistInfoSettings,
+    pub oidc: OidcSettings,
 }
 
 impl AppSettings {
     /// The configuration section names, in registration order.
-    pub const SECTIONS: [&'static str; 23] = [
+    pub const SECTIONS: [&'static str; 24] = [
         "Genre",
         "LibraryActions",
         "GeneratedPlaylists",
@@ -132,6 +135,7 @@ impl AppSettings {
         "Gate",
         "Backup",
         "ArtistInfo",
+        "Oidc",
     ];
 
     /// Binds every section from the merged configuration. A value that does not convert
@@ -163,6 +167,7 @@ impl AppSettings {
             gate: bind_section(tree, "Gate", &mut warnings),
             backup: bind_section(tree, "Backup", &mut warnings),
             artist_info: bind_section(tree, "ArtistInfo", &mut warnings),
+            oidc: bind_section(tree, "Oidc", &mut warnings),
         };
         // Navidrome's address is read without the spaces and trailing slashes it may have been
         // typed with, so every upstream URL Octo builds from it has one slash (a trailing slash
@@ -172,6 +177,7 @@ impl AppSettings {
         }
         // The same for slskd's web address: read without the spaces it may have been typed with.
         settings.soulseek.web_url = settings.soulseek.web_url.trim().to_string();
+        settings.oidc.issuer_url = normalize_server_url(&settings.oidc.issuer_url);
         (settings, warnings)
     }
 }

@@ -508,6 +508,8 @@ pub struct AppInner {
     pub directory_browser: Arc<DirectoryBrowser>,
     /// `BrowseSessionStore`: dashboard sign-ins, `browse-sessions.json`.
     pub browse_sessions: Arc<BrowseSessionStore>,
+    /// `OidcService`: optional OpenID Connect (OIDC) Authorization Code + PKCE sign-in.
+    pub oidc: Arc<crate::services::admin::OidcService>,
     /// `SignInThrottle`: ten wrong sign-ins per address per fifteen minutes, then a wait.
     pub sign_in_throttle: Arc<SignInThrottle>,
     /// Wrong Lidarr webhook passwords, throttled per address like sign-ins (apart from them).
@@ -5623,6 +5625,7 @@ impl AppState {
             keep_ready,
             directory_browser: stores.directory_browser,
             browse_sessions: stores.browse_sessions,
+            oidc: Arc::new(crate::services::admin::OidcService::new(navidrome.http.clone())),
             sign_in_throttle: admin_sign_in.throttle,
             lidarr_webhook_throttle: Arc::new(SignInThrottle::new()),
             admin_recovery_code: admin_sign_in.recovery_code,
@@ -6510,6 +6513,7 @@ impl AppState {
             keep_ready,
             directory_browser: stores.directory_browser,
             browse_sessions: stores.browse_sessions,
+            oidc: Arc::new(crate::services::admin::OidcService::new(navidrome.http.clone())),
             sign_in_throttle: admin_sign_in.throttle,
             lidarr_webhook_throttle: Arc::new(SignInThrottle::new()),
             admin_recovery_code: admin_sign_in.recovery_code,

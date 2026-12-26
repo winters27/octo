@@ -10562,6 +10562,14 @@
       if (typeof connectStore === 'function') connectOffers?.forget(connectStore());
       if (typeof engine?.setSleepTimer === 'function') engine.setSleepTimer('off');
       engine.clearQueue();
+      const curSession = client.getSession?.();
+      if (typeof fetch === 'function' && curSession?.mode === 'apiKey' && curSession.apiKey) {
+        fetch('/api/auth/me/api-keys/current', {
+          method: 'DELETE',
+          credentials: 'same-origin',
+          headers: { 'X-Octo-Api-Key': curSession.apiKey },
+        }).catch(() => {});
+      }
       client.signOut();
       showAuthScreen();
     }
@@ -10825,6 +10833,73 @@
     }
     fillSignInFromLink();
 
+    let oidcStatus = { enabled: false, providerName: 'SSO', disablePasswordLogin: false };
+
+    function applyOidcAuthUi() {
+      const oidcBtn = $('auth-oidc-btn');
+      const ssoOnly = oidcStatus.enabled && oidcStatus.disablePasswordLogin && ui.authMode !== 'apiKey';
+      if (oidcBtn) {
+        oidcBtn.textContent = `Sign in with ${oidcStatus.providerName}`;
+        oidcBtn.hidden = !oidcStatus.enabled;
+        oidcBtn.className = ssoOnly ? 'hz-go' : 'hz-quiet';
+      }
+      const passFields = $('auth-pass-fields');
+      const submitBtn = $('auth-submit');
+      if (passFields && ui.authMode !== 'apiKey') passFields.hidden = ssoOnly;
+      if (submitBtn) submitBtn.hidden = ssoOnly;
+      const modePass = $('auth-mode-pass');
+      if (modePass) {
+        modePass.textContent = oidcStatus.disablePasswordLogin ? 'Back to SSO sign-in' : 'Use your password instead';
+      }
+    }
+
+    function loadOidcStatus() {
+      if (typeof fetch !== 'function') return;
+      fetch('/api/auth/oidc/status', { credentials: 'same-origin' })
+        .then(r => (r.ok ? r.json() : null))
+        .then(info => {
+          if (info?.enabled) {
+            oidcStatus = {
+              enabled: true,
+              providerName: String(info.providerName || 'SSO').trim() || 'SSO',
+              disablePasswordLogin: Boolean(info.disablePasswordLogin),
+            };
+            applyOidcAuthUi();
+          }
+        })
+        .catch(() => {});
+    }
+    loadOidcStatus();
+
+    async function consumeOidcCallback() {
+      const rawHash = String(window.location?.hash || '');
+      if (rawHash.startsWith('#oidc=1&')) {
+        const params = new URLSearchParams(rawHash.slice(1));
+        const apiKey = params.get('apiKey') || '';
+        const username = params.get('user') || '';
+        window.history?.replaceState(null, '', `${window.location.pathname}${window.location.search}#/`);
+        if (apiKey) {
+          try {
+            await client.signIn({ mode: 'apiKey', username, apiKey });
+            return { signedIn: true, error: '' };
+          } catch (e) {
+            return { signedIn: false, error: signInWords(e) };
+          }
+        }
+      }
+      try {
+        const qs = new URLSearchParams(window.location?.search || '');
+        const oidcErr = qs.get('oidc_error');
+        if (oidcErr) {
+          qs.delete('oidc_error');
+          const next = qs.toString();
+          window.history?.replaceState(null, '', `${window.location.pathname}${next ? `?${next}` : ''}${window.location.hash}`);
+          return { signedIn: false, error: oidcErr };
+        }
+      } catch {}
+      return { signedIn: false, error: '' };
+    }
+
     function setAuthMode(mode) {
       const byKey = mode === 'apiKey';
       ui.authMode = mode;
@@ -10833,6 +10908,7 @@
       $('auth-mode-key').hidden = byKey;
       $('auth-mode-pass').hidden = !byKey;
       window.OctoSignIn.say($('auth-error'), '');
+      applyOidcAuthUi();
       $(byKey ? 'auth-apikey' : 'auth-user')?.focus();
     }
     $('auth-mode-pass')?.addEventListener('click', () => setAuthMode('password'));
@@ -13171,8 +13247,14 @@
       }
     });
 
-    // Boot session check: only drop saved credentials on explicit Subsonic auth errors (40/41/42/44).
+    // Boot session check: consume any OIDC callback first (eliminating boot races),
+    // then only drop saved credentials on explicit Subsonic auth errors (40/41/42/44).
     async function bootSession() {
+      const oidcResult = await consumeOidcCallback();
+      if (oidcResult.error) {
+        showAuthScreen(oidcResult.error);
+        return;
+      }
       if (!client.isSignedIn()) {
         showAuthScreen();
         return;

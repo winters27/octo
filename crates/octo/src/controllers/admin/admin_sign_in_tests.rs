@@ -336,6 +336,9 @@ async fn only_the_marked_endpoints_answer_without_a_sign_in() {
         open,
         [
             "/api/admin/accounts/bootstrap",
+            "/api/admin/auth/oidc/callback",
+            "/api/admin/auth/oidc/login",
+            "/api/admin/auth/oidc/status",
             "/api/admin/auth/recovery",
             "/api/admin/browse/auth",
             "/api/admin/browse/session",

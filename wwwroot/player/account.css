@@ -1,5 +1,5 @@
-/* Your account: the password card. Fields stay at reading width on one glass card, the
- * show switch sits under them, and the note and the one loud button share the foot line. */
+/* Your account: app keys and password cards. Fields stay at reading width on glass cards,
+ * the show switch sits under them, and the note and the one loud button share the foot line. */
 
 .acct-page .pp-section { max-width: 560px; }
 .acct-card {
@@ -32,8 +32,89 @@
 .acct-foot .pp-note { flex: 1 1 auto; }
 .acct-foot .btn { flex-shrink: 0; min-width: 164px; }
 
+.acct-key-create {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+.acct-key-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  background: var(--surface-2, rgba(255, 255, 255, 0.04));
+  color: var(--ink-1);
+  font-size: 14px;
+}
+.acct-key-reveal {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--surface-2, rgba(255, 255, 255, 0.06));
+  border: 1px solid var(--hairline);
+}
+.acct-key-reveal-head {
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+.acct-key-reveal-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+.acct-key-secret {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  user-select: all;
+}
+.acct-keys-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 8px;
+  box-shadow: inset 0 1px 0 var(--hairline);
+}
+.acct-key-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+}
+.acct-key-meta { min-width: 0; flex: 1 1 auto; }
+.acct-key-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 550;
+  color: var(--ink-1);
+}
+.acct-key-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--surface-2, rgba(255, 255, 255, 0.1));
+  color: var(--ink-2);
+}
+.acct-key-sub {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.acct-revoke-btn { flex-shrink: 0; }
+
 @media (max-width: 640px) {
   .acct-card { padding: 16px; }
   .acct-foot { flex-direction: column; align-items: stretch; }
   .acct-foot .btn { width: 100%; }
+  .acct-key-create { flex-direction: column; align-items: stretch; }
+  .acct-key-reveal-row { flex-direction: column; align-items: stretch; }
 }

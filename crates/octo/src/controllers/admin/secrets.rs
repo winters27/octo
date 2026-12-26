@@ -29,6 +29,7 @@ pub const SECRET_FIELDS: &[(&str, &str, &str)] = &[
     ("Notifications", "DiscordWebhookUrl", "Discord webhook address"),
     ("ListenBrainz", "Token", "ListenBrainz token"),
     ("Spotiflac", "Token", "Mornye web token"),
+    ("Oidc", "ClientSecret", "OIDC client secret"),
 ];
 
 /// Credentials that are sent to an address the settings also hold: section, address, key, and
@@ -39,6 +40,7 @@ pub const SECRET_ADDRESSES: &[(&str, &str, &str, &str)] = &[
     ("Lidarr", "BaseUrl", "ApiKey", "Lidarr API key"),
     ("Notifications", "NtfyUrl", "NtfyToken", "ntfy token"),
     ("Spotiflac", "Url", "Token", "Mornye web token"),
+    ("Oidc", "IssuerUrl", "ClientSecret", "OIDC client secret"),
 ];
 
 /// Credentials kept one per listener: section, map, and the field inside each entry, or None
@@ -67,6 +69,19 @@ pub fn normalize_saved_addresses(patch: &mut JsonObject) {
     {
         let trimmed = url.trim().to_string();
         soulseek.insert(key, Node::String(trimmed));
+    }
+    if let Some(oidc) = child_mut(patch, "Oidc") {
+        if let Some(key) = key_of(oidc, "IssuerUrl")
+            && let Some(url) = string_value(oidc.get(&key))
+        {
+            let normalized = octo_core::settings::normalize_server_url(url);
+            oidc.insert(key, Node::String(normalized));
+        }
+        if let Some(key) = key_of(oidc, "RedirectUri")
+            && let Some(url) = string_value(oidc.get(&key))
+        {
+            oidc.insert(key, Node::String(url.trim().to_string()));
+        }
     }
 }
 
