@@ -10846,6 +10846,7 @@
     }
 
     function loadOidcStatus() {
+      if (typeof fetch !== 'function') return;
       fetch('/api/auth/oidc/status', { credentials: 'same-origin' })
         .then(r => (r.ok ? r.json() : null))
         .then(info => {
@@ -10867,10 +10868,11 @@
       if (rawHash.startsWith('#oidc=1&')) {
         const params = new URLSearchParams(rawHash.slice(1));
         const apiKey = params.get('apiKey') || '';
+        const username = params.get('user') || '';
         window.history?.replaceState(null, '', `${window.location.pathname}${window.location.search}#/`);
         if (apiKey) {
           try {
-            await client.signIn({ mode: 'apiKey', apiKey });
+            await client.signIn({ mode: 'apiKey', username, apiKey });
             return { signedIn: true, error: '' };
           } catch (e) {
             return { signedIn: false, error: signInWords(e) };

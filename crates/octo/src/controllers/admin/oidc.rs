@@ -1,14 +1,18 @@
 //! OpenID Connect (OIDC) sign-in routes for both the admin dashboard (`/api/admin/auth/oidc/*`)
-//! and the web player (`/api/auth/oidc/*`).
+//! and the web player (`/api/auth/oidc/*`), plus self-service user App keys & SSO app-password
+//! endpoints (`/api/auth/me/*`).
+
+use std::net::{IpAddr, Ipv4Addr};
 
 use axum::Extension;
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
+use axum::routing::{delete, get, post};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use indexmap::IndexMap;
 use octo_core::settings::ServerMode;
 use serde::Deserialize;
 use serde_json::json;
@@ -18,8 +22,9 @@ use super::libraries;
 use super::plumbing::{browse_cookie, error_json, is_https, ok};
 use crate::app::AppState;
 use crate::http::routes::RouteSet;
+use crate::middleware::client_address::ClientAddress;
 use crate::middleware::forwarded::RequestScheme;
-use crate::services::accounts::{CreateUserInput, UserRoles};
+use crate::services::accounts::{AccountAuthOutcome, AccountError, AuthUser, CreateUserInput, UserRoles};
 use crate::services::admin::oidc::{OidcError, OidcIdentity, OidcTarget, validate_http_url};
 
 /// Label used for web-player API keys minted by OIDC sign-in.
@@ -27,12 +32,19 @@ const OIDC_API_KEY_LABEL: &str = "OIDC SSO";
 /// Maximum active `"OIDC SSO"` keys kept per user (oldest excess keys are revoked automatically).
 const MAX_OIDC_API_KEYS_PER_USER: usize = 5;
 
-/// Public OIDC endpoints used by the web player (`/player/`) and as the single shared callback URL.
+/// Public OIDC endpoints used by the web player (`/player/`), the single shared callback URL,
+/// and the user-authenticated self-service `/api/auth/me/*` routes.
 pub fn public_routes() -> RouteSet {
     RouteSet::new()
         .route("/api/auth/oidc/status", get(oidc_status))
         .route("/api/auth/oidc/login", get(player_oidc_login))
         .route("/api/auth/oidc/callback", get(player_oidc_callback))
+        .route(
+            "/api/auth/me/api-keys",
+            get(me_list_api_keys).post(me_create_api_key),
+        )
+        .route("/api/auth/me/api-keys/{keyId}", delete(me_revoke_api_key))
+        .route("/api/auth/me/password", post(me_set_app_password))
 }
 
 fn no_store(mut res: Response) -> Response {
@@ -453,6 +465,364 @@ async fn finish_player_login(
 
     info!("OIDC player sign-in accepted for '{}'", user.username);
     // Use the URL fragment (#) so the key is never sent back to servers or logged by proxies.
+    let encoded_user = url::form_urlencoded::byte_serialize(user.username.as_bytes()).collect::<String>();
     let encoded_key = url::form_urlencoded::byte_serialize(api_key.raw_key.as_bytes()).collect::<String>();
-    no_store(Redirect::to(&format!("/player/#oidc=1&apiKey={encoded_key}")).into_response())
+    no_store(Redirect::to(&format!("/player/#oidc=1&user={encoded_user}&apiKey={encoded_key}")).into_response())
+}
+
+// ---- Self-service user App keys & SSO app-password (`/api/auth/me/*`) ---------------------------
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn bearer_from_headers(headers: &HeaderMap) -> Option<&str> {
+    let raw = header_str(headers, "authorization")?;
+    let (scheme, token) = raw.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then_some(token.trim())
+        .filter(|t| !t.is_empty())
+}
+
+async fn authenticate_me(
+    state: &AppState,
+    headers: &HeaderMap,
+    client: Option<&Extension<ClientAddress>>,
+) -> Result<AuthUser, Response> {
+    if state.settings.startup_mode().mode() != ServerMode::Octo {
+        return Err(no_store(error_json(
+            StatusCode::NOT_FOUND,
+            "Self-service API keys are only available in Octo server mode.",
+        )));
+    }
+    let mut params = IndexMap::new();
+    if let Some(api_key) = header_str(headers, "x-octo-api-key") {
+        params.insert("apiKey".to_string(), api_key.to_string());
+    } else if let (Some(u), Some(t), Some(s)) = (
+        header_str(headers, "x-octo-user"),
+        header_str(headers, "x-octo-token"),
+        header_str(headers, "x-octo-salt"),
+    ) {
+        params.insert("u".to_string(), u.to_string());
+        params.insert("t".to_string(), t.to_string());
+        params.insert("s".to_string(), s.to_string());
+    }
+    let bearer = bearer_from_headers(headers);
+    let ip = client.map_or(
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        |Extension(ClientAddress(addr))| *addr,
+    );
+    match state.accounts.authenticate_params(&params, bearer, ip).await {
+        AccountAuthOutcome::Accepted(user) => Ok(user),
+        AccountAuthOutcome::Disabled => Err(no_store(error_json(
+            StatusCode::FORBIDDEN,
+            "This Octo account is disabled.",
+        ))),
+        AccountAuthOutcome::RateLimited(_) => Err(no_store(error_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many sign-in attempts. Try again later.",
+        ))),
+        _ => Err(no_store(error_json(
+            StatusCode::UNAUTHORIZED,
+            "Sign in first to manage your app keys.",
+        ))),
+    }
+}
+
+fn is_sso_session(state: &AppState, user: &AuthUser, keys: &[crate::services::accounts::ApiKeyInfo]) -> bool {
+    let Some(ref current_id) = user.api_key_id else {
+        return false;
+    };
+    state.settings.current().oidc.is_configured()
+        && keys
+            .iter()
+            .any(|k| k.id == *current_id && k.revoked_utc.is_none() && k.label == OIDC_API_KEY_LABEL)
+}
+
+fn account_err(err: &AccountError) -> Response {
+    no_store(error_json(err.status_code(), &err.to_string()))
+}
+
+/// `GET /api/auth/me/api-keys`: lists the signed-in user's own OpenSubsonic API keys and whether
+/// this browser session is an OIDC SSO session allowed to set an app password without the old one.
+pub async fn me_list_api_keys(
+    State(state): State<AppState>,
+    client: Option<Extension<ClientAddress>>,
+    headers: HeaderMap,
+) -> Response {
+    let user = match authenticate_me(&state, &headers, client.as_ref()).await {
+        Ok(u) => u,
+        Err(res) => return res,
+    };
+    match state.accounts.list_api_keys(&user.id).await {
+        Ok(keys) => {
+            let can_set_app_password = is_sso_session(&state, &user, &keys);
+            no_store(ok(&json!({
+                "username": user.username,
+                "currentKeyId": user.api_key_id,
+                "canSetAppPassword": can_set_app_password,
+                "keys": keys,
+            })))
+        }
+        Err(err) => account_err(&err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MeCreateApiKeyBody {
+    label: String,
+}
+
+/// `POST /api/auth/me/api-keys`: lets the signed-in user mint a dedicated OpenSubsonic API key
+/// for their own mobile or desktop app (returned once in `key.rawKey`).
+pub async fn me_create_api_key(
+    State(state): State<AppState>,
+    client: Option<Extension<ClientAddress>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let user = match authenticate_me(&state, &headers, client.as_ref()).await {
+        Ok(u) => u,
+        Err(res) => return res,
+    };
+    let req: MeCreateApiKeyBody = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(_) => {
+            return no_store(error_json(
+                StatusCode::BAD_REQUEST,
+                "Send JSON with a label field.",
+            ));
+        }
+    };
+    match state.accounts.create_api_key(&user.id, &req.label).await {
+        Ok(created) => {
+            info!(
+                "User '{}' created self-service API key '{}' ({})",
+                user.username, created.label, created.key_prefix
+            );
+            no_store(ok(&json!({ "key": created })))
+        }
+        Err(err) => account_err(&err),
+    }
+}
+
+/// `DELETE /api/auth/me/api-keys/{keyId}`: revokes one of the signed-in user's own API keys.
+pub async fn me_revoke_api_key(
+    State(state): State<AppState>,
+    client: Option<Extension<ClientAddress>>,
+    headers: HeaderMap,
+    Path(key_id): Path<String>,
+) -> Response {
+    let user = match authenticate_me(&state, &headers, client.as_ref()).await {
+        Ok(u) => u,
+        Err(res) => return res,
+    };
+    match state.accounts.revoke_api_key(&user.id, &key_id).await {
+        Ok(()) => {
+            info!("User '{}' revoked self-service API key {}", user.username, key_id);
+            no_store(ok(&json!({ "ok": true })))
+        }
+        Err(err) => account_err(&err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MeSetPasswordBody {
+    new_password: String,
+}
+
+/// `POST /api/auth/me/password`: lets a user authenticated via an active `"OIDC SSO"` session set
+/// an app password for legacy Subsonic clients without knowing their random initial password.
+pub async fn me_set_app_password(
+    State(state): State<AppState>,
+    client: Option<Extension<ClientAddress>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let user = match authenticate_me(&state, &headers, client.as_ref()).await {
+        Ok(u) => u,
+        Err(res) => return res,
+    };
+    let keys = match state.accounts.list_api_keys(&user.id).await {
+        Ok(k) => k,
+        Err(err) => return account_err(&err),
+    };
+    if !is_sso_session(&state, &user, &keys) {
+        return no_store(error_json(
+            StatusCode::FORBIDDEN,
+            "Setting an app password without your current password requires an active SSO session.",
+        ));
+    }
+    let req: MeSetPasswordBody = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(_) => {
+            return no_store(error_json(
+                StatusCode::BAD_REQUEST,
+                "Send JSON with a newPassword field.",
+            ));
+        }
+    };
+    match state
+        .accounts
+        .reset_password_by_id(&user.id, &req.new_password)
+        .await
+    {
+        Ok(_) => {
+            info!("User '{}' set an app password from an SSO session", user.username);
+            no_store(ok(&json!({ "ok": true })))
+        }
+        Err(err) => account_err(&err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::Method;
+    use octo_core::settings::{AppSettings, OidcSettings, ServerMode, ServerSettings};
+
+    use super::OIDC_API_KEY_LABEL;
+    use crate::app::AppState;
+    use crate::controllers::admin::test_app::{app, send};
+    use crate::services::accounts::{CreateUserInput, UserRoles};
+
+    fn octo_oidc_settings() -> AppSettings {
+        AppSettings {
+            server: ServerSettings {
+                mode: ServerMode::Octo,
+                ..Default::default()
+            },
+            oidc: OidcSettings {
+                enabled: true,
+                issuer_url: "https://auth.example.com".into(),
+                client_id: "octo".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn self_service_api_keys_and_sso_app_password_work_and_isolate_users() {
+        let state = AppState::for_tests(octo_oidc_settings());
+        let alice = state
+            .accounts
+            .create_user(CreateUserInput {
+                username: "alice".into(),
+                password: "initial-random-password".into(),
+                display_name: "Alice".into(),
+                email: "alice@example.com".into(),
+                is_admin: false,
+                roles: UserRoles::default(),
+                library_ids: vec![],
+            })
+            .await
+            .expect("alice");
+        let bob = state
+            .accounts
+            .create_user(CreateUserInput {
+                username: "bob".into(),
+                password: "bobs-password-123".into(),
+                display_name: "Bob".into(),
+                email: "bob@example.com".into(),
+                is_admin: false,
+                roles: UserRoles::default(),
+                library_ids: vec![],
+            })
+            .await
+            .expect("bob");
+
+        let sso_key = state
+            .accounts
+            .create_api_key(&alice.id, OIDC_API_KEY_LABEL)
+            .await
+            .expect("sso key");
+        let normal_key = state
+            .accounts
+            .create_api_key(&bob.id, "Phone")
+            .await
+            .expect("bob key");
+
+        let router = app((*state).clone());
+
+        // Unauthenticated is rejected.
+        let unauth = send(&router, Method::GET, "/api/auth/me/api-keys", &[], None).await;
+        assert_eq!(unauth.status, axum::http::StatusCode::UNAUTHORIZED);
+
+        // Alice (SSO session) sees canSetAppPassword = true and can create/revoke her own app key.
+        let alice_hdrs = [("x-octo-api-key", sso_key.raw_key.as_str())];
+        let list = send(&router, Method::GET, "/api/auth/me/api-keys", &alice_hdrs, None).await;
+        assert_eq!(list.status, axum::http::StatusCode::OK);
+        let list_json = list.json();
+        assert_eq!(list_json["username"], "alice");
+        assert_eq!(list_json["canSetAppPassword"], true);
+
+        let created = send(
+            &router,
+            Method::POST,
+            "/api/auth/me/api-keys",
+            &alice_hdrs,
+            Some(r#"{"label":"iPhone Octo"}"#),
+        )
+        .await;
+        assert_eq!(created.status, axum::http::StatusCode::OK);
+        let new_id = created.json()["key"]["id"].as_str().unwrap().to_string();
+        assert!(
+            created.json()["key"]["rawKey"]
+                .as_str()
+                .unwrap()
+                .starts_with("octo_")
+        );
+
+        // Alice cannot revoke Bob's key.
+        let cross = send(
+            &router,
+            Method::DELETE,
+            &format!("/api/auth/me/api-keys/{}", normal_key.id),
+            &alice_hdrs,
+            None,
+        )
+        .await;
+        assert_eq!(cross.status, axum::http::StatusCode::NOT_FOUND);
+
+        // Alice CAN revoke her own newly created key.
+        let revoked = send(
+            &router,
+            Method::DELETE,
+            &format!("/api/auth/me/api-keys/{new_id}"),
+            &alice_hdrs,
+            None,
+        )
+        .await;
+        assert_eq!(revoked.status, axum::http::StatusCode::OK);
+
+        // Alice (SSO session) CAN set an app password without knowing the initial random one.
+        let set_pw = send(
+            &router,
+            Method::POST,
+            "/api/auth/me/password",
+            &alice_hdrs,
+            Some(r#"{"newPassword":"my-mobile-app-pass"}"#),
+        )
+        .await;
+        assert_eq!(set_pw.status, axum::http::StatusCode::OK);
+
+        // Bob (non-SSO API key) CANNOT set a password via /api/auth/me/password.
+        let bob_hdrs = [("x-octo-api-key", normal_key.raw_key.as_str())];
+        let bob_pw = send(
+            &router,
+            Method::POST,
+            "/api/auth/me/password",
+            &bob_hdrs,
+            Some(r#"{"newPassword":"trying-bypass-123"}"#),
+        )
+        .await;
+        assert_eq!(bob_pw.status, axum::http::StatusCode::FORBIDDEN);
+    }
 }
