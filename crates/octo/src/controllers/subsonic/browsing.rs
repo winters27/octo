@@ -11,7 +11,8 @@ use octo_core::common::playlist_id_helper;
 use octo_core::common::{AlbumFillIn, LibraryTrack, SongIdentity};
 use octo_core::fingerprint::heart_gate::AlbumContext;
 use octo_core::metadata::apple_as_deezer::code_apple_id;
-use octo_core::models::domain::{Album, Song};
+use octo_core::models::domain::{Album, Song, explicit_status};
+use octo_core::settings::ExplicitFilter;
 use serde_json::Value;
 use tracing::{debug, error};
 
@@ -452,7 +453,8 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
 
 /// Enriches local albums with Deezer songs.
 pub async fn get_album(State(state): State<AppState>, req: Request) -> AppResult {
-    let scope = scope_of(crate::services::family::family_caller(req.extensions()));
+    let caller = crate::services::family::family_caller(req.extensions()).cloned();
+    let scope = scope_of(caller.as_ref());
     let call = match SubsonicCall::read(&state, req).await {
         Ok(call) => call,
         Err(response) => return Ok(response),
@@ -477,15 +479,39 @@ pub async fn get_album(State(state): State<AppState>, req: Request) -> AppResult
                 .into_response());
         };
 
-        // Get playlist metadata
-        let Some(playlist) = metadata.get_playlist(&provider, &external_id).await else {
+        let (playlist, tracks) = tokio::join!(
+            metadata.get_playlist(&provider, &external_id),
+            metadata.get_playlist_tracks(&provider, &external_id),
+        );
+        let Some(playlist) = playlist else {
             return Ok(builder
                 .create_error(&format, 70, "Playlist not found")
                 .into_response());
         };
 
-        // Get playlist tracks
-        let tracks = metadata.get_playlist_tracks(&provider, &external_id).await;
+        let explicit_filter = crate::services::family::kid_filter::caller_explicit_filter(
+            caller.as_ref(),
+            state.settings.current().subsonic.explicit_filter,
+        );
+        let tracks: Vec<Song> = tracks
+            .into_iter()
+            .filter(|song| match explicit_filter {
+                ExplicitFilter::CleanOnly => explicit_status::clean_only_allows(song.explicit_content_lyrics),
+                ExplicitFilter::ExplicitOnly => song.explicit_content_lyrics != Some(explicit_status::CLEAN),
+                ExplicitFilter::All => true,
+            })
+            .collect();
+
+        let listener = listener_name(&state, &call).await;
+        state.next_up_lists.register(
+            &listener,
+            ListKind::Album,
+            tracks
+                .iter()
+                .filter(|song| !song.is_local)
+                .map(|song| song.id.clone())
+                .collect(),
+        );
 
         // Convert to album response (playlist as album)
         return Ok(builder
