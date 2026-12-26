@@ -2237,3 +2237,81 @@ async fn the_catalog_track_search_answers_its_rows_lookups() {
     assert_eq!(songs[0].album, "25");
     assert_eq!(h.calls("/search?"), 1);
 }
+
+#[tokio::test]
+async fn external_playlists_search_fetch_and_register_playable_tracks() {
+    let search_json = r#"{"data":[
+        {"id":12345,"title":"Playlist de Noël","public":true,"nb_tracks":2,
+         "picture_xl":"https://cdn/noel.jpg","user":{"name":"Marie"}}
+    ]}"#;
+    let detail_json = r#"{"id":12345,"title":"Playlist de Noël","description":"Fêtes",
+        "nb_tracks":2,"duration":406,"picture_xl":"https://cdn/noel.jpg",
+        "creator":{"name":"Marie"}}"#;
+    let tracks_json = r#"{"total":2,"data":[
+        {"id":62710442,"title":"All I Want for Christmas Is You","duration":241,"isrc":"USSM19400325",
+         "explicit_lyrics":false,"explicit_content_lyrics":0,
+         "artist":{"id":65,"name":"Mariah Carey"},
+         "album":{"id":6155526,"title":"Merry Christmas","cover_xl":"https://cdn/mc.jpg"}},
+        {"id":999,"title":"Snowman","duration":165,"explicit_lyrics":false,"explicit_content_lyrics":0,
+         "artist":{"id":10,"name":"Sia"},
+         "album":{"id":20,"title":"Everyday Is Christmas","cover_big":"https://cdn/sia.jpg"}}
+    ]}"#;
+    let h = build_service(vec![
+        ("/search/playlist", search_json),
+        ("/playlist/12345/tracks", tracks_json),
+        ("/playlist/12345", detail_json),
+    ])
+    .await;
+
+    let found = h.service.search_playlists("playlist de noel", 10).await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, "pl-deezer-12345");
+    assert_eq!(found[0].name, "Playlist de Noël");
+
+    // Non-deezer providers are rejected cleanly.
+    assert!(h.service.get_playlist("qobuz", "12345").await.is_none());
+    assert!(h.service.get_playlist_tracks("qobuz", "12345").await.is_empty());
+
+    let playlist = h
+        .service
+        .get_playlist("deezer", "12345")
+        .await
+        .expect("deezer playlist");
+    assert_eq!(playlist.curator_name.as_deref(), Some("Marie"));
+
+    let tracks = h.service.get_playlist_tracks("deezer", "12345").await;
+    assert_eq!(tracks.len(), 2);
+
+    assert_eq!(tracks[0].title, "All I Want for Christmas Is You");
+    assert_eq!(tracks[0].artist, "Mariah Carey");
+    assert_eq!(tracks[0].album, "Merry Christmas");
+    assert_eq!(tracks[0].track, Some(1));
+    assert_eq!(tracks[0].duration, Some(241));
+    assert_eq!(tracks[0].catalog_seconds, Some(241));
+    assert_eq!(tracks[0].isrc.as_deref(), Some("USSM19400325"));
+    assert_eq!(tracks[0].cover_art_url.as_deref(), Some("https://cdn/mc.jpg"));
+    assert!(!tracks[0].is_local);
+    assert_eq!(tracks[0].external_provider.as_deref(), Some(PROVIDER));
+
+    assert_eq!(tracks[1].track, Some(2));
+    assert_eq!(tracks[1].artist, "Sia");
+
+    // Song, artist and album routings are registered so playback and album navigation work.
+    let song_routing = h.lookup(&tracks[0].id);
+    assert_eq!(song_routing.kind, RoutingKind::Song);
+    assert_eq!(song_routing.artist.as_deref(), Some("Mariah Carey"));
+    assert_eq!(
+        song_routing.title.as_deref(),
+        Some("All I Want for Christmas Is You")
+    );
+    assert_eq!(song_routing.album.as_deref(), Some("Merry Christmas"));
+    assert_eq!(song_routing.isrc.as_deref(), Some("USSM19400325"));
+
+    let artist_routing = h.lookup(tracks[0].artist_id.as_deref().expect("artist_id"));
+    assert_eq!(artist_routing.kind, RoutingKind::Artist);
+    assert_eq!(artist_routing.external_artist_id.as_deref(), Some("65"));
+
+    let album_routing = h.lookup(tracks[0].album_id.as_deref().expect("album_id"));
+    assert_eq!(album_routing.kind, RoutingKind::Album);
+    assert_eq!(album_routing.external_album_id.as_deref(), Some("6155526"));
+}

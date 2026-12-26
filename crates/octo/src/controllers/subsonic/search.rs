@@ -197,6 +197,21 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
         })
     });
 
+    // Public playlists run alongside albums and artists when enabled, sharing the same
+    // discovery deadline so they add no serial latency.
+    let playlist_task = (requested_albums > 0
+        && album_offset <= 0
+        && !is_type_ahead_probe
+        && subsonic.external_playlists_on())
+    .then(|| {
+        let metadata = Arc::clone(&state.metadata_service);
+        let query = clean_query.clone();
+        tokio::spawn(async move {
+            let playlists = metadata.search_playlists(&query, requested_albums.min(20)).await;
+            (playlists, started.elapsed())
+        })
+    });
+
     // One build per query, shared by every caller. Started here rather than awaited, so it
     // overlaps the local relay below; how many of its rows we actually use depends on what
     // that relay comes back with.
@@ -219,7 +234,8 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
     let library_done = started.elapsed();
     let discovery_by =
         tokio::time::Instant::from_std(started) + state.outside_wait.budget(DISCOVERY_WAIT, started);
-    let asked_outside = external_task.is_some() || album_task.is_some() || artist_task.is_some();
+    let asked_outside =
+        external_task.is_some() || album_task.is_some() || artist_task.is_some() || playlist_task.is_some();
     let mut missed_outside = false;
     let local_body = local_result.as_ref().map(|r| r.body.as_ref());
     let local_type = local_result.as_ref().and_then(|r| r.content_type.as_deref());
@@ -300,18 +316,19 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
         );
     }
 
-    let playlists: Vec<ExternalPlaylist> = if subsonic.external_playlists_on() && album_offset <= 0 {
-        let found = by(
-            discovery_by,
-            state
-                .metadata_service
-                .search_playlists(&clean_query, requested_albums),
-        )
-        .await;
-        missed_outside |= found.is_none();
-        found.unwrap_or_default()
-    } else {
-        Vec::new()
+    let playlists: Vec<ExternalPlaylist> = match playlist_task {
+        Some(task) => match by(discovery_by, task).await {
+            Some(Ok((playlists, _))) => playlists,
+            Some(Err(error)) => {
+                debug!("external playlist search failed for '{clean_query}': {error}");
+                Vec::new()
+            }
+            None => {
+                missed_outside = true;
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
     };
 
     // Degrade to no albums rather than failing the whole search if Deezer is slow,

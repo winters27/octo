@@ -2390,16 +2390,118 @@ impl IMusicMetadataService for SoulseekMetadataService {
         self.inner.deezer.link_artists(deezer_artist_id, apple_artist_id);
     }
 
-    async fn search_playlists(&self, _query: &str, _limit: i32) -> Vec<ExternalPlaylist> {
-        Vec::new()
+    async fn search_playlists(&self, query: &str, limit: i32) -> Vec<ExternalPlaylist> {
+        if dotnet::is_blank(query) || limit <= 0 {
+            return Vec::new();
+        }
+        self.inner.deezer.search_playlists(query, limit).await
     }
 
-    async fn get_playlist(&self, _external_provider: &str, _external_id: &str) -> Option<ExternalPlaylist> {
-        None
+    async fn get_playlist(&self, external_provider: &str, external_id: &str) -> Option<ExternalPlaylist> {
+        if !external_provider.eq_ignore_ascii_case("deezer") {
+            return None;
+        }
+        self.inner.deezer.get_playlist(external_id).await
     }
 
-    async fn get_playlist_tracks(&self, _external_provider: &str, _external_id: &str) -> Vec<Song> {
-        Vec::new()
+    async fn get_playlist_tracks(&self, external_provider: &str, external_id: &str) -> Vec<Song> {
+        if !external_provider.eq_ignore_ascii_case("deezer") {
+            return Vec::new();
+        }
+        let inner = &self.inner;
+        let tracks = inner.deezer.get_playlist_tracks(external_id).await;
+        let mut songs = Vec::with_capacity(tracks.len());
+
+        for (idx, track) in tracks.into_iter().enumerate() {
+            let artist_id = inner.id_registry.register(SoulseekRouting {
+                kind: RoutingKind::Artist,
+                artist: Some(track.artist.clone()),
+                ..Default::default()
+            });
+            if let Some(ext_artist_id) = track.artist_id
+                && let Some(shared) = inner.lookup(&artist_id)
+            {
+                let unsettled = {
+                    let mut r = shared.lock();
+                    let unsettled = r.external_artist_id.is_none();
+                    if unsettled {
+                        r.external_artist_id = Some(ext_artist_id);
+                    }
+                    unsettled
+                };
+                if unsettled {
+                    inner.id_registry.register(shared);
+                }
+            }
+
+            let album_id = track
+                .album
+                .as_deref()
+                .filter(|a| !dotnet::is_blank(a))
+                .map(|album_name| {
+                    let id = inner.id_registry.register(SoulseekRouting {
+                        kind: RoutingKind::Album,
+                        artist: Some(track.artist.clone()),
+                        album: Some(album_name.to_string()),
+                        ..Default::default()
+                    });
+                    if let Some(ext_album_id) = track.album_id.as_ref()
+                        && let Some(shared) = inner.lookup(&id)
+                    {
+                        let unsettled = {
+                            let mut r = shared.lock();
+                            let unsettled = r.external_album_id.is_none();
+                            if unsettled {
+                                r.external_album_id = Some(ext_album_id.clone());
+                            }
+                            unsettled
+                        };
+                        if unsettled {
+                            inner.id_registry.register(shared);
+                        }
+                    }
+                    id
+                });
+
+            let track_number = Some((idx + 1) as i32);
+            let track_id = inner.id_registry.register(SoulseekRouting {
+                kind: RoutingKind::Song,
+                artist: Some(track.artist.clone()),
+                title: Some(track.title.clone()),
+                album: track.album.clone(),
+                duration: track.duration,
+                track: track_number,
+                isrc: track.isrc.clone(),
+                explicit_content: track.explicit_content,
+                version: explicit_status::version_of(track.explicit_content),
+                ..Default::default()
+            });
+            inner
+                .id_registry
+                .remember_catalog(&track_id, track.duration, CatalogSource::Deezer);
+
+            songs.push(Song {
+                id: track_id.clone(),
+                title: track.title,
+                artist: track.artist,
+                artist_id: Some(artist_id),
+                album: track.album.unwrap_or_default(),
+                album_id,
+                duration: track.duration,
+                catalog_seconds: track.duration.filter(|seconds| *seconds > 0),
+                track: track_number,
+                isrc: track.isrc,
+                explicit_content_lyrics: track.explicit_content,
+                cover_art_url: track.album_cover_url.clone(),
+                cover_art_url_large: track.album_cover_url,
+                is_local: false,
+                external_provider: Some(Self::PROVIDER_NAME.to_string()),
+                external_id: Some(track_id),
+                ..Default::default()
+            });
+        }
+
+        songs
     }
 }
 

@@ -94,6 +94,9 @@ enum Cached {
     Album(AlbumLookup),
     Chart(Arc<Vec<octo_core::charts::top_songs::CatalogTrack>>),
     Tempo(Option<f64>),
+    PlaylistHits(Vec<octo_core::models::subsonic::ExternalPlaylist>),
+    Playlist(Option<octo_core::models::subsonic::ExternalPlaylist>),
+    PlaylistTracks(Vec<PlaylistTrack>),
 }
 
 /// Result of one Deezer call. Deezer answers HTTP 200 even when it is refusing the
@@ -3001,6 +3004,10 @@ pub use explicit::DeezerExplicitCatalog;
 #[path = "deezer_charts.rs"]
 mod charts;
 pub use charts::CHART_LIMIT;
+// Public playlist search, metadata and tracklists.
+#[path = "deezer_playlists.rs"]
+mod playlists;
+pub use playlists::PlaylistTrack;
 // The searches a person waits on, raced against Apple's catalog when Deezer goes quiet.
 #[path = "deezer_metadata_service_race.rs"]
 mod race;

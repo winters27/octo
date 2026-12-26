@@ -691,6 +691,8 @@ fn convert_playlist_to_album_json(playlist: &ExternalPlaylist) -> Fields {
         album.insert("coverArt".into(), playlist.id.clone().into());
     }
 
+    album.insert("isExternal".into(), true.into());
+
     album
 }
 
@@ -714,6 +716,8 @@ fn convert_playlist_to_album_xml(playlist: &ExternalPlaylist, ns: Option<&str>) 
     if playlist.cover_url.as_deref().is_some_and(|url| !url.is_empty()) {
         album.set_attr("coverArt", &playlist.id);
     }
+
+    album.set_attr("isExternal", true);
 
     album
 }
