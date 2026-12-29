@@ -1325,6 +1325,9 @@ async fn build_all(
         preview_copies,
     };
     let (service, backend) = SoulseekDownloadService::build(core, services, parts);
+    backend.use_candidate_deps(Arc::new(
+        crate::services::library::replacement_handoff::CandidateCheckDeps::new().with_sound_audio(),
+    ));
     Walk {
         service,
         backend,

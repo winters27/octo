@@ -1127,7 +1127,10 @@ pub(crate) async fn star(answer: Answer, services: DownloadServices) -> Star {
         spotiflac: None,
         preview_copies: None,
     };
-    let (service, _) = SoulseekDownloadService::build(core, services, parts);
+    let (service, backend) = SoulseekDownloadService::build(core, services, parts);
+    backend.use_candidate_deps(Arc::new(
+        crate::services::library::replacement_handoff::CandidateCheckDeps::new().with_sound_audio(),
+    ));
     Star {
         service,
         slskd,

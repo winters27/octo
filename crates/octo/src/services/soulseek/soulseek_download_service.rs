@@ -42,7 +42,7 @@ use octo_core::soulseek::{
     AlbumFolderPicker, AlbumTrack, RoutingKind, SearchProfile, SoulseekFileHit, SoulseekLinkState,
     SoulseekRouting, SoulseekTransferProgress, SoulseekTransferState, StreamFacts,
 };
-use octo_media::audio::SpectrumReport;
+use octo_media::audio::{IntegrityVerdict, SpectrumReport};
 #[cfg(test)]
 use octo_media::tags::TagFile;
 use parking_lot::Mutex;
@@ -87,8 +87,8 @@ use crate::services::library::bad_copy_registry::{
 use crate::services::library::library_review_sweep_worker::LibraryReviewSweepWorker;
 use crate::services::library::navidrome_song_path_resolver::get_full_path;
 use crate::services::library::replacement_handoff::{
-    ActiveCandidateContext, CandidateCheckDeps, CandidateCheckOutcome, CandidateRejection, FixSpecStore,
-    active_fix_specs, evaluate_better_quality_vocal_guard, evaluate_fix_candidate, sha256_file,
+    ActiveCandidateContext, CandidateCheckDeps, CandidateCheckOutcome, CandidateRejection, FixIssue,
+    FixSpecStore, active_fix_specs, evaluate_better_quality_vocal_guard, evaluate_fix_candidate, sha256_file,
 };
 use crate::services::library::upgrade_queue::AudioSummary;
 use crate::services::lidarr::{ILidarrTrackFetcher, LidarrImport, LidarrImportHandoff, LidarrTrackRequest};
@@ -516,6 +516,47 @@ impl SoulseekDownloadService {
                 reason,
                 &format!("{artist} - {title}"),
             );
+        }
+    }
+
+    /// What is wrong with a downloaded file's audio, decoded through; None when it is sound, and
+    /// when the check could not tell (ffmpeg missing or too slow, the file gone meanwhile).
+    async fn damaged_audio(
+        &self,
+        download: &TrackDownload,
+        local_path: &str,
+        actual_secs: i32,
+    ) -> Option<String> {
+        // A replacement of a glitchy file is decoded by its own check, which remembers the copy.
+        if self
+            .candidate_context(download)
+            .and_then(|ctx| ctx.fix_spec)
+            .is_some_and(|spec| spec.issue == FixIssue::QualityGlitch)
+        {
+            return None;
+        }
+        let stated = if actual_secs > 0 {
+            actual_secs
+        } else {
+            open_tags(local_path)
+                .ok()
+                .map_or(0, |file| file.duration_seconds())
+        };
+        match self
+            .candidate_deps()
+            .check_download_integrity(Path::new(local_path), (stated > 0).then_some(f64::from(stated)))
+            .await
+        {
+            IntegrityVerdict::Corrupt { reason, .. }
+                if file_exists_with_pass(download.passes.as_ref(), local_path).unwrap_or(false) =>
+            {
+                Some(reason)
+            }
+            IntegrityVerdict::Inconclusive(why) => {
+                debug!("Could not check the audio of {local_path}: {why}");
+                None
+            }
+            _ => None,
         }
     }
 
@@ -2918,6 +2959,28 @@ impl SoulseekDownloadService {
                         slsk.last_error = Some(format!(
                             "peer delivered a {actual_secs}s file for a {expected}s track"
                         ));
+                        slsk.next_index = index + 1;
+                        continue;
+                    }
+
+                    if let Some(damage) = self.damaged_audio(download, &local_path, actual_secs).await {
+                        warn!(
+                            "Soulseek attempt {attempt_idx} delivered damaged audio for '{artist} - {title}' \
+                             ({damage}); discarding and advancing"
+                        );
+                        discard_rejected_download_with_pass(
+                            download.passes.as_ref(),
+                            &local_path,
+                            attempt_started_utc,
+                        );
+                        self.deny_candidate(&hit, &scope, routing, "delivered damaged audio");
+                        base.log_step(
+                            &track_key,
+                            acquisition_event_kinds::CHECK,
+                            "The file's audio is damaged",
+                            Some("Thrown away; another copy is tried"),
+                        );
+                        slsk.last_error = Some("the peer delivered a file with damaged audio".into());
                         slsk.next_index = index + 1;
                         continue;
                     }
@@ -6805,6 +6868,7 @@ mod card13_candidate_tests {
         bad_copies: Arc<BadCopyRegistry>,
         fix_specs: Arc<FixSpecStore>,
         slskd_state: Arc<Mutex<MiniSlskdState>>,
+        settings: Arc<SettingsStore>,
         downloads_root: PathBuf,
     }
 
@@ -6903,7 +6967,11 @@ mod card13_candidate_tests {
         let (base, backend) = SoulseekDownloadService::build(core, services, parts);
         backend.use_bad_copy_registry(Arc::clone(&bad_copies));
         backend.use_fix_specs(Arc::clone(&fix_specs));
-        backend.use_candidate_deps(Arc::new(deps));
+        backend.use_candidate_deps(Arc::new(if deps.integrity_override.is_some() {
+            deps
+        } else {
+            deps.with_sound_audio()
+        }));
 
         CandidateRig {
             _dir: dir,
@@ -6914,6 +6982,7 @@ mod card13_candidate_tests {
             bad_copies,
             fix_specs,
             slskd_state,
+            settings,
             downloads_root,
         }
     }
@@ -7295,6 +7364,112 @@ mod card13_candidate_tests {
             .await;
         assert!(lidarr_res.is_err());
         assert!(!lidarr_corrupt.exists());
+    }
+
+    /// An ordinary download of a song two peers have, the faster one's file answered `first` by
+    /// the integrity check and the other's clean: the peer whose file was kept, whether the first
+    /// peer's file is refused for the song after, and how many files wait in slskd's folder.
+    async fn ordinary_download(first: IntegrityVerdict) -> (Option<String>, bool, usize) {
+        // A FLAC with next to nothing after its header has no length to Octo.
+        let song = |seed| {
+            let mut bytes = make_tagged_flac(180, seed, &[]);
+            bytes.resize(64 * 1024, 0);
+            bytes
+        };
+        let first_bytes = song(70);
+        let first_hash = hex::encode(sha2::Sha256::digest(&first_bytes));
+        let mut deps = CandidateCheckDeps::new();
+        deps.integrity_override = Some(Arc::new(move |path, stated| {
+            assert_eq!(stated, Some(180.0), "the file's own length is what it is held to");
+            let (first_hash, first) = (first_hash.clone(), first.clone());
+            async move {
+                if sha256_file(&path).await.unwrap_or_default() == first_hash {
+                    first
+                } else {
+                    IntegrityVerdict::Clean {
+                        decoded_seconds: 177.0,
+                        elapsed_ms: 15,
+                    }
+                }
+            }
+            .boxed()
+        }));
+        let filename = "Music\\Artist\\01 - Song.flac";
+        let peer = |username: &str, upload_speed, bytes| PeerSpec {
+            username: username.into(),
+            filename: filename.into(),
+            upload_speed,
+            bytes,
+            seconds: 180,
+        };
+        let rig = build_candidate_rig(
+            vec![
+                peer("peer-first", 3_000_000, first_bytes),
+                peer("peer-second", 1_000_000, song(71)),
+            ],
+            deps,
+        )
+        .await;
+        // Refusals are remembered only while downloads are verified.
+        let mut settings = (*rig.settings.current()).clone();
+        settings.soulseek.verify_downloads = true;
+        settings.soulseek.acoust_id_api_key = "off".into();
+        rig.settings.set(settings);
+
+        let (routing, mut download) = make_download("ext-plain", "Artist", "Song", "Album", 180, false, None);
+        let landed = rig
+            .backend
+            .download_via_soulseek(
+                &rig.base,
+                &routing,
+                &mut download,
+                &test_profile(),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("a copy is kept");
+        assert!(Path::new(&landed).exists());
+
+        let scope = SongScope::of_routing("soulseek", "ext-plain", &routing);
+        let refused = rig
+            .rejected
+            .is_denied_for_song(Some(&scope), Some("peer-first"), Some(filename));
+        let files = files_under(&rig.downloads_root.to_string_lossy())
+            .expect("listed")
+            .len();
+        (download.song.source_peer.clone(), refused, files)
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_download_with_damaged_audio_is_thrown_away_and_the_next_copy_taken() {
+        let damaged = IntegrityVerdict::Corrupt {
+            reason: "invalid residual".into(),
+            decode_errors: 3,
+            decoded_seconds: 95.0,
+        };
+        let (kept_from, refused, files) = ordinary_download(damaged).await;
+        assert_eq!(kept_from.as_deref(), Some("peer-second"));
+        assert!(refused, "the damaged file is not asked for again");
+        assert_eq!(files, 1, "only the kept file is left");
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_download_with_sound_audio_is_kept() {
+        let clean = IntegrityVerdict::Clean {
+            decoded_seconds: 177.0,
+            elapsed_ms: 15,
+        };
+        let (kept_from, refused, _) = ordinary_download(clean).await;
+        assert_eq!(kept_from.as_deref(), Some("peer-first"));
+        assert!(!refused);
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_download_whose_audio_could_not_be_checked_is_kept() {
+        let unknown = IntegrityVerdict::Inconclusive("audio integrity check timed out".into());
+        let (kept_from, refused, _) = ordinary_download(unknown).await;
+        assert_eq!(kept_from.as_deref(), Some("peer-first"));
+        assert!(!refused);
     }
 
     #[tokio::test]

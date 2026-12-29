@@ -299,6 +299,20 @@ impl CandidateCheckDeps {
         }
     }
 
+    /// For rigs whose files are only a header: every file's audio is sound.
+    #[cfg(test)]
+    pub(crate) fn with_sound_audio(mut self) -> Self {
+        self.integrity_override = Some(Arc::new(|_, _| {
+            Box::pin(async {
+                IntegrityVerdict::Clean {
+                    decoded_seconds: 0.0,
+                    elapsed_ms: 0,
+                }
+            })
+        }));
+        self
+    }
+
     pub async fn analyze_vocals(&self, path: &Path, duration_s: f64, lrc_text: Option<&str>) -> VocalVerdict {
         if let Some(cb) = &self.vocal_override {
             return cb(path.to_path_buf(), duration_s, lrc_text.map(str::to_string)).await;
@@ -311,6 +325,23 @@ impl CandidateCheckDeps {
             return cb(path.to_path_buf(), expected_duration_s).await;
         }
         while_child_reads(path, self.audio_integrity.check(path, expected_duration_s)).await
+    }
+
+    /// [`Self::check_integrity`] of a download nobody complained of: by the length the file
+    /// states, leaving out what may follow its end.
+    pub async fn check_download_integrity(
+        &self,
+        path: &Path,
+        stated_seconds: Option<f64>,
+    ) -> IntegrityVerdict {
+        if let Some(cb) = &self.integrity_override {
+            return cb(path.to_path_buf(), stated_seconds).await;
+        }
+        while_child_reads(
+            path,
+            self.audio_integrity.check_to_stated_end(path, stated_seconds),
+        )
+        .await
     }
 
     pub async fn raw_print(&self, path: &Path) -> Option<Vec<u32>> {
