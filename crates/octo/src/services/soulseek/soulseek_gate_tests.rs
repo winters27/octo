@@ -393,6 +393,9 @@ async fn gated_with(root: &Root, source: DownloadSource, peers: Vec<Peer>, optio
         preview_copies: Some(rig.copies.clone()),
     };
     let (service, backend) = SoulseekDownloadService::build(core, services, parts);
+    backend.use_candidate_deps(Arc::new(
+        crate::services::library::replacement_handoff::CandidateCheckDeps::new().with_sound_audio(),
+    ));
     Gated {
         walk: Walk {
             service,

@@ -498,6 +498,9 @@ async fn build_source_world(
         preview_copies: None,
     };
     let (base, backend) = SoulseekDownloadService::build(core, services, dl_parts);
+    backend.use_candidate_deps(Arc::new(
+        crate::services::library::replacement_handoff::CandidateCheckDeps::new().with_sound_audio(),
+    ));
     Guarded::new(
         SourceWorld {
             music,

@@ -1097,6 +1097,12 @@ genuine one: it is still the right song, and the download record notes what it w
 made from. The better-quality library action refuses a transcode as a replacement, and the
 Duplicates playlist never suggests one over a genuine lossless copy.
 
+Every Soulseek download is also decoded with ffmpeg to find damaged audio, such as a file that
+was cut short or broken on the way, whether or not downloads are verified by their sound. A
+damaged file is thrown away and the next copy is tried. The check normally stops about 3 seconds
+before the stated end, since some files that play well have harmless old bytes there. When it
+cannot run or takes longer than 15 seconds, the file is not refused for it.
+
 `ACOUSTID_SUBMIT` sends answers back. When someone Keeps a track from Review that AcoustID had
 never heard or was not sure of, Octo submits its fingerprint with the MusicBrainz recording it
 belongs to, so the next lookup of that recording is a confident one. It needs your connected
