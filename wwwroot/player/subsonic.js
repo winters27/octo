@@ -13,6 +13,7 @@
   const RADIO_FOLLOW_UP_PARAM = 'octoFollowUp';
   const RADIO_FOLLOW_UP_TIMEOUT_MS = 40000;
   const RADIO_FOLLOW_UP_CLAIMS = 2;
+  const PING_TIMEOUT_MS = 10000;
 
   function radioSongKey(song) {
     const title = String(song?.title || '').trim().toLowerCase();
@@ -690,7 +691,8 @@
       resolveStream,
       getCodecCaps: () => ({ ...caps }),
 
-      ping: () => call('ping'),
+      // The boot check waits for this one, so a silent server has to end in an error the page can show.
+      ping: () => call('ping', {}, null, { timeoutMs: PING_TIMEOUT_MS }),
       getScanStatus: (opts = {}) =>
         call('getScanStatus', {}, null, opts).then(e => {
           const s = e.scanStatus;

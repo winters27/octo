@@ -166,6 +166,24 @@ test('a timeout aborts the fetch and throws timedOut; a caller abort throws abor
   await assert.rejects(cancelled, err => err.aborted === true);
 });
 
+test('ping gives up when the server never answers, so the boot check can end', async () => {
+  const pending = [];
+  const timers = {
+    setTimeout: (fn, ms) => { pending.push({ fn, ms }); return pending.length; },
+    clearTimeout: id => { if (pending[id - 1]) pending[id - 1].fn = null; },
+  };
+  const hang = (url, init) => new Promise((resolve, reject) => {
+    init.signal?.addEventListener('abort', () => reject(new Error('aborted by signal')));
+  });
+  const client = signedClient(hang, { timers });
+  const check = client.ping();
+  assert.equal(pending.length, 1, 'ping starts a timer');
+  assert.equal(pending[0].ms, 10000);
+  pending[0].fn();
+  await assert.rejects(check, err => err.timedOut === true && err.code === 0);
+  assert.equal(client.isSignedIn(), true, 'a slow server does not sign the listener out');
+});
+
 test('an error carries the server octoCode and octoPart next to its words', async () => {
   const client = signedClient(async () => ({
     ok: true,
