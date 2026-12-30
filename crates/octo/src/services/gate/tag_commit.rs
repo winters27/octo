@@ -2,7 +2,7 @@
 //! fits, records a durable intent first, backs up what it will overwrite, and reports the change
 //! to the library through the door before it answers.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -130,6 +130,10 @@ pub enum CommitError {
     NoMusicSpace,
     #[error("{}", words::NOT_SAFE)]
     NotSafe(String),
+    #[error("Octo kept the original song but couldn't save its tags.")]
+    OriginalKept,
+    #[error("Octo couldn't confirm the song in the library.")]
+    SongUnconfirmed,
     #[error("{}", words::PLAYING)]
     Playing,
     #[error("{}", words::TOO_LARGE)]
@@ -423,17 +427,6 @@ impl Drop for Working {
     }
 }
 
-/// Finishes or undoes every intent a crash left on `path`, the step [`recover`] takes for it,
-/// before a new write of `path`. The caller holds `path`.
-fn recover_path(passes: &PassSet, env: &TagCommitEnv, path: &Path) -> Result<(), CommitError> {
-    for (key, intent) in env.journal.open_intents()? {
-        if intent.path == path {
-            recover_one(passes, env, key, &intent)?;
-        }
-    }
-    Ok(())
-}
-
 /// Commits one tag edit to the file at `path` through `passes`.
 pub fn commit_tags(
     passes: &PassSet,
@@ -442,8 +435,17 @@ pub fn commit_tags(
     apply: &mut dyn FnMut(&mut TagFile) -> Result<(), TagError>,
 ) -> Result<Committed, CommitError> {
     let env = env_of(passes)?;
-    let lstat = gated_fs::lstat(passes, path)?;
-    let path = if lstat.is_symlink() {
+    // A previous rename may have taken the name away. Give its intent a chance to restore it.
+    let is_link = match gated_fs::lstat(passes, path) {
+        Ok(stat) => stat.is_symlink(),
+        Err(err) if err.is_not_found() && passes.roots().target_of(path).is_some() => false,
+        Err(err) => return Err(err.into()),
+    };
+    let path = if is_link {
+        // A link that appeared in place of an interrupted edit is not permission to edit
+        // its target. Resolve ordinary member links only once the name itself is clear.
+        let _working = Working::hold(path);
+        recover_path(passes, &env, path, None)?;
         // A member or pool link: the file it names is edited, the link stays.
         let target = gated_fs::read_link(passes, path)?;
         let target = if target.is_absolute() {
@@ -451,7 +453,9 @@ pub fn commit_tags(
         } else {
             path.parent().unwrap_or(Path::new("/")).join(target)
         };
-        if gated_fs::stat(passes, &target).is_err() {
+        if let Err(err) = gated_fs::stat(passes, &target)
+            && !(err.is_not_found() && passes.roots().target_of(&target).is_some())
+        {
             return Err(CommitError::OutsideLink);
         }
         target
@@ -464,13 +468,16 @@ pub fn commit_tags(
     // One commit of a file at a time; an intent a crash left on it is settled before the new
     // write reads the file.
     let _working = Working::hold(&path);
-    recover_path(passes, &env, &path)?;
-    let mut before = gated_fs::stat(passes, &path)?;
+    recover_path(passes, &env, &path, None)?;
+    if gated_fs::lstat(passes, &path)?.is_symlink() {
+        return Err(CommitError::OutsideLink);
+    }
+    let mut reader = gated_fs::open_read(passes, &path)?;
+    let mut before = FileStat::from_metadata(Some(&reader.metadata()?));
     let id = file_id(&mut before, &path)?;
     if before.size > MAX_SIZE {
         return Err(CommitError::TooLarge);
     }
-    let mut reader = gated_fs::open_read(passes, &path)?;
     let mut probe = TagFile::open_handle(&path, &mut reader)?;
     let format = probe.format();
     if format == Format::Other {
@@ -488,7 +495,7 @@ pub fn commit_tags(
     if matches!(format, Format::Flac | Format::Mpeg) {
         drop(probe);
         if let Some(done) = tier_region(passes, &env, run, &path, &before, format, &mut reader, apply)? {
-            return finish(&env, passes, &path, &listed, &before, done);
+            return finish(&env, run, &path, &listed, &before, done);
         }
         reader.seek(SeekFrom::Start(0))?;
         probe = TagFile::open_handle(&path, &mut reader)?;
@@ -507,35 +514,59 @@ pub fn commit_tags(
         env.journal
             .temp_name(run, id.ino, EDIT_SEQ.fetch_add(1, Ordering::Relaxed)),
     );
-    // The copy's intent is on disk before the copy is, so a stop anywhere from here on leaves
-    // start-up recovery a copy to remove. Every way out ends it through `end_copy`.
-    let staged = env
-        .journal
-        .begin_copy(&intent(Tier::Rename, run, &path, &before, Some(&temp), &[], &[]))?;
-    let result = copy_tiers(passes, &env, run, &path, &before, &temp, listed, format, apply);
-    end_copy(passes, &env, staged, &temp);
+    // Once Rename records the verified copy it takes over cleanup: after a failed rename
+    // that copy may be the only song left.
+    let planned = intent(Tier::Rename, run, &path, &before, Some(&temp), &[], &[]);
+    if !own_copy(&planned) {
+        return Err(CommitError::SongUnconfirmed);
+    }
+    let mut staged = Some(env.journal.begin_copy(&planned)?);
+    let result = copy_tiers(
+        passes,
+        &env,
+        &planned,
+        &mut staged,
+        &before,
+        listed,
+        format,
+        apply,
+    );
+    if let Some(key) = staged
+        && !result.as_ref().is_err_and(stops_the_pass)
+    {
+        end_copy(passes, &env, key, &temp);
+    }
     let (done, links) = result?;
-    finish(&env, passes, &path, &links, &before, done)
+    finish(&env, run, &path, &links, &before, done)
 }
 
 /// The full-copy tiers: a copy beside the file, saved and verified, decides between tiers Runs,
-/// Rename and InPlace. The caller has begun the copy's intent and ends it after this returns,
-/// whatever it returns. Answers how the commit ended and the links the library is told of: the
+/// Rename and InPlace. Answers how the commit ended and the links the library is told of: the
 /// door's list as it is for a write that keeps the file, the links that still hold the file once
 /// the choice between Rename and InPlace read them.
 #[allow(clippy::too_many_arguments)]
 fn copy_tiers(
     passes: &PassSet,
     env: &TagCommitEnv,
-    run: &str,
-    path: &Path,
+    planned: &TagIntent,
+    staged: &mut Option<u64>,
     before: &FileStat,
-    temp: &Path,
     listed: Vec<PathBuf>,
     format: Format,
     apply: &mut dyn FnMut(&mut TagFile) -> Result<(), TagError>,
 ) -> Result<(Committed, Vec<PathBuf>), CommitError> {
-    let (mut copy, _kind) = gated_fs::copy_for_edit(passes, path, temp)?;
+    let run = &planned.run;
+    let path = &planned.path;
+    let temp = planned.temp.as_deref().expect("the staged copy");
+    let (mut copy, _kind) = match gated_fs::copy_for_edit(passes, path, temp) {
+        Ok(copy) => copy,
+        Err(err) if err.is_already_exists() => {
+            // Creation is exclusive. An existing name is not our file to remove.
+            env.journal.done(staged.take().expect("the copy's intent"))?;
+            return Err(err.into());
+        }
+        Err(err) => return Err(err.into()),
+    };
     copy.seek(SeekFrom::Start(0))?;
     let mut tags = TagFile::open_handle(path, &mut copy)?;
     apply(&mut tags)?;
@@ -547,6 +578,7 @@ fn copy_tiers(
     env.check
         .same_audio(&mut original, &mut copy, path)
         .map_err(CommitError::NotSafe)?;
+    drop(original);
     let copy = copy.into_music_file();
     let runs = same_length_runs(passes, path, temp, format)?;
     if matches!(runs.as_deref(), Some([])) {
@@ -565,7 +597,7 @@ fn copy_tiers(
         ));
     }
     let done = match gated_fs::match_owner_and_mode(passes, &copy, before) {
-        Ok(()) => tier_rename(passes, env, run, path, before, temp, &links, copy)?,
+        Ok(()) => return tier_rename(passes, env, planned.clone(), staged, links, copy),
         Err(error) if error.is_refused() => {
             let unwritten = Unwritten::open(passes, env, path).map_err(owner_kept_if_refused)?;
             let done = tier_in_place(passes, run, path, before, temp, copy, unwritten)?;
@@ -604,19 +636,23 @@ fn end_copy(passes: &PassSet, env: &TagCommitEnv, key: u64, temp: &Path) {
     }
 }
 
-/// Removes an intent's staged copy, and only a copy: a file Octo named `.octo-edit-*` in the
-/// edited file's own folder. A journal row that names anything else removes nothing. A copy
-/// that is already gone is fine; a copy that cannot be removed is an error, so the intent stays
-/// open for the next recovery.
-fn remove_own_copy(passes: &PassSet, intent: &TagIntent) -> Result<(), CommitError> {
+/// Only a distinct sibling named `.octo-edit-*` can be the staged copy.
+fn own_copy(intent: &TagIntent) -> bool {
     let Some(temp) = &intent.temp else {
-        return Ok(());
+        return false;
     };
     let own_name = temp
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.starts_with(".octo-edit-"));
-    if !own_name || temp.parent() != intent.path.parent() {
+    own_name && temp != &intent.path && temp.parent() == intent.path.parent()
+}
+
+fn remove_own_copy(passes: &PassSet, intent: &TagIntent) -> Result<(), CommitError> {
+    let Some(temp) = &intent.temp else {
+        return Ok(());
+    };
+    if !own_copy(intent) {
         warn!(
             "Octo left {} alone: it is not one of its edit copies",
             temp.display()
@@ -766,7 +802,7 @@ pub(super) fn file_id(before: &mut FileStat, path: &Path) -> Result<FileId, Comm
 
 fn finish(
     env: &TagCommitEnv,
-    _passes: &PassSet,
+    run: &str,
     path: &Path,
     links: &[PathBuf],
     before: &FileStat,
@@ -778,7 +814,12 @@ fn finish(
     if let Some(door) = &env.door {
         let mut paths = vec![path.to_path_buf()];
         paths.extend(links.iter().cloned());
-        if let Err(error) = door.retagged(&paths, before) {
+        let result = if done == Committed::Written(Tier::Rename) {
+            door.retagged_for_run(run, &paths, before)
+        } else {
+            door.retagged(&paths, before)
+        };
+        if let Err(error) = result {
             warn!(
                 "Octo saved the tags of {}, and the library takes the change at its next scan: {error}",
                 path.display()
@@ -960,52 +1001,115 @@ fn tier_runs(
     Ok(Committed::Written(Tier::Runs))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn tier_rename(
     passes: &PassSet,
     env: &TagCommitEnv,
-    run: &str,
-    path: &Path,
-    before: &FileStat,
-    temp: &Path,
-    links: &[PathBuf],
+    mut planned: TagIntent,
+    staged: &mut Option<u64>,
+    links: Vec<PathBuf>,
     copy: MusicFile,
-) -> Result<Committed, CommitError> {
+) -> Result<(Committed, Vec<PathBuf>), CommitError> {
     let after = copy.sync_and_stat()?;
     drop(copy);
-    let mut planned = intent(Tier::Rename, run, path, before, Some(temp), links, &[]);
+    if after.is_empty() || (cfg!(unix) && after.id.is_none()) {
+        return Err(CommitError::NotSafe("could not stat the edit copy".into()));
+    }
+    planned.links = links;
     planned.temp_dev = after.id.map(|id| id.dev);
     planned.temp_ino = after.id.map(|id| id.ino);
     let key = env.journal.begin(&planned)?;
-    if let Some(door) = &env.door {
-        door.mark(path, &after);
-    }
-    gated_fs::rename(passes, temp, path)?;
-    env.journal.step(key, Step::Renamed)?;
-    repoint_links(passes, path, links)?;
-    sync_parents(passes, path, links);
-    env.journal.done(key)?;
-    Ok(Committed::Written(Tier::Rename))
-}
-
-fn repoint_links(passes: &PassSet, path: &Path, links: &[PathBuf]) -> Result<(), CommitError> {
-    for link in links {
-        let mut staged = link.as_os_str().to_os_string();
-        staged.push(".octo-edit-link");
-        let staged = PathBuf::from(staged);
-        let _ = gated_fs::remove_file(passes, &staged);
-        gated_fs::hard_link(passes, path, &staged)?;
-        gated_fs::rename(passes, &staged, link)?;
-    }
-    Ok(())
-}
-
-fn sync_parents(passes: &PassSet, path: &Path, links: &[PathBuf]) {
-    for p in std::iter::once(path).chain(links.iter().map(PathBuf::as_path)) {
-        if let Some(parent) = p.parent() {
-            let _ = gated_fs::sync_dir(passes, parent);
+    let copy_key = staged.take().expect("the copy's intent");
+    let landed = publish(passes, env, key, &planned, &after).map_err(|error| {
+        warn_unsettled(&planned, &error);
+        if stops_the_pass(&error) || matches!(error, CommitError::OriginalKept) {
+            error
+        } else {
+            CommitError::SongUnconfirmed
+        }
+    })?;
+    // A stop between the two must leave the record with the ids. A refused edit with the
+    // original intact leaves its Begun tier for recovery, as for an interrupted edit.
+    if let Err(err) = env.journal.done(copy_key) {
+        warn_unsettled(&planned, &CommitError::Io(err));
+        if landed.is_some() {
+            return Err(CommitError::SongUnconfirmed);
         }
     }
+    let links = landed.ok_or(CommitError::OriginalKept)?;
+    env.journal.done(key).map_err(|err| {
+        warn_unsettled(&planned, &CommitError::Io(err));
+        CommitError::SongUnconfirmed
+    })?;
+    Ok((Committed::Written(Tier::Rename), links))
+}
+
+fn publish(
+    passes: &PassSet,
+    env: &TagCommitEnv,
+    key: u64,
+    planned: &TagIntent,
+    after: &FileStat,
+) -> Result<Option<Vec<PathBuf>>, CommitError> {
+    let path = &planned.path;
+    let temp = planned.temp.as_deref().expect("the staged copy");
+    if cfg!(unix)
+        && !gated_fs::open_regular(passes, temp)?
+            .is_some_and(|(_, stat)| edited(planned, &stat, Some(after.size)))
+    {
+        return Err(CommitError::SongUnconfirmed);
+    }
+    if let Some(door) = &env.door {
+        door.mark(path, after);
+    }
+    match gated_fs::rename(passes, temp, path) {
+        Ok(_) => {
+            let links = finish_rename(passes, env, key, planned, false)?;
+            sync_parents(passes, path, &links)?;
+            Ok(Some(links))
+        }
+        Err(err) => {
+            warn!(
+                "Octo could not rename {} onto {}: {err}",
+                temp.display(),
+                path.display()
+            );
+            let error = CommitError::Gate(err);
+            if stops_the_pass(&error) {
+                return Err(error);
+            }
+            reconcile_rename(passes, env, key, planned, Some(after.size))
+        }
+    }
+}
+
+fn warn_unsettled(intent: &TagIntent, error: &CommitError) {
+    if let Some(temp) = &intent.temp {
+        warn!(
+            "Octo could not finish editing {}. Check the song and its edit copy at {} before removing either: {error}",
+            intent.path.display(),
+            temp.display()
+        );
+    }
+}
+
+/// Directory sync is best effort on disks that refuse it. Only the song's own parent decides
+/// whether it is safe to drop a second name for the new file.
+fn sync_parents(passes: &PassSet, path: &Path, links: &[PathBuf]) -> Result<bool, CommitError> {
+    let mut synced = false;
+    for p in std::iter::once(path).chain(links.iter().map(PathBuf::as_path)) {
+        if let Some(parent) = p.parent() {
+            match gated_fs::sync_dir(passes, parent) {
+                Ok(()) => synced |= Some(parent) == path.parent(),
+                Err(err) => {
+                    let error = CommitError::Gate(err);
+                    if stops_the_pass(&error) {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+    Ok(synced)
 }
 
 fn tier_in_place(
@@ -1056,52 +1160,93 @@ fn tier_in_place(
     Ok(Committed::Written(Tier::InPlace))
 }
 
-/// Start-up recovery: every intent left by a crash is finished or undone before any new write.
-/// A Rename past its rename finishes forward; a Rename before it drops the copy; the in-place
-/// tiers put their backups back, unless the file changed since. An intent with a path whose root
-/// has no pass in `passes` is left open for a call with passes that reach it.
+/// Start-up recovery. A path whose roots lack a pass waits for a call that reaches them all.
 pub fn recover(passes: &PassSet, env: &TagCommitEnv) -> Result<Recovered, CommitError> {
     let mut done = Recovered::default();
-    // Paths whose later intents wait, because an earlier one on the path could not be settled.
-    let mut held: Vec<PathBuf> = Vec::new();
-    for (key, intent) in env.journal.open_intents()? {
-        if !reaches(passes, &intent) {
-            continue;
-        }
-        if held.contains(&intent.path) {
+    let mut seen = HashSet::new();
+    for (_, intent) in env.journal.open_intents()? {
+        if !reaches(passes, &intent) || !seen.insert(intent.path.clone()) {
             continue;
         }
         let _working = Working::hold(&intent.path);
-        // A commit of the same file may have settled this intent while this waited.
-        if !env.journal.open_intents()?.iter().any(|(open, _)| *open == key) {
-            continue;
-        }
-        match recover_one(passes, env, key, &intent) {
-            Ok(()) => done.settled += 1,
+        match recover_path(passes, env, &intent.path, Some(&mut done)) {
+            Ok(()) => {}
             Err(error) if stops_the_pass(&error) => return Err(error),
             Err(error) => {
                 warn!(
                     "Octo left an interrupted tag write of {} for the next start or the next edit of that file: {error}",
                     intent.path.display()
                 );
-                if !done.left.contains(&intent.path) {
-                    done.left.push(intent.path.clone());
-                }
-                // A staged copy that stays holds nothing back: the intents after it restore from
-                // their own backups, never from the copy.
-                if !is_copy_intent(&intent) {
-                    held.push(intent.path.clone());
-                }
+                done.left.push(intent.path);
             }
         }
     }
     Ok(done)
 }
 
+/// Reread under Working. The journal lists file records before library rows, not necessarily
+/// next to their tier. Settle the tiers in order before cleaning up any lone, possibly partial copy.
+fn recover_path(
+    passes: &PassSet,
+    env: &TagCommitEnv,
+    path: &Path,
+    mut startup: Option<&mut Recovered>,
+) -> Result<(), CommitError> {
+    let (mut copies, mut tiers): (VecDeque<_>, VecDeque<_>) = env
+        .journal
+        .open_intents()?
+        .into_iter()
+        .filter(|(_, intent)| intent.path == path)
+        .partition(|(_, intent)| is_copy_intent(intent));
+    for (_, intent) in tiers.iter().chain(&copies) {
+        if !reaches(passes, intent) {
+            if startup.is_some() {
+                return Ok(());
+            }
+            for name in intent_paths(intent) {
+                if let Some(target) = passes.roots().target_of(name)
+                    && passes.get(target).is_none()
+                {
+                    return Err(GatedFsError::NeedsGate(target).into());
+                }
+            }
+            return Err(CommitError::SongUnconfirmed);
+        }
+    }
+    while let Some((key, intent)) = tiers.pop_front().or_else(|| copies.pop_front()) {
+        recover_one(passes, env, key, &intent).inspect_err(|error| warn_unsettled(&intent, error))?;
+        // Close the weaker record first. A stop between the two must leave the recorded ids.
+        if intent.tier == Tier::Rename
+            && !is_copy_intent(&intent)
+            && let Some(at) = copies.iter().position(|(_, copy)| {
+                copy.run == intent.run
+                    && copy.temp == intent.temp
+                    && copy.dev == intent.dev
+                    && copy.ino == intent.ino
+                    && copy.size == intent.size
+            })
+        {
+            env.journal
+                .done(copies.remove(at).expect("the matching copy").0)?;
+            if let Some(done) = startup.as_deref_mut() {
+                done.settled += 1;
+            }
+        }
+        env.journal.done(key)?;
+        if let Some(done) = startup.as_deref_mut() {
+            done.settled += 1;
+        }
+    }
+    Ok(())
+}
+
 /// Whether an intent is a staged copy's own (begun by `commit_tags` before the copy exists): a
 /// Rename still at `Begun` with no copy id recorded. A tier's own Rename intent records the id.
 fn is_copy_intent(intent: &TagIntent) -> bool {
-    intent.tier == Tier::Rename && intent.step == Step::Begun && intent.temp_dev.is_none()
+    intent.tier == Tier::Rename
+        && intent.step == Step::Begun
+        && intent.temp_dev.is_none()
+        && intent.temp_ino.is_none()
 }
 
 /// What one recovery pass did: how many intents it settled, and each path it left open because
@@ -1122,7 +1267,7 @@ fn stops_the_pass(error: &CommitError) -> bool {
     }
 }
 
-/// Finishes or undoes one intent and removes it from the journal.
+/// Finishes or undoes one intent before the caller closes its records.
 fn recover_one(
     passes: &PassSet,
     env: &TagCommitEnv,
@@ -1130,18 +1275,14 @@ fn recover_one(
     intent: &TagIntent,
 ) -> Result<(), CommitError> {
     match (intent.tier, intent.step) {
-        (Tier::Rename, Step::Renamed) => finish_rename(passes, env, intent)?,
         (Tier::Rename, _) => {
-            // With the new file's id recorded, a rename that landed before its step was
-            // recorded is seen on the path and finished forward.
-            let landed = match new_id(intent) {
-                Some(id) => holds(passes, &intent.path, id)?,
-                None => false,
-            };
-            if landed {
-                finish_rename(passes, env, intent)?;
-            } else {
-                remove_own_copy(passes, intent)?;
+            if let Some(links) = reconcile_rename(passes, env, key, intent, None)?
+                && let Some(door) = &env.door
+            {
+                let mut paths = vec![intent.path.clone()];
+                paths.extend(links);
+                door.retagged_for_run(&intent.run, &paths, &FileStat::from_metadata(None))
+                    .map_err(CommitError::NotSafe)?;
             }
         }
         (Tier::Region | Tier::Runs, Step::BackedUp) => {
@@ -1184,7 +1325,6 @@ fn recover_one(
         }
         (_, _) => remove_own_copy(passes, intent)?,
     }
-    env.journal.done(key)?;
     Ok(())
 }
 
@@ -1274,40 +1414,326 @@ fn holds(passes: &PassSet, path: &Path, id: FileId) -> Result<bool, CommitError>
     }
 }
 
-/// Finishes a Rename whose rename landed: the links still on the old file move to the new one
-/// and the door re-reads every path, filing the commit under the intent's run. With the new
-/// file's id recorded, a path that holds something else by now is left as it is, and so is every
-/// link when the edited path does.
-fn finish_rename(passes: &PassSet, env: &TagCommitEnv, intent: &TagIntent) -> Result<(), CommitError> {
-    let links: Vec<PathBuf> = match new_id(intent) {
-        None => intent.links.clone(),
-        Some(id) => {
-            if !holds(passes, &intent.path, id)? {
-                return Ok(());
+fn original(intent: &TagIntent, stat: &FileStat) -> bool {
+    original_inode(intent, stat) && stat.size == intent.size
+}
+
+fn original_inode(intent: &TagIntent, stat: &FileStat) -> bool {
+    stat.id
+        == Some(FileId {
+            dev: intent.dev,
+            ino: intent.ino,
+        })
+}
+
+fn edited(intent: &TagIntent, stat: &FileStat, size: Option<u64>) -> bool {
+    stat.id.is_some() && stat.id == new_id(intent) && size.is_none_or(|len| len == stat.size)
+}
+
+/// A CIFS client can assign inode numbers itself. Those numbers cannot identify an interrupted
+/// edit after a remount, even when one happens to match.
+fn unstable_inodes(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo")
+        && let Some(mount) =
+            octo_store::mount_of(&octo_store::parse_mountinfo(&text), &path.to_string_lossy())
+        && matches!(mount.fstype.as_str(), "cifs" | "smb3")
+    {
+        return !mount.options.split(',').any(|option| option == "serverino");
+    }
+    let _ = path;
+    false
+}
+
+/// The journal has no length for the new file. Read it as the song, not as an extensionless
+/// edit copy, before restoring it or relying on an inode across a device change.
+fn reparse(path: &Path, file: &mut std::fs::File) -> Result<(), CommitError> {
+    if TagFile::open_handle(path, file)?.format() == Format::Other {
+        return Err(CommitError::SongUnconfirmed);
+    }
+    file.rewind()?;
+    Ok(())
+}
+
+/// A replacing rename can take the old name away even on error. A fresh open, not the errno
+/// or a cached stat, decides what survived. Some answers the links to report for a landed edit;
+/// None settles an edit that did not land. Only a live write knows the verified length.
+fn reconcile_rename(
+    passes: &PassSet,
+    env: &TagCommitEnv,
+    key: u64,
+    recorded: &TagIntent,
+    mut size: Option<u64>,
+) -> Result<Option<Vec<PathBuf>>, CommitError> {
+    let replay = size.is_none();
+    let path = &recorded.path;
+    let mut intent = recorded.clone();
+    let inconsistent = recorded.temp_dev.is_some() != recorded.temp_ino.is_some()
+        || recorded.temp_dev.is_some_and(|dev| dev != recorded.dev)
+        || recorded.temp_ino == Some(recorded.ino);
+    if replay {
+        let parent = gated_fs::stat(passes, path.parent().ok_or(CommitError::SongUnconfirmed)?)?;
+        if inconsistent || unstable_inodes(path) {
+            // No reliable ids across this stop. Never act on a surviving file, but a
+            // refusal that already removed its copy need not block the next edit.
+            if let Some(temp) = &recorded.temp
+                && own_copy(recorded)
+                && parent.is_dir()
+                && gated_fs::open_regular(passes, temp)?.is_none()
+            {
+                warn!(
+                    "Octo left {} alone: the edit copy is gone and its file ids are uncertain",
+                    path.display()
+                );
+                return Ok(None);
             }
-            let old = FileId {
-                dev: intent.dev,
-                ino: intent.ino,
-            };
-            let mut on_old = Vec::new();
-            for link in &intent.links {
-                if holds(passes, link, old)? {
-                    on_old.push(link.clone());
+            return Err(CommitError::SongUnconfirmed);
+        }
+        if let Some(id) = parent.id {
+            intent.dev = id.dev;
+            intent.temp_dev = recorded.temp_dev.map(|_| id.dev);
+        }
+    } else if inconsistent {
+        return Err(CommitError::SongUnconfirmed);
+    }
+    let shifted = intent.dev != recorded.dev;
+    let verified = new_id(&intent).is_some();
+    let legacy = !verified && intent.step == Step::Renamed;
+    let temp = intent.temp.as_deref().filter(|_| own_copy(&intent));
+    let mut tried_move = false;
+    let mut tried_link = false;
+    loop {
+        let mut destination = gated_fs::open_regular(passes, path)?;
+        // The copy can be empty after a stop during creation. An InPlace write can also
+        // have finished and changed the length before its copy was removed. A Rename's
+        // own record, when present, always goes first.
+        if replay
+            && is_copy_intent(&intent)
+            && let Some((file, stat)) = &mut destination
+            && original_inode(&intent, stat)
+        {
+            if shifted || stat.size != intent.size {
+                reparse(path, file)?;
+            }
+            drop(destination);
+            if let Some(temp) = temp {
+                match gated_fs::lstat(passes, temp) {
+                    Ok(stat) if !stat.is_file() => return Err(CommitError::SongUnconfirmed),
+                    Err(err) if !err.is_not_found() => return Err(err.into()),
+                    _ => {}
                 }
             }
-            on_old
+            remove_own_copy(passes, &intent)?;
+            return Ok(None);
         }
-    };
-    repoint_links(passes, &intent.path, &links)?;
-    sync_parents(passes, &intent.path, &links);
-    if let Some(door) = &env.door {
-        let before = FileStat::from_metadata(None);
-        let mut paths = vec![intent.path.clone()];
-        paths.extend(intent.links.iter().cloned());
-        door.retagged_for_run(&intent.run, &paths, &before)
-            .map_err(CommitError::NotSafe)?;
+        if let Some((file, stat)) = &mut destination
+            && (edited(&intent, stat, size) || legacy)
+        {
+            if shifted {
+                if legacy {
+                    return Err(CommitError::SongUnconfirmed);
+                }
+                reparse(path, file)?;
+            }
+            drop(destination);
+            let links = finish_rename(passes, env, key, &intent, shifted)?;
+            let synced = sync_parents(passes, path, &links)?;
+            // A hard link may have landed even when the server reported an error.
+            // A reused name is never ours to unlink.
+            if let Some(temp) = temp
+                && let Some((file, stat)) = gated_fs::open_regular(passes, temp)?
+            {
+                drop(file);
+                if edited(&intent, &stat, size) {
+                    if !gated_fs::open_regular(passes, path)?
+                        .is_some_and(|(_, now)| edited(&intent, &now, Some(stat.size)))
+                    {
+                        return Err(CommitError::SongUnconfirmed);
+                    }
+                    if synced {
+                        gated_fs::remove_file(passes, temp)?;
+                    } else {
+                        warn!(
+                            "Octo saved {} but could not sync its folder, so it kept a second link at {}",
+                            path.display(),
+                            temp.display()
+                        );
+                    }
+                } else {
+                    warn!(
+                        "Octo finished editing {} and left a different file at {} alone",
+                        path.display(),
+                        temp.display()
+                    );
+                }
+            }
+            return Ok(Some(links));
+        }
+
+        let copy = match temp {
+            Some(temp) => gated_fs::open_regular(passes, temp)?,
+            None if verified => return Err(CommitError::SongUnconfirmed),
+            None => None,
+        };
+        let intact = destination
+            .as_ref()
+            .is_some_and(|(_, stat)| original(&intent, stat));
+        let Some((mut file, stat)) = copy else {
+            if !intact {
+                warn!("Octo could not find the edit of {} or its copy", path.display());
+                if !replay {
+                    return Err(CommitError::SongUnconfirmed);
+                }
+            }
+            return Ok(None);
+        };
+        let temp = temp.expect("an open copy has a name");
+        if verified && !edited(&intent, &stat, size) {
+            return Err(CommitError::SongUnconfirmed);
+        }
+        if let Some((mut song, _)) = destination {
+            if !intact || legacy {
+                return Err(CommitError::SongUnconfirmed);
+            }
+            if shifted {
+                reparse(path, &mut song)?;
+                if verified {
+                    reparse(path, &mut file)?;
+                    env.check
+                        .same_audio(&mut song, &mut file, path)
+                        .map_err(CommitError::NotSafe)?;
+                }
+            }
+            drop((song, file));
+            gated_fs::remove_file(passes, temp).map_err(|err| {
+                let error = CommitError::Gate(err);
+                if !replay && !stops_the_pass(&error) {
+                    CommitError::OriginalKept
+                } else {
+                    error
+                }
+            })?;
+            return Ok(None);
+        }
+        // A copy-only intent predates the save and may name a half-written file.
+        if !verified || tried_link {
+            return Err(CommitError::SongUnconfirmed);
+        }
+        if replay {
+            reparse(path, &mut file)?;
+            size = Some(stat.size);
+        }
+        drop(file);
+        if let Some(why) = passes.file_ops().kept(path) {
+            return Err(CommitError::Kept(why));
+        }
+        let moved = if !tried_move {
+            tried_move = true;
+            gated_fs::rename_noreplace(passes, temp, path)
+        } else {
+            tried_link = true;
+            gated_fs::hard_link(passes, temp, path).map(|_| ())
+        };
+        if let Err(err) = moved {
+            let error = CommitError::Gate(err);
+            if stops_the_pass(&error) {
+                return Err(error);
+            }
+            warn!(
+                "Octo could not restore {} from {}: {error}",
+                path.display(),
+                temp.display()
+            );
+        }
+        // Reopen after either answer, including AlreadyExists. An absent name still permits
+        // the one hard-link attempt, never another replacing rename.
     }
-    Ok(())
+}
+
+/// The rename landed. Repoint only links that still open on the original file. A link already
+/// moved before a stop still belongs in the door report.
+fn finish_rename(
+    passes: &PassSet,
+    env: &TagCommitEnv,
+    key: u64,
+    intent: &TagIntent,
+    shifted: bool,
+) -> Result<Vec<PathBuf>, CommitError> {
+    if intent.step != Step::Renamed {
+        env.journal.step(key, Step::Renamed)?;
+    }
+    let mut links = Vec::new();
+    for link in &intent.links {
+        let mut staged = link.as_os_str().to_os_string();
+        staged.push(".octo-edit-link");
+        let staged = PathBuf::from(staged);
+        let Some((mut file, stat)) = gated_fs::open_regular(passes, link)? else {
+            // A stop after the server took the old link away can leave just its staged
+            // replacement. An absent link with no such replacement stays absent.
+            if restore_link(passes, intent, &staged, link)? {
+                links.push(link.clone());
+            }
+            continue;
+        };
+        if edited(intent, &stat, None) {
+            links.push(link.clone());
+            continue;
+        }
+        if cfg!(unix) && !original(intent, &stat) {
+            continue;
+        }
+        if shifted {
+            reparse(&intent.path, &mut file)?;
+        }
+        drop(file);
+        match gated_fs::open_regular(passes, &staged)? {
+            Some((_, stat)) if !edited(intent, &stat, None) => return Err(CommitError::SongUnconfirmed),
+            Some(_) => {}
+            None => {
+                gated_fs::hard_link(passes, &intent.path, &staged)?;
+            }
+        }
+        if let Err(err) = gated_fs::rename(passes, &staged, link) {
+            let error = CommitError::Gate(err);
+            if stops_the_pass(&error) {
+                return Err(error);
+            }
+            let landed = match gated_fs::open_regular(passes, link)? {
+                Some((_, stat)) => edited(intent, &stat, None),
+                None => restore_link(passes, intent, &staged, link)?,
+            };
+            if !landed {
+                return Err(error);
+            }
+        }
+        links.push(link.clone());
+    }
+    Ok(links)
+}
+
+/// Restore only the staged link to this edit, without replacing a racing occupant.
+fn restore_link(
+    passes: &PassSet,
+    intent: &TagIntent,
+    staged: &Path,
+    link: &Path,
+) -> Result<bool, CommitError> {
+    if !gated_fs::open_regular(passes, staged)?.is_some_and(|(_, stat)| edited(intent, &stat, None)) {
+        return Ok(false);
+    }
+    if let Some(why) = passes.file_ops().kept(link) {
+        return Err(CommitError::Kept(why));
+    }
+    if let Err(err) = gated_fs::rename_noreplace(passes, staged, link) {
+        let error = CommitError::Gate(err);
+        if stops_the_pass(&error) {
+            return Err(error);
+        }
+    }
+    if !gated_fs::open_regular(passes, link)?.is_some_and(|(_, stat)| edited(intent, &stat, None)) {
+        return Err(CommitError::SongUnconfirmed);
+    }
+    Ok(true)
 }
 
 fn intent(

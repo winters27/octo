@@ -17,7 +17,7 @@ use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 
 use super::file_lock::{FileLocks, StreamRegistry};
-use super::gated_fs::{PassSet, WriteHooks};
+use super::gated_fs::{FileOps, GateAccess, OpError, OpPath, OsErrno, PassSet, RealFileOps, WriteHooks};
 use super::music_file_tests::{Recorder, passes_with};
 use super::tag_commit::{
     CommitError, Committed, CopyCheck, ReadSeek, RealFreeSpace, TagCommitEnv, commit_tags, with_save_guard,
@@ -258,8 +258,13 @@ fn a_stop_before_a_full_save_refuses_it_even_with_room() {
     );
 }
 
-#[test]
-fn an_armed_item_is_written_through_its_row_with_its_temp_copy_named_by_pk() {
+fn queued_item() -> (
+    tempfile::TempDir,
+    tokio::runtime::Runtime,
+    Store,
+    Arc<EditJournal>,
+    i64,
+) {
     let tmp = tempdir().expect("tmp");
     let data = tmp.path().join("data");
     std::fs::create_dir_all(&data).expect("data");
@@ -298,6 +303,97 @@ fn an_armed_item_is_written_through_its_row_with_its_temp_copy_named_by_pk() {
         )
         .expect("journal"),
     );
+    (tmp, rt, store, journal, pk)
+}
+
+#[test]
+fn a_failed_worker_item_keeps_the_rename_ids_until_recovery_restores_the_song() {
+    unsettled_item_is_recovered(false);
+}
+
+#[test]
+fn a_stopped_worker_item_keeps_the_rename_ids_until_recovery_restores_the_song() {
+    unsettled_item_is_recovered(true);
+}
+
+fn unsettled_item_is_recovered(stopped: bool) {
+    use crate::services::manage::{io, ledger, worker};
+
+    struct Blocked;
+    impl FileOps for Blocked {
+        fn rename_at(&self, _: OpPath<'_>, to: OpPath<'_>) -> Result<(), OpError> {
+            RealFileOps.unlink_at(to)?;
+            Err(OpError::from_errno(OsErrno::NoEnt))
+        }
+        fn rename_noreplace_at(&self, _: OpPath<'_>, _: OpPath<'_>) -> Result<(), OpError> {
+            Err(OpError::from_errno(OsErrno::Acces))
+        }
+        fn link_at(&self, _: OpPath<'_>, _: OpPath<'_>) -> Result<(), OpError> {
+            Err(OpError::from_errno(OsErrno::Acces))
+        }
+    }
+
+    let (_tmp, rt, store, journal, pk) = queued_item();
+    let mut rig = rig(journal.clone());
+    rig.passes = rig.passes.with_file_ops(Arc::new(Blocked));
+    let path = rig.music.join("tight.flac");
+    std::fs::write(&path, flac_bytes(0, 8000)).expect("flac");
+    let error = {
+        let _armed = journal.arm("w-run-9", pk, false);
+        retitle(&rig.passes, &path, "w-run-9").expect_err("blocked rescue")
+    };
+    assert!(matches!(error, CommitError::SongUnconfirmed));
+    let end = io::commit_end(error, None, false, Default::default(), Default::default(), || {
+        None
+    })
+    .expect("not a retry")
+    .end()
+    .expect("item end");
+    assert!(matches!(end, ledger::ItemEnd::Failed { .. }));
+    // Stop can end the item before its write answers.
+    let end = if stopped { ledger::ItemEnd::Cancelled } else { end };
+    rt.block_on(store.write(move |ctx| {
+        worker::close_items(ctx, &[(pk, end)], 2)?;
+        Ok(())
+    }))
+    .expect("end the item");
+    assert!(!path.exists());
+    assert_eq!(journal.open_intents().expect("intents").len(), 2);
+    rig.passes = rig.passes.with_file_ops(Arc::new(RealFileOps));
+    let env = rig
+        .passes
+        .write_hooks()
+        .and_then(|h| h.tags.clone())
+        .expect("env");
+    assert_eq!(
+        super::tag_commit::recover(&rig.passes, &env)
+            .expect("recover")
+            .settled,
+        2
+    );
+    assert_eq!(
+        TagFile::open(&path).expect("restored").title().as_deref(),
+        Some("A new and much longer title than before")
+    );
+    assert!(journal.open_intents().expect("intents").is_empty());
+    let state = rt
+        .block_on(store.read(move |conn| {
+            assert!(ledger::intent_items(conn)?.is_empty());
+            Ok(ledger::item(conn, pk)?.expect("item").state)
+        }))
+        .expect("read item");
+    let ended = if stopped {
+        ledger::file_state::CANCELLED
+    } else {
+        ledger::file_state::FAILED
+    };
+    assert_eq!(state, ended);
+}
+
+#[test]
+fn an_armed_item_is_written_through_its_row_with_its_temp_copy_named_by_pk() {
+    let (tmp, rt, store, journal, pk) = queued_item();
+    let data = tmp.path().join("data");
     let rig = rig(journal.clone() as Arc<dyn TagJournal>);
     let tight = rig.music.join("tight.flac");
     std::fs::write(&tight, flac_bytes(0, 8000)).expect("flac");

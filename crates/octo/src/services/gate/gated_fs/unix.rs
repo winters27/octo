@@ -285,6 +285,10 @@ pub(super) fn open_at(path: OpPath<'_>, mode: OpenMode) -> Result<fs::File, OpEr
         // Intermediate parent symlinks are refused by `resolve_parent_dir`; read-only opens allow
         // following a final symlink (for example, member links to the pool).
         OpenMode::Read => (OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()),
+        OpenMode::ReadNoFollow => (
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        ),
         OpenMode::ReadWrite => (OFlags::RDWR | OFlags::CLOEXEC | nofollow_mut, Mode::empty()),
         OpenMode::CreateTrunc => (
             OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC | nofollow_mut,

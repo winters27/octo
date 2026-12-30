@@ -221,6 +221,20 @@ fn purge_drops_finished_runs_older_than_the_cutoff_with_their_files() {
 }
 
 #[test]
+fn purge_keeps_a_failed_edits_run_until_recovery_closes_its_record() {
+    let (conn, keys) = conn_with_run("r1");
+    conn.execute(
+        "UPDATE edit_file SET state = 'failed', intent = '{}' WHERE pk = ?1",
+        [keys[3]],
+    )
+    .expect("an open record");
+    run_store::set_state(&conn, "r1", RunState::Done, 2_000).expect("done");
+    assert_eq!(run_store::purge_older_than(&conn, 2_001).expect("purge"), 0);
+    super::edit_journal::EditJournal::finish_in(&conn, keys[3]).expect("settled");
+    assert_eq!(run_store::purge_older_than(&conn, 2_001).expect("purge"), 1);
+}
+
+#[test]
 fn purge_keeps_a_remove_run_whose_file_is_still_in_the_trash() {
     let (conn, _) = conn_with_run("r1");
     conn.execute_batch(

@@ -71,11 +71,21 @@ fn failed(message: &str, kind: &'static str) -> ItemEnd {
     }
 }
 
-/// Closes the items of a batch inside its commit: their end, and their journal record.
-fn close_items(conn: &Connection, ends: &[(i64, ItemEnd)], now_ms: i64) -> rusqlite::Result<()> {
+/// Records the items' ends. A Rename that failed or was stopped can still need its copy's ids
+/// for recovery.
+pub(crate) fn close_items(conn: &Connection, ends: &[(i64, ItemEnd)], now_ms: i64) -> rusqlite::Result<()> {
     for (pk, end) in ends {
         ledger::finish_item(conn, *pk, end, now_ms)?;
-        EditJournal::finish_in(conn, *pk)?;
+        if matches!(end, ItemEnd::Done { .. }) {
+            EditJournal::finish_in(conn, *pk)?;
+        } else {
+            // A rolled-back in-place write can still have a batch hold. Close it before
+            // settle_one drops its backups, but leave an interrupted Rename to the funnel.
+            conn.execute(
+                "UPDATE edit_file SET intent = NULL WHERE pk = ?1 AND tier IS NOT 'rename'",
+                [*pk],
+            )?;
+        }
     }
     Ok(())
 }
@@ -690,7 +700,7 @@ impl RunEngine {
         Some((remove::abs_of(&root, &rel), Some(Place { lib, root, rel })))
     }
 
-    /// Records how item `pk` ended, and closes its journal record if the write opened one.
+    /// Records how item `pk` ended, leaving an interrupted Rename for recovery.
     pub(super) async fn end_item(&self, pk: i64, end: ItemEnd) {
         let now = self.clock.now_ms();
         let ends = vec![(pk, end)];

@@ -552,6 +552,8 @@ pub struct DirEntryInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenMode {
     Read,
+    /// Inspect a file itself, never the song a member link names.
+    ReadNoFollow,
     ReadWrite,
     CreateTrunc,
     CreateNew,
@@ -2493,7 +2495,7 @@ pub enum CopyKind {
 
 /// Copies `from` to the new staged file `to` (its name starts with `.octo-edit-`), by reflink
 /// where the filesystem has it and otherwise by a 64 KiB streaming copy, and answers the copy
-/// open read-write.
+/// open read-write. The caller's copy intent covers cleanup of a partial copy on error.
 pub fn copy_for_edit<A: GateAccess + ?Sized>(
     access: &A,
     from: impl AsRef<Path>,
@@ -2523,12 +2525,10 @@ pub fn copy_for_edit<A: GateAccess + ?Sized>(
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    let _ = ops.unlink_at(to_loc.as_op_path());
                     return Err(to_loc.map_err("edit_copy", OpError::from_io(e)));
                 }
             };
             if let Err(e) = io::Write::write_all(&mut writer_ref, &buf[..n]) {
-                let _ = ops.unlink_at(to_loc.as_op_path());
                 return Err(to_loc.map_err("edit_copy", OpError::from_io(e)));
             }
         }
@@ -2589,6 +2589,18 @@ pub fn rename<A: GateAccess + ?Sized>(
         MadeKind::Moved { from_rel, is_dir },
         ops,
     ))
+}
+
+/// Moves a file only if the destination is free. No replacing fallback on unsupported disks.
+pub(super) fn rename_noreplace(access: &PassSet, from: &Path, to: &Path) -> Result<(), GatedFsError> {
+    let from = resolve_location(access, from)?;
+    let to = resolve_location(access, to)?;
+    access
+        .file_ops()
+        .rename_noreplace_at(from.as_op_path(), to.as_op_path())
+        .map_err(|err| map_two_path_err("rename_noreplace", &from, &to, err))?;
+    report_moved(access, &from, &to);
+    Ok(())
 }
 
 fn report_moved<A: GateAccess + ?Sized>(access: &A, from: &MadeLocation, to: &MadeLocation) {
@@ -3190,6 +3202,34 @@ pub fn link_count<A: GateAccess + ?Sized>(access: &A, path: impl AsRef<Path>) ->
         drop(file);
         Ok(1)
     }
+}
+
+/// A fresh read of a regular file, with the stat of the handle rather than a possibly cached
+/// directory entry. Only an absent name answers None.
+pub(super) fn open_regular(
+    access: &PassSet,
+    path: &Path,
+) -> Result<Option<(fs::File, FileStat)>, GatedFsError> {
+    let loc = resolve_location(access, path)?;
+    let file = match access
+        .file_ops()
+        .open_at(loc.as_op_path(), OpenMode::ReadNoFollow)
+    {
+        Ok(file) => file,
+        Err(err) if err.errno == OsErrno::NoEnt => return Ok(None),
+        Err(err) => return Err(loc.map_err("open_regular", err)),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|err| loc.map_err("open_regular", OpError::from_io(err)))?;
+    #[cfg(unix)]
+    let unlinked = std::os::unix::fs::MetadataExt::nlink(&meta) == 0;
+    #[cfg(not(unix))]
+    let unlinked = false;
+    if !meta.is_file() || meta.len() == 0 || unlinked {
+        return Err(loc.map_err("open_regular", OpError::from_errno(OsErrno::Inval)));
+    }
+    Ok(Some((file, FileStat::from_metadata(Some(&meta)))))
 }
 
 /// Opens `path` read-only through its pass's handle.

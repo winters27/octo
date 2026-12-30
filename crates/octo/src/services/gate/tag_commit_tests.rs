@@ -244,6 +244,505 @@ fn tier_choice_falls_to_rename_when_the_region_cannot_hold_the_edit() {
     );
 }
 
+#[cfg(unix)]
+mod rename_failure {
+    use super::*;
+    use crate::services::gate::gated_fs::{OpPath, OpenMode, RealFileOps};
+    use crate::services::gate::tag_journal::TagIntent;
+
+    const SONG: &[u8] = include_bytes!("../../../../../docs/rust-migration/fixtures/tags/input/input.m4a");
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fault {
+        Lost,
+        Landed,
+        Refused,
+        LinkOnly,
+        Blocked,
+        Occupied,
+        Uncertain,
+        Offline,
+        Cleanup,
+    }
+
+    struct RenameFault {
+        fault: Fault,
+        old: Mutex<Option<FileStat>>,
+        moves: AtomicU64,
+        links: AtomicU64,
+    }
+
+    impl FileOps for RenameFault {
+        fn rename_at(&self, from: OpPath<'_>, to: OpPath<'_>) -> Result<(), OpError> {
+            if to.display_path() != Path::new("song.m4a") {
+                return RealFileOps.rename_at(from, to);
+            }
+            let mut old = self.old.lock();
+            assert!(old.is_none(), "only one replacing rename");
+            *old = Some(RealFileOps.stat_at(to)?);
+            match self.fault {
+                Fault::Landed => RealFileOps.rename_at(from, to)?,
+                Fault::Refused => return Err(OpError::from_errno(OsErrno::Acces)),
+                _ => RealFileOps.unlink_at(to)?,
+            }
+            Err(OpError::from_errno(if self.fault == Fault::Offline {
+                OsErrno::Io
+            } else {
+                OsErrno::NoEnt
+            }))
+        }
+
+        fn stat_at(&self, path: OpPath<'_>) -> Result<FileStat, OpError> {
+            if path.display_path() == Path::new("song.m4a")
+                && let Some(old) = *self.old.lock()
+            {
+                return Ok(old);
+            }
+            RealFileOps.stat_at(path)
+        }
+
+        fn lstat_at(&self, path: OpPath<'_>) -> Result<FileStat, OpError> {
+            self.stat_at(path)
+        }
+
+        fn open_at(&self, path: OpPath<'_>, mode: OpenMode) -> Result<std::fs::File, OpError> {
+            if path.display_path() == Path::new("song.m4a")
+                && self.old.lock().is_some()
+                && self.fault == Fault::Uncertain
+            {
+                return Err(OpError::from_errno(OsErrno::Inval));
+            }
+            RealFileOps.open_at(path, mode)
+        }
+
+        fn rename_noreplace_at(&self, from: OpPath<'_>, to: OpPath<'_>) -> Result<(), OpError> {
+            self.moves.fetch_add(1, Ordering::SeqCst);
+            match self.fault {
+                Fault::Blocked => Err(OpError::from_errno(OsErrno::NotSup)),
+                Fault::LinkOnly | Fault::Cleanup => Err(OpError::from_errno(OsErrno::Exist)),
+                Fault::Occupied => {
+                    use std::io::Write;
+                    RealFileOps
+                        .open_at(to, OpenMode::CreateNew)?
+                        .write_all(b"another song")
+                        .expect("write");
+                    Err(OpError::from_errno(OsErrno::Exist))
+                }
+                _ => RealFileOps.rename_noreplace_at(from, to),
+            }
+        }
+
+        fn link_at(&self, from: OpPath<'_>, to: OpPath<'_>) -> Result<(), OpError> {
+            self.links.fetch_add(1, Ordering::SeqCst);
+            if self.fault == Fault::Blocked {
+                return Err(OpError::from_errno(OsErrno::Acces));
+            }
+            RealFileOps.link_at(from, to)?;
+            Err(OpError::from_errno(OsErrno::NoEnt))
+        }
+
+        fn unlink_at(&self, path: OpPath<'_>) -> Result<(), OpError> {
+            if self.fault == Fault::Cleanup {
+                return Err(OpError::from_errno(OsErrno::Acces));
+            }
+            RealFileOps.unlink_at(path)
+        }
+    }
+
+    fn failing(fault: Fault) -> (Rig, PathBuf, Arc<RenameFault>) {
+        let mut r = rig();
+        let path = r.music.join("song.m4a");
+        std::fs::write(&path, SONG).expect("seed");
+        let ops = Arc::new(RenameFault {
+            fault,
+            old: Mutex::default(),
+            moves: AtomicU64::default(),
+            links: AtomicU64::default(),
+        });
+        r.passes = r.passes.with_file_ops(ops.clone());
+        (r, path, ops)
+    }
+
+    fn replay(r: &Rig) -> Recovered {
+        let env = r.passes.write_hooks().and_then(|h| h.tags.clone()).expect("env");
+        recover(&r.passes, &env).expect("recover")
+    }
+
+    fn check_audio(path: &Path) {
+        let at = SONG.windows(4).position(|b| b == b"mdat").expect("media atom") - 4;
+        let len = u32::from_be_bytes(SONG[at..at + 4].try_into().expect("atom length")) as usize;
+        let bytes = std::fs::read(path).expect("song");
+        assert!(bytes.windows(len).any(|b| b == &SONG[at..at + len]));
+    }
+
+    #[test]
+    fn a_failed_replace_can_lose_the_name_or_land_despite_the_error() {
+        let long = "m".repeat(9000);
+        for (fault, moves, links) in [
+            (Fault::Lost, 1, 0),
+            (Fault::Landed, 0, 0),
+            (Fault::LinkOnly, 1, 1),
+        ] {
+            let (r, path, ops) = failing(fault);
+            assert_eq!(
+                title(&r, &path, &long).expect("saved"),
+                Committed::Written(Tier::Rename)
+            );
+            assert_eq!(ops.moves.load(Ordering::SeqCst), moves);
+            assert_eq!(ops.links.load(Ordering::SeqCst), links);
+            assert_eq!(
+                TagFile::open(&path).expect("tags").title().as_deref(),
+                Some(long.as_str())
+            );
+            check_audio(&path);
+            assert!(no_edit_copies(&r.music));
+            assert!(r.journal.open_intents().expect("intents").is_empty());
+            assert_eq!(*r.door.runs.lock(), ["run1"]);
+            assert_eq!(*r.door.retagged.lock(), [vec![path]]);
+        }
+    }
+
+    #[test]
+    fn a_disk_that_refuses_directory_sync_still_saves_by_rename() {
+        struct NoDirSync;
+        impl FileOps for NoDirSync {
+            fn sync_dir_at(&self, _: OpPath<'_>) -> Result<(), OpError> {
+                Err(OpError::from_errno(OsErrno::Inval))
+            }
+        }
+        let mut r = rig();
+        r.passes = r.passes.with_file_ops(Arc::new(NoDirSync));
+        let path = r.music.join("song.m4a");
+        std::fs::write(&path, SONG).expect("seed");
+        assert_eq!(
+            title(&r, &path, &"m".repeat(9000)).expect("saved"),
+            Committed::Written(Tier::Rename)
+        );
+        assert!(r.journal.open_intents().expect("intents").is_empty());
+        assert!(no_edit_copies(&r.music));
+        check_audio(&path);
+    }
+
+    #[test]
+    fn refusal_with_the_original_intact_drops_only_the_copy() {
+        let (r, path, ops) = failing(Fault::Refused);
+        assert!(matches!(
+            title(&r, &path, &"m".repeat(9000)),
+            Err(CommitError::OriginalKept)
+        ));
+        assert_eq!(std::fs::read(path).expect("song"), SONG);
+        assert_eq!(ops.moves.load(Ordering::SeqCst), 0);
+        assert!(no_edit_copies(&r.music));
+        assert_eq!(replay(&r).settled, 1);
+        assert!(r.door.retagged.lock().is_empty());
+    }
+
+    #[test]
+    fn a_conflict_or_uncertain_open_never_discards_the_survivor() {
+        for fault in [Fault::Occupied, Fault::Uncertain, Fault::Offline] {
+            let (r, path, ops) = failing(fault);
+            let error = title(&r, &path, &"m".repeat(9000)).expect_err("not confirmed");
+            if fault == Fault::Offline {
+                assert!(matches!(error, CommitError::Gate(_)));
+            } else {
+                assert!(matches!(error, CommitError::SongUnconfirmed));
+                assert_eq!(replay(&r).left, std::slice::from_ref(&path));
+                assert!(title(&r, &path, "not written").is_err());
+            }
+            if fault == Fault::Occupied {
+                assert_eq!(std::fs::read(path).expect("occupant"), b"another song");
+            } else {
+                assert_eq!(ops.moves.load(Ordering::SeqCst), 0);
+            }
+            assert_eq!(ops.links.load(Ordering::SeqCst), 0);
+            let rows = r.journal.open_intents().expect("intents");
+            assert_eq!(rows.len(), 2);
+            check_audio(rows[0].1.temp.as_ref().expect("copy"));
+            assert!(r.door.retagged.lock().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_blocked_rescue_recovers_at_start_or_before_the_next_edit() {
+        let long = "m".repeat(9000);
+        for startup in [true, false] {
+            let (mut r, path, ops) = failing(Fault::Blocked);
+            assert!(matches!(
+                title(&r, &path, &long),
+                Err(CommitError::SongUnconfirmed)
+            ));
+            assert_eq!(ops.moves.load(Ordering::SeqCst), 1);
+            assert_eq!(ops.links.load(Ordering::SeqCst), 1);
+            assert!(!path.exists());
+            assert_eq!(r.journal.open_intents().expect("intents").len(), 2);
+            r.passes = r.passes.with_file_ops(Arc::new(RealFileOps));
+            if startup {
+                assert_eq!(replay(&r).settled, 2);
+            } else {
+                assert_eq!(title(&r, &path, &long).expect("next edit"), Committed::Unchanged);
+            }
+            assert_eq!(replay(&r), Recovered::default());
+            assert_eq!(*r.door.runs.lock(), ["run1"]);
+            assert_eq!(
+                TagFile::open(&path).expect("tags").title().as_deref(),
+                Some(long.as_str())
+            );
+            check_audio(&path);
+            assert!(no_edit_copies(&r.music));
+        }
+    }
+
+    #[test]
+    fn a_failed_cleanup_keeps_the_renamed_step_and_replays_only_once() {
+        let (mut r, path, _) = failing(Fault::Cleanup);
+        assert!(matches!(
+            title(&r, &path, &"m".repeat(9000)),
+            Err(CommitError::SongUnconfirmed)
+        ));
+        let rows = r.journal.open_intents().expect("intents");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].1.step, Step::Renamed);
+        check_audio(&path);
+        check_audio(rows[1].1.temp.as_ref().expect("copy"));
+        assert!(r.door.retagged.lock().is_empty());
+        r.passes = r.passes.with_file_ops(Arc::new(RealFileOps));
+        assert_eq!(replay(&r).settled, 2);
+        assert_eq!(replay(&r), Recovered::default());
+        assert_eq!(*r.door.runs.lock(), ["run1"]);
+        assert!(no_edit_copies(&r.music));
+        check_audio(&path);
+    }
+
+    fn interrupted(r: &Rig) -> TagIntent {
+        let path = r.music.join("song.m4a");
+        let temp = r.music.join(".octo-edit-interrupted");
+        std::fs::write(&path, SONG).expect("song");
+        std::fs::write(&temp, SONG).expect("copy");
+        let (stat, id) = stat_and_id(&r.passes, &path);
+        let (_, new) = stat_and_id(&r.passes, &temp);
+        TagIntent {
+            tier: Tier::Rename,
+            step: Step::Begun,
+            run: "interrupted".into(),
+            path,
+            dev: id.dev,
+            ino: id.ino,
+            size: stat.size,
+            temp: Some(temp),
+            temp_dev: Some(new.dev),
+            temp_ino: Some(new.ino),
+            links: vec![],
+            runs: vec![],
+        }
+    }
+
+    #[test]
+    fn a_copy_only_record_allows_an_empty_copy_or_a_song_grown_in_place() {
+        for grown in [false, true] {
+            let r = rig();
+            let mut intent = interrupted(&r);
+            intent.temp_dev = None;
+            intent.temp_ino = None;
+            r.journal.begin_copy(&intent).expect("copy intent");
+            if grown {
+                FixtureCommitter
+                    .commit(&intent.path, &mut |file| {
+                        file.set_title(Some(&"m".repeat(9000)));
+                        Ok(())
+                    })
+                    .expect("in-place save");
+                let (stat, id) = stat_and_id(&r.passes, &intent.path);
+                assert_eq!(id.ino, intent.ino);
+                assert!(stat.size > intent.size);
+            } else {
+                std::fs::write(intent.temp.as_ref().expect("copy"), b"").expect("empty copy");
+            }
+            let before = std::fs::read(&intent.path).expect("song");
+            assert_eq!(replay(&r).settled, 1);
+            assert_eq!(std::fs::read(&intent.path).expect("song"), before);
+            assert!(no_edit_copies(&r.music));
+            assert!(r.journal.open_intents().expect("intents").is_empty());
+            title(&r, &intent.path, "another edit").expect("editable");
+        }
+    }
+
+    #[test]
+    fn unreliable_ids_hold_a_surviving_copy_but_not_a_missing_one() {
+        let r = rig();
+        let mut intent = interrupted(&r);
+        intent.temp_dev = None;
+        r.journal.begin(&intent).expect("incomplete ids");
+        assert_eq!(replay(&r).left, [intent.path.clone()]);
+        let temp = intent.temp.as_ref().expect("copy");
+        check_audio(temp);
+        std::fs::remove_file(temp).expect("gone");
+        assert_eq!(replay(&r).settled, 1);
+        assert!(r.journal.open_intents().expect("intents").is_empty());
+        assert!(r.door.retagged.lock().is_empty());
+        check_audio(&intent.path);
+    }
+
+    #[test]
+    fn a_disk_drop_during_copy_creation_leaves_the_partial_copy_tracked() {
+        struct Lost;
+        impl FileOps for Lost {
+            fn open_at(&self, path: OpPath<'_>, mode: OpenMode) -> Result<std::fs::File, OpError> {
+                let file = RealFileOps.open_at(path, mode)?;
+                if mode == OpenMode::CreateNewReadWrite {
+                    return Err(OpError::from_errno(OsErrno::Io));
+                }
+                Ok(file)
+            }
+        }
+        let mut r = rig();
+        let path = r.music.join("song.m4a");
+        std::fs::write(&path, SONG).expect("song");
+        r.passes = r.passes.with_file_ops(Arc::new(Lost));
+        assert!(matches!(title(&r, &path, "new"), Err(CommitError::Gate(_))));
+        assert_eq!(r.journal.open_intents().expect("intents").len(), 1);
+        assert!(!no_edit_copies(&r.music));
+        let pool = r.music.parent().expect("test folder").join("pool");
+        r.passes =
+            passes_with(&r.music, &pool, r.sink.clone()).with_write_hooks(r.passes.write_hooks().cloned());
+        assert_eq!(replay(&r).settled, 1);
+        assert!(no_edit_copies(&r.music));
+        check_audio(&path);
+    }
+
+    #[test]
+    fn a_lost_hard_link_is_restored_without_replacing_again_live_or_at_replay() {
+        struct LostLink {
+            blocked: bool,
+        }
+        impl FileOps for LostLink {
+            fn rename_at(&self, from: OpPath<'_>, to: OpPath<'_>) -> Result<(), OpError> {
+                if to.display_path() == Path::new("link.m4a") {
+                    RealFileOps.unlink_at(to)?;
+                    return Err(OpError::from_errno(OsErrno::NoEnt));
+                }
+                RealFileOps.rename_at(from, to)
+            }
+            fn rename_noreplace_at(&self, from: OpPath<'_>, to: OpPath<'_>) -> Result<(), OpError> {
+                if self.blocked {
+                    return Err(OpError::from_errno(OsErrno::Acces));
+                }
+                RealFileOps.rename_noreplace_at(from, to)
+            }
+        }
+        for blocked in [false, true] {
+            let mut r = rig();
+            let path = r.music.join("song.m4a");
+            let link = r.music.join("link.m4a");
+            std::fs::write(&path, SONG).expect("song");
+            std::fs::hard_link(&path, &link).expect("link");
+            r.door.links.lock().push(link.clone());
+            r.passes = r.passes.with_file_ops(Arc::new(LostLink { blocked }));
+            let result = title(&r, &path, &"m".repeat(9000));
+            if blocked {
+                assert!(matches!(result, Err(CommitError::SongUnconfirmed)));
+                assert!(!link.exists());
+                assert!(r.door.retagged.lock().is_empty());
+                r.passes = r.passes.with_file_ops(Arc::new(RealFileOps));
+                assert_eq!(replay(&r).settled, 2);
+            } else {
+                assert_eq!(result.expect("saved"), Committed::Written(Tier::Rename));
+            }
+            assert_eq!(stat_and_id(&r.passes, &link).1, stat_and_id(&r.passes, &path).1);
+            assert!(!r.music.join("link.m4a.octo-edit-link").exists());
+            assert!(r.journal.open_intents().expect("intents").is_empty());
+            assert_eq!(*r.door.retagged.lock(), [vec![path, link]]);
+        }
+    }
+
+    #[test]
+    fn a_device_change_accepts_the_same_inodes_and_finishes_the_links() {
+        for intact in [false, true] {
+            let r = rig();
+            let mut intent = interrupted(&r);
+            let link = r.music.join("link.m4a");
+            std::fs::hard_link(&intent.path, &link).expect("link");
+            intent.links.push(link.clone());
+            intent.dev ^= 1;
+            intent.temp_dev = Some(intent.dev);
+            let mut copy = intent.clone();
+            copy.links.clear();
+            copy.temp_dev = None;
+            copy.temp_ino = None;
+            r.journal.begin_copy(&copy).expect("copy intent");
+            r.journal.begin(&intent).expect("tier intent");
+            if !intact {
+                std::fs::remove_file(&intent.path).expect("lost name");
+            }
+            assert_eq!(replay(&r).settled, 2);
+            assert_eq!(replay(&r), Recovered::default());
+            let (_, now) = stat_and_id(&r.passes, &intent.path);
+            assert_eq!(stat_and_id(&r.passes, &link).1, now);
+            if intact {
+                assert_eq!(std::fs::read(&intent.path).expect("song"), SONG);
+                assert_eq!(now.ino, intent.ino);
+                assert!(r.door.retagged.lock().is_empty());
+            } else {
+                assert_eq!(Some(now.ino), intent.temp_ino);
+                assert_eq!(*r.door.runs.lock(), ["interrupted"]);
+                assert_eq!(*r.door.retagged.lock(), [vec![intent.path, link]]);
+            }
+            assert!(no_edit_copies(&r.music));
+        }
+    }
+
+    #[test]
+    fn a_reused_temp_name_is_neither_promoted_nor_removed() {
+        for landed in [false, true] {
+            let r = rig();
+            let mut intent = interrupted(&r);
+            intent.dev ^= 1;
+            intent.temp_dev = Some(intent.dev);
+            r.journal.begin(&intent).expect("tier intent");
+            let temp = intent.temp.as_ref().expect("copy");
+            std::fs::remove_file(&intent.path).expect("lost name");
+            if landed {
+                std::fs::rename(temp, &intent.path).expect("landed");
+            } else {
+                std::fs::rename(temp, r.data.join("elsewhere")).expect("moved");
+            }
+            std::fs::write(temp, SONG).expect("different file with identical bytes");
+            let recovered = replay(&r);
+            assert_eq!(intent.path.exists(), landed);
+            assert_eq!(recovered.left.is_empty(), landed);
+            assert_eq!(r.door.retagged.lock().len(), usize::from(landed));
+            check_audio(temp);
+        }
+    }
+
+    #[test]
+    fn only_a_verified_parseable_copy_can_restore_a_missing_name() {
+        for step in [Step::Begun, Step::Renamed] {
+            let r = rig();
+            let mut intent = interrupted(&r);
+            intent.step = step;
+            r.journal.begin(&intent).expect("tier intent");
+            std::fs::remove_file(&intent.path).expect("lost name");
+            let temp = intent.temp.as_ref().expect("copy");
+            std::fs::write(temp, b"partial").expect("torn");
+            assert_eq!(replay(&r).left, [intent.path.clone()]);
+            assert!(!intent.path.exists());
+            std::fs::write(temp, SONG).expect("whole");
+            assert_eq!(replay(&r).settled, 1);
+            check_audio(&intent.path);
+            assert_eq!(r.door.retagged.lock().len(), 1);
+        }
+        let r = rig();
+        let mut intent = interrupted(&r);
+        intent.temp_dev = None;
+        intent.temp_ino = None;
+        r.journal.begin_copy(&intent).expect("copy intent");
+        std::fs::remove_file(&intent.path).expect("lost name");
+        assert_eq!(replay(&r).left, [intent.path.clone()]);
+        assert!(!intent.path.exists());
+        check_audio(intent.temp.as_ref().expect("copy"));
+    }
+}
+
 #[test]
 fn a_stop_mid_staged_save_recovers_to_the_whole_old_file() {
     let r = rig();

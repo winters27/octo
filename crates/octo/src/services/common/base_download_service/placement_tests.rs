@@ -1409,8 +1409,9 @@ mod cover_keep {
 
         harness
             .service
-            .write_metadata_replacing(None, &staged, &mut cover_song(&server), Some(&original))
-            .await;
+            .write_metadata_replacing(None, &staged, &mut cover_song(&server), Some(&original), false)
+            .await
+            .expect("replacement tags written");
 
         assert_eq!(cover_of(&staged), Some(old_cover));
         assert_eq!(cover_line(&harness).0, "Kept your old copy's cover");
@@ -1854,4 +1855,202 @@ async fn base_download_service_places_cleanly_on_rclone_link_eio_without_epoch_b
         !before_pass.get(Target::MusicRoot).expect("pass").is_stale(),
         "live-mount rclone link EIO must not bump lease_epoch"
     );
+}
+
+#[cfg(unix)]
+mod download_tag_failure {
+    use std::io::Write;
+
+    use super::*;
+    use crate::services::common::music_folder::MusicFolder;
+    use crate::services::gate::RootSpawner;
+    use crate::services::gate::check::GateOptions;
+    use crate::services::gate::gated_fs::{FileOps, OpError, OpPath, OpenMode, OsErrno, RealFileOps};
+    use crate::services::gate::tag_commit::test_support::test_hooks;
+    use crate::services::gate::test_kit::ScriptedChecker;
+    use crate::services::local::LocalLibraryService;
+
+    const SONG: &[u8] = include_bytes!("../../../../../../docs/rust-migration/fixtures/tags/input/input.m4a");
+    const FOREIGN: &[u8] = b"a different file at the destination";
+
+    struct RefuseEdit {
+        foreign: bool,
+        attempted: Mutex<Option<PathBuf>>,
+    }
+
+    impl FileOps for RefuseEdit {
+        fn rename_at(&self, from: OpPath<'_>, to: OpPath<'_>) -> Result<(), OpError> {
+            if !from
+                .display_path()
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".octo-edit-"))
+            {
+                return RealFileOps.rename_at(from, to);
+            }
+            *self.attempted.lock() = Some(to.display_path().to_path_buf());
+            if self.foreign {
+                // Hold the old inode until the foreign file exists, so it cannot be reused.
+                let _old = RealFileOps.open_at(to, OpenMode::Read)?;
+                RealFileOps.unlink_at(to)?;
+                RealFileOps
+                    .open_at(to, OpenMode::CreateNew)?
+                    .write_all(FOREIGN)
+                    .expect("write foreign occupant");
+            }
+            Err(OpError::from_errno(OsErrno::NoEnt))
+        }
+    }
+
+    async fn refuse_download_tags(foreign: bool, replacement: bool) {
+        let root = Root::new();
+        let ops = Arc::new(RefuseEdit {
+            foreign,
+            attempted: Mutex::new(None),
+        });
+        let app_settings = AppSettings {
+            subsonic: SubsonicSettings {
+                folder_structure: FolderStructure::Flat,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let settings = Arc::new(octo_core::settings::SettingsStore::for_tests(
+            app_settings.clone(),
+        ));
+        settings.set_raw("Library:DownloadPath", Some(&root.path().to_string_lossy()));
+        let http = reqwest::Client::new();
+        let library = Arc::new(LocalLibraryService::new(
+            settings.clone(),
+            http.clone(),
+            Arc::new(crate::services::soulseek::ExternalIdRegistry::in_memory()),
+            crate::services::subsonic::NavidromeIdentityService::new(settings.clone(), http),
+        ));
+        let locks = Locks::new();
+        let token = CancellationToken::new();
+        let spawner = RootSpawner::new(locks.clone(), token.clone());
+        let gate = PlacementGate::with_options(
+            settings.clone(),
+            MusicFolder::new(&settings),
+            locks.clone(),
+            spawner.clone(),
+            token.clone(),
+            GateOptions {
+                checker: Some(Arc::new(ScriptedChecker::new(
+                    root.path().to_path_buf(),
+                    root.join(".unused"),
+                ))),
+                sleeper: None,
+                file_ops: Some(ops.clone()),
+                handle_tracker: None,
+                violations: None,
+            },
+        );
+        let journal = tempfile::tempdir().expect("tag journal");
+        gate.set_write_hooks(test_hooks(journal.path()));
+        let harness = build(
+            root.path(),
+            app_settings,
+            Some(library.clone()),
+            Some(test_support::catalog(vec![(
+                "1",
+                Song {
+                    external_id: Some("1".into()),
+                    external_provider: Some("test".into()),
+                    genre: Some("g".repeat(9_000)),
+                    ..song("Test artist", "Test song")
+                },
+            )])),
+            DownloadServices {
+                gate_parts: Some(GateParts::new(gate, locks, spawner)),
+                ..Default::default()
+            },
+        );
+        let landed = root.landed("arrived.m4a", SONG);
+        harness.backend.land(move |_, _| landed.clone());
+        let original = root.join("old.mp3");
+        let handoff = replacement.then(|| {
+            std::fs::write(&original, mp3()).expect("old copy");
+            Arc::new(ReplacementHandoff::new(
+                original.to_string_lossy().into_owned(),
+                KeptIdentityTags::read(&original, None).expect("old identity"),
+                Arc::new(|_| async { panic!("must not start the replacement") }.boxed()),
+                None,
+            ))
+        });
+        let options = DownloadOptions {
+            force_permanent: true,
+            replacement: handoff,
+            ..Default::default()
+        };
+        let error = test_support::run_download_internal(&harness.service, "test", "1", options, &token)
+            .await
+            .expect_err("tag rename failure must fail the download");
+        let storage = error
+            .downcast_ref::<StorageWriteError>()
+            .expect("storage failure");
+        assert_eq!(
+            storage.user_message,
+            if foreign {
+                "Octo couldn't confirm the song in the library"
+            } else {
+                "Octo kept the song but couldn't save its tags"
+            },
+        );
+        let record = harness
+            .service
+            .active_download("ext-test-1")
+            .expect("download record");
+        assert_eq!(record.status, DownloadStatus::Failed);
+        assert!(harness.history.get_recent(10).is_empty());
+        assert_eq!(harness.backend.transfers(), 1);
+        let path = root
+            .path()
+            .join(ops.attempted.lock().take().expect("edit rename attempted"));
+        assert_eq!(
+            std::fs::read(&path).expect("file at the destination"),
+            if foreign { FOREIGN } else { SONG }
+        );
+        let mappings = library.get_mappings().await;
+        if foreign || replacement {
+            assert!(mappings.is_empty(), "do not map a foreign or staged file");
+        } else {
+            assert_eq!(mappings.len(), 1);
+            assert_eq!(Path::new(&mappings[0].local_path), path);
+            let reused = test_support::run_download_internal(
+                &harness.service,
+                "test",
+                "1",
+                DownloadOptions {
+                    force_permanent: true,
+                    ..Default::default()
+                },
+                &token,
+            )
+            .await
+            .expect("reuse the retained song");
+            assert_eq!(Path::new(&reused), path);
+            assert_eq!(harness.backend.transfers(), 1);
+            assert!(harness.history.get_recent(10).is_empty());
+        }
+        if replacement {
+            assert!(path.starts_with(root.join(INCOMING_FOLDER_NAME)));
+            assert_eq!(std::fs::read(&original).expect("old copy stays visible"), mp3());
+        }
+    }
+
+    #[tokio::test]
+    async fn kept_song_fails_tagging_but_is_reused_without_a_second_transfer() {
+        refuse_download_tags(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_song_fails_tagging_without_mapping_a_foreign_file() {
+        refuse_download_tags(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn failed_replacement_tags_leave_the_old_copy_visible() {
+        refuse_download_tags(false, true).await;
+    }
 }
