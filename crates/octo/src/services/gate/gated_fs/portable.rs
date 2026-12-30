@@ -117,6 +117,12 @@ fn lstat_path(path: &Path) -> Result<FileStat, OpError> {
 fn open_path(path: &Path, mode: OpenMode) -> Result<fs::File, OpError> {
     let mut opts = fs::OpenOptions::new();
     match mode {
+        OpenMode::ReadNoFollow => {
+            if lstat_path(path)?.is_symlink() {
+                return Err(OpError::from_errno(OsErrno::Inval));
+            }
+            opts.read(true);
+        }
         OpenMode::Read => {
             opts.read(true);
         }

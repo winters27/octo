@@ -218,7 +218,7 @@ impl FileOps for KeptOps {
 
     fn open_at(&self, path: OpPath<'_>, mode: OpenMode) -> Result<fs::File, OpError> {
         match mode {
-            OpenMode::Read => return self.inner.open_at(path, mode),
+            OpenMode::Read | OpenMode::ReadNoFollow => return self.inner.open_at(path, mode),
             OpenMode::ReadWrite => self.check(&path)?,
             OpenMode::CreateTrunc => self.check_replaced(&path)?,
             OpenMode::CreateNew | OpenMode::CreateNewReadWrite => {}

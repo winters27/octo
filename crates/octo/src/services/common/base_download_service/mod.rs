@@ -168,7 +168,33 @@ pub(crate) use placement::{
     recover_replacements, values_from_tags,
 };
 pub use placement::{LayoutChoice, Placement, Placing, StorageWriteError};
+use tagging::DownloadTagFailure;
 pub use tagging::{CatalogBlanks, MeterPreview};
+
+/// Once the landing file has moved, finish cannot safely retry from that path.
+fn after_download_placement(error: anyhow::Error) -> anyhow::Error {
+    let gate_failed = error.chain().any(|cause| {
+        cause.downcast_ref::<GatedFsError>().is_some_and(|error| {
+            error.is_stale()
+                || error.is_needs_gate()
+                || error.as_root_file().is_some_and(RootFileError::is_lost_disk)
+        }) || cause
+            .downcast_ref::<RootFileError>()
+            .is_some_and(RootFileError::is_lost_disk)
+    });
+    if gate_failed {
+        StorageWriteError::unreachable(error.to_string()).into()
+    } else {
+        error
+    }
+}
+
+fn after_download_placement_exit(exit: Exit) -> anyhow::Error {
+    match exit {
+        Exit::Judge(error) => after_download_placement(error),
+        exit => StorageWriteError::unreachable(exit.to_string()).into(),
+    }
+}
 
 /// The name a download was asked for under, captured before anything corrects it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -3675,7 +3701,52 @@ impl BaseDownloadService {
         if let Some(sibling) = placement.pinned.as_ref() {
             self.pin_to_folder(song, sibling);
         }
-        Self::ensure_on_disk(Some(&local_path))?;
+        Self::ensure_on_disk(Some(&local_path)).map_err(|error| {
+            StorageWriteError::from(DownloadTagFailure::SongUnconfirmed(error.to_string()))
+        })?;
+        let writing = std::time::Instant::now();
+        let replacing = options.replacement.as_ref().map(|r| r.original_path.clone());
+        let tagged = self
+            .write_metadata_replacing(
+                Some(finish_passes),
+                &local_path,
+                song,
+                replacing.as_deref(),
+                ahead_folder.is_some(),
+            )
+            .await;
+        let cover = match tagged {
+            Ok(cover) => cover,
+            Err(failure) => {
+                // Only normal library placement supplies layout values. Held files and staged
+                // replacements are not library copies, and the Family pool has not been filed
+                // into anyone's library yet.
+                if matches!(&failure, DownloadTagFailure::OriginalKept(_))
+                    && placement.values.is_some()
+                    && !is_cache
+                    && ahead_folder.is_none()
+                    && replacing.is_none()
+                    && pool_root.is_none()
+                    && !Self::is_staged_upload(&local_path)
+                    && !family.is_some_and(|family| family.is_member_root_path(&local_path))
+                    && passes.roots().target_of(Path::new(&local_path)) == Some(Target::MusicRoot)
+                    && let Err(error) = self
+                        .local_library
+                        .register_downloaded_song_with_pass(
+                            song,
+                            &local_path,
+                            kept_heart(&options.place, song),
+                            passes,
+                        )
+                        .await
+                {
+                    warn!("Could not register the kept download at {local_path}: {error:#}");
+                }
+                let storage = StorageWriteError::from(failure);
+                debug!("Tagging did not finish for {local_path}: {}", storage.detail);
+                return Err(storage.into());
+            }
+        };
         if let (Some(context), Some(plan)) = (&options.album_context, &song.tag_plan) {
             context.set_loudness(
                 &local_path,
@@ -3684,11 +3755,6 @@ impl BaseDownloadService {
             );
         }
 
-        let writing = std::time::Instant::now();
-        let replacing = options.replacement.as_ref().map(|r| r.original_path.clone());
-        let cover = self
-            .write_metadata_replacing(Some(finish_passes), &local_path, song, replacing.as_deref())
-            .await;
         if let Some(mut values) = song.layout_values.take() {
             let written = open_tags(&local_path)
                 .ok()
@@ -3720,11 +3786,7 @@ impl BaseDownloadService {
                 .await
             {
                 Ok(placed) => placed,
-                Err(Exit::Judge(err)) => return Err(err),
-                Err(exit) => {
-                    *permit = None;
-                    return Ok(LockedStep::Retry(exit));
-                }
+                Err(exit) => return Err(after_download_placement_exit(exit)),
             };
             local_path = placement.path.clone();
             song.local_path = Some(local_path.clone());
@@ -3792,10 +3854,6 @@ impl BaseDownloadService {
             self.note_placed(values, &local_path, scope, album_id);
         }
 
-        if let Some(record) = record.as_ref() {
-            record.complete(&local_path, tokio::time::Instant::now());
-        }
-
         if let Some(playlists) = &self.services.playlist_sync
             && let Some(playlist_id) = playlists.get_playlist_id_for_track(song_id)
         {
@@ -3817,7 +3875,8 @@ impl BaseDownloadService {
                     kept_heart(&options.place, song),
                     passes,
                 )
-                .await?;
+                .await
+                .map_err(after_download_placement)?;
             let personal = judged_by_own(&options.place) || options.place.keep_anyway;
             let pooled = match (family, &state.pool_members, pool_root) {
                 (Some(family), Some(members), Some(_)) if options.replacement.is_none() => Some(
@@ -3832,7 +3891,8 @@ impl BaseDownloadService {
                             members,
                             personal,
                         )
-                        .await?
+                        .await
+                        .map_err(after_download_placement_exit)?
                         .unwrap_or_else(|| local_path.clone()),
                 ),
                 _ => None,
@@ -3914,6 +3974,9 @@ impl BaseDownloadService {
             self.track(|t| t.complete(external_provider, external_id, None));
         }
 
+        if let Some(record) = record.as_ref() {
+            record.complete(&local_path, tokio::time::Instant::now());
+        }
         info!("Download completed: {local_path}");
         Ok(LockedStep::Done(local_path))
     }

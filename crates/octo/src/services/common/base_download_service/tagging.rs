@@ -23,27 +23,88 @@ use octo_core::tagging::{
 use octo_media::audio::{ILoudnessMeter, Loudness, ReplayGainTags};
 use octo_media::cover::cover_image;
 use octo_media::tags::{
-    GenreWrite, TagCommitter, TagError, TagFile, embed_cover, front_cover, release_fact_tags,
-    tag_writer_extras, write_album_facts, write_album_gain, write_song,
+    GenreWrite, TagFile, embed_cover, front_cover, release_fact_tags, tag_writer_extras, write_album_facts,
+    write_album_gain, write_song,
 };
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use super::placement::{self, get_file_name};
-use super::{BaseDownloadService, RequestedIdentity, get_extension};
+use super::{BaseDownloadService, RequestedIdentity, StorageWriteError, get_extension};
 use crate::services::common::acquisition_tracker::acquisition_event_kinds;
 use crate::services::common::album_identity::{LayoutTags, artist_key, read_layout_tags, without_featured};
 use crate::services::cover_art::CoversOnHand;
 use crate::services::fingerprint::music_brainz_client::{HeartQuestions, Lane};
-use crate::services::gate::gated_fs::{self, GatedFsError, PassSet, RootFileError, RootMatch};
+use crate::services::gate::gated_fs::{self, FileStat, GatedFsError, PassSet, RootFileError, RootMatch};
 use crate::services::gate::library_read::{
     open_tags, read_album_tags, read_file_facts, read_kept_identity, while_child_reads,
 };
-use crate::services::gate::tag_commit::{GatedTagCommitter, on_music_passes};
+use crate::services::gate::tag_commit::{
+    CommitError, GatedTagCommitter, commit_tags, new_run_id, on_music_passes,
+};
 use crate::services::library::navidrome_song_path_resolver::get_full_path;
 use crate::services::metadata::DeezerMetadataService;
 use crate::services::soulseek::soulseek_download_service::INCOMING_FOLDER_NAME;
+
+#[derive(Debug)]
+pub(super) enum DownloadTagFailure {
+    OriginalKept(String),
+    SongUnconfirmed(String),
+}
+
+impl From<DownloadTagFailure> for StorageWriteError {
+    fn from(failure: DownloadTagFailure) -> Self {
+        let (user_message, detail) = match failure {
+            DownloadTagFailure::OriginalKept(detail) => {
+                ("Octo kept the song but couldn't save its tags", detail)
+            }
+            DownloadTagFailure::SongUnconfirmed(detail) => {
+                ("Octo couldn't confirm the song in the library", detail)
+            }
+        };
+        Self {
+            user_message,
+            errno: None,
+            detail,
+        }
+    }
+}
+
+/// Best-effort metadata failures still need the placed file to be there. A cached stat alone
+/// can report a file whose name the server has already lost.
+fn still_has_song(passes: &PassSet, path: &Path, before: FileStat) -> bool {
+    if !before.is_file() || before.is_empty() {
+        return false;
+    }
+    let same = |stat: FileStat| {
+        stat.is_file()
+            && stat.size == before.size
+            && match (before.id, stat.id) {
+                (Some(before), Some(actual)) => before == actual,
+                (None, None) => before == stat,
+                _ => false,
+            }
+    };
+    if !gated_fs::lstat(passes, path).is_ok_and(same) {
+        return false;
+    }
+    let Ok(reader) = gated_fs::open_read(passes, path) else {
+        return false;
+    };
+    let Ok(metadata) = reader.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() == 0 {
+            return false;
+        }
+    }
+    let opened = FileStat::from_metadata(Some(&metadata));
+    same(opened) && gated_fs::lstat(passes, path).is_ok_and(same)
+}
 
 impl BaseDownloadService {
     /// Whether a landed file came from the video site's staging folder, whose tags are an
@@ -802,20 +863,35 @@ impl BaseDownloadService {
     /// so no file is held across a wait.
     #[cfg(test)]
     pub async fn write_metadata(&self, file_path: &str, song: &mut Song) -> Option<Vec<u8>> {
-        self.write_metadata_replacing(None, file_path, song, None).await
+        self.write_metadata_replacing(None, file_path, song, None, false)
+            .await
+            .ok()
+            .flatten()
     }
 
-    /// [`Self::write_metadata`] for a download that replaces the library file at
-    /// `replacing_path`: that copy's cover is weighed first, since it is the picture the album
-    /// shows now.
-    pub async fn write_metadata_replacing(
+    /// Write tags before finishing the download. Best-effort metadata errors on an intact
+    /// file return no cover; an unresolved commit failure stops the download. For a replacement,
+    /// weigh the old copy's cover first since it is the picture the album shows now.
+    pub(super) async fn write_metadata_replacing(
         &self,
         passes: Option<&PassSet>,
         file_path: &str,
         song: &mut Song,
         replacing_path: Option<&str>,
-    ) -> Option<Vec<u8>> {
+        ahead: bool,
+    ) -> Result<Option<Vec<u8>>, DownloadTagFailure> {
         info!("Writing metadata to: {file_path}");
+        let path = Path::new(file_path);
+        // An outside prefetch file can be checked at the name placement just gave it, without
+        // extending the tag committer's write access beyond the usual roots and allowances.
+        let ahead_probe = passes
+            .filter(|passes| ahead && matches!(passes.roots().match_path(path), RootMatch::Outside { .. }))
+            .map(|passes| passes.for_child().with_unrooted_paths([path]));
+        let probe_passes = ahead_probe.as_ref().or(passes);
+        let before = probe_passes
+            .map(|passes| gated_fs::lstat(passes, path))
+            .transpose()
+            .map_err(|error| DownloadTagFailure::SongUnconfirmed(error.to_string()))?;
         self.guard_tags(song);
         // A peer tags a file for the release it ripped. What it wrote about that release goes
         // before Octo writes its own, so the file never names two albums at once (a barcode, a
@@ -881,7 +957,12 @@ impl BaseDownloadService {
             }
             Err(e) => {
                 error!("Failed to write metadata to: {file_path}: {e}");
-                return None;
+                return match probe_passes.zip(before) {
+                    Some((passes, before)) if !still_has_song(passes, path, before) => {
+                        Err(DownloadTagFailure::SongUnconfirmed(e.to_string()))
+                    }
+                    _ => Ok(None),
+                };
             }
         };
 
@@ -1019,8 +1100,8 @@ impl BaseDownloadService {
         let work = {
             let song = song.clone();
             let path = PathBuf::from(file_path);
-            move |passes: &PassSet| -> Result<Result<(), TagError>, GatedFsError> {
-                Ok(GatedTagCommitter::new(passes).commit(&path, &mut |file| {
+            move |passes: &PassSet| {
+                let written = commit_tags(passes, &new_run_id(), &path, &mut |file| {
                     release_fact_tags::tidy(file, filed_elsewhere, song.joins_album.as_ref());
                     if stray_recording_id(file, &song).is_some() {
                         tag_writer_extras::clear_recording_id(file);
@@ -1038,43 +1119,64 @@ impl BaseDownloadService {
                         embed_cover(file, bytes.clone(), cover_image::mime_type(bytes));
                     }
                     Ok(())
-                }))
+                });
+                let failure = match written {
+                    Ok(_) | Err(CommitError::SavedNotListed(_)) => return Ok(Ok(true)),
+                    Err(error) => error,
+                };
+                error!("Failed to write metadata to: {}: {failure}", path.display());
+                let detail = failure.to_string();
+                let probe = ahead_probe.as_ref().unwrap_or(passes);
+                let result = match failure {
+                    CommitError::SongUnconfirmed => Err(DownloadTagFailure::SongUnconfirmed(detail)),
+                    CommitError::Gate(error)
+                        if error.is_stale()
+                            || error.is_needs_gate()
+                            || error.as_root_file().is_some_and(RootFileError::is_lost_disk) =>
+                    {
+                        Err(DownloadTagFailure::SongUnconfirmed(detail))
+                    }
+                    CommitError::OriginalKept => {
+                        if before.is_some_and(|before| !still_has_song(probe, &path, before)) {
+                            Err(DownloadTagFailure::SongUnconfirmed(detail))
+                        } else {
+                            Err(DownloadTagFailure::OriginalKept(detail))
+                        }
+                    }
+                    _ if before.is_some_and(|before| !still_has_song(probe, &path, before)) => {
+                        Err(DownloadTagFailure::SongUnconfirmed(detail))
+                    }
+                    _ => Ok(false),
+                };
+                Ok(result)
             }
         };
-        let reached: Result<Result<(), TagError>, String> = match passes {
+        let written = match passes {
             Some(passes) => {
                 let child = passes.for_child();
                 gated_fs::run_blocking(move || work(&child))
                     .await
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| DownloadTagFailure::SongUnconfirmed(error.to_string()))?
             }
             None => match on_music_passes(self.gate_parts(), &CancellationToken::new(), work).await {
-                Ok(Some(done)) => Ok(done),
-                Ok(None) => Err("the music folder is not available".to_string()),
-                Err(error) => Err(error.to_string()),
+                Ok(Some(done)) => done,
+                Ok(None) => Err(DownloadTagFailure::SongUnconfirmed(
+                    "The music folder is not available".to_string(),
+                )),
+                Err(error) => Err(DownloadTagFailure::SongUnconfirmed(error.to_string())),
             },
-        };
-        let written: Result<(), String> = match reached {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(error.to_string()),
-            Err(error) => Err(error),
-        };
-        match written {
-            Ok(()) => {
-                info!("Metadata written successfully to: {file_path}");
-                self.log_song_step(
-                    song,
-                    acquisition_event_kinds::TAGS,
-                    "Tags written",
-                    Some(file_path.rsplit('/').next().unwrap_or(file_path)),
-                );
-                chosen_cover
-            }
-            Err(e) => {
-                error!("Failed to write metadata to: {file_path}: {e}");
-                None
-            }
+        }?;
+        if !written {
+            return Ok(None);
         }
+        info!("Metadata written successfully to: {file_path}");
+        self.log_song_step(
+            song,
+            acquisition_event_kinds::TAGS,
+            "Tags written",
+            Some(file_path.rsplit('/').next().unwrap_or(file_path)),
+        );
+        Ok(chosen_cover)
     }
 
     /// For a replacement of a library song (Better quality, wrong song, a picked copy): the
