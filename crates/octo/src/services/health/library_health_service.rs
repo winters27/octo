@@ -26,8 +26,8 @@ use super::health_words::{self as words, ActionOff, Blockers, Refusal, count_tex
 use super::keep_marks::{self, KeepMarks};
 use super::library_health::{self as health, HealthCheck, HealthReport, IHealthFields};
 use super::server_song_fields::ServerSongFields;
+use crate::services::family::ScopeResolver;
 use crate::services::family::library_index::row_full_path;
-use crate::services::family::{LibraryScope, ScopeResolver};
 use crate::services::library::duplicate_fixer::{DuplicateFixAnswer, DuplicateFixer};
 use crate::services::library::library_action_policy::LibraryActionPolicy;
 use crate::services::library::library_tag_edits::{self as tag_edits, song_tag_fields};
@@ -606,17 +606,11 @@ impl LibraryHealthService {
         }
         let _done = CheckDone(&self, scope.clone());
         // The snapshot's `current` holds only the shared library while Family keeps members'
-        // libraries apart; a member's scope must read the view that adds their own songs.
-        let index = match &scope {
-            HealthScope::Shared => self.snapshot.current().await?,
-            HealthScope::Member(user) => {
-                self.snapshot
-                    .current_for(&LibraryScope::Viewer(user.clone()))
-                    .await?
-            }
-        };
-        // The selector counts every library, so the partition reads the whole last read when
-        // Family made one: the shared index alone holds no member's own songs.
+        // libraries apart, and `current_for` answers nothing while Family is off, so read the
+        // shared copy and partition the whole last read below: it holds every library's rows.
+        let index = self.snapshot.current().await?;
+        // The partition reads the whole last read when Family made one: the shared index alone
+        // holds no member's own songs.
         let whole = self.snapshot.latest().unwrap_or_else(|| Arc::clone(&index));
         let read_utc = self.snapshot.read_at_utc().unwrap_or_else(|| self.clock.now());
         let filter_key = self.scope_filter_key();
