@@ -605,7 +605,13 @@ impl LibraryHealthService {
             }
         }
         let _done = CheckDone(&self, scope.clone());
+        // The snapshot's `current` holds only the shared library while Family keeps members'
+        // libraries apart, and `current_for` answers nothing while Family is off, so read the
+        // shared copy and partition the whole last read below: it holds every library's rows.
         let index = self.snapshot.current().await?;
+        // The partition reads the whole last read when Family made one: the shared index alone
+        // holds no member's own songs.
+        let whole = self.snapshot.latest().unwrap_or_else(|| Arc::clone(&index));
         let read_utc = self.snapshot.read_at_utc().unwrap_or_else(|| self.clock.now());
         let filter_key = self.scope_filter_key();
         {
@@ -614,7 +620,7 @@ impl LibraryHealthService {
                 && Arc::ptr_eq(&known.index, &index)
                 && known.filter_key == filter_key
             {
-                let (songs, _) = self.partition_rows(index.rows(), &scope);
+                let (songs, _) = self.partition_rows(whole.rows(), &scope);
                 return Some(Arc::new(HealthSnapshot {
                     scope: scope.clone(),
                     libraries: known.libraries.clone(),
@@ -626,7 +632,7 @@ impl LibraryHealthService {
             }
         }
         let started = Instant::now();
-        let (scoped_rows, libraries) = self.partition_rows(index.rows(), &scope);
+        let (scoped_rows, libraries) = self.partition_rows(whole.rows(), &scope);
         let rows = in_search_order(&scoped_rows);
         let checked = tokio::task::spawn_blocking(move || {
             let fields = ServerSongFields::new(rows.iter().map(|row| &**row));
