@@ -1,6 +1,7 @@
 """SoundCloud public search and track lookup for Octo's discovery search."""
 import re
 import threading
+import urllib.parse
 
 import requests
 
@@ -32,12 +33,22 @@ def _session() -> requests.Session:
     return session
 
 
+def _soundcloud_asset(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host == "soundcloud.com" or host.endswith(".soundcloud.com") or host.endswith(".sndcdn.com")
+
+
 def _fetch_client_id() -> str:
     page = _session().get(_WEB, timeout=_TIMEOUT)
     page.raise_for_status()
     assets = re.findall(r'src="(https://[^"]+\.js[^"]*)"', page.text)
     for asset in assets:
-        script = _session().get(asset, timeout=_TIMEOUT)
+        if not _soundcloud_asset(asset):
+            continue
+        try:
+            script = _session().get(asset, timeout=_TIMEOUT)
+        except Exception:
+            continue
         if script.status_code != 200:
             continue
         match = re.search(r'client_id\s*[:=]\s*["\']([0-9A-Za-z]{20,})["\']', script.text)

@@ -95,6 +95,35 @@ def test_search_refreshes_client_id_once_on_401(monkeypatch):
     assert [call[1]["client_id"] for call in session.calls] == ["old", "new"]
 
 
+def test_fetch_client_id_skips_third_party_and_failing_assets(monkeypatch):
+    page = (
+        '<script src="https://cdn.cookielaw.org/consent/x.js"></script>'
+        '<script src="https://a-v2.sndcdn.com/assets/0-a.js"></script>'
+        '<script src="https://a-v2.sndcdn.com/assets/1-b.js"></script>'
+    )
+
+    class FailingSession(FakeSession):
+        def get(self, url, params=None, timeout=None):
+            self.calls.append((url, params))
+            if "0-a.js" in url:
+                raise RuntimeError("blocked")
+            return self.responses.pop(0)
+
+    session = FailingSession([
+        FakeResponse(text=page),
+        FakeResponse(text='client_id:"12345678901234567890"'),
+    ])
+    monkeypatch.setattr(soundcloud, "_session", lambda: session)
+    monkeypatch.setattr(soundcloud, "_client_id", None)
+
+    assert soundcloud._fetch_client_id() == "12345678901234567890"
+    assert [url for url, _ in session.calls] == [
+        "https://soundcloud.com/",
+        "https://a-v2.sndcdn.com/assets/0-a.js",
+        "https://a-v2.sndcdn.com/assets/1-b.js",
+    ]
+
+
 def test_track_returns_playable_metadata(monkeypatch):
     item = {"title": "Free Speech", "duration": 194000,
             "permalink_url": "https://soundcloud.com/linguistics/free-speech",
