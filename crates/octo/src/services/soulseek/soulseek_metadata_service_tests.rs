@@ -276,27 +276,83 @@ async fn get_song_stream_ref_carries_the_album_id_the_search_row_shows() {
 }
 
 #[tokio::test]
-async fn get_song_discovery_rows_without_an_album_route_have_no_album_id() {
+async fn get_song_discovery_rows_without_an_album_route_share_one_placeholder_album() {
     let h = build_service(Vec::new()).await;
-    for (source, stream_ref, album_ref) in [
+    for (source, stream_ref, album) in [
         (SOUNDCLOUD_LABEL, "sc:123", None),
-        (BANDCAMP_LABEL, "bc:t:abc", None),
+        (BANDCAMP_LABEL, "bc:t:abc", Some("Free Speech EP")),
     ] {
         let id = h.registry.register(SoulseekRouting {
             kind: RoutingKind::Song,
             artist: Some("Linguistics".into()),
             title: Some("Free Speech".into()),
-            album: Some("Free Speech EP".into()),
+            album: album.map(str::to_string),
             stream_ref: Some(stream_ref.into()),
-            album_stream_ref: album_ref.map(str::to_string),
             discovery_source: Some(source.into()),
             duration: Some(193),
             video_pick: SoulseekRouting::VIDEO_NAMED,
             ..Default::default()
         });
         let song = h.service.get_song(PROVIDER, &id).await.expect("a song");
-        assert_eq!(song.album_id, None, "{source}");
+        let placeholder = format!("{id}-al");
+        assert_eq!(song.album_id.as_deref(), Some(placeholder.as_str()), "{source}");
+        assert_eq!(song.album, album.unwrap_or("Free Speech"), "{source}");
+        let opened = h
+            .service
+            .get_album(PROVIDER, &placeholder)
+            .await
+            .expect("the placeholder album opens");
+        assert_eq!(opened.id, placeholder);
+        assert_eq!(opened.title, album.unwrap_or("Free Speech"));
+        assert_eq!(opened.songs.len(), 1);
+        assert_eq!(opened.songs[0].id, id);
+        assert_eq!(opened.songs[0].album_id.as_deref(), Some(placeholder.as_str()));
     }
+}
+
+#[tokio::test]
+async fn discovery_song_ids_follow_the_media_ref_not_its_metadata() {
+    let h = build_service(Vec::new()).await;
+    let id = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Linguistics & Charlie P".into()),
+        title: Some("Linguistics".into()),
+        stream_ref: Some("bc:t:abc".into()),
+        duration: Some(193),
+        discovery_source: Some(BANDCAMP_LABEL.into()),
+        ..Default::default()
+    });
+    let again = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Linguistics".into()),
+        title: Some("Linguistics".into()),
+        stream_ref: Some("bc:t:abc".into()),
+        duration: None,
+        discovery_source: Some(BANDCAMP_LABEL.into()),
+        ..Default::default()
+    });
+    assert_eq!(id, again, "the media ref alone seeds a discovery song id");
+
+    let album = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Album,
+        artist: Some("Linguistics & Charlie P".into()),
+        album: Some("Free Speech EP".into()),
+        stream_ref: Some("bc:a:def".into()),
+        discovery_source: Some(BANDCAMP_LABEL.into()),
+        ..Default::default()
+    });
+    let album_again = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Album,
+        artist: Some("Linguistics".into()),
+        album: Some("Free Speech".into()),
+        stream_ref: Some("bc:a:def".into()),
+        discovery_source: Some(BANDCAMP_LABEL.into()),
+        ..Default::default()
+    });
+    assert_eq!(
+        album, album_again,
+        "the album page ref alone seeds a discovery album id"
+    );
 }
 
 #[tokio::test]
@@ -461,6 +517,9 @@ async fn get_album_bandcamp_ref_lists_the_album_tracks_and_refs() {
                    "durationSeconds":193,"trackNumber":1},
                   {"mediaRef":"bc:t:second","albumRef":"bc:a:def","title":"In-sight",
                    "artists":["Linguistics & Charlie P"],"album":"Free Speech EP",
+                   "durationSeconds":208,"trackNumber":2},
+                  {"mediaRef":"bc:t:second","albumRef":"bc:a:def","title":"In-sight",
+                   "artists":["Linguistics & Charlie P"],"album":"Free Speech EP",
                    "durationSeconds":208,"trackNumber":2}
                 ]}"#,
         ))
@@ -523,6 +582,46 @@ async fn get_album_bandcamp_ref_lists_the_album_tracks_and_refs() {
         assert_eq!(routing.total_tracks, Some(2));
         assert_eq!(routing.video_pick, SoulseekRouting::VIDEO_NAMED);
     }
+}
+
+#[tokio::test]
+async fn bandcamp_album_tracks_keep_the_album_id_when_their_artist_differs() {
+    let h = build_service(Vec::new()).await;
+    let shim = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/bc/album"))
+        .and(query_param("ref", "bc:a:mix"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"title":"Mixed","artist":"Album Artist","tracks":[
+                {"mediaRef":"bc:t:t1","albumRef":"bc:a:mix","title":"One",
+                 "artists":["Album Artist"],"album":"Mixed","durationSeconds":100},
+                {"mediaRef":"bc:t:t2","albumRef":"bc:a:mix","title":"Two",
+                 "artists":["Feature Guest"],"album":"Mixed","durationSeconds":120}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    h.service
+        .use_discovery(Arc::new(DiscoverySourcesClient::with_shim_url(Some(&shim.uri()))));
+    let album_id = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Album,
+        artist: Some("Album Artist".into()),
+        album: Some("Mixed".into()),
+        stream_ref: Some("bc:a:mix".into()),
+        discovery_source: Some(BANDCAMP_LABEL.into()),
+        ..Default::default()
+    });
+
+    let album = h.service.get_album(PROVIDER, &album_id).await.expect("an album");
+    let second = &album.songs[1];
+    assert_eq!(second.artist, "Feature Guest");
+    assert_eq!(second.album_id.as_deref(), Some(album_id.as_str()));
+    let song = h.service.get_song(PROVIDER, &second.id).await.expect("a song");
+    assert_eq!(song.album_id.as_deref(), Some(album_id.as_str()));
+    assert_eq!(
+        h.lookup(&second.id).album_external_id.as_deref(),
+        Some(album_id.as_str())
+    );
 }
 
 #[tokio::test]

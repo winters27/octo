@@ -51,6 +51,8 @@ pub(crate) struct AlbumRun {
     /// Whom the chain waited on: only their own sign-in can say whether the album is theirs, and
     /// it has not. The heart is held for them when the chain is over.
     held_for: Mutex<Option<String>>,
+    /// Tracks the chain already fetched or holds for a hearted song, left alone by its walk.
+    settled: Mutex<Vec<String>>,
 }
 
 impl AlbumRun {
@@ -63,6 +65,22 @@ impl AlbumRun {
     /// downloads, and the heart is held for them once the chain is over.
     pub(super) fn hold_for_person(&self, user: &str) {
         *self.held_for.lock() = Some(user.to_string());
+    }
+
+    /// Tracks this chain's walk leaves alone because a hearted song of the album already fetched
+    /// them.
+    pub(super) fn settle_tracks(&self, tracks: impl IntoIterator<Item = String>) {
+        let mut settled = self.settled.lock();
+        for track in tracks {
+            if !track.is_empty() && !settled.contains(&track) {
+                settled.push(track);
+            }
+        }
+    }
+
+    /// The tracks the chain already fetched or holds: its album gate adds them to its settled set.
+    pub(super) fn settled_tracks(&self) -> Vec<String> {
+        self.settled.lock().clone()
     }
 
     /// Since when a Soulseek outage has been waited out for the saved heart this chain runs for.
@@ -179,6 +197,7 @@ impl HeartAcquisitionCoordinator {
             whole: std::sync::atomic::AtomicBool::new(false),
             followed: std::sync::atomic::AtomicBool::new(false),
             held_for: Mutex::new(None),
+            settled: Mutex::new(Vec::new()),
         })
     }
 

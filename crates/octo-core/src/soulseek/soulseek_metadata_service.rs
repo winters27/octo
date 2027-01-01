@@ -102,6 +102,9 @@ pub struct SoulseekRouting {
     pub stream_ref: Option<String>,
     /// The album page reference for a Bandcamp discovery row, so its album can be followed.
     pub album_stream_ref: Option<String>,
+    /// The album routing id shown beside a discovery row, when it has an album route or a
+    /// placeholder of its own. Not part of the id; keeps getSong on the album id its row showed.
+    pub album_external_id: Option<String>,
     /// The discovery source label a row came from (`SoundCloud`, `Bandcamp`, YouTube Music).
     pub discovery_source: Option<String>,
     pub artist: Option<String>,
@@ -711,6 +714,7 @@ impl Serialize for SoulseekRouting {
         let stream_fields = [
             self.stream_ref.is_some(),
             self.album_stream_ref.is_some(),
+            self.album_external_id.is_some(),
             self.discovery_source.is_some(),
             self.stream_size.is_some(),
             self.stream_size_confirmed,
@@ -749,6 +753,9 @@ impl Serialize for SoulseekRouting {
         }
         if let Some(album_stream_ref) = &self.album_stream_ref {
             s.serialize_field("AlbumStreamRef", album_stream_ref)?;
+        }
+        if let Some(album_external_id) = &self.album_external_id {
+            s.serialize_field("AlbumExternalId", album_external_id)?;
         }
         if let Some(discovery_source) = &self.discovery_source {
             s.serialize_field("DiscoverySource", discovery_source)?;

@@ -1357,10 +1357,12 @@ impl SoulseekDownloadService {
             let takes = self.verification.takes_for_routing(&r);
             if gated(download) {
                 let length_known = r.duration.is_some_and(|s| s > 0);
-                match self
+                download.pinned_source = r.has_stream_ref();
+                let judged = self
                     .judge_file(base, &r, download, &path, None, length_known)
-                    .await
-                {
+                    .await;
+                download.pinned_source = false;
+                match judged {
                     FileJudged::Keep(verdict) => {
                         verdict.apply_tags_to(&mut download.song);
                         download.song.verification = Some(Box::new(verdict));
@@ -3877,10 +3879,17 @@ impl SoulseekDownloadService {
                     },
                 }
             }
-            match self
+            download.pinned_source = routing.has_stream_ref()
+                && origins.iter().any(|origin| {
+                    origin.path == file
+                        && origin.source == "youtube"
+                        && origin.candidate.as_deref() == routing.stream_ref.as_deref()
+                });
+            let judged = self
                 .judge_file(base, routing, download, &file, None, length_known)
-                .await
-            {
+                .await;
+            download.pinned_source = false;
+            match judged {
                 FileJudged::Keep(verdict) => {
                     info!("Resumed with its held file: {file}");
                     if let Some(origin) = origins.iter().find(|origin| origin.path == file) {
@@ -4672,6 +4681,12 @@ impl DownloadBackend for SoulseekDownloadService {
         use crate::services::common::heart_acquisition_coordinator::HeartGates;
         self.verification.heart_ready()
             && HeartGates::owned_passes(self.verification.as_ref(), path, gate).await
+    }
+
+    fn owns_pinned_track(&self, _provider: &str, external_id: &str) -> bool {
+        self.id_registry
+            .peek_song(external_id)
+            .is_some_and(|routing| routing.lock().has_stream_ref())
     }
 
     async fn judge_landed(
@@ -6990,6 +7005,7 @@ mod card13_candidate_tests {
             replacing_path,
             fetched_from: None,
             fetched_video: None,
+            pinned_source: false,
             muted: false,
             flac_only: false,
             ahead: false,

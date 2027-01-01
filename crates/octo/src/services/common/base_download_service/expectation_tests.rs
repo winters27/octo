@@ -179,6 +179,7 @@ fn download_with(
         replacing_path: None,
         fetched_from: None,
         fetched_video: None,
+        pinned_source: false,
         muted: false,
         flac_only: false,
         ahead: false,

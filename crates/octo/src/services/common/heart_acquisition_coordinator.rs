@@ -194,6 +194,12 @@ pub trait HeartGates: Send + Sync {
         false
     }
 
+    /// Whether the song is a discovery row pinned to its own SoundCloud or Bandcamp source, whose
+    /// library copy needs no catalog proof. The default says no such source.
+    fn owns_pinned_track(&self, _provider: &str, _external_id: &str) -> bool {
+        false
+    }
+
     /// Works out the expectation of each of `gates` built or saved without one, over the song
     /// `external_id`'s routing, before a held or landed file is judged by them: a file is judged
     /// now, so a catalog that cannot answer gives the bulk lane's answer. Without a way of its
@@ -2754,16 +2760,18 @@ impl HeartAcquisitionCoordinator {
 
         info!("Hearted song's album {album_external_id} goes down the album-heart chain");
         self.begin_album(provider, album_external_id, owner);
+        let hearted: Vec<String> = songs.iter().map(|(_, id)| id.clone()).collect();
         match target {
             AcquisitionTarget::Shared => {
                 if let Err(e) = self
-                    .acquire_album_as_unlocked(
+                    .acquire_album_as_unlocked_with_settled(
                         unlocked,
                         provider,
                         album_external_id,
                         requested_by,
                         None,
                         AcquisitionOrigin::AlbumHeart,
+                        hearted,
                     )
                     .await
                     && !is_gate_cancelled(&e)
@@ -2780,6 +2788,7 @@ impl HeartAcquisitionCoordinator {
                     user,
                     false,
                     AcquisitionOrigin::AlbumHeart,
+                    hearted,
                 )
                 .await;
             }
@@ -2905,8 +2914,31 @@ impl HeartAcquisitionCoordinator {
         star: bool,
         origin: AcquisitionOrigin,
     ) -> Vec<String> {
+        self.acquire_album_for_member_with_settled(
+            provider,
+            album_external_id,
+            requested_by,
+            user,
+            star,
+            origin,
+            Vec::new(),
+        )
+        .await
+    }
+
+    async fn acquire_album_for_member_with_settled(
+        &self,
+        provider: &str,
+        album_external_id: &str,
+        requested_by: Option<&str>,
+        user: &str,
+        star: bool,
+        origin: AcquisitionOrigin,
+        settled: Vec<String>,
+    ) -> Vec<String> {
         let people = (origin == AcquisitionOrigin::AlbumHeart).then_some(user);
         let run = self.album_run(provider, album_external_id, people);
+        run.settle_tracks(settled);
         self.member_album_chain(provider, album_external_id, requested_by, user, star, origin, run)
             .await
     }
@@ -2921,9 +2953,18 @@ impl HeartAcquisitionCoordinator {
         user: &str,
         star: bool,
         origin: AcquisitionOrigin,
+        settled: Vec<String>,
     ) -> Vec<String> {
-        self.acquire_album_for_member(provider, album_external_id, requested_by, user, star, origin)
-            .await
+        self.acquire_album_for_member_with_settled(
+            provider,
+            album_external_id,
+            requested_by,
+            user,
+            star,
+            origin,
+            settled,
+        )
+        .await
     }
 
     /// [`Self::acquire_album_for_member`] with its place on the running chains, which ends with it.
@@ -3010,7 +3051,14 @@ impl HeartAcquisitionCoordinator {
         let mut landed = Vec::new();
         // Each song's chain carries the album's gate: its track's own recording, filed by sound.
         let _gate = match self
-            .album_gate_up(provider, album_external_id, &album, user, origin)
+            .album_gate_up_with(
+                provider,
+                album_external_id,
+                &album,
+                user,
+                origin,
+                &run.settled_tracks(),
+            )
             .await
         {
             Ok(gate) => gate,
@@ -3104,6 +3152,7 @@ impl HeartAcquisitionCoordinator {
     /// Builds and registers `user`'s gate of a hearted album before any of its tracks is fetched,
     /// answering the chain's hold on it (None when no gates are built at all). Err when the album
     /// heart holds instead, for the catalog or MusicBrainz, its row saying so.
+    #[cfg(test)]
     async fn album_gate_up(
         &self,
         provider: &str,
@@ -3111,6 +3160,19 @@ impl HeartAcquisitionCoordinator {
         album: &Album,
         user: &str,
         origin: AcquisitionOrigin,
+    ) -> Result<Option<AlbumGateHold>, ()> {
+        self.album_gate_up_with(provider, album_external_id, album, user, origin, &[])
+            .await
+    }
+
+    async fn album_gate_up_with(
+        &self,
+        provider: &str,
+        album_external_id: &str,
+        album: &Album,
+        user: &str,
+        origin: AcquisitionOrigin,
+        extra_settled: &[String],
     ) -> Result<Option<AlbumGateHold>, ()> {
         let (Some(builder), Some(store)) = (self.extras.gates.clone(), self.extras.album_gates.clone())
         else {
@@ -3288,7 +3350,8 @@ impl HeartAcquisitionCoordinator {
                 self.album_row(provider, album_external_id);
             }
         }
-        let settled: Vec<String> = held.into_iter().map(|(record, _)| record.external_id).collect();
+        let mut settled: Vec<String> = held.into_iter().map(|(record, _)| record.external_id).collect();
+        settled.extend(extra_settled.iter().cloned());
         Ok(Some(store.register(provider, album_external_id, gate, settled)))
     }
 
@@ -7908,10 +7971,14 @@ impl HeartAcquisitionCoordinator {
                 // Each gate's expectation is worked out before the owned copy is judged by it.
                 let mut gates = gates.to_vec();
                 builder.settle_expectations(external_id, &mut gates).await;
-                for gate in &gates {
-                    if builder.owned_passes(&copy.absolute_path, gate).await {
-                        proven = true;
-                        break;
+                if builder.owns_pinned_track(provider, external_id) {
+                    proven = true;
+                } else {
+                    for gate in &gates {
+                        if builder.owned_passes(&copy.absolute_path, gate).await {
+                            proven = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -8958,8 +9025,32 @@ impl HeartAcquisitionCoordinator {
         held_since_utc: Option<DateTime<Utc>>,
         origin: AcquisitionOrigin,
     ) -> anyhow::Result<()> {
+        self.acquire_album_as_unlocked_with_settled(
+            unlocked,
+            provider,
+            album_external_id,
+            requested_by,
+            held_since_utc,
+            origin,
+            Vec::new(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn acquire_album_as_unlocked_with_settled(
+        &self,
+        unlocked: &mut Unlocked,
+        provider: &str,
+        album_external_id: &str,
+        requested_by: Option<&str>,
+        held_since_utc: Option<DateTime<Utc>>,
+        origin: AcquisitionOrigin,
+        settled: Vec<String>,
+    ) -> anyhow::Result<()> {
         let people = requested_by.filter(|_| origin == AcquisitionOrigin::AlbumHeart);
         let run = self.album_run(provider, album_external_id, people);
+        run.settle_tracks(settled);
         self.album_chain_unlocked(
             unlocked,
             provider,
@@ -9113,7 +9204,14 @@ impl HeartAcquisitionCoordinator {
         };
         let _gate = match (user, listing) {
             (Some(user), Some(album)) => match self
-                .album_gate_up(provider, album_external_id, &album, user, origin)
+                .album_gate_up_with(
+                    provider,
+                    album_external_id,
+                    &album,
+                    user,
+                    origin,
+                    &run.settled_tracks(),
+                )
                 .await
             {
                 Ok(gate) => gate,

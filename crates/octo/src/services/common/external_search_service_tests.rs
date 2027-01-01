@@ -1597,34 +1597,114 @@ async fn extra_sources_answer_in_order_with_labels_and_stream_refs() {
         rows,
         vec![
             ("Free Speech", Some("YouTube Music (video)")),
-            ("Free Speech", Some("YouTube Music (song)")),
             ("Free Speech", Some("SoundCloud")),
             ("Free Speech", Some("Bandcamp")),
+            ("KMAC Higher", Some("SoundCloud")),
+            ("Bandcamp Other", Some("Bandcamp")),
+            ("Free Speech", Some("YouTube Music (song)")),
             ("Catalog Song", None),
             ("Other Song", Some("YouTube Music (song)")),
             ("Other Video", Some("YouTube Music (video)")),
-            ("KMAC Higher", Some("SoundCloud")),
-            ("Bandcamp Other", Some("Bandcamp")),
         ]
     );
 
-    assert_ne!(songs[2].id, songs[3].id, "each source ref has its own id");
-    let sc = registry.lookup(&songs[2].id).expect("registered").snapshot();
+    assert_ne!(songs[1].id, songs[2].id, "each source ref has its own id");
+    let sc = registry.lookup(&songs[1].id).expect("registered").snapshot();
     assert_eq!(sc.stream_ref.as_deref(), Some("sc:100"));
     assert_eq!(sc.pinned_stream(), Some("sc:100"));
     assert_eq!(sc.discovery_source.as_deref(), Some("SoundCloud"));
     assert_eq!(sc.video_pick, SoulseekRouting::VIDEO_NAMED);
+    assert_eq!(
+        songs[1].album_id.as_deref(),
+        Some(format!("{}-al", songs[1].id).as_str()),
+        "a SoundCloud row has a consistent placeholder album id"
+    );
+    assert_eq!(songs[1].album, "Free Speech");
 
-    let bc = registry.lookup(&songs[3].id).expect("registered").snapshot();
+    let bc = registry.lookup(&songs[2].id).expect("registered").snapshot();
     assert_eq!(bc.stream_ref.as_deref(), Some("bc:t:abc"));
     assert_eq!(bc.album_stream_ref.as_deref(), Some("bc:a:def"));
     assert_eq!(bc.discovery_source.as_deref(), Some("Bandcamp"));
     assert_eq!(bc.album.as_deref(), Some("Free Speech EP"));
     assert_eq!(bc.duration, Some(195));
+    assert!(songs[2].album_id.is_some());
 
     let yt = registry.lookup(&songs[0].id).expect("registered").snapshot();
     assert_eq!(yt.discovery_source.as_deref(), Some("YouTube Music (video)"));
     assert_eq!(yt.stream_ref, None);
+}
+
+/// A collaborative artist on a Bandcamp row still names the query, and two pages of one release
+/// come back as one row.
+#[tokio::test]
+async fn extra_rows_match_collaborative_artists_and_drop_duplicate_pages() {
+    let shim = MockServer::start().await;
+    Mock::given(path("/ytm/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"tracks":[]}"#))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/sc/search"))
+        .and(query_param("q", "Linguistics Free Speech"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"tracks":[
+                {"mediaRef":"sc:300","title":"Free Speech (Official Audio)",
+                 "artists":["Linguistics"],"durationSeconds":195}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/bc/search"))
+        .and(query_param("q", "Linguistics Free Speech"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"tracks":[
+                {"mediaRef":"bc:t:three","albumRef":"bc:a:three","title":"Linguistics",
+                 "artists":["Linguistics & Charlie P"],"album":"Free Speech EP","durationSeconds":193}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/bc/search"))
+        .and(query_param("q", "Def Letter Dusted"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"tracks":[
+                {"mediaRef":"bc:t:one","albumRef":"bc:a:one","title":"Dusted",
+                 "artists":["Def Letter"],"album":"Social Introduction","durationSeconds":234},
+                {"mediaRef":"bc:t:two","albumRef":"bc:a:two","title":"Dusted",
+                 "artists":["Def Letter"],"album":"Social Introduction","durationSeconds":234}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+
+    let search = ExternalSearchService::new(
+        Arc::new(FakeMetadata::default()),
+        None,
+        waiting(false),
+        Arc::new(YouTubeMusicClient::with_shim_url(Some(&shim.uri()))),
+        Arc::new(DiscoverySourcesClient::with_shim_url(Some(&shim.uri()))),
+        Arc::new(ExternalIdRegistry::in_memory()),
+    );
+
+    let rows = search.get("Linguistics Free Speech").await;
+    assert_eq!(
+        rows.iter()
+            .map(|song| (song.title.as_str(), song.suggested_by.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("Free Speech (Official Audio)", Some("SoundCloud")),
+            ("Linguistics", Some("Bandcamp")),
+        ],
+        "{rows:?}"
+    );
+
+    let rows = search.get("Def Letter Dusted").await;
+    assert_eq!(
+        rows.iter()
+            .map(|song| (song.title.as_str(), song.suggested_by.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![("Dusted", Some("Bandcamp"))],
+        "{rows:?}"
+    );
 }
 
 #[tokio::test]

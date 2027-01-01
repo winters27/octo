@@ -66,7 +66,7 @@ def test_search_maps_playable_rows_and_converts_milliseconds(monkeypatch):
     ]
     assert session.calls == [
         ("https://api-v2.soundcloud.com/search/tracks",
-         {"q": "KMAC White Rhino", "limit": 5, "offset": 0, "client_id": "cid123"})
+         {"q": "KMAC White Rhino", "limit": 15, "offset": 0, "client_id": "cid123"})
     ]
 
 

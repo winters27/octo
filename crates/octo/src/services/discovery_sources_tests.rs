@@ -152,6 +152,56 @@ async fn bandcamp_album_maps_ordered_tracks() {
 }
 
 #[tokio::test]
+async fn rows_with_malformed_refs_are_dropped_and_bad_album_refs_are_ignored() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/bc/search"))
+        .and(query_param("q", "bad"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"tracks":[
+                {"mediaRef":"not-a-ref","title":"Bad ref","artists":["X"]},
+                {"mediaRef":"sc:123","title":"Wrong source","artists":["X"]},
+                {"mediaRef":"bc:t:abc","albumRef":"bc:a:def",
+                 "title":"Good","artists":["X"],"album":"Album","durationSeconds":100},
+                {"mediaRef":"bc:t:xyz","albumRef":"bad-album",
+                 "title":"Bad album ref","artists":["X"]}
+            ]}"#,
+        ))
+        .mount(&server)
+        .await;
+
+    let rows = client(&server, Duration::from_secs(2))
+        .search_bandcamp("bad", 5)
+        .await
+        .expect("no transport error")
+        .expect("an answer");
+
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.media_ref.as_str(), row.album_ref.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![("bc:t:abc", Some("bc:a:def")), ("bc:t:xyz", None),]
+    );
+}
+
+#[test]
+fn media_file_tokens_are_short_safe_and_reversible_for_youtube_ids() {
+    assert_eq!(media_file_token("dQw4w9WgXcQ"), "dQw4w9WgXcQ");
+    let long = format!("bc:t:{}", "A".repeat(1000));
+    let token = media_file_token(&long);
+    assert!(token.len() < 32, "{token}");
+    assert!(token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    assert_eq!(token, media_file_token(&long));
+    assert_ne!(token, media_file_token(&format!("bc:t:{}", "B".repeat(1000))));
+    assert!(is_extra_album_ref("bc:a:def"));
+    assert!(!is_extra_album_ref("bc:t:def"));
+    assert!(
+        is_extra_media_ref(&long),
+        "a long valid Bandcamp ref is still playable"
+    );
+}
+
+#[tokio::test]
 async fn busy_failed_malformed_and_missing_answers_return_none() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

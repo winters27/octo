@@ -119,6 +119,10 @@ fn verdict_words(verdict: &GateVerdict, made: bool) -> (&'static str, &'static s
                 "Its ISRC names the recording",
                 "MusicBrainz files its code under the song's recording, with the same title and length",
             ),
+            octo_core::fingerprint::heart_gate::Acceptance::PinnedSource => (
+                "From the source you picked",
+                "It is the track that SoundCloud or Bandcamp row names",
+            ),
         },
         GateVerdict::Refuse(Refusal::NotTheSong) => (
             "Not the song; thrown away",
@@ -175,6 +179,10 @@ fn made_verdict_words(verdict: &GateVerdict) -> (&'static str, &'static str) {
             octo_core::fingerprint::heart_gate::Acceptance::Isrc => (
                 "Its ISRC names the recording",
                 "MusicBrainz files its code under the song's recording, with the same title and length",
+            ),
+            octo_core::fingerprint::heart_gate::Acceptance::PinnedSource => (
+                "From the source you picked",
+                "It is the track that SoundCloud or Bandcamp row names",
             ),
         },
         GateVerdict::Refuse(Refusal::NotTheSong) => (
@@ -949,10 +957,24 @@ impl SoulseekDownloadService {
             .any(|gate| gate.origin == AcquisitionOrigin::AlbumHeart)
             .then(|| album_gates::title_and_length(path));
         for gate in &download.gates {
-            let mut check = self
-                .verification
-                .verify_for_heart(Path::new(path), &candidate, gate)
-                .await;
+            let pinned = download.pinned_source && personal(gate);
+            let mut check = if pinned {
+                HeartCheck {
+                    verdict: GateVerdict::Accept {
+                        by: octo_core::fingerprint::heart_gate::Acceptance::PinnedSource,
+                        tags: TagClaim::SongOnly,
+                    },
+                    reading: None,
+                    verification: VerificationResult {
+                        verdict: VerificationVerdict::Confirmed,
+                        ..Default::default()
+                    },
+                }
+            } else {
+                self.verification
+                    .verify_for_heart(Path::new(path), &candidate, gate)
+                    .await
+            };
             if let (AcquisitionOrigin::AlbumHeart, Some((title, seconds))) = (gate.origin, &album_file) {
                 check.verdict = album_track_verdict(gate, &check, &download.song, title.as_deref(), *seconds);
             }
@@ -2205,7 +2227,14 @@ pub(crate) async fn remux_audio_with_pass(
         "m4a"
     };
     create_dir_all_with_pass(passes, folder)?;
-    let out = combine(folder, &format!("{video_id}-{}.{extension}", new_guid()));
+    let out = combine(
+        folder,
+        &format!(
+            "{}-{}.{extension}",
+            crate::services::discovery_sources::media_file_token(video_id),
+            new_guid()
+        ),
+    );
     let run = tokio::time::timeout(
         std::time::Duration::from_secs(120),
         tokio::process::Command::new("ffmpeg")

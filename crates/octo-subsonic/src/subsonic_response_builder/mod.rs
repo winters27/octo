@@ -1535,13 +1535,19 @@ impl SubsonicResponseBuilder {
                 ..Default::default()
             })
         });
+        let discovery_row =
+            !song.is_local && song.suggested_by.as_deref().and_then(source_genre_for).is_some();
         let album_id = song.album_id.clone().unwrap_or_else(|| {
-            self.id_registry.register(SoulseekRouting {
-                kind: RoutingKind::Album,
-                artist: Some(song.artist.clone()),
-                album: Some(album_name.clone()),
-                ..Default::default()
-            })
+            if discovery_row {
+                format!("{}-al", song.id)
+            } else {
+                self.id_registry.register(SoulseekRouting {
+                    kind: RoutingKind::Album,
+                    artist: Some(song.artist.clone()),
+                    album: Some(album_name.clone()),
+                    ..Default::default()
+                })
+            }
         });
 
         // Avoid empty path segments: clients that lex on '/' (Arpeggio in particular) treat a

@@ -180,6 +180,51 @@ async fn a_search3_answer_carries_soundcloud_and_bandcamp_rows_with_durations_an
     assert_eq!(soundcloud["genre"], "SoundCloud");
     assert_eq!(soundcloud["suffix"], "m4a");
     assert_eq!(soundcloud["bitRate"], 160);
+    assert_eq!(soundcloud["album"], "Linguistics");
+    assert_eq!(
+        soundcloud["albumId"],
+        format!("{}-al", soundcloud["id"].as_str().expect("an id")),
+        "a SoundCloud row shows one placeholder album id"
+    );
+    let soundcloud_id = soundcloud["id"].as_str().expect("an id");
+    let native_songs = get(
+        &app,
+        "/api/song?title=Linguistics%20Free%20Speech&_start=0&_end=50",
+    )
+    .await;
+    let native_soundcloud = native_songs
+        .json()
+        .as_array()
+        .expect("a native array")
+        .iter()
+        .find(|row| row["id"].as_str() == Some(soundcloud_id))
+        .cloned()
+        .expect("the SoundCloud row in native search");
+    assert_eq!(native_soundcloud["albumId"], soundcloud["albumId"]);
+    assert_eq!(native_soundcloud["album"], soundcloud["album"]);
+    let get_song = get(
+        &app,
+        &format!("/rest/getSong.view?id={soundcloud_id}&u=tester&t=token&s=salt&v=1.16.1&c=test&f=json"),
+    )
+    .await;
+    let get_song_row = &get_song.json()["subsonic-response"]["song"];
+    assert_eq!(get_song_row["albumId"], soundcloud["albumId"]);
+    assert_eq!(get_song_row["album"], soundcloud["album"]);
+    let placeholder = get(
+        &app,
+        &format!(
+            "/rest/getAlbum.view?id={}&u=tester&t=token&s=salt&v=1.16.1&c=test&f=json",
+            soundcloud["albumId"].as_str().expect("album id")
+        ),
+    )
+    .await;
+    assert_eq!(placeholder.status, StatusCode::OK, "{}", placeholder.body);
+    let album_songs = placeholder.json()["subsonic-response"]["album"]["song"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(album_songs.len(), 1);
+    assert_eq!(album_songs[0]["id"], soundcloud_id);
     let bandcamp = by_label("Bandcamp");
     assert_eq!(bandcamp["title"], "Free Speech");
     assert_eq!(bandcamp["album"], "Free Speech EP");
@@ -196,6 +241,101 @@ async fn a_search3_answer_carries_soundcloud_and_bandcamp_rows_with_durations_an
         ..Default::default()
     });
     assert_eq!(bandcamp["albumId"], expected_album);
+}
+
+/// A phone-style search3 with songCount 20 keeps SoundCloud and Bandcamp rows on page one even
+/// when the local library has rows and YouTube Music fills its own rows with exact matches.
+#[tokio::test]
+async fn a_search3_page_one_reserves_soundcloud_and_bandcamp_rows_under_youtube_exact_rows() {
+    let navidrome = MockServer::start().await;
+    Mock::given(path("/rest/search3"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1","searchResult3":{"song":[
+                {"id":"local-1","title":"Free Speech","album":"Local Album","artist":"Linguistics"},
+                {"id":"local-2","title":"Free Speech EP","album":"Local Album","artist":"Linguistics"}
+            ]}}}"#,
+        ))
+        .mount(&navidrome)
+        .await;
+    let shim = MockServer::start().await;
+    let ytm_rows: Vec<serde_json::Value> = (0..10)
+        .map(|i| {
+            serde_json::json!({
+                "videoId": format!("yt{video:04}", video = i),
+                "title": "Free Speech",
+                "artists": ["Linguistics"],
+                "durationSeconds": 195,
+            })
+        })
+        .collect();
+    let body = serde_json::json!({ "tracks": ytm_rows }).to_string();
+    for filter in ["songs", "videos"] {
+        Mock::given(path("/ytm/search"))
+            .and(query_param("filter", filter))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body.clone()))
+            .mount(&shim)
+            .await;
+    }
+    Mock::given(path("/sc/search"))
+        .and(query_param("q", "Linguistics Free Speech"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"tracks":[
+                {"mediaRef":"sc:501","title":"Linguistics","artists":["Linguistics"],"durationSeconds":151}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/bc/search"))
+        .and(query_param("q", "Linguistics Free Speech"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"tracks":[
+                {"mediaRef":"bc:t:501","albumRef":"bc:a:501","title":"Free Speech",
+                 "artists":["Linguistics & Charlie P"],"album":"Free Speech EP","durationSeconds":193}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    let state = AppState::for_tests_with(
+        AppSettings {
+            subsonic: SubsonicSettings {
+                url: Some(navidrome.uri()),
+                auto_detect_download_path: false,
+                wait_for_search_durations: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        TestServices {
+            deezer_base_url: Some(navidrome.uri()),
+            raw_settings: vec![("YouTube:ShimUrl".into(), shim.uri())],
+            ..Default::default()
+        },
+    );
+    let app = app((*state).clone());
+
+    let reply = get(
+        &app,
+        "/rest/search3?query=Linguistics%20Free%20Speech&songCount=20&songOffset=0&albumCount=0&artistCount=0&u=tester&t=token&s=salt&v=1.16.1&c=phone&f=json",
+    )
+    .await;
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let rows = songs_of(&reply);
+    assert!(rows.len() <= 20, "{}", rows.len());
+    let label = |row: &serde_json::Value| row["octoSuggestedBy"].as_str().unwrap_or_default().to_string();
+    let labels: Vec<String> = rows.iter().map(label).collect();
+    assert!(
+        labels.iter().any(|label| label == "SoundCloud"),
+        "a SoundCloud row is on page one: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|label| label == "Bandcamp"),
+        "a Bandcamp row is on page one: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|label| label == "YouTube Music (video)"),
+        "YouTube's own row still leads: {labels:?}"
+    );
 }
 
 /// The native `/api/song?title=...` search answers with the same labeled rows under the same

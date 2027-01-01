@@ -91,7 +91,7 @@ def test_facts_for_extra_refs(tmp_path, monkeypatch):
 
     audio = tmp_path / "track.m4a"
     audio.write_bytes(b"0123456789")
-    monkeypatch.setattr(extra_media, "soundcloud_file", lambda track_id, background=True: {
+    monkeypatch.setattr(extra_media, "soundcloud_facts", lambda track_id: {
         "path": str(audio), "size": 10, "seconds": 196, "ext": "m4a", "abr": 160,
     })
     sc = client.get("/facts?id=sc:123")
@@ -101,8 +101,8 @@ def test_facts_for_extra_refs(tmp_path, monkeypatch):
     assert sc.get_json()["seconds"] == 196
 
     assert client.get("/facts?id=bc:a:not-a-track").status_code == 400
-    monkeypatch.setattr(extra_media, "soundcloud_file",
-                        lambda track_id, background=True: (_ for _ in ()).throw(app.GateFull()))
+    monkeypatch.setattr(extra_media, "soundcloud_facts",
+                        lambda track_id: (_ for _ in ()).throw(app.GateFull()))
     busy = client.get("/facts?id=sc:123")
     assert busy.status_code == 503
     assert busy.get_json() == {"error": "busy"}
@@ -119,8 +119,8 @@ def test_fresh_facts_for_extra_refs_say_fresh(tmp_path, monkeypatch):
     assert response.get_json()["fresh"] is True
     assert response.headers["X-Octo-Fresh"] == "1"
 
-    monkeypatch.setattr(extra_media, "soundcloud_file",
-                        lambda track_id, background=True: (_ for _ in ()).throw(app.GateFull()))
+    monkeypatch.setattr(extra_media, "soundcloud_facts",
+                        lambda track_id: (_ for _ in ()).throw(app.GateFull()))
     busy = client.get("/facts?id=sc:123&fresh=1&bg=1")
     assert busy.status_code == 503
     assert busy.get_json() == {"error": "busy", "fresh": True}
@@ -165,7 +165,7 @@ def test_bandcamp_stream_proxies_range_and_refreshes_once(monkeypatch):
     }, body=b"0123456789")
     opened = []
     monkeypatch.setattr(
-        app, "_open_upstream",
+        app, "_open_bandcamp_upstream",
         lambda url, headers, vid, **kw: opened.append((url, dict(headers))) or (first if len(opened) == 1 else second),
     )
     response = client.get("/stream?id=bc:t:aHR0cHM6Ly9saW5ndWlzdGljcy5iYW5kY2FtcC5jb20vdHJhY2svbGluZ3Vpc3RpY3MtMg", headers={"Range": "bytes=0-9"})
@@ -202,7 +202,7 @@ def test_bandcamp_stream_resumes_midstream_after_interruption(monkeypatch):
     opened = []
     monkeypatch.setattr(extra_media, "bandcamp_stream", bandcamp_stream)
     monkeypatch.setattr(
-        app, "_open_upstream",
+        app, "_open_bandcamp_upstream",
         lambda url, headers, vid, **kw: opened.append((url, dict(headers))) or (first if len(opened) == 1 else second),
     )
     response = client.get("/stream?id=bc:t:aHR0cHM6Ly9saW5ndWlzdGljcy5iYW5kY2FtcC5jb20vdHJhY2svbGluZ3Vpc3RpY3MtMg")
@@ -371,11 +371,16 @@ def test_download_bytes_rejects_redirects_pages_and_empty_bodies(monkeypatch):
         Resp(302, {}, b""),
         Resp(200, {"Content-Type": "text/html"}, b"<html>challenge</html>"),
         Resp(200, {"Content-Type": "audio/mpeg"}, b""),
+        Resp(206, {"Content-Type": "audio/mpeg", "Content-Range": "bytes 10-19/20"}, b"0123456789"),
     ):
-        monkeypatch.setattr(app, "_SESSION", Session(response))
+        monkeypatch.setattr(extra_media.bandcamp, "open_stream", lambda *a, _r=response, **k: _r)
         with pytest.raises(extra_media.ExtraMediaError):
             extra_media._download_bytes(url)
-    monkeypatch.setattr(app, "_SESSION", Session(Resp(200, {"Content-Type": "audio/mpeg"}, b"sound")))
+    monkeypatch.setattr(
+        extra_media.bandcamp,
+        "open_stream",
+        lambda *a, **k: Resp(200, {"Content-Type": "audio/mpeg"}, b"sound"),
+    )
     assert extra_media._download_bytes(url) == b"sound"
 
 
@@ -385,7 +390,7 @@ def test_bandcamp_stream_rejects_an_unparsed_206(monkeypatch):
         "url": "https://p4.bcbits.com/track.mp3", "size": 10, "seconds": 193, "ext": "mp3", "abr": 128,
     })
     monkeypatch.setattr(
-        app, "_open_upstream",
+        app, "_open_bandcamp_upstream",
         lambda url, headers, vid, **kw: FakeResponse(
             status=206, headers={"Content-Type": "audio/mpeg", "Content-Length": "10"}, body=b"0123456789"
         ),
@@ -395,3 +400,68 @@ def test_bandcamp_stream_rejects_an_unparsed_206(monkeypatch):
     )
     assert response.status_code == 502
     assert response.get_json() == {"error": "upstream_failed"}
+
+
+def test_facts_for_soundcloud_does_not_download_the_track(monkeypatch):
+    client = app.app.test_client()
+    monkeypatch.setattr(extra_media, "_run_ytdlp",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("no download for facts")))
+    monkeypatch.setattr(extra_media.soundcloud, "track",
+                        lambda track_id: {"title": "X", "durationSeconds": 196, "url": "https://soundcloud.com/x/y"})
+    monkeypatch.setattr(extra_media, "CACHE_DIR", "/nonexistent-octo-cache")
+    extra_media.reset_cache()
+
+    response = client.get("/facts?id=sc:123")
+
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["size"] is None
+    assert body["ext"] == "m4a"
+    assert body["seconds"] == 196
+
+
+def test_bandcamp_stream_refreshes_on_an_html_challenge_page(monkeypatch):
+    client = app.app.test_client()
+    calls = []
+
+    def bandcamp_stream(ref, refresh=False):
+        calls.append(refresh)
+        return {"url": "https://p4.bcbits.com/two.mp3" if refresh else "https://p4.bcbits.com/one.mp3",
+                "size": 10, "seconds": 193, "ext": "mp3", "abr": 128}
+
+    page = FakeResponse(status=200, headers={"Content-Type": "text/html"}, body=b"<html>challenge</html>")
+    audio = FakeResponse(status=206, headers={
+        "Content-Type": "audio/mpeg", "Content-Length": "10", "Content-Range": "bytes 0-9/1000",
+    }, body=b"0123456789")
+    opened = []
+    monkeypatch.setattr(extra_media, "bandcamp_stream", bandcamp_stream)
+    monkeypatch.setattr(
+        app, "_open_bandcamp_upstream",
+        lambda url, headers, vid, **kw: opened.append(url) or (page if len(opened) == 1 else audio),
+    )
+    response = client.get(
+        "/stream?id=bc:t:aHR0cHM6Ly9saW5ndWlzdGljcy5iYW5kY2FtcC5jb20vdHJhY2svbGluZ3Vpc3RpY3MtMg",
+        headers={"Range": "bytes=0-9"},
+    )
+    assert response.status_code == 206
+    assert response.data == b"0123456789"
+    assert calls == [False, True]
+    assert page.closed
+
+
+def test_soundcloud_cache_prune_skips_a_file_in_use(monkeypatch, tmp_path):
+    monkeypatch.setattr(extra_media, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(extra_media, "_SC_CACHE_FILES", 1)
+    old = tmp_path / "sc-1.m4a"
+    new = tmp_path / "sc-2.m4a"
+    old.write_bytes(b"old")
+    new.write_bytes(b"new")
+    extra_media.reset_cache()
+    extra_media.use_file(str(old))
+    try:
+        extra_media._prune_soundcloud_cache(str(new))
+        assert old.exists(), "a file being served is not pruned"
+    finally:
+        extra_media.release_file(str(old))
+    extra_media._prune_soundcloud_cache(str(new))
+    assert not old.exists()

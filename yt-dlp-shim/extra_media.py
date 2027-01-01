@@ -12,12 +12,14 @@ from facts import total_from_content_range
 CACHE_DIR = os.environ.get("EXTRA_MEDIA_CACHE_DIR", "/tmp/octo-shim-media")
 _META_LIMIT = 256
 _SC_CACHE_FILES = 200
+_SC_CACHE_BYTES = int(os.environ.get("SC_CACHE_BYTES", str(2 * 1024 * 1024 * 1024)))
 _DOWNLOAD_MAX = 200 * 1024 * 1024
 
 _lock = threading.Lock()
 _LOCK_STRIPES = [threading.Lock() for _ in range(64)]
 _sc_meta: "collections.OrderedDict[str, dict]" = collections.OrderedDict()
 _bc_meta: "collections.OrderedDict[str, dict]" = collections.OrderedDict()
+_in_use: dict[str, int] = {}
 
 
 class ExtraMediaError(Exception):
@@ -28,7 +30,7 @@ class InvalidRef(ExtraMediaError):
     pass
 
 
-class ExpiredStream(Exception):
+class ExpiredStream(ExtraMediaError):
     pass
 
 
@@ -36,6 +38,31 @@ def reset_cache() -> None:
     with _lock:
         _sc_meta.clear()
         _bc_meta.clear()
+        _in_use.clear()
+
+
+def use_file(path: str) -> None:
+    with _lock:
+        _in_use[path] = _in_use.get(path, 0) + 1
+
+
+def release_file(path: str) -> None:
+    with _lock:
+        left = _in_use.get(path, 0) - 1
+        if left > 0:
+            _in_use[path] = left
+        else:
+            _in_use.pop(path, None)
+
+
+def _in_use_now(path: str) -> bool:
+    with _lock:
+        return _in_use.get(path, 0) > 0
+
+
+def _is_page(response) -> bool:
+    content_type = (response.headers.get("Content-Type") or "").lower()
+    return "html" in content_type or content_type.startswith("text/")
 
 
 def is_extra_ref(media_id: str) -> bool:
@@ -70,17 +97,12 @@ def _run_ytdlp(args: list, timeout: int, label: str, background: bool = True):
 
 
 def _download_bytes(url: str) -> bytes:
-    import app as shim
-    url = bandcamp.check_stream_url(url)
-    response = shim._SESSION.get(url, timeout=(8, 30), stream=True, allow_redirects=False)
+    response = bandcamp.open_stream(url, timeout=(8, 30), stream=True, allow_redirects=False)
     try:
-        if response.status_code in (403, 410):
+        if response.status_code in (403, 410) or _is_page(response):
             raise ExpiredStream(f"stream answered {response.status_code}")
         if response.status_code not in (200, 206):
             raise ExtraMediaError(f"stream answered {response.status_code}")
-        content_type = (response.headers.get("Content-Type") or "").lower()
-        if "html" in content_type or content_type.startswith("text/"):
-            raise ExtraMediaError("stream returned a page instead of audio")
         chunks = []
         total = 0
         for chunk in response.iter_content(chunk_size=64 * 1024):
@@ -93,6 +115,19 @@ def _download_bytes(url: str) -> bytes:
         data = b"".join(chunks)
         if not data:
             raise ExtraMediaError("stream returned no audio")
+        length = response.headers.get("Content-Length")
+        if length and str(length).isdigit() and int(length) != len(data):
+            raise ExtraMediaError("stream length did not match its answer")
+        if response.status_code == 206:
+            content_range = response.headers.get("Content-Range") or ""
+            try:
+                span, total_text = content_range.strip()[6:].split("/", 1)
+                first, last = (int(part) for part in span.split("-", 1))
+            except Exception as e:
+                raise ExtraMediaError("stream answered 206 without a byte range") from e
+            expected = last - first + 1
+            if first != 0 or expected != len(data) or (total_text.isdigit() and int(total_text) != len(data)):
+                raise ExtraMediaError("stream answered a partial range")
         return data
     finally:
         try:
@@ -102,19 +137,16 @@ def _download_bytes(url: str) -> bytes:
 
 
 def _probe_size(url: str):
-    import app as shim
     try:
-        url = bandcamp.check_stream_url(url)
-        response = shim._SESSION.get(
+        response = bandcamp.open_stream(
             url, headers={"Range": "bytes=0-0"}, stream=True, timeout=(8, 30), allow_redirects=False
         )
     except Exception:
         return None
     try:
+        if response.status_code in (403, 410) or _is_page(response):
+            raise ExpiredStream(f"probe answered {response.status_code}")
         if response.status_code not in (200, 206):
-            return None
-        content_type = (response.headers.get("Content-Type") or "").lower()
-        if "html" in content_type or content_type.startswith("text/"):
             return None
         total = total_from_content_range(response.headers.get("Content-Range"))
         if total is None and response.status_code == 200:
@@ -157,19 +189,72 @@ def _prune_soundcloud_cache(keep: str) -> None:
     files = []
     for path in glob.glob(os.path.join(CACHE_DIR, "sc-*.m4a")):
         try:
-            files.append((os.path.getmtime(path), path))
+            files.append((os.path.getmtime(path), os.path.getsize(path), path))
         except OSError:
             continue
-    if len(files) <= _SC_CACHE_FILES:
-        return
     files.sort()
-    for _, path in files[: len(files) - _SC_CACHE_FILES]:
-        if path == keep:
+    total = sum(size for _, size, _ in files)
+    removed = 0
+    for _, size, path in files:
+        if len(files) - removed <= _SC_CACHE_FILES and total <= _SC_CACHE_BYTES:
+            break
+        if path == keep or _in_use_now(path):
             continue
         try:
             os.remove(path)
         except OSError:
-            pass
+            continue
+        removed += 1
+        total -= size
+        name = os.path.basename(path)
+        if name.startswith("sc-") and name.endswith(".m4a"):
+            with _lock:
+                _sc_meta.pop(name[3:-4], None)
+
+
+def soundcloud_facts(track_id: str) -> dict:
+    track_id = str(track_id).strip()
+    if not track_id.isdigit():
+        raise InvalidRef("bad SoundCloud track id")
+    target = os.path.join(CACHE_DIR, f"sc-{track_id}.m4a")
+    if os.path.exists(target):
+        cached = _meta_get(_sc_meta, track_id)
+        try:
+            size = os.path.getsize(target)
+        except OSError:
+            size = None
+        if cached is not None and cached.get("size") == size and cached.get("path") == target:
+            return dict(cached)
+        seconds = cached.get("seconds") if cached else None
+        if seconds is None:
+            try:
+                seconds = soundcloud.track(track_id).get("durationSeconds")
+            except Exception:
+                pass
+        result = {
+            "path": target,
+            "size": size,
+            "seconds": seconds,
+            "ext": "m4a",
+            "abr": _audio_bitrate(target),
+        }
+        _meta_put(_sc_meta, track_id, dict(result))
+        return result
+    seconds = None
+    cached = _meta_get(_sc_meta, track_id)
+    if cached is not None:
+        seconds = cached.get("seconds")
+    if seconds is None:
+        seconds = soundcloud.track(track_id).get("durationSeconds")
+    result = {
+        "path": target,
+        "size": None,
+        "seconds": seconds,
+        "ext": "m4a",
+        "abr": 160,
+    }
+    _meta_put(_sc_meta, track_id, dict(result))
+    return result
 
 
 def soundcloud_file(track_id: str, background: bool = True) -> dict:
@@ -181,16 +266,21 @@ def soundcloud_file(track_id: str, background: bool = True) -> dict:
     with _ref_lock(f"sc:{track_id}"):
         if os.path.exists(target):
             cached = _meta_get(_sc_meta, track_id)
-            if cached is not None:
-                return dict(cached)
-            seconds = None
             try:
-                seconds = soundcloud.track(track_id).get("durationSeconds")
-            except Exception:
-                pass
+                size = os.path.getsize(target)
+            except OSError:
+                size = None
+            if cached is not None and cached.get("size") == size and cached.get("path") == target:
+                return dict(cached)
+            seconds = cached.get("seconds") if cached else None
+            if seconds is None:
+                try:
+                    seconds = soundcloud.track(track_id).get("durationSeconds")
+                except Exception:
+                    pass
             result = {
                 "path": target,
-                "size": os.path.getsize(target),
+                "size": size,
                 "seconds": seconds,
                 "ext": "m4a",
                 "abr": _audio_bitrate(target),
@@ -253,16 +343,7 @@ def soundcloud_file(track_id: str, background: bool = True) -> dict:
         return result
 
 
-def bandcamp_stream(media_ref: str, refresh: bool = False) -> dict:
-    try:
-        kind = bandcamp.validate_ref(media_ref)
-    except bandcamp.InvalidRef as e:
-        raise InvalidRef("bad Bandcamp ref") from e
-    if kind != "t":
-        raise InvalidRef("not a Bandcamp track ref")
-    cached = None if refresh else _meta_get(_bc_meta, media_ref)
-    if cached is not None:
-        return dict(cached)
+def _bandcamp_track(media_ref: str, refresh: bool) -> dict:
     import app as shim
     background = bool(shim._is_bg()) if shim.has_request_context() else False
     gate = shim._BC_BG_GATE if background else shim._BC_GATE
@@ -274,21 +355,49 @@ def bandcamp_stream(media_ref: str, refresh: bool = False) -> dict:
     if not taken:
         raise shim.GateFull()
     try:
-        track = bandcamp.track(media_ref, refresh=refresh)
+        return bandcamp.track(media_ref, refresh=refresh)
     finally:
         gate.release()
+
+
+def bandcamp_stream(media_ref: str, refresh: bool = False) -> dict:
+    try:
+        kind = bandcamp.validate_ref(media_ref)
+    except bandcamp.InvalidRef as e:
+        raise InvalidRef("bad Bandcamp ref") from e
+    if kind != "t":
+        raise InvalidRef("not a Bandcamp track ref")
+    cached = None if refresh else _meta_get(_bc_meta, media_ref)
+    if cached is not None:
+        return dict(cached)
+    track = _bandcamp_track(media_ref, refresh=refresh)
     url = (track.get("streamUrl") or "").strip()
     if not url:
         raise ExtraMediaError("Bandcamp track has no stream URL")
     url = bandcamp.check_stream_url(url)
+    try:
+        size = _probe_size(url)
+    except ExpiredStream:
+        if refresh:
+            raise ExtraMediaError("Bandcamp stream URL has expired")
+        track = _bandcamp_track(media_ref, refresh=True)
+        url = (track.get("streamUrl") or "").strip()
+        if not url:
+            raise ExtraMediaError("Bandcamp track has no stream URL")
+        url = bandcamp.check_stream_url(url)
+        try:
+            size = _probe_size(url)
+        except ExpiredStream as e:
+            raise ExtraMediaError("Bandcamp stream URL has expired") from e
     result = {
         "url": url,
-        "size": _probe_size(url),
+        "size": size,
         "seconds": track.get("durationSeconds"),
         "ext": "mp3",
         "abr": 128,
     }
-    _meta_put(_bc_meta, media_ref, dict(result))
+    if size is not None:
+        _meta_put(_bc_meta, media_ref, dict(result))
     return result
 
 

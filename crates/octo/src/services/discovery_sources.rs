@@ -16,27 +16,97 @@ pub const EXTRA_DISCOVERY_LABELS: [&str; 2] = [SOUNDCLOUD_LABEL, BANDCAMP_LABEL]
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// The longest base64url body a discovery reference may carry (a Bandcamp page URL encoded).
+const MAX_REF_BODY: usize = 4096;
+
+fn valid_ref_body(body: &str, digits: bool) -> bool {
+    !body.is_empty()
+        && body.len() <= MAX_REF_BODY
+        && body.bytes().all(|b| {
+            if digits {
+                b.is_ascii_digit()
+            } else {
+                b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+            }
+        })
+}
+
 /// Whether `id` is a playable SoundCloud or Bandcamp track reference. Only such ids and YouTube
 /// video ids may name a copy's file.
 pub fn is_extra_media_ref(id: &str) -> bool {
-    let valid = |body: &str, digits: bool| {
-        !body.is_empty()
-            && body.len() <= 512
-            && body.bytes().all(|b| {
-                if digits {
-                    b.is_ascii_digit()
-                } else {
-                    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
-                }
-            })
-    };
     if let Some(track) = id.strip_prefix("sc:") {
-        return valid(track, true);
+        return valid_ref_body(track, true);
     }
     if let Some(body) = id.strip_prefix("bc:t:") {
-        return valid(body, false);
+        return valid_ref_body(body, false);
     }
     false
+}
+
+/// Whether `ref` is a Bandcamp album page reference.
+pub fn is_extra_album_ref(reference: &str) -> bool {
+    reference
+        .strip_prefix("bc:a:")
+        .is_some_and(|body| valid_ref_body(body, false))
+}
+
+/// A deterministic, filesystem-safe file name token for a media reference. YouTube ids are
+/// already safe; discovery references can be long base64 URLs, so they are hashed to a short
+/// token that cannot exceed a file name limit or contain a path separator.
+pub fn media_file_token(id: &str) -> String {
+    if !is_extra_media_ref(id) {
+        return id.to_string();
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(id.as_bytes());
+    let mut token = String::from("x-");
+    for byte in &digest[..8] {
+        token.push_str(&format!("{byte:02x}"));
+    }
+    token
+}
+
+/// Whether two rows from the same source name the same recording. A source can list one release
+/// on more than one artist or album page, each with a media ref of its own.
+pub fn same_discovery_track(a: &DiscoveryRow, b: &DiscoveryRow) -> bool {
+    if a.source != b.source {
+        return false;
+    }
+    if a.media_ref == b.media_ref {
+        return true;
+    }
+    let artist_key = |row: &DiscoveryRow| {
+        let mut parts: Vec<String> = row
+            .artists
+            .iter()
+            .map(|artist| {
+                let parsed = octo_core::common::SongIdentity::parse_artists(artist);
+                octo_core::common::SongIdentity::key(parsed.primary())
+            })
+            .filter(|key| !key.is_empty())
+            .collect();
+        parts.sort();
+        parts
+    };
+    if artist_key(a) != artist_key(b) {
+        return false;
+    }
+    let key = |row: &DiscoveryRow| {
+        let artist = row.artists.join(", ");
+        octo_core::common::SongIdentity::match_key(&artist, &row.title).to_lowercase()
+    };
+    if key(a) != key(b) {
+        return false;
+    }
+    if octo_core::common::SongIdentity::key(a.album.as_deref().unwrap_or(""))
+        != octo_core::common::SongIdentity::key(b.album.as_deref().unwrap_or(""))
+    {
+        return false;
+    }
+    match (a.duration_seconds, b.duration_seconds) {
+        (Some(a), Some(b)) => (a - b).abs() <= 2,
+        _ => true,
+    }
 }
 
 /// One discovery row from a source outside the music catalogs and YouTube Music.
@@ -232,7 +302,16 @@ fn row_from(value: &Value, source: &'static str) -> Option<DiscoveryRow> {
                 .collect()
         })
         .unwrap_or_default();
-    if media_ref.is_empty() || title.is_empty() || artists.is_empty() {
+    if title.is_empty() || artists.is_empty() {
+        return None;
+    }
+    let ref_fits_source = match source {
+        SOUNDCLOUD_LABEL => media_ref.starts_with("sc:") && is_extra_media_ref(&media_ref),
+        BANDCAMP_LABEL => media_ref.starts_with("bc:t:") && is_extra_media_ref(&media_ref),
+        _ => is_extra_media_ref(&media_ref),
+    };
+    if !ref_fits_source {
+        debug!("discovery source {source} dropped a row with a bad media ref");
         return None;
     }
     let album = value
@@ -245,7 +324,7 @@ fn row_from(value: &Value, source: &'static str) -> Option<DiscoveryRow> {
         .get("albumRef")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|album| !album.is_empty())
+        .filter(|album| !album.is_empty() && is_extra_album_ref(album))
         .map(str::to_string);
     let duration_seconds = value
         .get("durationSeconds")

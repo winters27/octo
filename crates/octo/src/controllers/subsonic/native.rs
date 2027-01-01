@@ -615,7 +615,7 @@ fn native_song_object_with(state: &AppState, song: &Song, seconds: Option<i32>) 
         "id": song.id,
         "path": format!("{}/{}/{}.{suffix}", sanitize(&song.artist), sanitize(&song.album), sanitize(&song.title)),
         "title": song.title,
-        "album": song.album,
+        "album": if song.album.trim().is_empty() { song.title.clone() } else { song.album.clone() },
         "artist": song.artist,
         "artistId": artist_id,
         "albumArtist": album_artist,

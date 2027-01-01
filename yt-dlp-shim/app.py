@@ -2422,7 +2422,7 @@ def _pieced_answer(video_id, url, upstream_headers, first, wanted, total, synthe
 _YTM_GATE = threading.BoundedSemaphore(int(os.environ.get("YTM_MAX_CONCURRENT", "3")))
 # Octo gives a radio source 8 s; a request still queued past this has no one waiting for it, and
 # would only hold a gunicorn thread that playback needs.
-_YTM_GATE_WAIT = float(os.environ.get("YTM_GATE_WAIT_SEC", "5"))
+_YTM_GATE_WAIT = float(os.environ.get("YTM_GATE_WAIT_SEC", "3"))
 # Background searches share one slot, so they never crowd out a radio someone is waiting on.
 _YTM_BG_GATE = threading.BoundedSemaphore(1)
 # One cache per kind, so a burst of radios never pushes the searches out.
@@ -2487,7 +2487,7 @@ def ytm_search():
 
 _SC_GATE = threading.BoundedSemaphore(int(os.environ.get("SC_MAX_CONCURRENT", "3")))
 _SC_BG_GATE = threading.BoundedSemaphore(1)
-_SC_GATE_WAIT = float(os.environ.get("SC_GATE_WAIT_SEC", "5"))
+_SC_GATE_WAIT = float(os.environ.get("SC_GATE_WAIT_SEC", "2"))
 _SC_CACHE: "OrderedDict[tuple, tuple[float, list]]" = OrderedDict()
 _SC_LIMIT = 500
 _SC_TTL = 24 * 3600
@@ -2528,7 +2528,7 @@ def sc_search():
 
 _BC_GATE = threading.BoundedSemaphore(int(os.environ.get("BC_MAX_CONCURRENT", "2")))
 _BC_BG_GATE = threading.BoundedSemaphore(1)
-_BC_GATE_WAIT = float(os.environ.get("BC_GATE_WAIT_SEC", "8"))
+_BC_GATE_WAIT = float(os.environ.get("BC_GATE_WAIT_SEC", "2"))
 _BC_CACHE: "OrderedDict[tuple, tuple[float, object]]" = OrderedDict()
 _BC_LIMIT = 200
 _BC_TTL = 24 * 3600
@@ -2866,7 +2866,7 @@ def _extra_facts(video_id: str):
     _validate_extra_ref(video_id)
     try:
         if video_id.startswith("sc:"):
-            meta = extra_media.soundcloud_file(video_id[3:], background=bool(_is_bg()))
+            meta = extra_media.soundcloud_facts(video_id[3:])
         else:
             meta = extra_media.bandcamp_stream(video_id)
     except GateFull:
@@ -2895,58 +2895,80 @@ def _extra_facts(video_id: str):
     )
 
 
+
 def _serve_extra_file(meta: dict, video_id: str):
     path = meta["path"]
-    size = os.path.getsize(path)
-    range_header = request.headers.get("Range")
-    status = 200
-    content_range = None
-    start, end = 0, size - 1
-    if range_header:
-        wanted = stream_info.parse_range(range_header)
-        if wanted is None:
-            return Response(b"", status=416, headers={"Content-Range": f"bytes */{size}",
-                                                       **_extra_stream_headers(meta)})
-        first, last = wanted
-        if first is None:
-            length = last or 0
-            start, end = max(size - length, 0), size - 1
-        else:
-            start = first
-            end = size - 1 if last is None else min(last, size - 1)
-        if start < 0 or start >= size or end < start:
-            return Response(b"", status=416, headers={"Content-Range": f"bytes */{size}",
-                                                       **_extra_stream_headers(meta)})
-        status = 206
-        content_range = f"bytes {start}-{end}/{size}"
-    length = end - start + 1 if size else 0
-    content_type = "audio/mp4" if meta.get("ext") == "m4a" else "audio/mpeg"
-    headers = {
-        "Content-Type": content_type,
-        "Content-Length": str(length),
-        **_extra_stream_headers(meta),
-    }
-    if content_range:
-        headers["Content-Range"] = content_range
-    if request.method == "HEAD":
-        return Response(iter(()), status=status, headers=headers)
+    extra_media.use_file(path)
+    released = False
 
-    def generator():
-        _count("active_streams", 1)
+    def release():
+        nonlocal released
+        if not released:
+            released = True
+            extra_media.release_file(path)
+
+    try:
         try:
-            with open(path, "rb") as audio:
-                audio.seek(start)
-                remaining = length
-                while remaining > 0:
-                    chunk = audio.read(min(64 * 1024, remaining))
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
-                    yield chunk
-        finally:
-            _count("active_streams", -1)
+            size = os.path.getsize(path)
+        except OSError:
+            release()
+            return jsonify(error="extra_file_gone"), 404
+        range_header = request.headers.get("Range")
+        status = 200
+        content_range = None
+        start, end = 0, size - 1
+        if range_header:
+            wanted = stream_info.parse_range(range_header)
+            if wanted is None:
+                release()
+                return Response(b"", status=416, headers={"Content-Range": f"bytes */{size}",
+                                                           **_extra_stream_headers(meta)})
+            first, last = wanted
+            if first is None:
+                length = last or 0
+                start, end = max(size - length, 0), size - 1
+            else:
+                start = first
+                end = size - 1 if last is None else min(last, size - 1)
+            if start < 0 or start >= size or end < start:
+                release()
+                return Response(b"", status=416, headers={"Content-Range": f"bytes */{size}",
+                                                           **_extra_stream_headers(meta)})
+            status = 206
+            content_range = f"bytes {start}-{end}/{size}"
+        length = end - start + 1 if size else 0
+        content_type = "audio/mp4" if meta.get("ext") == "m4a" else "audio/mpeg"
+        headers = {
+            "Content-Type": content_type,
+            "Content-Length": str(length),
+            **_extra_stream_headers(meta),
+        }
+        if content_range:
+            headers["Content-Range"] = content_range
+        if request.method == "HEAD":
+            release()
+            return Response(iter(()), status=status, headers=headers)
 
-    return Response(generator(), status=status, headers=headers)
+        def generator():
+            _count("active_streams", 1)
+            try:
+                with open(path, "rb") as audio:
+                    audio.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = audio.read(min(64 * 1024, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                        yield chunk
+            finally:
+                _count("active_streams", -1)
+                release()
+
+        return Response(generator(), status=status, headers=headers)
+    except Exception:
+        release()
+        raise
 
 
 def _content_range_parts(value):
@@ -2961,6 +2983,22 @@ def _content_range_parts(value):
         return int(first), int(last), int(total) if total.isdigit() else None
     except (TypeError, ValueError):
         return None
+
+
+
+def _open_bandcamp_upstream(url: str, headers: dict, video_id: str):
+    try:
+        return bandcamp.open_stream(
+            url, headers=headers, timeout=(8, 30), stream=True, allow_redirects=False
+        )
+    except Exception as e:
+        log.warning("bandcamp stream open failed for %s: %s", video_id, e)
+        return None
+
+
+def _bandcamp_page_answer(response) -> bool:
+    content_type = (response.headers.get("Content-Type") or "").lower()
+    return "html" in content_type or content_type.startswith("text/")
 
 
 def _stream_bandcamp(video_id: str):
@@ -2979,10 +3017,10 @@ def _stream_bandcamp(video_id: str):
 
     def open_upstream(meta_now, range_header):
         headers = {"Range": range_header} if range_header else {}
-        return _open_upstream(meta_now["url"], headers, video_id, allow_redirects=False)
+        return _open_bandcamp_upstream(meta_now["url"], headers, video_id)
 
     upstream = open_upstream(meta, incoming_range)
-    if upstream is not None and upstream.status_code in (403, 410):
+    if upstream is not None and (upstream.status_code in (403, 410) or _bandcamp_page_answer(upstream)):
         upstream.close()
         try:
             meta = extra_media.bandcamp_stream(video_id, refresh=True)
@@ -3002,7 +3040,7 @@ def _stream_bandcamp(video_id: str):
         if total is not None:
             headers["Content-Range"] = f"bytes */{total}"
         return Response(b"", status=416, headers=headers)
-    if upstream.status_code not in (200, 206):
+    if upstream.status_code not in (200, 206) or _bandcamp_page_answer(upstream):
         code = upstream.status_code
         upstream.close()
         log.warning("bandcamp stream upstream %s for %s", code, video_id)
@@ -3068,8 +3106,8 @@ def _stream_bandcamp(video_id: str):
                         resume_range = f"bytes={resume_at}-{end_offset}"
                     else:
                         resume_range = f"bytes={resume_at}-"
-                    upstream = _open_upstream(
-                        meta["url"], {"Range": resume_range}, video_id, allow_redirects=False
+                    upstream = _open_bandcamp_upstream(
+                        meta["url"], {"Range": resume_range}, video_id
                     )
                 except Exception as e:
                     log.warning("bandcamp stream %s mid-stream refresh failed: %s", video_id, e)

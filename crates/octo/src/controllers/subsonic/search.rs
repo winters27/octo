@@ -220,6 +220,8 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
     let discovery_by =
         tokio::time::Instant::from_std(started) + state.outside_wait.budget(DISCOVERY_WAIT, started);
     let asked_outside = external_task.is_some() || album_task.is_some() || artist_task.is_some();
+    let had_song_task = external_task.is_some();
+    let mut songs_missed = false;
     let mut missed_outside = false;
     let local_body = local_result.as_ref().map(|r| r.body.as_ref());
     let local_type = local_result.as_ref().and_then(|r| r.content_type.as_deref());
@@ -251,7 +253,7 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
             Some(Ok((songs, done))) => (songs, Some(done)),
             Some(Err(_)) => (Arc::new(Vec::new()), None),
             None => {
-                missed_outside = true;
+                songs_missed = true;
                 debug!(
                     "outside songs for '{clean_query}' missed the search's wait; the library answers alone"
                 );
@@ -352,7 +354,15 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
         },
         None => Vec::new(),
     };
-    if missed_outside {
+    // A slow album or artist lookup must not shorten the wait for the songs' sources: only a
+    // search whose song half was asked and missed, or one that asked no songs and missed its
+    // other outside parts, marks the outside as slow.
+    let slow = if had_song_task {
+        songs_missed
+    } else {
+        missed_outside
+    };
+    if slow {
         state.outside_wait.missed(Instant::now());
     } else if asked_outside {
         state.outside_wait.answered();

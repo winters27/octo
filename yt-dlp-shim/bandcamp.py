@@ -1,6 +1,7 @@
 """Bandcamp search, track pages and album pages for Octo's discovery search."""
 import base64
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import html
 import json
 import re
@@ -75,7 +76,11 @@ def _check_page_url(url: str) -> str:
     parsed = urllib.parse.urlsplit(url)
     if not _https_host(parsed, ("bandcamp.com",)):
         raise BandcampError("not a Bandcamp URL")
-    return url
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or "/"
+    if len(path) > 1:
+        path = path.rstrip("/")
+    return urllib.parse.urlunsplit(("https", host, path, "", ""))
 
 
 def check_stream_url(url: str) -> str:
@@ -83,6 +88,17 @@ def check_stream_url(url: str) -> str:
     if not _https_host(parsed, ("bandcamp.com", "bcbits.com")):
         raise BandcampError("not a Bandcamp stream URL")
     return url
+
+
+def open_stream(url: str, headers: dict | None = None, timeout=(8, 30), stream: bool = True,
+                allow_redirects: bool = False):
+    return _session().get(
+        check_stream_url(url),
+        headers=headers or {},
+        timeout=timeout,
+        stream=stream,
+        allow_redirects=allow_redirects,
+    )
 
 
 def track_ref(url: str) -> str:
@@ -222,7 +238,14 @@ def _album_url_for(track_url: str, raw) -> str | None:
         return None
 
 
-def _track_row(url: str, timeout: float = _TIMEOUT, deadline: float | None = None) -> dict:
+def _track_row(
+    url: str,
+    timeout: float = _TIMEOUT,
+    deadline: float | None = None,
+    album_hint: str | None = None,
+    artwork_hint: str | None = None,
+) -> dict:
+    url = _check_page_url(url)
     data = _track_page(url, timeout=timeout, deadline=deadline)
     tracks = data.get("trackinfo") or []
     if not tracks:
@@ -235,14 +258,15 @@ def _track_row(url: str, timeout: float = _TIMEOUT, deadline: float | None = Non
     if not artist:
         raise BandcampError("track has no artist")
     album_url = _album_url_for(url, data.get("album_url"))
-    album = None
-    cover = None
-    if album_url:
+    album = (album_hint or "").strip() or None
+    cover = (artwork_hint or "").strip() or None
+    if album_url and album is None:
         try:
             album_data = _album_page(album_url, timeout=timeout, deadline=deadline)
             album = ((album_data.get("current") or {}).get("title") or "").strip() or None
-            art_id = album_data.get("art_id")
-            cover = f"https://f4.bcbits.com/img/{art_id}_10.jpg" if art_id else None
+            if cover is None:
+                art_id = album_data.get("art_id")
+                cover = f"https://f4.bcbits.com/img/{art_id}_10.jpg" if art_id else None
         except BandcampError:
             album = None
     return {
@@ -262,9 +286,6 @@ def search(query: str, limit: int = 5) -> list[dict]:
         return []
     deadline = time.monotonic() + _SEARCH_BUDGET
 
-    def remaining() -> float:
-        return max(0.05, deadline - time.monotonic())
-
     try:
         response = _session().post(
             _SEARCH,
@@ -275,10 +296,9 @@ def search(query: str, limit: int = 5) -> list[dict]:
         results = ((response.json() or {}).get("auto") or {}).get("results") or []
     except Exception as e:
         raise BandcampError(f"search failed: {type(e).__name__}") from e
-    rows = []
-    for item in results[: max(limit * 2, 10)]:
-        if len(rows) >= limit or time.monotonic() >= deadline:
-            break
+    candidates = []
+    seen_urls = set()
+    for item in results:
         if item.get("type") != "t":
             continue
         url = (item.get("item_url_path") or "").strip()
@@ -287,14 +307,50 @@ def search(query: str, limit: int = 5) -> list[dict]:
             path = item.get("item_url_path") or ""
             url = root + (path if path.startswith("/") else "/" + path)
         try:
-            row = _track_row(url, timeout=remaining(), deadline=deadline)
+            url = _check_page_url(url)
         except BandcampError:
-            if time.monotonic() >= deadline:
-                break
             continue
-        if item.get("img"):
-            row["artworkUrl"] = item["img"]
-        rows.append(row)
+        if url in seen_urls:
+            continue
+        seen_urls.add(url)
+        candidates.append((url, item))
+        if len(candidates) >= max(limit * 4, 20):
+            break
+    if not candidates:
+        return []
+    rows = []
+    seen_rows = set()
+    max_workers = min(4, len(candidates))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [
+            pool.submit(
+                _track_row,
+                url,
+                max(0.05, min(_TIMEOUT, deadline - time.monotonic())),
+                deadline,
+                (item.get("album_name") or "").strip() or None,
+                (item.get("img") or "").strip() or None,
+            )
+            for url, item in candidates[: max(limit * 3, 12)]
+        ]
+        for future in futures:
+            if len(rows) >= limit or time.monotonic() >= deadline:
+                break
+            try:
+                row = future.result(timeout=max(0.01, deadline - time.monotonic()))
+            except Exception:
+                if time.monotonic() >= deadline:
+                    break
+                continue
+            key = (
+                row.get("title", "").strip().lower(),
+                tuple(a.strip().lower() for a in row.get("artists", [])),
+                (row.get("album") or "").strip().lower(),
+            )
+            if key in seen_rows:
+                continue
+            seen_rows.add(key)
+            rows.append(row)
     return rows
 
 
@@ -308,6 +364,7 @@ def album(ref: str) -> dict:
         raise BandcampError("album has no title or artist")
     art_id = data.get("art_id")
     tracks = []
+    seen = set()
     for track in data.get("trackinfo") or []:
         track_id = track.get("track_id") or track.get("id")
         title_link = track.get("title_link")
@@ -318,9 +375,12 @@ def album(ref: str) -> dict:
             track_url = _check_page_url(urllib.parse.urljoin(album_url, title_link))
         except BandcampError:
             continue
+        if track_url in seen:
+            continue
+        seen.add(track_url)
         tracks.append({
             "mediaRef": track_ref(track_url),
-            "albumRef": ref,
+            "albumRef": album_ref(album_url),
             "title": track_title,
             "artists": [(track.get("artist") or artist).strip()],
             "album": title,

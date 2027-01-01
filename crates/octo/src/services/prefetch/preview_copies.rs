@@ -30,7 +30,7 @@ use tracing::{info, warn};
 
 use super::store::free_bytes;
 use crate::http::static_files::{RangeOutcome, parse_range};
-use crate::services::discovery_sources::is_extra_media_ref;
+use crate::services::discovery_sources::{is_extra_media_ref, media_file_token};
 use crate::services::gate::{UNROOTED, UnrootedGuard, gated_fs};
 use crate::services::i_download_service::{AudioStream, DirectStreamInfo};
 use crate::services::you_tube::YouTubeResolver;
@@ -569,17 +569,22 @@ impl PreviewCopies {
                 entry.flac_size = 0;
             }
         }
+        let known_flacs: HashSet<String> = index
+            .iter()
+            .filter(|(_, entry)| entry.flac_size > 0)
+            .map(|(id, _)| media_file_token(id))
+            .collect();
         if let Ok(dir) = std::fs::read_dir(self.folder.join(FLAC_FOLDER)) {
             for item in dir.flatten() {
                 let path = item.path();
                 let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                let known = path.extension().is_some_and(|e| e == "flac")
-                    && index.get(stem).is_some_and(|entry| entry.flac_size > 0);
+                let known = path.extension().is_some_and(|e| e == "flac") && known_flacs.contains(stem);
                 if !known {
                     let _ = gated_fs::unrooted_remove_file(&path);
                 }
             }
         }
+        let known_previews: HashSet<String> = index.keys().map(|id| media_file_token(id)).collect();
         let now = self.clock.now();
         if let Ok(dir) = std::fs::read_dir(&self.folder) {
             for item in dir.flatten() {
@@ -590,9 +595,13 @@ impl PreviewCopies {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_string();
-                if kind == "part" || kind == "heard" || (kind == "preview" && !is_copy_id(&stem)) {
+                if kind == "part" || kind == "heard" {
                     let _ = gated_fs::unrooted_remove_file(&path);
-                } else if kind == "preview" && !index.contains_key(&stem) {
+                } else if kind == "preview" && !known_previews.contains(&stem) {
+                    if !is_copy_id(&stem) {
+                        let _ = gated_fs::unrooted_remove_file(&path);
+                        continue;
+                    }
                     let Ok(meta) = std::fs::metadata(&path) else {
                         continue;
                     };
@@ -615,16 +624,18 @@ impl PreviewCopies {
     }
 
     fn copy_path(&self, id: &str) -> PathBuf {
-        self.folder.join(format!("{id}.preview"))
+        self.folder.join(format!("{}.preview", media_file_token(id)))
     }
 
     fn part_path(&self, id: &str) -> PathBuf {
-        self.folder.join(format!("{id}.part"))
+        self.folder.join(format!("{}.part", media_file_token(id)))
     }
 
-    /// Where a copy's FLAC stand-in is kept: `<copies>/flac/<video id>.flac`.
+    /// Where a copy's FLAC stand-in is kept: `<copies>/flac/<token>.flac`.
     pub fn flac_path(&self, id: &str) -> PathBuf {
-        self.folder.join(FLAC_FOLDER).join(format!("{id}.flac"))
+        self.folder
+            .join(FLAC_FOLDER)
+            .join(format!("{}.flac", media_file_token(id)))
     }
 
     /// Writes the index as it is now. Blocking file work: async callers use `save`.
@@ -744,7 +755,7 @@ impl PreviewCopies {
         itag: Option<u32>,
         opened: Option<WholePreview>,
     ) -> Begun {
-        if !is_video_id(video_id) {
+        if !is_copy_id(video_id) {
             return Begun::Refused;
         }
         if let Some((free, floor)) = self.disk() {
@@ -959,7 +970,7 @@ impl PreviewCopies {
         range: Option<&str>,
         confirmed_size: Option<u64>,
     ) -> Option<DirectStreamInfo> {
-        if !is_video_id(video_id) || range.is_some_and(|r| r.contains(',')) {
+        if !is_copy_id(video_id) || range.is_some_and(|r| r.contains(',')) {
             return None;
         }
         let now = self.clock.now();
@@ -1087,7 +1098,7 @@ impl PreviewCopies {
 
     /// Deletes a copy's file and its FLAC stand-in.
     fn remove_files(&self, video_id: &str) {
-        if is_video_id(video_id) {
+        if is_copy_id(video_id) {
             let _ = gated_fs::unrooted_remove_file(self.copy_path(video_id));
             let _ = gated_fs::unrooted_remove_file(self.flac_path(video_id));
         }
@@ -1224,7 +1235,7 @@ impl PreviewCopies {
         if size.is_some_and(|size| size != whole.total) || !same_type(content_type, &whole.content_type) {
             return HeardCopy::Gone;
         }
-        let part = self.folder.join(format!("{id}.heard.part"));
+        let part = self.folder.join(format!("{}.heard.part", media_file_token(id)));
         let written = write_whole_counted(whole, &part, self.fill_stall, on_bytes).await;
         let Some((total, fetched_type)) = written else {
             let _ = gated_fs::unrooted_remove_file_async(&part).await;
@@ -1237,7 +1248,7 @@ impl PreviewCopies {
             if state.held(id) && state.index.contains_key(id) {
                 // A copy someone holds stays as it is; the heard one waits beside it.
                 drop(state);
-                let aside = self.folder.join(format!("{id}.heard"));
+                let aside = self.folder.join(format!("{}.heard", media_file_token(id)));
                 let _ = gated_fs::unrooted_rename(&part, &aside);
                 return HeardCopy::Ready(aside);
             }
@@ -1312,7 +1323,7 @@ impl PreviewCopies {
         expected_total: Option<u64>,
         opened: Option<WholePreview>,
     ) -> Option<PathBuf> {
-        if !is_video_id(video_id) {
+        if !is_copy_id(video_id) {
             return None;
         }
         let build = self.flac_build_lock(video_id);
@@ -1454,7 +1465,7 @@ impl PreviewCopies {
         deadline: Instant,
         mut opened: Option<WholePreview>,
     ) -> Option<CopyFeed> {
-        if !is_video_id(video_id) {
+        if !is_copy_id(video_id) {
             return None;
         }
         let deadline = tokio::time::Instant::from_std(deadline);
@@ -1555,7 +1566,7 @@ impl PreviewCopies {
         itag: Option<u32>,
         run_id: &str,
     ) -> ImitationCopy {
-        if !is_video_id(video_id) {
+        if !is_copy_id(video_id) {
             return ImitationCopy::Gone;
         }
         let mut crowded = 0;
@@ -1638,7 +1649,7 @@ impl PreviewCopies {
     /// what a build reads to tell whether an MP4 can be read from its start as it grows. None
     /// when there is no copy or fill to read.
     pub async fn head(&self, video_id: &str, max: usize) -> Option<Vec<u8>> {
-        if !is_video_id(video_id) {
+        if !is_copy_id(video_id) {
             return None;
         }
         let path = if self.is_ready(video_id) {

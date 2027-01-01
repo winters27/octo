@@ -416,6 +416,28 @@ impl DownloadVerificationService {
             return (GateBuild::Ready(gate), Imitated::of(holder), Vec::new());
         };
         let routing = shared.snapshot();
+        // A discovery row pinned to SoundCloud or Bandcamp is its own source's exact recording:
+        // its gate is ready without a catalog identity or clip to wait for. The file from that
+        // pinned source is accepted at download time; any lossless source before it is judged as
+        // it always was.
+        if personal && routing.has_stream_ref() {
+            gate.r = known_r;
+            gate.expected_seconds = match known_seconds.or_else(|| {
+                routing
+                    .duration
+                    .filter(|seconds| *seconds > 0)
+                    .and_then(|seconds| u32::try_from(seconds).ok())
+            }) {
+                Some(seconds) => ExpectedSeconds::Some(seconds),
+                None => ExpectedSeconds::NotComputed,
+            };
+            let imitated = if origin == AcquisitionOrigin::Heart {
+                Imitated::default()
+            } else {
+                Imitated::of(holder)
+            };
+            return (GateBuild::Ready(gate), imitated, Vec::new());
+        }
         // The expectation before R: the heart's catalog search is asked with it. A length the
         // caller knows the track by stands; else the chain, where a catalog that could not
         // answer holds a gate whose person would hold for Deezer, and a resume runs it again.
@@ -824,6 +846,13 @@ impl DownloadVerificationService {
         let Some(parts) = self.heart.get().cloned() else {
             return GateBuild::Ready(gate);
         };
+        if parts
+            .registry
+            .peek_song(external_id)
+            .is_some_and(|routing| routing.lock().has_stream_ref())
+        {
+            return GateBuild::Ready(gate);
+        }
         let (Some(routing), Some(r)) = (
             parts
                 .registry
@@ -3104,6 +3133,13 @@ impl HeartGates for DownloadVerificationService {
             }
             _ => {}
         }
+    }
+
+    fn owns_pinned_track(&self, _provider: &str, external_id: &str) -> bool {
+        self.heart
+            .get()
+            .and_then(|parts| parts.registry.peek_song(external_id))
+            .is_some_and(|routing| routing.lock().has_stream_ref())
     }
 
     async fn owned_passes(&self, path: &str, gate: &HeartGate) -> bool {

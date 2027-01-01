@@ -610,6 +610,9 @@ pub enum Acceptance {
     /// The recording, by the file's ISRC: the catalog has no clip of the song, and MusicBrainz files
     /// the file's code under R's recording with R's title and the file's length.
     Isrc,
+    /// The file came from the discovery row's own pinned source page (SoundCloud or Bandcamp):
+    /// it is the track the row named, which the catalogs may not know at all.
+    PinnedSource,
 }
 
 /// Which recording-level tags (MusicBrainz recording id, ISRC) an accepted file may carry.

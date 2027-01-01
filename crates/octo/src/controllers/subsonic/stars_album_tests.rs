@@ -579,4 +579,12 @@ async fn a_challenged_bandcamp_album_still_saves_the_hearted_song() {
             .await
             .is_none()
     );
+    assert!(fixture.albums().is_empty(), "no album walk was queued");
+    assert!(
+        !fixture
+            .state
+            .heart_acquisition_coordinator
+            .has_album_heart("soulseek", &album),
+        "no saved album heart is left behind"
+    );
 }

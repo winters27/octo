@@ -1,6 +1,7 @@
 """SoundCloud public search and track lookup for Octo's discovery search."""
 import re
 import threading
+import time
 import urllib.parse
 
 import requests
@@ -41,23 +42,36 @@ def _soundcloud_asset(url: str) -> bool:
     return host == "soundcloud.com" or host.endswith(".soundcloud.com") or host.endswith(".sndcdn.com")
 
 
+_ASSET_MAX = 12
+_ASSET_BYTES = 2 * 1024 * 1024
+_CLIENT_ID_WAIT = 12.0
+
+
 def _fetch_client_id() -> str:
-    page = _session().get(_WEB, timeout=_TIMEOUT)
+    started = time.monotonic()
+    page = _session().get(_WEB, timeout=min(_TIMEOUT, _CLIENT_ID_WAIT))
     page.raise_for_status()
     match = _API_CLIENT.search(page.text)
     if match:
         return match.group(1)
     assets = re.findall(r'src="(https://[^"]+\.js[^"]*)"', page.text)
+    fetched = 0
     for asset in assets:
+        if fetched >= _ASSET_MAX or time.monotonic() - started >= _CLIENT_ID_WAIT:
+            break
         if not _soundcloud_asset(asset):
             continue
+        fetched += 1
         try:
-            script = _session().get(asset, timeout=_TIMEOUT)
+            script = _session().get(asset, timeout=min(_TIMEOUT, max(0.5, _CLIENT_ID_WAIT - (time.monotonic() - started))))
         except Exception:
             continue
         if script.status_code != 200:
             continue
-        match = re.search(r'client_id\s*[:=]\s*["\']([0-9A-Za-z]{20,})["\']', script.text)
+        text = script.text or ""
+        if len(text.encode("utf-8", "ignore")) > _ASSET_BYTES:
+            continue
+        match = re.search(r'client_id\s*[:=]\s*["\']([0-9A-Za-z]{20,})["\']', text)
         if match:
             return match.group(1)
     raise SoundCloudError("client id not found")
@@ -100,28 +114,33 @@ def _seconds(milliseconds) -> int | None:
 def search(query: str, limit: int = 5) -> list[dict]:
     if not query.strip():
         return []
-    data = _get_json("/search/tracks", {"q": query, "limit": limit, "offset": 0})
+    wanted = max(limit, 1)
+    fetch = min(max(wanted * 3, 10), 50)
+    data = _get_json("/search/tracks", {"q": query, "limit": fetch, "offset": 0})
     rows = []
+    seen = set()
     for item in data.get("collection") or []:
         if not item.get("streamable"):
             continue
         title = (item.get("title") or "").strip()
         artist = _artist(item)
-        if not title or not artist:
+        url = (item.get("permalink_url") or "").strip()
+        if not title or not artist or not url:
             continue
         track_id = item.get("id")
-        if not track_id:
+        if not track_id or track_id in seen:
             continue
+        seen.add(track_id)
         rows.append({
             "mediaRef": f"sc:{track_id}",
             "title": title,
             "artists": [artist],
             "album": None,
             "durationSeconds": _seconds(item.get("duration")),
-            "url": item.get("permalink_url") or "",
+            "url": url,
             "artworkUrl": item.get("artwork_url"),
         })
-        if len(rows) >= limit:
+        if len(rows) >= wanted:
             break
     return rows
 

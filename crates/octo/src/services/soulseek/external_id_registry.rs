@@ -618,10 +618,19 @@ impl ExternalIdRegistry {
         let live = self.live_keys();
         // Read the earlier routing under its own lock, then let it go before taking the
         // new one's, so two registrations never hold both.
-        let (prev_album_id, (seconds, source), prev_isrc, prev_artist_id, prev_explicit, prev_album) = {
+        let (
+            prev_album_id,
+            prev_album_external_id,
+            (seconds, source),
+            prev_isrc,
+            prev_artist_id,
+            prev_explicit,
+            prev_album,
+        ) = {
             let p = previous.lock();
             (
                 p.external_album_id.clone(),
+                p.album_external_id.clone(),
                 SongLength::shown(&p),
                 p.isrc.clone(),
                 p.external_artist_id.clone(),
@@ -721,6 +730,9 @@ impl ExternalIdRegistry {
             .is_none_or(|album_ref| album_ref.trim().is_empty())
         {
             r.album_stream_ref = prev_album_stream_ref;
+        }
+        if r.album_external_id.is_none() {
+            r.album_external_id = prev_album_external_id;
         }
         if r.discovery_source
             .as_deref()
@@ -834,6 +846,9 @@ impl ExternalIdRegistry {
             .is_none_or(|album_ref| album_ref.trim().is_empty())
         {
             k.album_stream_ref = n.album_stream_ref.clone();
+        }
+        if k.album_external_id.is_none() {
+            k.album_external_id = n.album_external_id.clone();
         }
         if k.discovery_source
             .as_deref()
@@ -2818,20 +2833,10 @@ impl ExternalIdRegistry {
         let text = |s: &Option<String>| s.clone().unwrap_or_default();
         let stream_ref = r.stream_ref.as_deref().map(str::trim).unwrap_or_default();
         let seed = match r.kind {
-            RoutingKind::Album if !stream_ref.is_empty() => format!(
-                "k:album|a:{}|al:{}|sr:{stream_ref}",
-                text(&r.artist),
-                text(&r.album)
-            ),
+            RoutingKind::Album if !stream_ref.is_empty() => format!("k:album|sr:{stream_ref}"),
             RoutingKind::Album => format!("k:album|a:{}|al:{}", text(&r.artist), text(&r.album)),
             RoutingKind::Artist => format!("k:artist|a:{}", text(&r.artist)),
-            RoutingKind::Song if !stream_ref.is_empty() => format!(
-                "k:song|yt:{}|a:{}|t:{}|d:{}|sr:{stream_ref}",
-                text(&r.you_tube_id),
-                text(&r.artist),
-                text(&r.title),
-                r.duration.map(|d| d.to_string()).unwrap_or_default()
-            ),
+            RoutingKind::Song if !stream_ref.is_empty() => format!("k:song|sr:{stream_ref}"),
             RoutingKind::Song => format!(
                 "k:song|yt:{}|a:{}|t:{}|d:{}",
                 text(&r.you_tube_id),

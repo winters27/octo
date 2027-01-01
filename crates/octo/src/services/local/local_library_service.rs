@@ -2130,6 +2130,17 @@ impl ILocalLibraryService for LocalLibraryService {
             );
         }
 
+        if let Some(song_id) = id.strip_suffix("-al")
+            && self.core.id_registry.peek_song(song_id).is_some()
+        {
+            return (
+                true,
+                Some("soulseek".into()),
+                Some("album".into()),
+                Some(id.to_string()),
+            );
+        }
+
         if !id.starts_with("ext-") {
             return (false, None, None, None);
         }

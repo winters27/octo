@@ -3773,6 +3773,62 @@ async fn a_pinned_bandcamp_ref_downloads_through_the_shim_when_fresh_streams_are
     assert!(asked.iter().any(|p| p == "/download"), "{asked:?}");
 }
 
+/// A pinned discovery heart lands from its own SoundCloud or Bandcamp source without a catalog
+/// identity or fingerprint: a heart's gate and an album track's gate both accept it.
+#[tokio::test]
+async fn a_pinned_discovery_heart_lands_without_a_catalog_proof() {
+    for origin in [AcquisitionOrigin::Heart, AcquisitionOrigin::AlbumHeart] {
+        let root = Root::new("octo-discovery-heart-");
+        let walk = build_with(&root, false, DownloadSource::YouTube, |_| {
+            Arc::new(|_: &str| Vec::new())
+        })
+        .await;
+        let id = walk.songs[3].external_id.clone().expect("an id");
+        {
+            let routing = walk.registry.lookup(&id).expect("known");
+            let mut r = routing.lock();
+            r.stream_ref = Some("sc:321".into());
+            r.discovery_source = Some("SoundCloud".into());
+            r.video_pick = SoulseekRouting::VIDEO_NAMED;
+        }
+        let mut gate = started_gate();
+        gate.origin = origin;
+        let path = tokio::time::timeout(
+            Duration::from_secs(60),
+            walk.service.execute_acquisition_to(
+                "soulseek",
+                &id,
+                false,
+                true,
+                Some(DownloadSource::YouTube),
+                &CancellationToken::new(),
+                None,
+                false,
+                None,
+                crate::services::common::AcquisitionPlace {
+                    origin: Some(origin),
+                    gates: vec![gate],
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .expect("within a minute")
+        .expect("the pinned discovery heart lands");
+        assert!(std::path::Path::new(&path).is_file(), "{path}");
+        assert_eq!(walk.slskd.state.lock().last_download, "sc:321");
+        let asked: Vec<String> = walk
+            ._server
+            .received_requests()
+            .await
+            .expect("recording")
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert!(!asked.iter().any(|p| p == "/stream"), "{asked:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_failed_pinned_soundcloud_download_never_falls_back_to_youtube() {
     let root = Root::new("octo-discovery-dl-fail-");

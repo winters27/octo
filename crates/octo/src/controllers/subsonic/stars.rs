@@ -525,7 +525,18 @@ impl OutsideHearts<'_> {
         let requested_by = requester_for(Some(who));
         let mut follows: Vec<(String, Vec<&SongHeart>)> = Vec::new();
         for heart in &ready {
-            let album = album_to_follow(state, self.sources, &heart.item_id, &heart.external_id);
+            let album = match album_to_follow(state, self.sources, &heart.item_id, &heart.external_id) {
+                Some(album)
+                    if is_discovery_album(state, &album) && !discovery_album_ready(state, &album).await =>
+                {
+                    info!(
+                        "Starred song {} with DownloadAlbumOnSongStar on, but its album page could not be read; only the song is fetched",
+                        heart.item_id
+                    );
+                    None
+                }
+                album => album,
+            };
             match album {
                 Some(album) if self.albums.contains(&album) => {
                     info!(
@@ -882,6 +893,36 @@ fn album_to_follow(
     }
     info!("Starred song {item_id} with DownloadAlbumOnSongStar on; album {album_id} follows it");
     Some(album_id)
+}
+
+/// Whether `album_id` is a Bandcamp album route whose page must be read before its follow is
+/// queued.
+fn is_discovery_album(state: &AppState, album_id: &str) -> bool {
+    state
+        .external_id_registry
+        .lookup(album_id)
+        .map(|routing| routing.snapshot())
+        .is_some_and(|routing| {
+            routing
+                .stream_ref
+                .as_deref()
+                .is_some_and(|stream_ref| stream_ref.trim().starts_with("bc:a:"))
+        })
+}
+
+/// Whether the Bandcamp album page lists at least one track, so an album heart has something to
+/// walk. A challenged or missing page leaves only the song heart.
+async fn discovery_album_ready(state: &AppState, album_id: &str) -> bool {
+    state
+        .music_metadata
+        .get_album(SoulseekMetadataService::PROVIDER_NAME, album_id)
+        .await
+        .is_some_and(|album| {
+            album
+                .songs
+                .iter()
+                .any(|song| song.external_id.as_deref().is_some_and(|id| !id.is_empty()))
+        })
 }
 
 /// The album id a client sees beside an outside song, minted the same way the song row mints

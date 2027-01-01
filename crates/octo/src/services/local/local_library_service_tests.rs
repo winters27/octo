@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use octo_core::models::domain::Song;
 use octo_core::settings::{AppSettings, SettingsStore, SubsonicSettings};
+use octo_core::soulseek::{RoutingKind, SoulseekRouting};
 use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -123,6 +124,32 @@ async fn parse_song_id_with_local_id_returns_not_external() {
 async fn parse_song_id_with_numeric_id_returns_not_external() {
     let f = Fixture::new().await;
     assert_eq!(f.service.parse_song_id("12345"), (false, None, None));
+}
+
+#[tokio::test]
+async fn parse_song_id_opens_a_known_outside_songs_placeholder_album() {
+    let f = Fixture::new().await;
+    let song = f.service.core.id_registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("A".into()),
+        title: Some("T".into()),
+        ..Default::default()
+    });
+    let placeholder = format!("{song}-al");
+    let (is_external, provider, kind, external_id) = f.service.parse_external_id(&placeholder);
+    assert_eq!(
+        (
+            is_external,
+            provider.as_deref(),
+            kind.as_deref(),
+            external_id.as_deref()
+        ),
+        (true, Some("soulseek"), Some("album"), Some(placeholder.as_str()))
+    );
+    assert_eq!(
+        f.service.parse_external_id("unknown-song-al"),
+        (false, None, None, None)
+    );
 }
 
 #[tokio::test]

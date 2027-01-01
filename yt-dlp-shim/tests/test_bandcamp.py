@@ -143,7 +143,7 @@ def test_search_maps_rows_and_round_trips_refs(monkeypatch):
         "search_text": "Linguistics Free Speech", "search_filter": "", "full_page": True, "fan_id": None,
     }]
     assert ("GET", TRACK_URL) in session.calls
-    assert ("GET", ALBUM_URL) in session.calls
+    assert ("GET", ALBUM_URL) not in session.calls, "autocomplete's album name saves the album page fetch"
 
 
 def test_album_returns_ordered_tracks(monkeypatch):
@@ -199,6 +199,57 @@ def test_session_uses_chrome136_impersonation(monkeypatch):
     bandcamp.reset_cache()
     bandcamp._session()
     assert made == ["chrome136"]
+
+
+def test_stream_requests_use_the_browser_session(monkeypatch):
+    calls = []
+
+    class Response:
+        status_code = 206
+        headers = {"Content-Type": "audio/mpeg"}
+
+        def close(self):
+            calls.append(("close",))
+
+    class Session:
+        def get(self, url, headers=None, timeout=None, stream=None, allow_redirects=None):
+            calls.append(("get", url, dict(headers or {}), stream, allow_redirects))
+            return Response()
+
+    session = Session()
+    monkeypatch.setattr(bandcamp, "_session", lambda: session)
+    response = bandcamp.open_stream(
+        "https://p4.bcbits.com/track.mp3", headers={"Range": "bytes=0-9"}
+    )
+    assert response.status_code == 206
+    assert calls == [
+        ("get", "https://p4.bcbits.com/track.mp3", {"Range": "bytes=0-9"}, True, False)
+    ]
+
+
+def test_album_drops_duplicate_track_rows(monkeypatch):
+    data = {
+        "artist": ALBUM_ARTIST,
+        "art_id": 3718120825,
+        "album_url": None,
+        "current": {"title": ALBUM_TITLE, "type": "album", "id": 1563053691},
+        "trackinfo": [
+            {"id": 1179454253, "track_id": 1179454253, "title": "Linguistics",
+             "artist": None, "duration": 193.0, "track_num": 1,
+             "title_link": "/track/linguistics-2"},
+            {"id": 1179454253, "track_id": 1179454253, "title": "Linguistics",
+             "artist": None, "duration": 193.0, "track_num": 1,
+             "title_link": "/track/linguistics-2"},
+        ],
+    }
+    session = FakeSession([], {ALBUM_URL: FakeResponse(text=tralbum_page(data))})
+    monkeypatch.setattr(bandcamp, "_session", lambda: session)
+    bandcamp.reset_cache()
+
+    album = bandcamp.album(bandcamp.album_ref(ALBUM_URL))
+
+    assert len(album["tracks"]) == 1
+    assert album["tracks"][0]["title"] == "Linguistics"
 
 
 def test_standalone_track_has_no_album_ref_and_leaves_no_fake_album(monkeypatch):

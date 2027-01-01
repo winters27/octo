@@ -568,6 +568,29 @@ pub fn register_you_tube_row(registry: &ExternalIdRegistry, row: (Song, Soulseek
     register_discovery_row(registry, song, routing)
 }
 
+/// Registers the album route a Bandcamp discovery row opens, under its album page ref.
+pub fn register_discovery_album(
+    registry: &ExternalIdRegistry,
+    source: &str,
+    artist: Option<&str>,
+    album: &str,
+    album_ref: &str,
+) -> String {
+    registry.register(SoulseekRouting {
+        kind: RoutingKind::Album,
+        artist: artist.map(str::to_string),
+        album: Some(album.to_string()),
+        stream_ref: Some(album_ref.to_string()),
+        discovery_source: Some(source.to_string()),
+        ..Default::default()
+    })
+}
+
+/// The album id a discovery row with no album page shows, so every response for it agrees.
+pub fn discovery_placeholder_album_id(song_id: &str) -> String {
+    format!("{song_id}-al")
+}
+
 /// The catalog ids of the clean copies in an album listing: a release that is not marked
 /// explicit beside one of the same artist and title that is. The listing alone does not tell a
 /// clean edit from an album that never had explicit words, but its explicit twin does.
@@ -1420,8 +1443,22 @@ impl Inner {
             external_id: Some(external_id.to_string()),
             ..Default::default()
         };
-        let total_tracks = i32::try_from(data.tracks.len()).ok();
-        for (index, track) in data.tracks.iter().enumerate() {
+        let mut seen_refs: HashSet<String> = HashSet::new();
+        let mut unique_tracks: Vec<&crate::services::discovery_sources::DiscoveryRow> = Vec::new();
+        for track in &data.tracks {
+            if !seen_refs.insert(track.media_ref.clone()) {
+                continue;
+            }
+            if unique_tracks
+                .iter()
+                .any(|known| crate::services::discovery_sources::same_discovery_track(known, track))
+            {
+                continue;
+            }
+            unique_tracks.push(track);
+        }
+        let total_tracks = i32::try_from(unique_tracks.len()).ok();
+        for (index, track) in unique_tracks.into_iter().enumerate() {
             let artist = track.artists.join(", ");
             if artist.trim().is_empty() || track.title.trim().is_empty() || track.media_ref.trim().is_empty()
             {
@@ -1432,6 +1469,7 @@ impl Inner {
                 kind: RoutingKind::Song,
                 stream_ref: Some(track.media_ref.clone()),
                 album_stream_ref: Some(album_ref.to_string()),
+                album_external_id: Some(external_id.to_string()),
                 discovery_source: Some(track.source.to_string()),
                 artist: Some(artist.clone()),
                 artists: track.artists.clone(),
@@ -2159,22 +2197,33 @@ impl IMusicMetadataService for SoulseekMetadataService {
                 .filter(|stream_ref| stream_ref.starts_with("bc:a:"))
                 .map(str::to_string)
         });
-        let album_id = album_ref.map(|album_ref| {
-            let album_name = routing
-                .album
-                .clone()
-                .filter(|album| !dotnet::is_blank(album))
-                .or_else(|| routing.title.clone())
-                .unwrap_or_default();
-            self.inner.id_registry.register(SoulseekRouting {
-                kind: RoutingKind::Album,
-                artist: routing.artist.clone(),
-                album: Some(album_name),
-                stream_ref: Some(album_ref),
-                discovery_source: routing.discovery_source.clone(),
-                ..Default::default()
+        let album_id = routing
+            .album_external_id
+            .clone()
+            .or_else(|| {
+                album_ref.map(|album_ref| {
+                    let album_name = routing
+                        .album
+                        .clone()
+                        .filter(|album| !dotnet::is_blank(album))
+                        .or_else(|| routing.title.clone())
+                        .unwrap_or_default();
+                    register_discovery_album(
+                        &self.inner.id_registry,
+                        routing.discovery_source.as_deref().unwrap_or(BANDCAMP_LABEL),
+                        routing.artist.as_deref(),
+                        &album_name,
+                        &album_ref,
+                    )
+                })
             })
-        });
+            .or_else(|| Some(discovery_placeholder_album_id(external_id)));
+        let display_album = routing
+            .album
+            .clone()
+            .filter(|album| !dotnet::is_blank(album))
+            .or_else(|| routing.title.clone())
+            .unwrap_or_default();
 
         Some(Song {
             id: external_id.to_string(),
@@ -2184,7 +2233,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
             // Carried from the routing so an album download tags the album the user
             // actually hearted rather than whatever Deezer guesses from artist+title,
             // and keeps its position so the album stays in order.
-            album: routing.album.clone().unwrap_or_default(),
+            album: display_album,
             album_id,
             track: routing.track,
             disc_number: routing.disc_number,
@@ -2206,6 +2255,44 @@ impl IMusicMetadataService for SoulseekMetadataService {
             return None;
         }
         let inner = &self.inner;
+        if let Some(song_id) = external_id.strip_suffix("-al")
+            && let Some(shared) = inner.id_registry.resolve_song(song_id, false)
+        {
+            let song_routing = shared.snapshot();
+            if song_routing.kind == RoutingKind::Song
+                && song_routing.album_stream_ref.is_none()
+                && song_routing
+                    .album_external_id
+                    .as_deref()
+                    .is_none_or(|known| known == external_id)
+            {
+                let song = self.get_song(external_provider, song_id).await?;
+                let title = song_routing
+                    .album
+                    .clone()
+                    .filter(|album| !dotnet::is_blank(album))
+                    .or_else(|| song_routing.title.clone())
+                    .unwrap_or_else(|| song.title.clone());
+                let artist_id = inner.id_registry.register(SoulseekRouting {
+                    kind: RoutingKind::Artist,
+                    artist: song_routing.artist.clone(),
+                    ..Default::default()
+                });
+                return Some(Album {
+                    id: external_id.to_string(),
+                    title,
+                    artist: song_routing.artist.clone().unwrap_or_default(),
+                    artist_id: Some(artist_id),
+                    song_count: Some(1),
+                    cover_art_url: song.cover_art_url.clone(),
+                    is_local: false,
+                    external_provider: Some(Self::PROVIDER_NAME.to_string()),
+                    external_id: Some(external_id.to_string()),
+                    songs: vec![song],
+                    ..Default::default()
+                });
+            }
+        }
         let routing = inner.lookup(external_id)?.snapshot();
         if let Some(album_ref) = routing
             .stream_ref

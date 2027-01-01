@@ -21,12 +21,14 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 use crate::services::discovery_sources::{
-    BANDCAMP_LABEL, DiscoveryRow, DiscoverySourcesClient, SOUNDCLOUD_LABEL,
+    BANDCAMP_LABEL, DiscoveryRow, DiscoverySourcesClient, SOUNDCLOUD_LABEL, same_discovery_track,
 };
 use crate::services::i_music_metadata_service::{CatalogHit, IMusicMetadataService};
 use crate::services::last_fm::LastFmService;
 use crate::services::soulseek::ExternalIdRegistry;
-use crate::services::soulseek::soulseek_metadata_service::register_discovery_row;
+use crate::services::soulseek::soulseek_metadata_service::{
+    discovery_placeholder_album_id, register_discovery_album, register_discovery_row,
+};
 use crate::services::you_tube::you_tube_music_client::{YouTubeMusicClient, YtmRow, song_and_routing};
 
 /// Rows built per query, regardless of how many the caller wants.
@@ -468,39 +470,45 @@ async fn build(
         });
     }
 
-    // The query's own discovery rows LEAD the answer (YouTube Music video, YouTube Music song,
-    // SoundCloud, Bandcamp), the catalog's rows follow, and the unrelated discovery rows close
-    // (YouTube Music rest, SoundCloud, Bandcamp). A keyed catalog can fill BUILD_SIZE alone, so
-    // exact rows must stay ahead of it.
+    // The first of the query's own YouTube rows leads (the upload the query means, else its
+    // song), then every SoundCloud and Bandcamp row, the query's own ahead of the rest, so the
+    // small capped extra sources cannot be cut by the catalog or by a page-one slice filled with
+    // YouTube rows. The remaining YouTube own rows, the catalog then the other YouTube rows
+    // follow. YouTube's own rows keep their PR #201 order among themselves.
     let mut songs = Vec::with_capacity(
         querys_own_rows.len()
             + extra_own_rows.len()
+            + extra_rest_rows.len()
             + collected.len()
-            + rest_rows.len()
-            + extra_rest_rows.len(),
+            + rest_rows.len(),
     );
-    for row in querys_own_rows {
-        songs.push(row.song);
+    let mut you_tube_own = querys_own_rows.into_iter();
+    if let Some(first) = you_tube_own.next() {
+        songs.push(first.song);
     }
     for row in extra_own_rows {
+        songs.push(row.song);
+    }
+    for row in extra_rest_rows {
+        songs.push(row.song);
+    }
+    for row in you_tube_own {
         songs.push(row.song);
     }
     for (artist, title, seconds) in &collected {
         // A row from the catalog's own track search is that track: its length is the catalog's.
         let catalog = seconds.map(|seconds| (seconds, CatalogSource::Deezer));
-        if let Some(hit) = metadata
+        if let Some(mut hit) = metadata
             .search_songs_by_artist_title(artist, title, 1, None, catalog)
             .await
             .into_iter()
             .next()
         {
+            hit.album_id = Some(discovery_placeholder_album_id(&hit.id));
             songs.push(hit);
         }
     }
     for row in rest_rows {
-        songs.push(row.song);
-    }
-    for row in extra_rest_rows {
         songs.push(row.song);
     }
     songs.truncate(BUILD_SIZE as usize);
@@ -768,6 +776,9 @@ struct ExtraSong {
 /// query's own rows and the rest. A source that could not answer contributes no rows.
 const EXTRA_SOURCE_WAIT: Duration = Duration::from_secs(3);
 
+/// How long the YouTube Music half of a search may hold the answer before its rows are left out.
+const YOUTUBE_SEARCH_WAIT: Duration = Duration::from_millis(2500);
+
 async fn extra_source(
     label: &'static str,
     search: impl Future<Output = anyhow::Result<Option<Vec<DiscoveryRow>>>>,
@@ -797,12 +808,19 @@ async fn extra_songs(query: &str, sources: &ExtraSources) -> (Vec<ExtraSong>, Ve
         extra_source(SOUNDCLOUD_LABEL, sources.discovery.search_soundcloud(query, 5)),
         extra_source(BANDCAMP_LABEL, sources.discovery.search_bandcamp(query, 5)),
     );
-    let mut seen = HashSet::new();
-    let mut rows = Vec::new();
+    let mut seen_refs = HashSet::new();
+    let mut unique: Vec<DiscoveryRow> = Vec::new();
     for row in soundcloud.into_iter().chain(bandcamp) {
-        if !seen.insert(row.media_ref.clone()) {
+        if !seen_refs.insert(row.media_ref.clone()) {
             continue;
         }
+        if unique.iter().any(|known| same_discovery_track(known, &row)) {
+            continue;
+        }
+        unique.push(row);
+    }
+    let mut rows = Vec::new();
+    for row in unique {
         if let Some(song) = extra_song(&sources.registry, query, row) {
             rows.push(song);
         }
@@ -830,16 +848,23 @@ fn extra_song(registry: &ExternalIdRegistry, query: &str, row: DiscoveryRow) -> 
         return None;
     }
     let matched = names_query(query, &artists, &title);
-    let album_link = album_ref.clone();
+    let display_album = album
+        .clone()
+        .filter(|album| !dotnet::is_blank(album))
+        .unwrap_or_else(|| title.clone());
+    let album_id = album_ref.as_deref().map(|album_link| {
+        register_discovery_album(registry, source, Some(&artist), &display_album, album_link)
+    });
     let routing = SoulseekRouting {
         kind: RoutingKind::Song,
         stream_ref: Some(media_ref),
         album_stream_ref: album_ref,
+        album_external_id: album_id.clone(),
         discovery_source: Some(source.to_string()),
         artist: Some(artist.clone()),
         artists,
         title: Some(title.clone()),
-        album: album.clone(),
+        album,
         duration: duration_seconds,
         video_pick: SoulseekRouting::VIDEO_NAMED,
         ..Default::default()
@@ -847,26 +872,14 @@ fn extra_song(registry: &ExternalIdRegistry, query: &str, row: DiscoveryRow) -> 
     let song = Song {
         artist,
         title: title.clone(),
-        album: album.unwrap_or_default(),
+        album: display_album,
         duration: duration_seconds,
         is_local: false,
         ..Default::default()
     };
     let mut registered = register_discovery_row(registry, song, routing);
     registered.suggested_by = Some(source.to_string());
-    let album_name = if dotnet::is_blank(&registered.album) {
-        registered.title.clone()
-    } else {
-        registered.album.clone()
-    };
-    registered.album_id = Some(registry.register(SoulseekRouting {
-        kind: RoutingKind::Album,
-        artist: Some(registered.artist.clone()),
-        album: Some(album_name),
-        stream_ref: album_link,
-        discovery_source: Some(source.to_string()),
-        ..Default::default()
-    }));
+    registered.album_id = Some(album_id.unwrap_or_else(|| discovery_placeholder_album_id(&registered.id)));
     Some(ExtraSong {
         song: registered,
         matched,
@@ -929,14 +942,29 @@ async fn you_tube_songs(query: &str, sources: &YouTubeSources) -> (Vec<YouTubeSo
     // the song asked for can sit in either (measured: K3KHA - Lost in Sound is only in
     // videos). A filter the shim could not answer is no rows from it, never a failure.
     let (songs, videos) = tokio::join!(
-        sources.music.search(query, "songs"),
-        sources.music.search(query, "videos"),
+        tokio::time::timeout(YOUTUBE_SEARCH_WAIT, sources.music.search(query, "songs")),
+        tokio::time::timeout(YOUTUBE_SEARCH_WAIT, sources.music.search(query, "videos")),
     );
-    let (exact, rest) = split_ytm_rows(
-        query,
-        songs.unwrap_or_default().unwrap_or_default(),
-        videos.unwrap_or_default().unwrap_or_default(),
-    );
+    let rows_of =
+        |answer: Result<anyhow::Result<Option<Vec<YtmRow>>>, tokio::time::error::Elapsed>| match answer {
+            Ok(Ok(Some(rows))) => rows,
+            Ok(Ok(None)) => {
+                debug!("YouTube Music search answered nothing");
+                Vec::new()
+            }
+            Ok(Err(e)) => {
+                debug!("YouTube Music search failed: {e}");
+                Vec::new()
+            }
+            Err(_) => {
+                debug!(
+                    "YouTube Music search missed its {} ms wait",
+                    YOUTUBE_SEARCH_WAIT.as_millis()
+                );
+                Vec::new()
+            }
+        };
+    let (exact, rest) = split_ytm_rows(query, rows_of(songs), rows_of(videos));
     // The query's own rows are the exact rows: the rows before `rest` begins.
     let querys_own = exact.len();
     let rows = exact.into_iter().chain(rest);
@@ -948,6 +976,10 @@ async fn you_tube_songs(query: &str, sources: &YouTubeSources) -> (Vec<YouTubeSo
             let you_tube_id = routing.you_tube_id.clone();
             let mut song = register_discovery_row(&sources.registry, song, routing);
             song.suggested_by = Some(origin.label().to_string());
+            if dotnet::is_blank(&song.album) {
+                song.album = song.title.clone();
+            }
+            song.album_id = Some(discovery_placeholder_album_id(&song.id));
             YouTubeSong {
                 song,
                 you_tube_id,
@@ -999,11 +1031,32 @@ fn row_matches_query(query: &str, row: &YtmRow) -> bool {
 
 fn names_query(query: &str, artists: &[String], title: &str) -> bool {
     let query_key = SongIdentity::key(query);
-    let artist_hit = artists.iter().any(|artist| {
-        let key = SongIdentity::key(artist);
-        !key.is_empty() && query_key.contains(&key)
-    });
-    artist_hit && query_key.contains(&SongIdentity::key(title))
+    let artist_hit = artists.iter().any(|artist| artist_in_query(&query_key, artist));
+    if !artist_hit {
+        return false;
+    }
+    let artist = artists.first().map(String::as_str);
+    let parsed = SongIdentity::parse_title(title, artist);
+    let title_hit = |key: &str| key.len() >= 2 && query_key.contains(key);
+    title_hit(&parsed.key) || title_hit(&parsed.loose_key) || title_hit(&SongIdentity::key(title))
+}
+
+fn artist_in_query(query_key: &str, artist: &str) -> bool {
+    let matches = |part: &str| {
+        let key = SongIdentity::key(part);
+        key.len() >= 2 && query_key.contains(&key)
+    };
+    if matches(artist) {
+        return true;
+    }
+    let parsed = SongIdentity::parse_artists(artist);
+    parsed
+        .names
+        .iter()
+        .chain(parsed.featured.iter())
+        .chain(parsed.pieces.iter())
+        .any(|part| matches(part))
+        || matches(&parsed.display)
 }
 
 /// How far apart two rows' lengths may be and still be one recording in the songs catalog's
