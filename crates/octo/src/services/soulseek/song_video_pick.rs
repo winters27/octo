@@ -329,6 +329,9 @@ impl VideoPicker {
     /// answer.
     pub async fn pick_for_imitation(&self, id: &str, routing: &SharedRouting, skip: &[String]) -> VideoPick {
         let r = routing.snapshot();
+        if r.has_stream_ref() {
+            return VideoPick::None;
+        }
         // The song's takes, read from the copy with no routing locked.
         let takes = if self.registry.pin_guarded(&r) {
             Takes::default()

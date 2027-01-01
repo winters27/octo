@@ -178,11 +178,15 @@ async fn a_search3_answer_carries_soundcloud_and_bandcamp_rows_with_durations_an
     assert_eq!(soundcloud["title"], "Linguistics");
     assert_eq!(soundcloud["duration"], 151);
     assert_eq!(soundcloud["genre"], "SoundCloud");
+    assert_eq!(soundcloud["suffix"], "m4a");
+    assert_eq!(soundcloud["bitRate"], 160);
     let bandcamp = by_label("Bandcamp");
     assert_eq!(bandcamp["title"], "Free Speech");
     assert_eq!(bandcamp["album"], "Free Speech EP");
     assert_eq!(bandcamp["duration"], 193);
     assert_eq!(bandcamp["genre"], "Bandcamp");
+    assert_eq!(bandcamp["suffix"], "mp3");
+    assert_eq!(bandcamp["bitRate"], 128);
     let expected_album = state.external_id_registry.register(SoulseekRouting {
         kind: RoutingKind::Album,
         artist: Some("Linguistics & Charlie P".into()),

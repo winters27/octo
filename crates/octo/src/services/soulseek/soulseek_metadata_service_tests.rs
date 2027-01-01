@@ -244,6 +244,38 @@ async fn search_album_rows_fold_repeat_editions_and_search_albums_keeps_them() {
 }
 
 #[tokio::test]
+async fn get_song_stream_ref_carries_the_album_id_the_search_row_shows() {
+    let h = build_service(Vec::new()).await;
+    let id = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Linguistics & Charlie P".into()),
+        title: Some("Free Speech".into()),
+        album: Some("Free Speech EP".into()),
+        stream_ref: Some("bc:t:abc".into()),
+        album_stream_ref: Some("bc:a:def".into()),
+        discovery_source: Some(BANDCAMP_LABEL.into()),
+        duration: Some(193),
+        video_pick: SoulseekRouting::VIDEO_NAMED,
+        ..Default::default()
+    });
+
+    let song = h.service.get_song(PROVIDER, &id).await.expect("a song");
+
+    let expected = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Album,
+        artist: Some("Linguistics & Charlie P".into()),
+        album: Some("Free Speech EP".into()),
+        stream_ref: Some("bc:a:def".into()),
+        discovery_source: Some(BANDCAMP_LABEL.into()),
+        ..Default::default()
+    });
+    assert_eq!(song.album_id.as_deref(), Some(expected.as_str()));
+    let album_routing = h.lookup(&expected);
+    assert_eq!(album_routing.stream_ref.as_deref(), Some("bc:a:def"));
+    assert_eq!(album_routing.discovery_source.as_deref(), Some(BANDCAMP_LABEL));
+}
+
+#[tokio::test]
 async fn get_album_populates_songs_with_album_id_and_registry_ids() {
     let h = build_service(full_album_routes()).await;
     let album_id = only_album_id(&h).await;

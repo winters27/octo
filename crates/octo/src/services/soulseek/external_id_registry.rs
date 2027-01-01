@@ -629,11 +629,28 @@ impl ExternalIdRegistry {
                 p.album.clone(),
             )
         };
-        let (prev_video, prev_stream, prev_refused, prev_pick, prev_contexts, prev_heard, prev_plays) = {
+        let (
+            prev_video,
+            prev_stream,
+            prev_stream_ref,
+            prev_album_stream_ref,
+            prev_discovery_source,
+            prev_refused,
+            prev_pick,
+            prev_contexts,
+            prev_heard,
+            prev_plays,
+        ) = {
             let p = previous.lock();
             (
                 p.you_tube_id.clone().filter(|v| !v.is_empty()),
                 p.stream_facts(),
+                p.stream_ref
+                    .clone()
+                    .filter(|r| !r.trim().is_empty())
+                    .map(|r| r.trim().to_string()),
+                p.album_stream_ref.clone().filter(|r| !r.trim().is_empty()),
+                p.discovery_source.clone().filter(|s| !s.trim().is_empty()),
                 p.refused_videos.clone(),
                 p.video_pick,
                 p.contexts.clone(),
@@ -699,6 +716,18 @@ impl ExternalIdRegistry {
         {
             r.album = prev_album;
         }
+        if r.album_stream_ref
+            .as_deref()
+            .is_none_or(|album_ref| album_ref.trim().is_empty())
+        {
+            r.album_stream_ref = prev_album_stream_ref;
+        }
+        if r.discovery_source
+            .as_deref()
+            .is_none_or(|source| source.trim().is_empty())
+        {
+            r.discovery_source = prev_discovery_source;
+        }
         // And the videos found to be another song: a fresh mint must not take one again.
         if !prev_refused.is_empty() {
             r.keep_refused_videos(&prev_refused);
@@ -706,6 +735,18 @@ impl ExternalIdRegistry {
         // And the catalog's length for this track (a stronger source replaces a weaker one), the
         // mark that no copy could be proven, and the latest served-value stamp.
         r.take_learned(&prev_learned);
+        // A pinned discovery row's media reference is not a YouTube video, so its stream facts
+        // and wait state ride on the matching stream_ref instead.
+        if r.has_stream_ref() && r.stream_ref.as_deref().map(str::trim) == prev_stream_ref.as_deref() {
+            r.merge_stream_facts(&prev_stream);
+            if r.pending.is_none() {
+                r.pending = prev_pending.clone();
+            }
+            if r.video_pick == 0 {
+                r.video_pick = prev_pick;
+            }
+            r.song_row_video |= prev_song_row;
+        }
         // And the video a play or a lookup pinned, with what is known of its stream (its length
         // too) and the video the recheck found better: a search mints the song again with no
         // video, and what a client was told has to stay what the video that plays is. Facts
@@ -787,6 +828,26 @@ impl ExternalIdRegistry {
             && n.album.as_deref().is_some_and(|album| !album.trim().is_empty())
         {
             k.album = n.album.clone();
+        }
+        if k.album_stream_ref
+            .as_deref()
+            .is_none_or(|album_ref| album_ref.trim().is_empty())
+        {
+            k.album_stream_ref = n.album_stream_ref.clone();
+        }
+        if k.discovery_source
+            .as_deref()
+            .is_none_or(|source| source.trim().is_empty())
+        {
+            k.discovery_source = n.discovery_source.clone();
+        }
+        if k.has_stream_ref()
+            && k.stream_ref.as_deref().map(str::trim) == n.stream_ref.as_deref().map(str::trim)
+        {
+            k.fill_stream_facts(&n.stream_facts());
+            if k.video_pick == 0 {
+                k.video_pick = n.video_pick;
+            }
         }
         if k.isrc.is_none() {
             k.isrc = n.isrc.clone();

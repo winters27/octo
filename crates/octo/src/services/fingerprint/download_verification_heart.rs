@@ -440,8 +440,9 @@ impl DownloadVerificationService {
         }
         let song = heart_song(&routing, pre_r.seconds());
         let min = self.min_score();
-        let imitates =
-            origin == AcquisitionOrigin::Heart && heard.as_ref().is_none_or(|record| record.server_made);
+        let imitates = origin == AcquisitionOrigin::Heart
+            && !routing.has_stream_ref()
+            && heard.as_ref().is_none_or(|record| record.server_made);
         if !imitates {
             // A real play's record clears what an imitation of a play left.
             let imitated = if origin == AcquisitionOrigin::Heart {

@@ -661,6 +661,14 @@ pub struct StreamSizeWarmer {
     joins: AtomicUsize,
 }
 
+fn is_extra_video(video: &str) -> bool {
+    video.starts_with("sc:") || video.starts_with("bc:")
+}
+
+fn extra_media_ref(raw: &RoutingFacts) -> bool {
+    raw.pinned.as_deref().is_some_and(is_extra_video)
+}
+
 impl StreamSizeWarmer {
     pub fn new(registry: Arc<ExternalIdRegistry>, source: Arc<dyn StreamFactsSource>) -> Self {
         StreamSizeWarmer {
@@ -843,11 +851,7 @@ impl StreamSizeWarmer {
         let Some(raw) = self.registry.row_facts_raw(song_id).filter(|raw| raw.registered) else {
             return false;
         };
-        if raw
-            .pinned
-            .as_deref()
-            .is_some_and(|pinned| pinned.starts_with("sc:") || pinned.starts_with("bc:"))
-        {
+        if extra_media_ref(&raw) {
             return false;
         }
         let lacks = self.wanted_of(&raw);
@@ -1176,6 +1180,9 @@ impl StreamSizeWarmer {
         let Some(raw) = self.registry.row_facts_raw(id).filter(|raw| raw.registered) else {
             return;
         };
+        if extra_media_ref(&raw) {
+            return;
+        }
         if raw.seconds.is_some() {
             return;
         }
@@ -1448,6 +1455,8 @@ impl StreamSizeWarmer {
                 continue;
             };
             match raw.video {
+                // SoundCloud and Bandcamp refs have no loudness endpoint.
+                Some(video) if is_extra_video(&video) => {}
                 // Known, or failed for this shim and yt-dlp: nothing to ask.
                 Some(_) if matches!(raw.facts.loudness, LoudnessState::Known | LoudnessState::Failed) => {}
                 Some(video) => pairs.push((raw.id, video)),

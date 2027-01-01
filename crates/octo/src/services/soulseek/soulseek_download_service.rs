@@ -1407,10 +1407,12 @@ impl SoulseekDownloadService {
                             && names_another_recording(&verdict, &artist, &title, r.duration, &takes)
                         {
                             // Another recording altogether: refused for the song, as for any download.
-                            routing.lock().refuse_video(&video_id);
-                            self.id_registry.mark_changed_routing(routing);
-                            self.id_registry.refuse_video(&track_key, &video_id);
-                            self.id_registry.refuse_song_video(&artist, &title, &video_id);
+                            if !pinned_discovery {
+                                routing.lock().refuse_video(&video_id);
+                                self.id_registry.mark_changed_routing(routing);
+                                self.id_registry.refuse_video(&track_key, &video_id);
+                                self.id_registry.refuse_song_video(&artist, &title, &video_id);
+                            }
                         } else {
                             self.deny_for_gates(download, &refused, YOUTUBE_PEER, &video_id, &reason);
                         }
@@ -1572,10 +1574,12 @@ impl SoulseekDownloadService {
                     }
                     KeylessStep::Refuse { reason, verdict: _ } => {
                         let _ = remove_file_with_pass(download.passes.as_ref(), &path);
-                        routing.lock().refuse_video(&video_id);
-                        self.id_registry.mark_changed_routing(routing);
-                        self.id_registry.refuse_video(&track_key, &video_id);
-                        self.id_registry.refuse_song_video(&artist, &title, &video_id);
+                        if !pinned_discovery {
+                            routing.lock().refuse_video(&video_id);
+                            self.id_registry.mark_changed_routing(routing);
+                            self.id_registry.refuse_video(&track_key, &video_id);
+                            self.id_registry.refuse_song_video(&artist, &title, &video_id);
+                        }
                         let gates_r: Vec<HeardRecording> = soulseek_gate::shipped_gates(download)
                             .into_iter()
                             .map(|gate| gate.r.clone().unwrap_or_default())
@@ -1635,10 +1639,12 @@ impl SoulseekDownloadService {
                         verdict.heard(),
                     );
                     let _ = remove_file_with_pass(download.passes.as_ref(), &path);
-                    routing.lock().refuse_video(&video_id);
-                    self.id_registry.mark_changed_routing(routing);
-                    self.id_registry.refuse_video(&track_key, &video_id);
-                    self.id_registry.refuse_song_video(&artist, &title, &video_id);
+                    if !pinned_discovery {
+                        routing.lock().refuse_video(&video_id);
+                        self.id_registry.mark_changed_routing(routing);
+                        self.id_registry.refuse_video(&track_key, &video_id);
+                        self.id_registry.refuse_song_video(&artist, &title, &video_id);
+                    }
                     yt.last_refusal = Some(format!(
                         "AcoustID identified YouTube's video for '{artist} - {title}' as {}",
                         verdict.describe()
@@ -2354,6 +2360,9 @@ impl SoulseekDownloadService {
     }
 
     fn refuse_youtube_video(&self, track_key: &str, routing: &SoulseekRouting, video_id: &str) {
+        if routing.has_stream_ref() {
+            return;
+        }
         let (artist, title) = names(routing);
         if let Some(shared) = self.id_registry.peek_song(track_key) {
             shared.lock().refuse_video(video_id);
@@ -4266,7 +4275,14 @@ impl SoulseekDownloadService {
         );
         // A listed length (the shim named no stream length) stays a listed one, with no format.
         let streamed = opened.seconds_from == Some(SecondsFrom::Stream);
-        if size.is_some() || opened.seconds.is_some() {
+        let (ext, bit_rate) = if r.has_stream_ref() && opened.content_type.starts_with("audio/mpeg") {
+            (Some("mp3".to_string()), Some(128))
+        } else if r.has_stream_ref() && opened.content_type.starts_with("audio/mp4") {
+            (Some("m4a".to_string()), Some(160))
+        } else {
+            (None, None)
+        };
+        if size.is_some() || opened.seconds.is_some() || ext.is_some() {
             self.id_registry.remember_stream(
                 external_id,
                 &video_id,
@@ -4279,6 +4295,8 @@ impl SoulseekDownloadService {
                         .itag
                         .clone()
                         .filter(|_| streamed && opened.seconds.is_some()),
+                    ext,
+                    bit_rate,
                     ..Default::default()
                 },
             );

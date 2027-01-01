@@ -540,6 +540,11 @@ pub fn register_discovery_row(
     routing: SoulseekRouting,
 ) -> Song {
     let media_ref = routing.pinned_stream().map(str::to_string);
+    let (ext, bit_rate) = match media_ref.as_deref() {
+        Some(stream_ref) if stream_ref.starts_with("sc:") => (Some("m4a".to_string()), Some(160)),
+        Some(stream_ref) if stream_ref.starts_with("bc:t:") => (Some("mp3".to_string()), Some(128)),
+        _ => (None, None),
+    };
     let id = registry.register(routing);
     registry.remember_stream(
         &id,
@@ -547,6 +552,8 @@ pub fn register_discovery_row(
         &StreamFacts {
             seconds: song.duration,
             seconds_from: song.duration.map(|_| SecondsFrom::Listed),
+            ext,
+            bit_rate,
             ..Default::default()
         },
     );
@@ -2144,6 +2151,24 @@ impl IMusicMetadataService for SoulseekMetadataService {
             .id_registry
             .resolve_song(external_id, false)?
             .snapshot();
+        let album_id = if routing.has_stream_ref() || routing.album_stream_ref.is_some() {
+            let album_name = routing
+                .album
+                .clone()
+                .filter(|album| !dotnet::is_blank(album))
+                .or_else(|| routing.title.clone())
+                .unwrap_or_default();
+            Some(self.inner.id_registry.register(SoulseekRouting {
+                kind: RoutingKind::Album,
+                artist: routing.artist.clone(),
+                album: Some(album_name),
+                stream_ref: routing.album_stream_ref.clone(),
+                discovery_source: routing.discovery_source.clone(),
+                ..Default::default()
+            }))
+        } else {
+            None
+        };
 
         Some(Song {
             id: external_id.to_string(),
@@ -2154,6 +2179,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
             // actually hearted rather than whatever Deezer guesses from artist+title,
             // and keeps its position so the album stays in order.
             album: routing.album.clone().unwrap_or_default(),
+            album_id,
             track: routing.track,
             disc_number: routing.disc_number,
             total_tracks: routing.total_tracks,
