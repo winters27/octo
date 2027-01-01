@@ -110,6 +110,9 @@ def search(query: str, limit: int = 5) -> list[dict]:
 
 
 def track(track_id: str) -> dict:
+    track_id = str(track_id).strip()
+    if not track_id.isdigit():
+        raise SoundCloudError("bad track id")
     item = _get_json(f"/tracks/{track_id}")
     title = (item.get("title") or "").strip()
     artist = _artist(item)

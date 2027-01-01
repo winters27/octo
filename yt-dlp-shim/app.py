@@ -2843,17 +2843,32 @@ def _extra_stream_headers(meta: dict) -> dict:
     return headers
 
 
+def _validate_extra_ref(video_id: str) -> None:
+    if video_id.startswith("sc:"):
+        if not video_id[3:].strip().isdigit():
+            abort(400, "bad media ref")
+        return
+    if video_id.startswith("bc:t:"):
+        try:
+            bandcamp.validate_ref(video_id)
+        except bandcamp.InvalidRef:
+            abort(400, "bad media ref")
+        return
+    abort(400, "not a playable ref")
+
+
 def _extra_facts(video_id: str):
     if not (video_id.startswith("sc:") or video_id.startswith("bc:t:")):
         abort(400, "not a playable ref")
+    _validate_extra_ref(video_id)
     try:
         if video_id.startswith("sc:"):
-            meta = extra_media.soundcloud_file(video_id[3:])
+            meta = extra_media.soundcloud_file(video_id[3:], background=bool(_is_bg()))
         else:
             meta = extra_media.bandcamp_stream(video_id)
     except GateFull:
         raise
-    except bandcamp.InvalidRef:
+    except (bandcamp.InvalidRef, extra_media.InvalidRef):
         abort(400, "bad media ref")
     except Exception as e:
         log.warning("extra facts %s failed: %s", video_id, e)
@@ -2927,7 +2942,10 @@ def _serve_extra_file(meta: dict, video_id: str):
 
 
 def _content_range_parts(value):
-    if not value or not value.startswith("bytes "):
+    if not value:
+        return None
+    value = value.strip()
+    if not value.lower().startswith("bytes "):
         return None
     try:
         span, total = value[6:].split("/", 1)
@@ -2938,12 +2956,13 @@ def _content_range_parts(value):
 
 
 def _stream_bandcamp(video_id: str):
+    _validate_extra_ref(video_id)
     try:
         meta = extra_media.bandcamp_stream(video_id)
         meta["url"] = bandcamp.check_stream_url(meta["url"])
     except GateFull:
         raise
-    except bandcamp.InvalidRef:
+    except (bandcamp.InvalidRef, extra_media.InvalidRef):
         abort(400, "bad media ref")
     except Exception as e:
         log.warning("bandcamp stream %s failed: %s", video_id, e)
@@ -2960,6 +2979,8 @@ def _stream_bandcamp(video_id: str):
         try:
             meta = extra_media.bandcamp_stream(video_id, refresh=True)
             meta["url"] = bandcamp.check_stream_url(meta["url"])
+        except GateFull:
+            raise
         except Exception as e:
             log.warning("bandcamp stream %s refresh failed: %s", video_id, e)
             return jsonify(error="no_audio_url"), 502
@@ -2997,8 +3018,11 @@ def _stream_bandcamp(video_id: str):
     content_range = upstream.headers.get("Content-Range")
     if upstream.status_code == 206:
         parts = _content_range_parts(content_range)
-        if parts is not None:
-            start_offset, end_offset, total_size = parts
+        if parts is None:
+            upstream.close()
+            log.warning("bandcamp stream %s answered 206 without a byte range", video_id)
+            return jsonify(error="upstream_failed"), 502
+        start_offset, end_offset, total_size = parts
     expected = None
     content_length = upstream.headers.get("Content-Length")
     if content_length and str(content_length).isdigit():
@@ -3117,10 +3141,13 @@ def stream():
         abort(400, "missing id")
     if extra_media.is_extra_ref(video_id):
         if video_id.startswith("sc:"):
+            _validate_extra_ref(video_id)
             try:
-                meta = extra_media.soundcloud_file(video_id[3:])
+                meta = extra_media.soundcloud_file(video_id[3:], background=bool(_is_bg()))
             except GateFull:
                 raise
+            except (extra_media.InvalidRef, bandcamp.InvalidRef):
+                abort(400, "bad media ref")
             except Exception as e:
                 log.warning("soundcloud stream %s failed: %s", video_id, e)
                 return jsonify(error="no_audio_url"), 502
@@ -3520,6 +3547,7 @@ def download():
     os.makedirs(os.path.dirname(full_dest) or ".", exist_ok=True)
 
     if extra_media.is_extra_ref(video_id):
+        _validate_extra_ref(video_id)
         try:
             path = extra_media.download(video_id, full_dest, fmt)
         except GateFull:

@@ -252,6 +252,20 @@ def test_bad_hosts_and_redirects_are_refused(monkeypatch):
     bandcamp.reset_cache()
     with pytest.raises(bandcamp.BandcampError):
         bandcamp._track_page(TRACK_URL)
+    assert session.calls == [("GET", TRACK_URL)]
+    with pytest.raises(bandcamp.InvalidRef):
+        bandcamp.validate_ref("bc:t:" + bandcamp._b64e("https://bandcamp.com:99999/x"))
+
+
+def test_get_page_stops_at_its_deadline(monkeypatch):
+    import time
+
+    session = FakeSession([], {})
+    monkeypatch.setattr(bandcamp, "_session", lambda: session)
+    monkeypatch.setattr(bandcamp, "_track_pages", {})
+    with pytest.raises(bandcamp.BandcampError):
+        bandcamp._get_page(TRACK_URL, timeout=1, deadline=time.monotonic() - 1)
+    assert session.calls == []
 
 
 @pytest.fixture

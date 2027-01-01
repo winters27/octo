@@ -24,6 +24,10 @@ class ExtraMediaError(Exception):
     pass
 
 
+class InvalidRef(ExtraMediaError):
+    pass
+
+
 class ExpiredStream(Exception):
     pass
 
@@ -58,9 +62,11 @@ def _meta_put(cache, key: str, value: dict) -> None:
             cache.popitem(last=False)
 
 
-def _run_ytdlp(args: list, timeout: int, label: str):
+def _run_ytdlp(args: list, timeout: int, label: str, background: bool = True):
     import app as shim
-    return shim._run(args, timeout=timeout, label=label, bg=True, capture=True, youtube=False)
+    return shim._run(
+        args, timeout=timeout, label=label, bg=background, capture=True, youtube=False
+    )
 
 
 def _download_bytes(url: str) -> bytes:
@@ -70,7 +76,11 @@ def _download_bytes(url: str) -> bytes:
     try:
         if response.status_code in (403, 410):
             raise ExpiredStream(f"stream answered {response.status_code}")
-        response.raise_for_status()
+        if response.status_code not in (200, 206):
+            raise ExtraMediaError(f"stream answered {response.status_code}")
+        content_type = (response.headers.get("Content-Type") or "").lower()
+        if "html" in content_type or content_type.startswith("text/"):
+            raise ExtraMediaError("stream returned a page instead of audio")
         chunks = []
         total = 0
         for chunk in response.iter_content(chunk_size=64 * 1024):
@@ -80,7 +90,10 @@ def _download_bytes(url: str) -> bytes:
             if total > _DOWNLOAD_MAX:
                 raise ExtraMediaError("stream is too large")
             chunks.append(chunk)
-        return b"".join(chunks)
+        data = b"".join(chunks)
+        if not data:
+            raise ExtraMediaError("stream returned no audio")
+        return data
     finally:
         try:
             response.close()
@@ -98,6 +111,11 @@ def _probe_size(url: str):
     except Exception:
         return None
     try:
+        if response.status_code not in (200, 206):
+            return None
+        content_type = (response.headers.get("Content-Type") or "").lower()
+        if "html" in content_type or content_type.startswith("text/"):
+            return None
         total = total_from_content_range(response.headers.get("Content-Range"))
         if total is None and response.status_code == 200:
             try:
@@ -154,10 +172,10 @@ def _prune_soundcloud_cache(keep: str) -> None:
             pass
 
 
-def soundcloud_file(track_id: str) -> dict:
+def soundcloud_file(track_id: str, background: bool = True) -> dict:
     track_id = str(track_id).strip()
-    if not track_id:
-        raise ExtraMediaError("missing SoundCloud track id")
+    if not track_id.isdigit():
+        raise InvalidRef("bad SoundCloud track id")
     os.makedirs(CACHE_DIR, exist_ok=True)
     target = os.path.join(CACHE_DIR, f"sc-{track_id}.m4a")
     with _ref_lock(f"sc:{track_id}"):
@@ -165,66 +183,69 @@ def soundcloud_file(track_id: str) -> dict:
             cached = _meta_get(_sc_meta, track_id)
             if cached is not None:
                 return dict(cached)
-            track = soundcloud.track(track_id)
+            seconds = None
+            try:
+                seconds = soundcloud.track(track_id).get("durationSeconds")
+            except Exception:
+                pass
             result = {
                 "path": target,
                 "size": os.path.getsize(target),
-                "seconds": track.get("durationSeconds"),
+                "seconds": seconds,
                 "ext": "m4a",
-                "abr": 160,
+                "abr": _audio_bitrate(target),
             }
             _meta_put(_sc_meta, track_id, dict(result))
             return result
-        meta = _meta_get(_sc_meta, track_id)
-        if meta is None:
-            track = soundcloud.track(track_id)
-            url = (track.get("url") or "").strip()
-            if not url:
-                raise ExtraMediaError("SoundCloud track has no URL")
-            meta = {"seconds": track.get("durationSeconds")}
-            pattern = os.path.join(CACHE_DIR, f"sc-{track_id}-tmp.%(ext)s")
-            cp = _run_ytdlp(
-                ["-f", "hls_aac_160k/hls_aac_96k/bestaudio", "--no-playlist", "-o", pattern, url],
-                timeout=300,
-                label="soundcloud",
-            )
-            if cp is None or cp.returncode != 0:
+        track = soundcloud.track(track_id)
+        url = (track.get("url") or "").strip()
+        if not url:
+            raise ExtraMediaError("SoundCloud track has no URL")
+        seconds = track.get("durationSeconds")
+        pattern = os.path.join(CACHE_DIR, f"sc-{track_id}-tmp.%(ext)s")
+        cp = _run_ytdlp(
+            ["-f", "hls_aac_160k/hls_aac_96k/bestaudio", "--no-playlist", "-o", pattern, url],
+            timeout=300,
+            label="soundcloud",
+            background=background,
+        )
+        if cp is None or cp.returncode != 0:
+            _clean_temp(pattern.replace("%(ext)s", "*"))
+            raise ExtraMediaError("SoundCloud audio download failed")
+        files = [p for p in glob.glob(pattern.replace("%(ext)s", "*")) if os.path.isfile(p)]
+        if not files:
+            raise ExtraMediaError("SoundCloud audio file landed nowhere")
+        source = files[0]
+        if not source.endswith(".m4a"):
+            converted = os.path.join(CACHE_DIR, f"sc-{track_id}-conv.m4a")
+            try:
+                rc = subprocess.run(
+                    ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", source,
+                     "-vn", "-c:a", "copy", converted],
+                    timeout=120, check=False,
+                ).returncode
+            except (OSError, subprocess.TimeoutExpired):
+                rc = 1
+            if rc != 0 or not os.path.exists(converted):
                 _clean_temp(pattern.replace("%(ext)s", "*"))
-                raise ExtraMediaError("SoundCloud audio download failed")
-            files = [p for p in glob.glob(pattern.replace("%(ext)s", "*")) if os.path.isfile(p)]
-            if not files:
-                raise ExtraMediaError("SoundCloud audio file landed nowhere")
-            source = files[0]
-            if not source.endswith(".m4a"):
-                converted = os.path.join(CACHE_DIR, f"sc-{track_id}-conv.m4a")
                 try:
-                    rc = subprocess.run(
-                        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", source,
-                         "-vn", "-c:a", "copy", converted],
-                        timeout=120, check=False,
-                    ).returncode
-                except (OSError, subprocess.TimeoutExpired):
-                    rc = 1
-                if rc != 0 or not os.path.exists(converted):
-                    _clean_temp(pattern.replace("%(ext)s", "*"))
-                    try:
-                        os.remove(converted)
-                    except OSError:
-                        pass
-                    raise ExtraMediaError("SoundCloud audio could not be packaged as m4a")
-                os.replace(converted, target)
-                try:
-                    os.remove(source)
+                    os.remove(converted)
                 except OSError:
                     pass
-            else:
-                os.replace(source, target)
-            _clean_temp(pattern.replace("%(ext)s", "*"))
-            _prune_soundcloud_cache(target)
+                raise ExtraMediaError("SoundCloud audio could not be packaged as m4a")
+            os.replace(converted, target)
+            try:
+                os.remove(source)
+            except OSError:
+                pass
+        else:
+            os.replace(source, target)
+        _clean_temp(pattern.replace("%(ext)s", "*"))
+        _prune_soundcloud_cache(target)
         result = {
             "path": target,
             "size": os.path.getsize(target),
-            "seconds": meta.get("seconds"),
+            "seconds": seconds,
             "ext": "m4a",
             "abr": _audio_bitrate(target),
         }
@@ -233,12 +254,29 @@ def soundcloud_file(track_id: str) -> dict:
 
 
 def bandcamp_stream(media_ref: str, refresh: bool = False) -> dict:
-    if not media_ref.startswith("bc:t:"):
-        raise ExtraMediaError("not a Bandcamp track ref")
+    try:
+        kind = bandcamp.validate_ref(media_ref)
+    except bandcamp.InvalidRef as e:
+        raise InvalidRef("bad Bandcamp ref") from e
+    if kind != "t":
+        raise InvalidRef("not a Bandcamp track ref")
     cached = None if refresh else _meta_get(_bc_meta, media_ref)
     if cached is not None:
         return dict(cached)
-    track = bandcamp.track(media_ref, refresh=refresh)
+    import app as shim
+    background = bool(shim._is_bg()) if shim.has_request_context() else False
+    gate = shim._BC_BG_GATE if background else shim._BC_GATE
+    taken = (
+        gate.acquire(blocking=False)
+        if background
+        else gate.acquire(timeout=shim._BC_GATE_WAIT)
+    )
+    if not taken:
+        raise shim.GateFull()
+    try:
+        track = bandcamp.track(media_ref, refresh=refresh)
+    finally:
+        gate.release()
     url = (track.get("streamUrl") or "").strip()
     if not url:
         raise ExtraMediaError("Bandcamp track has no stream URL")
@@ -278,8 +316,8 @@ def _convert_with_ffmpeg(source: str, full_dest: str, fmt: str) -> str | None:
 def download(media_id: str, full_dest: str, fmt: str) -> str | None:
     if media_id.startswith("sc:"):
         track_id = media_id[3:].strip()
-        if not track_id:
-            return None
+        if not track_id.isdigit():
+            raise InvalidRef("bad SoundCloud track id")
         track = soundcloud.track(track_id)
         url = (track.get("url") or "").strip()
         if not url:
@@ -311,7 +349,10 @@ def download(media_id: str, full_dest: str, fmt: str) -> str | None:
             except ExpiredStream:
                 meta = bandcamp_stream(media_id, refresh=True)
                 data = _download_bytes(meta["url"])
-        except Exception:
+        except Exception as e:
+            import app as shim
+            if isinstance(e, shim.GateFull):
+                raise
             return None
         source = full_dest + ".source.mp3"
         with open(source, "wb") as out:
