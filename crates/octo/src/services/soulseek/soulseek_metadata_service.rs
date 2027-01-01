@@ -524,17 +524,16 @@ impl SoulseekMetadataService {
 /// routing hashes to the id it keeps and the enrichment pipeline never overwrites its video or
 /// length. A catalog row is the contrast: it mints with no video and resolves one lazily. The
 /// song half of `row` gets its id and provider here.
-pub fn register_you_tube_row(registry: &ExternalIdRegistry, row: (Song, SoulseekRouting)) -> Song {
-    let (mut song, routing) = row;
-    let video = routing.you_tube_id.clone().filter(|video| !video.is_empty());
+pub fn register_discovery_row(
+    registry: &ExternalIdRegistry,
+    mut song: Song,
+    routing: SoulseekRouting,
+) -> Song {
+    let media_ref = routing.pinned_stream().map(str::to_string);
     let id = registry.register(routing);
-    // The length the row carried is the one YouTube lists for the video the row pins as the
-    // song's stream, so it is kept as that video's stream facts, where a video's own length
-    // lives: a row serves the length of what its next play streams, and nothing a catalog
-    // lookup finds later sits above it.
     registry.remember_stream(
         &id,
-        video.as_deref().unwrap_or_default(),
+        media_ref.as_deref().unwrap_or_default(),
         &StreamFacts {
             seconds: song.duration,
             seconds_from: song.duration.map(|_| SecondsFrom::Listed),
@@ -545,6 +544,11 @@ pub fn register_you_tube_row(registry: &ExternalIdRegistry, row: (Song, Soulseek
     song.external_provider = Some(SoulseekMetadataService::PROVIDER_NAME.to_string());
     song.external_id = Some(id);
     song
+}
+
+pub fn register_you_tube_row(registry: &ExternalIdRegistry, row: (Song, SoulseekRouting)) -> Song {
+    let (song, routing) = row;
+    register_discovery_row(registry, song, routing)
 }
 
 /// The catalog ids of the clean copies in an album listing: a release that is not marked
@@ -652,9 +656,9 @@ impl Inner {
     /// Whether the song under `id` was minted with a video (a YouTube Music search row): such a
     /// row keeps the video and the length it arrived with, and no catalog answer or durations
     /// pass replaces them.
-    fn pins_a_video(&self, id: &str) -> bool {
+    fn pins_a_stream(&self, id: &str) -> bool {
         self.lookup(id)
-            .is_some_and(|r| r.lock().you_tube_id.as_deref().is_some_and(|y| !y.is_empty()))
+            .is_some_and(|r| r.lock().pinned_stream().is_some())
     }
 
     /// Reflect a catalog answer onto the song and its shared routing, so getSong stays
@@ -662,7 +666,7 @@ impl Inner {
     /// track it matched can sit on a compilation, and the album the song already names is the
     /// one it came from. A row minted with a video keeps the length it arrived with.
     fn apply_track_meta(&self, song: &mut Song, meta: &TrackMeta) {
-        if !self.pins_a_video(&song.id)
+        if !self.pins_a_stream(&song.id)
             && let Some(d) = meta.duration.filter(|&d| d > 0)
         {
             song.duration = Some(d);
@@ -1712,7 +1716,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
             .filter(|s| !s.is_local)
             // A row minted with its video (a YouTube Music search row) keeps that video and
             // its length in every pass, foreground or background.
-            .filter(|s| !inner.pins_a_video(&s.id))
+            .filter(|s| !inner.pins_a_stream(&s.id))
             .take(TOP_DURATION_RESOLVE_LIMIT)
             .map(|song| async move {
                 // The background pass runs after the client has the results, so a play may already
@@ -1758,7 +1762,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
             .filter(|(_, s)| !s.is_local)
             // A row minted with its video is left alone: the video it arrived with is the one
             // it plays, and its length is the video's own.
-            .filter(|(_, s)| !self.inner.pins_a_video(&s.id))
+            .filter(|(_, s)| !self.inner.pins_a_stream(&s.id))
             .take(TOP_DURATION_RESOLVE_LIMIT)
             .map(|(index, song)| (index, song.clone()))
             .collect();

@@ -13,6 +13,7 @@ use std::time::Duration;
 use futures::FutureExt;
 use octo_core::radio::radio_provider;
 use octo_core::settings::{AppSettings, LastFmSettings, SubsonicSettings};
+use octo_core::soulseek::SoulseekRouting;
 use octo_subsonic::subsonic_response_builder::{source_genre_for, source_genre_labels};
 use tokio::sync::watch;
 use wiremock::matchers::{any, path, query_param};
@@ -20,6 +21,9 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::*;
 use crate::services::common::test_fakes::FakeMetadata;
+use crate::services::discovery_sources::{
+    BANDCAMP_LABEL, DiscoverySourcesClient, EXTRA_DISCOVERY_LABELS, SOUNDCLOUD_LABEL,
+};
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::you_tube::you_tube_music_client::YouTubeMusicClient;
 
@@ -36,6 +40,7 @@ fn no_you_tube_search(
         last_fm,
         settings,
         Arc::new(YouTubeMusicClient::with_shim_url(Some(&refused))),
+        Arc::new(DiscoverySourcesClient::with_shim_url(Some(&refused))),
         Arc::new(ExternalIdRegistry::in_memory()),
     )
 }
@@ -1057,6 +1062,7 @@ async fn a_search_without_a_last_fm_key_answers_video_and_song_as_two_rows() {
         None,
         waiting(false),
         Arc::new(YouTubeMusicClient::with_shim_url(Some(&shim.uri()))),
+        Arc::new(DiscoverySourcesClient::with_shim_url(Some(&shim.uri()))),
         Arc::new(ExternalIdRegistry::in_memory()),
     );
 
@@ -1139,6 +1145,7 @@ async fn a_catalog_pair_covered_only_by_a_video_row_keeps_its_place_in_the_answe
         Some(last_fm),
         waiting(false),
         Arc::new(YouTubeMusicClient::with_shim_url(Some(&shim.uri()))),
+        Arc::new(DiscoverySourcesClient::with_shim_url(Some(&shim.uri()))),
         Arc::new(ExternalIdRegistry::in_memory()),
     );
 
@@ -1232,6 +1239,7 @@ async fn a_shim_that_cannot_answer_leaves_the_catalogs_answer_standing() {
         Some(last_fm),
         waiting(false),
         Arc::new(YouTubeMusicClient::with_shim_url(Some(&shim.uri()))),
+        Arc::new(DiscoverySourcesClient::with_shim_url(Some(&shim.uri()))),
         Arc::new(ExternalIdRegistry::in_memory()),
     );
 
@@ -1294,7 +1302,12 @@ fn the_dedup_fills_a_blank_album_from_the_row_it_folds() {
 /// a YouTube Music video for the radio's "YouTube Music" source.
 #[test]
 fn the_discovery_labels_are_not_radio_provider_names() {
-    for label in [RowOrigin::Songs.label(), RowOrigin::Videos.label()] {
+    for label in [
+        RowOrigin::Songs.label(),
+        RowOrigin::Videos.label(),
+        SOUNDCLOUD_LABEL,
+        BANDCAMP_LABEL,
+    ] {
         assert!(
             radio_provider::from_display_name(Some(label)).is_none(),
             "'{label}' must not name a radio provider"
@@ -1309,7 +1322,12 @@ fn the_discovery_labels_are_not_radio_provider_names() {
         "Sounds alike",
         "Your library",
     ];
-    for label in [RowOrigin::Songs.label(), RowOrigin::Videos.label()] {
+    for label in [
+        RowOrigin::Songs.label(),
+        RowOrigin::Videos.label(),
+        SOUNDCLOUD_LABEL,
+        BANDCAMP_LABEL,
+    ] {
         assert!(
             !radio_names.contains(&label),
             "'{label}' collides with a radio name"
@@ -1324,7 +1342,12 @@ fn the_discovery_labels_are_not_radio_provider_names() {
 /// that row's badge silently gone and every suite green.
 #[test]
 fn the_discovery_labels_and_the_genre_badges_are_one_vocabulary() {
-    let produced = [RowOrigin::Songs.label(), RowOrigin::Videos.label()];
+    let produced = [
+        RowOrigin::Songs.label(),
+        RowOrigin::Videos.label(),
+        EXTRA_DISCOVERY_LABELS[0],
+        EXTRA_DISCOVERY_LABELS[1],
+    ];
     // Two catalogs, two distinct labels: a shared one would fold two rows into one badge.
     for (index, label) in produced.iter().enumerate() {
         assert!(
@@ -1445,6 +1468,7 @@ async fn a_keyed_catalog_that_fills_the_build_alone_still_answers_the_you_tube_h
         Some(last_fm),
         waiting(false),
         Arc::new(YouTubeMusicClient::with_shim_url(Some(&shim.uri()))),
+        Arc::new(DiscoverySourcesClient::with_shim_url(Some(&shim.uri()))),
         Arc::new(ExternalIdRegistry::in_memory()),
     );
 
@@ -1492,4 +1516,205 @@ async fn a_keyed_catalog_that_fills_the_build_alone_still_answers_the_you_tube_h
         songs.iter().filter(|s| s.suggested_by.is_none()).count(),
         BUILD_SIZE as usize - 2
     );
+}
+
+/// SoundCloud and Bandcamp rows join the query's own rows after the YouTube Music pair and
+/// before the catalog, and their rest rows close behind the YouTube rest rows. Each row is
+/// registered with its shim media ref, album ref and source.
+#[tokio::test]
+async fn extra_sources_answer_in_order_with_labels_and_stream_refs() {
+    let shim = MockServer::start().await;
+    Mock::given(path("/ytm/search"))
+        .and(query_param("filter", "songs"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"tracks":[
+                {"videoId":"ytSong00001","title":"Free Speech","artists":["Linguistics"],"durationSeconds":195},
+                {"videoId":"ytRestS0001","title":"Other Song","artists":["Nobody"],"durationSeconds":100}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/ytm/search"))
+        .and(query_param("filter", "videos"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"tracks":[
+                {"videoId":"ytVideo0001","title":"Free Speech","artists":["Linguistics"],"durationSeconds":194},
+                {"videoId":"ytRestV0001","title":"Other Video","artists":["Nobody"],"durationSeconds":101}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/sc/search"))
+        .and(query_param("q", "Linguistics Free Speech"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"tracks":[
+                {"mediaRef":"sc:100","title":"Free Speech","artists":["Linguistics"],"album":null,"durationSeconds":195},
+                {"mediaRef":"sc:200","title":"KMAC Higher","artists":["KMAC"],"durationSeconds":150}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/bc/search"))
+        .and(query_param("q", "Linguistics Free Speech"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"tracks":[
+                {"mediaRef":"bc:t:abc","albumRef":"bc:a:def","title":"Free Speech","artists":["Linguistics"],
+                 "album":"Free Speech EP","durationSeconds":195},
+                {"mediaRef":"bc:t:xyz","albumRef":"bc:a:uvw","title":"Bandcamp Other","artists":["Other"],
+                 "album":"Other Album","durationSeconds":100}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+
+    let metadata = Arc::new(FakeMetadata::default());
+    *metadata.catalog_tracks.lock() = Some(vec![("Catalog Artist".into(), "Catalog Song".into())]);
+    metadata.hits.lock().insert(
+        ("Catalog Artist".into(), "Catalog Song".into()),
+        Song {
+            artist: "Catalog Artist".into(),
+            title: "Catalog Song".into(),
+            ..Default::default()
+        },
+    );
+    let registry = Arc::new(ExternalIdRegistry::in_memory());
+    let search = ExternalSearchService::new(
+        metadata,
+        None,
+        waiting(false),
+        Arc::new(YouTubeMusicClient::with_shim_url(Some(&shim.uri()))),
+        Arc::new(DiscoverySourcesClient::with_shim_url(Some(&shim.uri()))),
+        registry.clone(),
+    );
+
+    let songs = search.get("Linguistics Free Speech").await;
+
+    let rows: Vec<(&str, Option<&str>)> = songs
+        .iter()
+        .map(|s| (s.title.as_str(), s.suggested_by.as_deref()))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("Free Speech", Some("YouTube Music (video)")),
+            ("Free Speech", Some("YouTube Music (song)")),
+            ("Free Speech", Some("SoundCloud")),
+            ("Free Speech", Some("Bandcamp")),
+            ("Catalog Song", None),
+            ("Other Song", Some("YouTube Music (song)")),
+            ("Other Video", Some("YouTube Music (video)")),
+            ("KMAC Higher", Some("SoundCloud")),
+            ("Bandcamp Other", Some("Bandcamp")),
+        ]
+    );
+
+    assert_ne!(songs[2].id, songs[3].id, "each source ref has its own id");
+    let sc = registry.lookup(&songs[2].id).expect("registered").snapshot();
+    assert_eq!(sc.stream_ref.as_deref(), Some("sc:100"));
+    assert_eq!(sc.pinned_stream(), Some("sc:100"));
+    assert_eq!(sc.discovery_source.as_deref(), Some("SoundCloud"));
+    assert_eq!(sc.video_pick, SoulseekRouting::VIDEO_NAMED);
+
+    let bc = registry.lookup(&songs[3].id).expect("registered").snapshot();
+    assert_eq!(bc.stream_ref.as_deref(), Some("bc:t:abc"));
+    assert_eq!(bc.album_stream_ref.as_deref(), Some("bc:a:def"));
+    assert_eq!(bc.discovery_source.as_deref(), Some("Bandcamp"));
+    assert_eq!(bc.album.as_deref(), Some("Free Speech EP"));
+    assert_eq!(bc.duration, Some(195));
+
+    let yt = registry.lookup(&songs[0].id).expect("registered").snapshot();
+    assert_eq!(yt.discovery_source.as_deref(), Some("YouTube Music (video)"));
+    assert_eq!(yt.stream_ref, None);
+}
+
+#[tokio::test]
+async fn a_failed_extra_source_leaves_the_other_extra_rows_standing() {
+    let shim = MockServer::start().await;
+    Mock::given(path("/ytm/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"tracks":[]}"#))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/sc/search"))
+        .respond_with(ResponseTemplate::new(503).set_body_string(r#"{"error":"busy"}"#))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/bc/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"tracks":[
+                {"mediaRef":"bc:t:tully","albumRef":"bc:a:splitting","title":"Tully",
+                 "artists":["Tree"],"album":"Splitting Branches","durationSeconds":138}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+
+    let registry = Arc::new(ExternalIdRegistry::in_memory());
+    let search = ExternalSearchService::new(
+        Arc::new(FakeMetadata::default()),
+        None,
+        waiting(false),
+        Arc::new(YouTubeMusicClient::with_shim_url(Some(&shim.uri()))),
+        Arc::new(DiscoverySourcesClient::with_shim_url(Some(&shim.uri()))),
+        registry.clone(),
+    );
+
+    let songs = search.get("Tree Tully").await;
+
+    assert_eq!(songs.len(), 1);
+    assert_eq!(songs[0].title, "Tully");
+    assert_eq!(songs[0].artist, "Tree");
+    assert_eq!(songs[0].suggested_by.as_deref(), Some("Bandcamp"));
+    let routing = registry.lookup(&songs[0].id).expect("registered").snapshot();
+    assert_eq!(routing.stream_ref.as_deref(), Some("bc:t:tully"));
+}
+
+#[tokio::test]
+async fn both_failed_extra_sources_leave_the_catalog_answer_unchanged() {
+    let shim = MockServer::start().await;
+    Mock::given(path("/ytm/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"tracks":[]}"#))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/sc/search"))
+        .respond_with(ResponseTemplate::new(502).set_body_string(r#"{"error":"sc_failed"}"#))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/bc/search"))
+        .respond_with(ResponseTemplate::new(502).set_body_string(r#"{"error":"bc_failed"}"#))
+        .mount(&shim)
+        .await;
+
+    let metadata = Arc::new(FakeMetadata::default());
+    *metadata.catalog_tracks.lock() = Some(vec![("Catalog Artist".into(), "Catalog Song".into())]);
+    metadata.hits.lock().insert(
+        ("Catalog Artist".into(), "Catalog Song".into()),
+        Song {
+            artist: "Catalog Artist".into(),
+            title: "Catalog Song".into(),
+            ..Default::default()
+        },
+    );
+    let search = ExternalSearchService::new(
+        metadata,
+        None,
+        waiting(false),
+        Arc::new(YouTubeMusicClient::with_shim_url(Some(&shim.uri()))),
+        Arc::new(DiscoverySourcesClient::with_shim_url(Some(&shim.uri()))),
+        Arc::new(ExternalIdRegistry::in_memory()),
+    );
+
+    let songs = search.get("Tree Tully").await;
+
+    assert_eq!(songs.len(), 1);
+    assert_eq!(songs[0].title, "Catalog Song");
+    assert_eq!(songs[0].suggested_by, None);
+}
+
+#[test]
+fn extra_sources_carry_their_genre_badges() {
+    assert_eq!(source_genre_for(SOUNDCLOUD_LABEL), Some("SoundCloud"));
+    assert_eq!(source_genre_for(BANDCAMP_LABEL), Some("Bandcamp"));
+    let mapped: Vec<&str> = source_genre_labels().collect();
+    assert!(mapped.contains(&SOUNDCLOUD_LABEL));
+    assert!(mapped.contains(&BANDCAMP_LABEL));
 }

@@ -138,6 +138,7 @@ async fn quiet_deezer_a_raced_album_answer_is_not_kept_for_the_next_search() {
     let (service, _) = service_over(&rig);
     // The YouTube Music half, pointed at an address that refuses at once: albums never ask it,
     // and neither does this test.
+    use crate::services::discovery_sources::DiscoverySourcesClient;
     use crate::services::you_tube::you_tube_music_client::YouTubeMusicClient;
     let refused = "http://127.0.0.1:0";
     let search = ExternalSearchService::new(
@@ -145,6 +146,7 @@ async fn quiet_deezer_a_raced_album_answer_is_not_kept_for_the_next_search() {
         None,
         None,
         Arc::new(YouTubeMusicClient::with_shim_url(Some(refused))),
+        Arc::new(DiscoverySourcesClient::with_shim_url(Some(refused))),
         Arc::new(ExternalIdRegistry::in_memory()),
     );
 

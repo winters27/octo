@@ -2143,9 +2143,11 @@ fn known_seconds(duration: Option<i32>) -> i32 {
 /// label carries and the set of labels that carry one cannot drift apart — and the producer of
 /// the labels (octo's `RowOrigin::label()`) binds its own set to [`source_genre_labels`] by an
 /// invariant test, so a renamed label cannot leave this table behind with every suite green.
-const DISCOVERY_GENRES: [(&str, &str); 2] = [
+const DISCOVERY_GENRES: [(&str, &str); 4] = [
     ("YouTube Music (song)", "YouTube Music"),
     ("YouTube Music (video)", "YouTube Video"),
+    ("SoundCloud", "SoundCloud"),
+    ("Bandcamp", "Bandcamp"),
 ];
 
 /// The genre an outside row's `octoSuggestedBy` label doubles as. A discovery row comes from one

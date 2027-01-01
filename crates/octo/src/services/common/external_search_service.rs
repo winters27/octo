@@ -14,15 +14,17 @@ use octo_core::last_fm::last_fm_search_ranking::LastFmSearchRanking;
 use octo_core::models::domain::{Album, Song};
 use octo_core::settings::{SettingsStore, SubsonicSettings};
 use octo_core::soulseek::catalog_length::CatalogSource;
+use octo_core::soulseek::{RoutingKind, SoulseekRouting};
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
+use crate::services::discovery_sources::{DiscoveryRow, DiscoverySourcesClient};
 use crate::services::i_music_metadata_service::{CatalogHit, IMusicMetadataService};
 use crate::services::last_fm::LastFmService;
 use crate::services::soulseek::ExternalIdRegistry;
-use crate::services::soulseek::soulseek_metadata_service::register_you_tube_row;
+use crate::services::soulseek::soulseek_metadata_service::register_discovery_row;
 use crate::services::you_tube::you_tube_music_client::{YouTubeMusicClient, YtmRow, song_and_routing};
 
 /// Rows built per query, regardless of how many the caller wants.
@@ -82,7 +84,9 @@ pub struct ExternalSearchService {
     /// YouTube Music's search, through the shim's `/ytm` endpoints: the one client the radio
     /// shares, so discovery and radio spend one shim.
     you_tube_music: Arc<YouTubeMusicClient>,
-    /// The registry YouTube rows are minted into: their ids are `make_short_id` of the routing
+    /// SoundCloud and Bandcamp search through the shim's `/sc` and `/bc` endpoints.
+    discovery: Arc<DiscoverySourcesClient>,
+    /// The registry discovery rows are minted into: their ids are `make_short_id` of the routing
     /// they arrive with, so the row plays, opens and stars like any outside song.
     id_registry: Arc<ExternalIdRegistry>,
     /// The last finished builds, by query.
@@ -101,6 +105,7 @@ impl ExternalSearchService {
         last_fm: Option<Arc<LastFmService>>,
         settings: Option<Arc<SettingsStore>>,
         you_tube_music: Arc<YouTubeMusicClient>,
+        discovery: Arc<DiscoverySourcesClient>,
         id_registry: Arc<ExternalIdRegistry>,
     ) -> Self {
         ExternalSearchService {
@@ -110,6 +115,7 @@ impl ExternalSearchService {
             last_fm,
             settings,
             you_tube_music,
+            discovery,
             id_registry,
             recent_songs: Arc::new(RecentResults::new(RECENT_RESULTS_TTL, RECENT_RESULTS_MAX)),
             recent_albums: RecentResults::new(RECENT_RESULTS_TTL, RECENT_RESULTS_MAX),
@@ -193,6 +199,10 @@ impl ExternalSearchService {
             music: Arc::clone(&self.you_tube_music),
             registry: Arc::clone(&self.id_registry),
         };
+        let extra = ExtraSources {
+            discovery: Arc::clone(&self.discovery),
+            registry: Arc::clone(&self.id_registry),
+        };
         let shared = BuildShared {
             key: key.clone(),
             last_fm_answers: Arc::clone(&self.last_fm_answers),
@@ -208,7 +218,7 @@ impl ExternalSearchService {
                 query.trim(),
                 move |token: CancellationToken| async move {
                     tokio::select! {
-                        (built, source) = build(query_text, last_fm, metadata, wait, last_fm_wait, you_tube, shared, rows_done) => Ok((Arc::new(built), source)),
+                        (built, source) = build(query_text, last_fm, metadata, wait, last_fm_wait, you_tube, extra, shared, rows_done) => Ok((Arc::new(built), source)),
                         () = token.cancelled() => Err(anyhow::anyhow!("The operation was canceled.")),
                     }
                 },
@@ -421,6 +431,7 @@ async fn build(
     duration_wait: Duration,
     last_fm_wait: Duration,
     you_tube: YouTubeSources,
+    extra: ExtraSources,
     shared: BuildShared,
     rows_done: RowsDone,
 ) -> (Vec<Song>, SongSource) {
@@ -432,7 +443,11 @@ async fn build(
         let (metadata, query) = (Arc::clone(&metadata), query.clone());
         tokio::spawn(async move { metadata.search_catalog_tracks(&query, BUILD_SIZE).await })
     });
-    let (mut collected, source) = song_rows(&query, last_fm.as_ref(), &metadata, last_fm_wait, &shared).await;
+    let ((mut collected, source), (querys_own_rows, rest_rows), (extra_own_rows, extra_rest_rows)) = tokio::join!(
+        song_rows(&query, last_fm.as_ref(), &metadata, last_fm_wait, &shared),
+        you_tube_songs(&query, &you_tube),
+        extra_songs(&query, &extra),
+    );
     let searched = started.elapsed();
 
     // The YouTube half: rows registered with its video and its length at once, deduped
@@ -441,8 +456,7 @@ async fn build(
     // duplicate of the same recording (the video is pinned and the length is the video's
     // own) and the songs catalog folds its own duplicates. A video row covers nothing: a
     // video and a song are two different rows that never merge, and the catalog row keeps its
-    // own place beside them.
-    let (querys_own_rows, rest_rows) = you_tube_songs(&query, &you_tube).await;
+    // own place beside them. SoundCloud and Bandcamp rows keep their own place too.
     if !(querys_own_rows.is_empty() && rest_rows.is_empty()) {
         collected.retain(|(artist, title, _)| {
             querys_own_rows
@@ -452,16 +466,21 @@ async fn build(
         });
     }
 
-    // The query's own YouTube rows LEAD the answer, the catalog's rows follow, and the
-    // unrelated YouTube rows close. The order matters: with a Last.fm key the catalog half
-    // fills BUILD_SIZE pairs on its own (a thin track.search padded with the artist's top
-    // tracks), and rows appended BEHIND the catalog were what the BUILD_SIZE cut dropped — a
-    // keyed install answered 60 catalog placeholders and no YouTube row at all. Leading, the
-    // query's own rows (the answer the query is asking for, the upload first and the release
-    // beside it) cannot be pushed past the cut by any catalog bulk; without a key the catalog
-    // half is Deezer's own rows, led the same way.
-    let mut songs = Vec::with_capacity(querys_own_rows.len() + collected.len() + rest_rows.len());
+    // The query's own discovery rows LEAD the answer (YouTube Music video, YouTube Music song,
+    // SoundCloud, Bandcamp), the catalog's rows follow, and the unrelated discovery rows close
+    // (YouTube Music rest, SoundCloud, Bandcamp). A keyed catalog can fill BUILD_SIZE alone, so
+    // exact rows must stay ahead of it.
+    let mut songs = Vec::with_capacity(
+        querys_own_rows.len()
+            + extra_own_rows.len()
+            + collected.len()
+            + rest_rows.len()
+            + extra_rest_rows.len(),
+    );
     for row in querys_own_rows {
+        songs.push(row.song);
+    }
+    for row in extra_own_rows {
         songs.push(row.song);
     }
     for (artist, title, seconds) in &collected {
@@ -477,6 +496,9 @@ async fn build(
         }
     }
     for row in rest_rows {
+        songs.push(row.song);
+    }
+    for row in extra_rest_rows {
         songs.push(row.song);
     }
     songs.truncate(BUILD_SIZE as usize);
@@ -727,6 +749,92 @@ struct YouTubeSources {
     registry: Arc<ExternalIdRegistry>,
 }
 
+/// The SoundCloud and Bandcamp half's dependencies, into the build.
+#[derive(Clone)]
+struct ExtraSources {
+    discovery: Arc<DiscoverySourcesClient>,
+    registry: Arc<ExternalIdRegistry>,
+}
+
+/// A SoundCloud or Bandcamp discovery row, registered and ready to place.
+struct ExtraSong {
+    song: Song,
+    matched: bool,
+}
+
+/// The extra discovery half: SoundCloud then Bandcamp, each capped at 5 rows, split into the
+/// query's own rows and the rest. A source that could not answer contributes no rows.
+async fn extra_songs(query: &str, sources: &ExtraSources) -> (Vec<ExtraSong>, Vec<ExtraSong>) {
+    let (soundcloud, bandcamp) = tokio::join!(
+        sources.discovery.search_soundcloud(query, 5),
+        sources.discovery.search_bandcamp(query, 5),
+    );
+    let mut seen = HashSet::new();
+    let mut rows = Vec::new();
+    for row in soundcloud
+        .unwrap_or_default()
+        .unwrap_or_default()
+        .into_iter()
+        .chain(bandcamp.unwrap_or_default().unwrap_or_default())
+    {
+        if !seen.insert(row.media_ref.clone()) {
+            continue;
+        }
+        if let Some(song) = extra_song(&sources.registry, query, row) {
+            rows.push(song);
+        }
+    }
+    rows.into_iter().partition(|row| row.matched)
+}
+
+fn extra_song(registry: &ExternalIdRegistry, query: &str, row: DiscoveryRow) -> Option<ExtraSong> {
+    let DiscoveryRow {
+        source,
+        media_ref,
+        album_ref,
+        title,
+        artists,
+        album,
+        duration_seconds,
+    } = row;
+    let artist = artists.join(", ");
+    if artist.trim().is_empty()
+        || title.trim().is_empty()
+        || media_ref.trim().is_empty()
+        || artists.is_empty()
+    {
+        return None;
+    }
+    let matched = names_query(query, &artists, &title);
+    let routing = SoulseekRouting {
+        kind: RoutingKind::Song,
+        stream_ref: Some(media_ref),
+        album_stream_ref: album_ref,
+        discovery_source: Some(source.to_string()),
+        artist: Some(artist.clone()),
+        artists,
+        title: Some(title.clone()),
+        album: album.clone(),
+        duration: duration_seconds,
+        video_pick: SoulseekRouting::VIDEO_NAMED,
+        ..Default::default()
+    };
+    let song = Song {
+        artist,
+        title: title.clone(),
+        album: album.unwrap_or_default(),
+        duration: duration_seconds,
+        is_local: false,
+        ..Default::default()
+    };
+    let mut registered = register_discovery_row(registry, song, routing);
+    registered.suggested_by = Some(source.to_string());
+    Some(ExtraSong {
+        song: registered,
+        matched,
+    })
+}
+
 /// Which of YouTube Music's two catalogs a row came from. A video and a song are two different
 /// things that never merge into one row, and the choice between them belongs to the user, not
 /// to the algorithm. So the merge rules and the answer's order both read this: only the songs
@@ -797,9 +905,10 @@ async fn you_tube_songs(query: &str, sources: &YouTubeSources) -> (Vec<YouTubeSo
     let registered = rows
         .enumerate()
         .map(|(index, (row, origin))| {
-            let (song, routing) = song_and_routing(&row);
+            let (song, mut routing) = song_and_routing(&row);
+            routing.discovery_source = Some(origin.label().to_string());
             let you_tube_id = routing.you_tube_id.clone();
-            let mut song = register_you_tube_row(&sources.registry, (song, routing));
+            let mut song = register_discovery_row(&sources.registry, song, routing);
             song.suggested_by = Some(origin.label().to_string());
             YouTubeSong {
                 song,
@@ -847,12 +956,16 @@ fn split_ytm_rows(
 /// Whether a row is the query's own song: the query's key names one of the row's artists and
 /// the row's title.
 fn row_matches_query(query: &str, row: &YtmRow) -> bool {
+    names_query(query, &row.artists, &row.title)
+}
+
+fn names_query(query: &str, artists: &[String], title: &str) -> bool {
     let query_key = SongIdentity::key(query);
-    let artist_hit = row.artists.iter().any(|artist| {
+    let artist_hit = artists.iter().any(|artist| {
         let key = SongIdentity::key(artist);
         !key.is_empty() && query_key.contains(&key)
     });
-    artist_hit && query_key.contains(&SongIdentity::key(&row.title))
+    artist_hit && query_key.contains(&SongIdentity::key(title))
 }
 
 /// How far apart two rows' lengths may be and still be one recording in the songs catalog's

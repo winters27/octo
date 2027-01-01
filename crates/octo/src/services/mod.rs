@@ -14,6 +14,7 @@ pub mod config_folder;
 pub mod connect;
 pub mod cover_art;
 pub mod crash_reports;
+pub mod discovery_sources;
 pub mod family;
 pub mod fingerprint;
 pub mod framework;

@@ -2333,6 +2333,8 @@ fn an_outside_row_carries_its_source_as_a_genre_badge() {
     for (label, badge) in [
         ("YouTube Music (song)", "YouTube Music"),
         ("YouTube Music (video)", "YouTube Video"),
+        ("SoundCloud", "SoundCloud"),
+        ("Bandcamp", "Bandcamp"),
     ] {
         let song = Song {
             id: "row-1".into(),

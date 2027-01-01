@@ -1912,6 +1912,7 @@ impl Acquisition {
             Some(integrations.last_fm.clone()),
             Some(settings.clone()),
             clients.you_tube_music.clone(),
+            clients.discovery_sources.clone(),
             stores.external_id_registry.clone(),
         ));
         Acquisition {
@@ -2766,6 +2767,8 @@ struct MetadataClients {
     /// `YouTubeMusicClient`: the one client both the external search and the radio's YouTube
     /// Music source use, so the two spend one shim.
     you_tube_music: Arc<YouTubeMusicClient>,
+    /// SoundCloud and Bandcamp discovery through the shim.
+    discovery_sources: Arc<crate::services::discovery_sources::DiscoverySourcesClient>,
     /// The catalog the expected lengths are asked of: None is Deezer's (`deezer_metadata`).
     lengths: Option<Arc<dyn crate::services::common::expected_length::LengthCatalog>>,
     /// What Last.fm takes, method by method: shared by the Last.fm reads, the cover-art lookup
@@ -2837,6 +2840,9 @@ impl MetadataClients {
             cover_art_archive: Arc::new(CoverArtArchiveLookup::new()),
             artwork_hints,
             you_tube_music: Arc::new(YouTubeMusicClient::new(settings)),
+            discovery_sources: Arc::new(crate::services::discovery_sources::DiscoverySourcesClient::new(
+                settings,
+            )),
             lengths: None,
             last_fm_key,
         }

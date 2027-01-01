@@ -2755,9 +2755,22 @@ impl ExternalIdRegistry {
         /// `ExplicitStatus.CleanWord`: the version a clean edit carries.
         const CLEAN_WORD: &str = "clean";
         let text = |s: &Option<String>| s.clone().unwrap_or_default();
+        let stream_ref = r.stream_ref.as_deref().unwrap_or_default();
         let seed = match r.kind {
+            RoutingKind::Album if !stream_ref.is_empty() => format!(
+                "k:album|a:{}|al:{}|sr:{stream_ref}",
+                text(&r.artist),
+                text(&r.album)
+            ),
             RoutingKind::Album => format!("k:album|a:{}|al:{}", text(&r.artist), text(&r.album)),
             RoutingKind::Artist => format!("k:artist|a:{}", text(&r.artist)),
+            RoutingKind::Song if !stream_ref.is_empty() => format!(
+                "k:song|yt:{}|a:{}|t:{}|d:{}|sr:{stream_ref}",
+                text(&r.you_tube_id),
+                text(&r.artist),
+                text(&r.title),
+                r.duration.map(|d| d.to_string()).unwrap_or_default()
+            ),
             RoutingKind::Song => format!(
                 "k:song|yt:{}|a:{}|t:{}|d:{}",
                 text(&r.you_tube_id),
