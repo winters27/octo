@@ -104,6 +104,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from flask import Flask, Response, abort, has_request_context, jsonify, request, stream_with_context
 
+import bandcamp
 import soundcloud
 import ytm
 import ytdlp_unpack
@@ -2508,6 +2509,69 @@ def sc_search():
         while len(_SC_CACHE) > _SC_LIMIT:
             _SC_CACHE.popitem(last=False)
     return jsonify(tracks=rows)
+
+
+_BC_GATE = threading.BoundedSemaphore(int(os.environ.get("BC_MAX_CONCURRENT", "2")))
+_BC_GATE_WAIT = float(os.environ.get("BC_GATE_WAIT_SEC", "8"))
+_BC_CACHE: "OrderedDict[tuple, tuple[float, object]]" = OrderedDict()
+_BC_LIMIT = 200
+_BC_TTL = 24 * 3600
+_BC_LOCK = threading.Lock()
+
+
+@app.get("/bc/search")
+def bc_search():
+    q = request.args.get("q", "").strip()
+    if not q:
+        abort(400, "missing q")
+    limit = _arg_int("limit", 5, 1, 10)
+    key = ("search", q.lower(), limit)
+    with _BC_LOCK:
+        hit = _BC_CACHE.get(key)
+        if hit and time.time() - hit[0] < _BC_TTL:
+            _BC_CACHE.move_to_end(key)
+            return jsonify(tracks=hit[1])
+    if not _BC_GATE.acquire(timeout=_BC_GATE_WAIT):
+        return jsonify(error="busy"), 503
+    try:
+        rows = bandcamp.search(q, limit)
+    except Exception as e:
+        log.warning("bandcamp search failed for %r: %s", q, e)
+        return jsonify(error="bc_failed"), 502
+    finally:
+        _BC_GATE.release()
+    with _BC_LOCK:
+        _BC_CACHE[key] = (time.time(), rows)
+        while len(_BC_CACHE) > _BC_LIMIT:
+            _BC_CACHE.popitem(last=False)
+    return jsonify(tracks=rows)
+
+
+@app.get("/bc/album")
+def bc_album():
+    ref = request.args.get("ref", "").strip()
+    if not ref:
+        abort(400, "missing ref")
+    key = ("album", ref)
+    with _BC_LOCK:
+        hit = _BC_CACHE.get(key)
+        if hit and time.time() - hit[0] < _BC_TTL:
+            _BC_CACHE.move_to_end(key)
+            return jsonify(hit[1])
+    if not _BC_GATE.acquire(timeout=_BC_GATE_WAIT):
+        return jsonify(error="busy"), 503
+    try:
+        album = bandcamp.album(ref)
+    except Exception as e:
+        log.warning("bandcamp album failed for %r: %s", ref, e)
+        return jsonify(error="bc_album_missing"), 404
+    finally:
+        _BC_GATE.release()
+    with _BC_LOCK:
+        _BC_CACHE[key] = (time.time(), album)
+        while len(_BC_CACHE) > _BC_LIMIT:
+            _BC_CACHE.popitem(last=False)
+    return jsonify(album)
 
 
 @app.get("/ytm/radio")
