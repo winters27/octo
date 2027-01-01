@@ -2196,8 +2196,11 @@ pub(crate) async fn remux_audio_with_pass(
     video_id: &str,
     passes: Option<&PassSet>,
 ) -> Result<Option<String>, GatedFsError> {
-    let extension = if content_type.to_ascii_lowercase().contains("webm") {
+    let content_type = content_type.to_ascii_lowercase();
+    let extension = if content_type.contains("webm") {
         "opus"
+    } else if content_type.contains("mpeg") || content_type.contains("mp3") {
+        "mp3"
     } else {
         "m4a"
     };

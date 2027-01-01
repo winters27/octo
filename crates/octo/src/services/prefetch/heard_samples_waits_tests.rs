@@ -19,6 +19,39 @@ use crate::services::prefetch::store::{AheadSidecar, file_name, prepare_folder, 
 
 const SECOND_PROBE: &str = FIXED_PROBES[1];
 
+/// Discovery refs are never probes: a round proves the shim with a YouTube video.
+#[tokio::test]
+async fn discovery_refs_are_never_used_as_shim_probes() {
+    let shim = MockServer::start().await;
+    facts(&shim, PROBE, fresh_ok()).await;
+    facts(&shim, "sc:123", fresh_ok()).await;
+    facts(&shim, "bc:t:abc", fresh_ok()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let holds = memory_holds();
+    let rig = rig_in(
+        dir.path(),
+        &shim.uri(),
+        holds.clone(),
+        SCRATCH_FILES,
+        SCRATCH_BYTES,
+    );
+    rig.samples
+        .store("sample-sc", &prints(vec![1, 2, 3], true), Some("sc:123"));
+    rig.samples
+        .store("sample-bc", &prints(vec![4, 5, 6], true), Some("bc:t:abc"));
+    let key = hold_for_shim(&holds, "song", "anna", Some(video(HEARD, 1000)), Some(HEARD));
+    rig.samples.wait_for_shim(&key, "anna", HEARD);
+
+    one_round(&rig.samples).await;
+
+    let ids = asked(&shim, "/facts").await;
+    assert!(ids.iter().any(|v| v == PROBE), "{ids:?}");
+    assert!(
+        !ids.iter().any(|v| v.starts_with("sc:") || v.starts_with("bc:")),
+        "{ids:?}"
+    );
+}
+
 /// An answer that is neither fresh nor busy: a shim failing in a way of its own.
 fn failing() -> ResponseTemplate {
     ResponseTemplate::new(500).set_body_raw("{}", "application/json")

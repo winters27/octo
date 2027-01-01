@@ -30,6 +30,7 @@ use tracing::{info, warn};
 
 use super::store::free_bytes;
 use crate::http::static_files::{RangeOutcome, parse_range};
+use crate::services::discovery_sources::is_extra_media_ref;
 use crate::services::gate::{UNROOTED, UnrootedGuard, gated_fs};
 use crate::services::i_download_service::{AudioStream, DirectStreamInfo};
 use crate::services::you_tube::YouTubeResolver;
@@ -70,6 +71,10 @@ pub fn is_video_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_copy_id(id: &str) -> bool {
+    is_video_id(id) || is_extra_media_ref(id)
 }
 
 /// Whether a request reads a preview in pieces: a range from the first byte that ends within 64 KB
@@ -554,7 +559,7 @@ impl PreviewCopies {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         index.retain(|id, entry| {
-            is_video_id(id) && std::fs::metadata(self.copy_path(id)).is_ok_and(|m| m.len() == entry.size)
+            is_copy_id(id) && std::fs::metadata(self.copy_path(id)).is_ok_and(|m| m.len() == entry.size)
         });
         // A stand-in is kept only when its file is there at its size; a half-built one goes.
         for (id, entry) in index.iter_mut() {
@@ -585,7 +590,7 @@ impl PreviewCopies {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_string();
-                if kind == "part" || kind == "heard" || (kind == "preview" && !is_video_id(&stem)) {
+                if kind == "part" || kind == "heard" || (kind == "preview" && !is_copy_id(&stem)) {
                     let _ = gated_fs::unrooted_remove_file(&path);
                 } else if kind == "preview" && !index.contains_key(&stem) {
                     let Ok(meta) = std::fs::metadata(&path) else {
@@ -1208,7 +1213,7 @@ impl PreviewCopies {
         if let Some(path) = self.copy_path_of(id, *size, Some(content_type)) {
             return HeardCopy::Ready(path);
         }
-        if !is_video_id(id) {
+        if !is_copy_id(id) {
             return HeardCopy::Gone;
         }
         let whole = match tokio::time::timeout(self.fill_stall, self.source.open_heard(id, *itag)).await {

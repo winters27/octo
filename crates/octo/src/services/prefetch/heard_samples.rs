@@ -34,7 +34,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use super::preview_copies::{IMITATION_BUSY_RETRIES, PreviewCopies};
+use super::preview_copies::{IMITATION_BUSY_RETRIES, PreviewCopies, is_video_id};
 use super::store::PrefetchStore;
 use crate::services::common::soulseek_hold_store::{HeldAcquisition, Holder, ShimTries, SoulseekHoldStore};
 use crate::services::fingerprint::imitation_play::{ImitationWake, is_busy_hold};
@@ -1215,7 +1215,7 @@ impl HeardSamples {
             .entries
             .values()
             .filter_map(|e| e.video.as_ref().map(|v| (v, e.last_heard)))
-            .filter(|(video, _)| !except.contains(*video))
+            .filter(|(video, _)| is_video_id(video.as_str()) && !except.contains(*video))
             .collect();
         heard.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
         let mut videos: Vec<String> = Vec::new();

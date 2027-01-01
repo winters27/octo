@@ -3723,6 +3723,53 @@ async fn a_pinned_soundcloud_ref_downloads_through_the_shim_without_a_you_tube_s
         asked.iter().all(|p| p != "/search" && p != "/ytm/search"),
         "{asked:?}"
     );
+    assert!(!asked.iter().any(|p| p == "/stream"), "{asked:?}");
+    assert!(asked.iter().any(|p| p == "/download"), "{asked:?}");
+}
+
+#[tokio::test]
+async fn a_pinned_bandcamp_ref_downloads_through_the_shim_when_fresh_streams_are_mp3() {
+    let root = Root::new("octo-discovery-dl-bc-");
+    let walk = build_with(&root, false, DownloadSource::YouTube, |_| {
+        Arc::new(|_: &str| Vec::new())
+    })
+    .await;
+    let id = walk.songs[3].external_id.clone().expect("an id");
+    let media_ref = "bc:t:aHR0cHM6Ly9saW5ndWlzdGljcy5iYW5kY2FtcC5jb20vdHJhY2svbGluZ3Vpc3RpY3MtMg";
+    {
+        let routing = walk.registry.lookup(&id).expect("known");
+        let mut r = routing.lock();
+        r.stream_ref = Some(media_ref.into());
+        r.discovery_source = Some("Bandcamp".into());
+        r.video_pick = SoulseekRouting::VIDEO_NAMED;
+    }
+    {
+        let mut state = walk.slskd.state.lock();
+        let mp3 = crate::services::test_support::mp3();
+        state.fresh_streams.insert(251, (mp3.clone(), "audio/mpeg"));
+        state.fresh_streams.insert(140, (mp3, "audio/mpeg"));
+    }
+
+    let path = acquire(&walk, &id, None).await.expect("the Bandcamp copy lands");
+
+    assert!(
+        path.ends_with(".mp3") && std::path::Path::new(&path).is_file(),
+        "{path}"
+    );
+    {
+        let state = walk.slskd.state.lock();
+        assert_eq!(state.last_download, media_ref);
+        assert_eq!(state.you_tube_downloads.len(), 1);
+    }
+    let asked: Vec<String> = walk
+        ._server
+        .received_requests()
+        .await
+        .expect("recording")
+        .iter()
+        .map(|r| r.url.path().to_string())
+        .collect();
+    assert!(!asked.iter().any(|p| p == "/stream"), "{asked:?}");
     assert!(asked.iter().any(|p| p == "/download"), "{asked:?}");
 }
 

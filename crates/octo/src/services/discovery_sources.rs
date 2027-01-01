@@ -16,6 +16,29 @@ pub const EXTRA_DISCOVERY_LABELS: [&str; 2] = [SOUNDCLOUD_LABEL, BANDCAMP_LABEL]
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Whether `id` is a playable SoundCloud or Bandcamp track reference. Only such ids and YouTube
+/// video ids may name a copy's file.
+pub fn is_extra_media_ref(id: &str) -> bool {
+    let valid = |body: &str, digits: bool| {
+        !body.is_empty()
+            && body.len() <= 512
+            && body.bytes().all(|b| {
+                if digits {
+                    b.is_ascii_digit()
+                } else {
+                    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+                }
+            })
+    };
+    if let Some(track) = id.strip_prefix("sc:") {
+        return valid(track, true);
+    }
+    if let Some(body) = id.strip_prefix("bc:t:") {
+        return valid(body, false);
+    }
+    false
+}
+
 /// One discovery row from a source outside the music catalogs and YouTube Music.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryRow {

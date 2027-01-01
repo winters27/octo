@@ -403,6 +403,54 @@ async fn the_songs_own_clip_on_the_artists_channel_reads_this_song_and_its_audio
 }
 
 #[tokio::test]
+async fn the_channel_guard_reads_unclear_for_discovery_refs() {
+    let s = setup().await;
+    help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
+    let source = HeardSource::Video {
+        id: "bc:t:abc".into(),
+        size: Some(1000),
+        content_type: "audio/mpeg".into(),
+        itag: None,
+    };
+    let sample_id = sample_id_of(&source);
+    s.rig.samples.store(
+        &sample_id,
+        &HeardPrints {
+            raw: items_in(&fixture("gate/prints/help-2009-240.json")),
+            compressed: "AQAD".into(),
+            seconds: 240,
+            whole: true,
+            reaches_end: true,
+        },
+        Some("bc:t:abc"),
+    );
+    let heard = HeardRecord {
+        heard_at: Utc::now(),
+        source,
+        sample_id: Some(sample_id),
+        seconds: None,
+        server_made: false,
+    };
+    assert_eq!(
+        s.clip
+            .read(
+                &help(),
+                &HeardRecording::default(),
+                &heard,
+                &mut ClipPrints::default(),
+                lengths(&help())
+            )
+            .await,
+        ClipReading::Unclear
+    );
+    assert_eq!(
+        asked(&s.server, "/facts").await,
+        0,
+        "no YouTube facts for a discovery ref"
+    );
+}
+
+#[tokio::test]
 async fn the_channel_guard_reads_unclear_for_another_channel() {
     let s = setup().await;
     help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
