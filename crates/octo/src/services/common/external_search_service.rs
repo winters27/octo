@@ -445,7 +445,9 @@ async fn build(
     // explicit word before each row looks itself up.
     let catalog_rows = metadata.catalog_searches_stand_in().then(|| {
         let (metadata, query) = (Arc::clone(&metadata), query.clone());
-        tokio::spawn(async move { metadata.search_catalog_tracks(&query, BUILD_SIZE).await })
+        tokio::spawn(async move {
+            let _ = catalog_search(&metadata, &query).await;
+        })
     });
     let ((mut collected, source), (querys_own_rows, rest_rows), (extra_own_rows, extra_rest_rows)) = tokio::join!(
         song_rows(&query, last_fm.as_ref(), &metadata, last_fm_wait, &shared),
@@ -641,7 +643,7 @@ async fn song_rows(
         return (rows, SongSource::LastFm);
     }
 
-    match metadata.search_catalog_tracks(query, BUILD_SIZE).await {
+    match catalog_search(metadata, query).await {
         Some(rows) if !rows.is_empty() => {
             // Last.fm's answer, when it comes, is the next search's, and the build kept from
             // this one gives way to it.
@@ -678,8 +680,7 @@ async fn catalog_rows(
     query: &str,
     metadata: &Arc<dyn IMusicMetadataService>,
 ) -> Vec<(String, String, Option<i32>)> {
-    metadata
-        .search_catalog_tracks(query, BUILD_SIZE)
+    catalog_search(metadata, query)
         .await
         .map(|rows| {
             deduped(
@@ -778,6 +779,28 @@ const EXTRA_SOURCE_WAIT: Duration = Duration::from_secs(3);
 
 /// How long the YouTube Music half of a search may hold the answer before its rows are left out.
 const YOUTUBE_SEARCH_WAIT: Duration = Duration::from_millis(2500);
+
+/// How long the catalog's own song search may hold a build before its rows are left out, so a
+/// slow catalog cannot push the YouTube Music and discovery rows past the search's wait.
+const CATALOG_SEARCH_WAIT: Duration = Duration::from_millis(2500);
+
+async fn catalog_search(metadata: &Arc<dyn IMusicMetadataService>, query: &str) -> Option<Vec<CatalogHit>> {
+    match tokio::time::timeout(
+        CATALOG_SEARCH_WAIT,
+        metadata.search_catalog_tracks(query, BUILD_SIZE),
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(_) => {
+            debug!(
+                "catalog track search for '{query}' missed its {} ms wait",
+                CATALOG_SEARCH_WAIT.as_millis()
+            );
+            None
+        }
+    }
+}
 
 async fn extra_source(
     label: &'static str,

@@ -5660,6 +5660,33 @@ impl HeartAcquisitionCoordinator {
         Some(song)
     }
 
+    /// Whether the held file came from the discovery row's own pinned SoundCloud or Bandcamp
+    /// source, so its gates accept it without a catalog proof.
+    fn held_file_is_pinned(&self, record: &HeldAcquisition, file: &str) -> bool {
+        let Some(registry) = self.extras.id_registry.as_ref() else {
+            return false;
+        };
+        let Some(routing) = registry
+            .peek_song(&record.external_id)
+            .map(|shared| shared.snapshot())
+        else {
+            return false;
+        };
+        let Some(stream_ref) = routing
+            .stream_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|stream_ref| !stream_ref.is_empty())
+        else {
+            return false;
+        };
+        record.file_origins.iter().any(|origin| {
+            origin.path == file
+                && origin.source == "youtube"
+                && origin.candidate.as_deref() == Some(stream_ref)
+        })
+    }
+
     /// Checks a hearted album's held track again by its own held files alone, fetching nothing:
     /// each holder's gate, built from what they heard of it (never from the held file itself) as
     /// the heart that keeps them in it is: an album heart's judges each file by the album's rule, a
@@ -5856,17 +5883,26 @@ impl HeartAcquisitionCoordinator {
                     .find(|brought| brought.path == file)
                     .map_or(LabelSource::TheFile, HeldLidarrFile::labels);
                 let mut verdicts: Vec<(HeartGate, GateVerdict)> = Vec::new();
-                if !album_gates.is_empty() {
-                    let judged = builder
-                        .judge_held(&file, labels.clone(), &acquisition, &album_gates)
-                        .await;
-                    verdicts.extend(album_gates.iter().cloned().zip(judged));
-                }
-                if !song_gates.is_empty() {
-                    let judged = builder
-                        .judge_landed(&file, labels, &acquisition, &song_gates)
-                        .await;
-                    verdicts.extend(song_gates.iter().cloned().zip(judged));
+                if self.held_file_is_pinned(record, &file) {
+                    let accepted = || GateVerdict::Accept {
+                        by: Acceptance::PinnedSource,
+                        tags: octo_core::fingerprint::heart_gate::TagClaim::SongOnly,
+                    };
+                    verdicts.extend(album_gates.iter().cloned().map(|gate| (gate, accepted())));
+                    verdicts.extend(song_gates.iter().cloned().map(|gate| (gate, accepted())));
+                } else {
+                    if !album_gates.is_empty() {
+                        let judged = builder
+                            .judge_held(&file, labels.clone(), &acquisition, &album_gates)
+                            .await;
+                        verdicts.extend(album_gates.iter().cloned().zip(judged));
+                    }
+                    if !song_gates.is_empty() {
+                        let judged = builder
+                            .judge_landed(&file, labels, &acquisition, &song_gates)
+                            .await;
+                        verdicts.extend(song_gates.iter().cloned().zip(judged));
+                    }
                 }
                 if verdicts
                     .iter()
