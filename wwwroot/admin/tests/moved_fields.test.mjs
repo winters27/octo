@@ -28,7 +28,7 @@ const MOVES = [
   ['radio', 'lastfm-personalized', ['LastFm.EnablePersonalizedStations', 'LastFm.EnableYourMix', 'LastFm.EnableDiscoveryMix', 'LastFm.ArtistStationCount', 'LastFm.GenreStationCount', 'LastFm.DiscoveryPercent', 'LastFm.MinimumPlays', 'LastFm.HistoryRetentionDays']],
   ['radio', 'radio-sources', ['RadioSources.YouTubeMusic', 'RadioSources.ListenBrainz', 'RadioSources.ListenBrainzRadioMode', 'RadioSources.SoundsAlike', 'RadioSources.YouTubeMusicWeight', 'RadioSources.LastFmWeight', 'RadioSources.ListenBrainzWeight', 'RadioSources.SoundsAlikeWeight', 'RadioSources.LearnFromListening']],
   ['radio', 'lastfm-discovery', ['LastFm.EnableDiscoveryStations', 'LastFm.DiscoveryStations']],
-  ['search', 'subsonic-behavior', ['Subsonic.ExplicitFilter', 'Subsonic.EnableExternalPlaylists', 'Subsonic.WaitForSearchDurations', 'Subsonic.SearchLibraryOnlyUpTo', 'Subsonic.EnableSyncCatalog', 'Subsonic.CoverBadge', 'Subsonic.SyncCatalogClients', 'Subsonic.SyncCatalogMaxSongs', 'Subsonic.SizeFlagClients']],
+  ['search', 'subsonic-behavior', ['Subsonic.EnableDeepSearch', 'Subsonic.ExplicitFilter', 'Subsonic.EnableExternalPlaylists', 'Subsonic.WaitForSearchDurations', 'Subsonic.SearchLibraryOnlyUpTo', 'Subsonic.EnableSyncCatalog', 'Subsonic.CoverBadge', 'Subsonic.SyncCatalogClients', 'Subsonic.SyncCatalogMaxSongs', 'Subsonic.SizeFlagClients']],
   ['downloads', 'downloads', ['Subsonic.HeartDownloadSources', 'YouTube.ShimUrl', 'Subsonic.DownloadAlbumOnSongStar', 'Subsonic.SkipOwnedSongs', 'Subsonic.StarDownloadsForRequester', 'Subsonic.RecordRequestedBy']],
   ['lidarr', 'lidarr-gets', ['Lidarr.KeepsAlbums', 'Subsonic.LidarrAlbumOnPlay', 'Lidarr.CompletionMode', 'Lidarr.ImportTimeoutSeconds', 'Lidarr.WebhookSecret']],
   ['checks', 'checks-account', ['Soulseek.AcoustIdUserApiKey', 'Soulseek.AcoustIdApiKey']],
@@ -46,6 +46,19 @@ test('each moved key has one control, in the form and pane of its new page', () 
       assert.equal(paneNameOf(found[0]), pane, `${key} is on ${pane}`);
     }
   }
+});
+
+test('Deep Search is one switch on the Search page with its warning', () => {
+  const found = withName('Subsonic.EnableDeepSearch');
+  assert.equal(found.length, 1);
+  assert.equal(found[0].attrs.type, 'checkbox');
+  assert.equal(found[0].attrs.id, 'f-deep-search');
+  assert.equal(sectionOf(found[0]), 'subsonic-behavior');
+  assert.equal(paneNameOf(found[0]), 'search');
+  assert.match(
+    html,
+    /Deep Search[\s\S]{0,400}Searches more sources to find obscure or hard-to-find music\. May harm search results overall/,
+  );
 });
 
 test('nothing moved is left in the form it came from', () => {

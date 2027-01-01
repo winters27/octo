@@ -281,6 +281,7 @@ const CONFIG_SOURCE_KEYS: &[&str] = &[
     "RadioSources:OpenMusicGraphUrl",
     "Soulseek:PreferHigherResolution",
     "Metadata:OwnLanguageNames",
+    "Subsonic:EnableDeepSearch",
 ];
 
 /// What a set secret reads as on the config-sources page: always the same eight bullets, so the

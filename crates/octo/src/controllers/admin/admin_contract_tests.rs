@@ -1433,7 +1433,7 @@ async fn config_sources_masks_secrets_and_shows_lists() {
     // (Server:Mode, OwnLibrary, Gate, Backup and the Open Music Graph's RadioSources keys),
     // ListenBrainz:Url beside ListenBrainz:Token, then Soulseek:PreferHigherResolution and
     // Metadata:OwnLanguageNames, listed last, with Lidarr:KeepsAlbums in its section.
-    assert_eq!(rows.len(), 244);
+    assert_eq!(rows.len(), 245);
     assert!(!rows.iter().any(|r| {
         r["Key"]
             .as_str()

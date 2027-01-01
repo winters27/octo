@@ -161,6 +161,7 @@ pub fn render(
                 "EnableSearchDiscovery",
                 Node::Bool(subsonic.enable_search_discovery),
             ),
+            ("EnableDeepSearch", Node::Bool(subsonic.enable_deep_search)),
             (
                 "WaitForSearchDurations",
                 Node::Bool(subsonic.wait_for_search_durations),
