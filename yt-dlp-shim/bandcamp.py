@@ -109,6 +109,19 @@ def album_ref(url: str) -> str:
     return "bc:a:" + _b64e(_check_page_url(url))
 
 
+def _band_url(url: str) -> str:
+    cleaned = _check_page_url(url)
+    parsed = urllib.parse.urlsplit(cleaned)
+    host = (parsed.hostname or "").lower()
+    if host == "bandcamp.com":
+        raise BandcampError("not a band page")
+    return f"https://{host}"
+
+
+def artist_ref(url: str) -> str:
+    return "bc:b:" + _b64e(_band_url(url))
+
+
 def _decode(ref: str, kind: str) -> str:
     prefix = f"bc:{kind}:"
     if not ref.startswith(prefix):
@@ -128,6 +141,9 @@ def validate_ref(ref: str) -> str:
     if ref.startswith("bc:a:"):
         _decode(ref, "a")
         return "a"
+    if ref.startswith("bc:b:"):
+        _band_url(_decode(ref, "b"))
+        return "b"
     raise InvalidRef("wrong media ref kind")
 
 
@@ -274,6 +290,7 @@ def _track_row(
         "albumRef": album_ref(album_url) if album_url else None,
         "title": title,
         "artists": [artist],
+        "artistRef": artist_ref(url),
         "album": album,
         "durationSeconds": _seconds(track.get("duration")),
         "url": url,
@@ -281,11 +298,7 @@ def _track_row(
     }
 
 
-def search(query: str, limit: int = 5) -> list[dict]:
-    if not query.strip():
-        return []
-    deadline = time.monotonic() + _SEARCH_BUDGET
-
+def _autocomplete(query: str) -> list[dict]:
     try:
         response = _session().post(
             _SEARCH,
@@ -293,21 +306,32 @@ def search(query: str, limit: int = 5) -> list[dict]:
             timeout=min(_TIMEOUT, _SEARCH_BUDGET),
         )
         response.raise_for_status()
-        results = ((response.json() or {}).get("auto") or {}).get("results") or []
+        return ((response.json() or {}).get("auto") or {}).get("results") or []
     except Exception as e:
         raise BandcampError(f"search failed: {type(e).__name__}") from e
+
+
+def _item_url(item: dict) -> str:
+    url = (item.get("item_url_path") or "").strip()
+    if not url.startswith("https://"):
+        root = (item.get("item_url_root") or "").rstrip("/")
+        path = item.get("item_url_path") or ""
+        url = root + (path if path.startswith("/") else "/" + path)
+    return _check_page_url(url)
+
+
+def search(query: str, limit: int = 5) -> list[dict]:
+    if not query.strip():
+        return []
+    deadline = time.monotonic() + _SEARCH_BUDGET
+    results = _autocomplete(query)
     candidates = []
     seen_urls = set()
     for item in results:
         if item.get("type") != "t":
             continue
-        url = (item.get("item_url_path") or "").strip()
-        if not url.startswith("https://"):
-            root = (item.get("item_url_root") or "").rstrip("/")
-            path = item.get("item_url_path") or ""
-            url = root + (path if path.startswith("/") else "/" + path)
         try:
-            url = _check_page_url(url)
+            url = _item_url(item)
         except BandcampError:
             continue
         if url in seen_urls:
@@ -354,6 +378,164 @@ def search(query: str, limit: int = 5) -> list[dict]:
     return rows
 
 
+def search_albums(query: str, limit: int = 5) -> list[dict]:
+    if not query.strip():
+        return []
+    wanted = max(limit, 1)
+    rows = []
+    seen = set()
+    for item in _autocomplete(query):
+        if item.get("type") != "a":
+            continue
+        try:
+            url = _item_url(item)
+            band = _band_url(item.get("item_url_root") or url)
+        except BandcampError:
+            continue
+        title = (item.get("name") or "").strip()
+        artist = (item.get("band_name") or "").strip()
+        if not title or not artist:
+            continue
+        ref = album_ref(url)
+        if ref in seen:
+            continue
+        seen.add(ref)
+        rows.append({
+            "albumRef": ref,
+            "title": title,
+            "artists": [artist],
+            "artistRef": "bc:b:" + _b64e(band),
+            "coverArtUrl": (item.get("img") or "").strip() or None,
+            "url": url,
+        })
+        if len(rows) >= wanted:
+            break
+    return rows
+
+
+def search_artists(query: str, limit: int = 5) -> list[dict]:
+    if not query.strip():
+        return []
+    wanted = max(limit, 1)
+    rows = []
+    seen_refs = set()
+    seen_names = set()
+    for item in _autocomplete(query):
+        if item.get("type") != "b" or item.get("is_label"):
+            continue
+        try:
+            band = _band_url(item.get("item_url_root") or _item_url(item))
+        except BandcampError:
+            continue
+        name = (item.get("name") or "").strip()
+        if not name:
+            continue
+        ref = "bc:b:" + _b64e(band)
+        key = name.casefold()
+        if ref in seen_refs or key in seen_names:
+            continue
+        seen_refs.add(ref)
+        seen_names.add(key)
+        rows.append({
+            "artistRef": ref,
+            "name": name,
+            "imageUrl": (item.get("img") or "").strip() or None,
+            "url": band,
+        })
+        if len(rows) >= wanted:
+            break
+    return rows
+
+
+def _page_text(url: str) -> str:
+    try:
+        response = _get_page(url, _TIMEOUT)
+    except BandcampError:
+        raise
+    except Exception as e:
+        raise BandcampError(f"request failed: {type(e).__name__}") from e
+    if response.status_code != 200:
+        raise BandcampError(f"page answered {response.status_code}")
+    text = response.text or ""
+    if "Client Challenge" in text:
+        raise BandcampError("client challenge")
+    return text
+
+
+def _meta_content(text: str, prop: str) -> str | None:
+    match = re.search(
+        rf'<meta[^>]+property="{re.escape(prop)}"[^>]+content="([^"]*)"', text
+    ) or re.search(
+        rf'<meta[^>]+content="([^"]*)"[^>]+property="{re.escape(prop)}"', text
+    )
+    if not match:
+        return None
+    value = html.unescape(match.group(1)).strip()
+    return value or None
+
+
+def _plain_text(fragment: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", fragment)
+    return html.unescape(" ".join(text.split())).strip()
+
+
+def artist(ref: str) -> dict:
+    band_url = _band_url(_decode(ref, "b"))
+    music_url = band_url + "/music"
+    text = _page_text(music_url)
+    name = _meta_content(text, "og:title")
+    if not name:
+        title = re.search(r"<title>(.*?)</title>", text, re.S)
+        if title:
+            name = re.split(r"\s+[|\u2014-]\s+", html.unescape(title.group(1)).strip())[0].strip() or None
+    if not name:
+        raise BandcampError("artist has no name")
+    image = _meta_content(text, "og:image")
+    albums = []
+    seen = set()
+    for match in re.finditer(r'<li[^>]*music-grid-item[^>]*>(.*?)</li>', text, re.S):
+        block = match.group(1)
+        link = re.search(r'<a[^>]+href="([^"]+)"', block)
+        if not link:
+            continue
+        try:
+            album_url = _check_page_url(urllib.parse.urljoin(music_url, html.unescape(link.group(1))))
+        except BandcampError:
+            continue
+        if "/album/" not in urllib.parse.urlsplit(album_url).path:
+            continue
+        ref_out = album_ref(album_url)
+        if ref_out in seen:
+            continue
+        title_match = re.search(r'<p[^>]*class="[^"]*title[^"]*"[^>]*>(.*?)</p>', block, re.S)
+        if not title_match:
+            continue
+        title_html = re.split(r"<br|<span", title_match.group(1), maxsplit=1, flags=re.I)[0]
+        title = _plain_text(title_html)
+        if not title:
+            continue
+        img = re.search(r'<img[^>]+src="([^"]+)"', block)
+        cover = None
+        if img:
+            raw_cover = html.unescape(img.group(1)).strip()
+            if raw_cover:
+                cover = urllib.parse.urljoin(music_url, raw_cover)
+        seen.add(ref_out)
+        albums.append({
+            "albumRef": ref_out,
+            "title": title,
+            "artists": [name],
+            "artistRef": "bc:b:" + _b64e(band_url),
+            "coverArtUrl": cover,
+            "url": album_url,
+        })
+        if len(albums) >= 50:
+            break
+    if not albums:
+        raise BandcampError("artist has no albums")
+    return {"name": name, "imageUrl": image, "albums": albums}
+
+
 def album(ref: str) -> dict:
     album_url = _decode(ref, "a")
     data = _album_page(album_url)
@@ -363,6 +545,8 @@ def album(ref: str) -> dict:
     if not title or not artist:
         raise BandcampError("album has no title or artist")
     art_id = data.get("art_id")
+    cover_url = f"https://f4.bcbits.com/img/{art_id}_10.jpg" if art_id else None
+    album_artist_ref = artist_ref(album_url)
     tracks = []
     seen = set()
     for track in data.get("trackinfo") or []:
@@ -383,16 +567,19 @@ def album(ref: str) -> dict:
             "albumRef": album_ref(album_url),
             "title": track_title,
             "artists": [(track.get("artist") or artist).strip()],
+            "artistRef": album_artist_ref,
             "album": title,
             "durationSeconds": _seconds(track.get("duration")),
             "trackNumber": track.get("track_num"),
+            "artworkUrl": cover_url,
         })
     if not tracks:
         raise BandcampError("album has no tracks")
     return {
         "title": title,
         "artist": artist,
-        "coverArtUrl": f"https://f4.bcbits.com/img/{art_id}_10.jpg" if art_id else None,
+        "artistRef": album_artist_ref,
+        "coverArtUrl": cover_url,
         "tracks": tracks,
     }
 

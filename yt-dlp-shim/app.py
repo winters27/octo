@@ -2618,20 +2618,28 @@ def bc_search():
     q = request.args.get("q", "").strip()
     if not q:
         abort(400, "missing q")
+    kind = (request.args.get("kind", "tracks").strip() or "tracks")
+    if kind not in ("tracks", "albums", "artists"):
+        abort(400, "bad kind")
     limit = _arg_int("limit", 5, 1, 10)
-    key = ("search", q.lower(), limit)
+    key = ("search", kind, q.lower(), limit)
     with _BC_LOCK:
         hit = _BC_CACHE.get(key)
         if hit and time.time() - hit[0] < _BC_TTL:
             _BC_CACHE.move_to_end(key)
-            return jsonify(tracks=hit[1])
+            return jsonify(**{kind: hit[1]})
     bg = _is_bg()
     gate = _BC_BG_GATE if bg else _BC_GATE
     taken = gate.acquire(blocking=False) if bg else gate.acquire(timeout=_BC_GATE_WAIT)
     if not taken:
         return jsonify(error="busy"), 503
     try:
-        rows = bandcamp.search(q, limit)
+        if kind == "albums":
+            rows = bandcamp.search_albums(q, limit)
+        elif kind == "artists":
+            rows = bandcamp.search_artists(q, limit)
+        else:
+            rows = bandcamp.search(q, limit)
     except Exception as e:
         log.warning("bandcamp search failed for %r: %s", q, e)
         return jsonify(error="bc_failed"), 502
@@ -2642,7 +2650,41 @@ def bc_search():
             _BC_CACHE[key] = (time.time(), rows)
             while len(_BC_CACHE) > _BC_LIMIT:
                 _BC_CACHE.popitem(last=False)
-    return jsonify(tracks=rows)
+    return jsonify(**{kind: rows})
+
+
+@app.get("/bc/artist")
+def bc_artist():
+    ref = request.args.get("ref", "").strip()
+    if not ref:
+        abort(400, "missing ref")
+    key = ("artist", ref)
+    with _BC_LOCK:
+        hit = _BC_CACHE.get(key)
+        if hit and time.time() - hit[0] < _BC_TTL:
+            _BC_CACHE.move_to_end(key)
+            return jsonify(hit[1])
+    bg = _is_bg()
+    gate = _BC_BG_GATE if bg else _BC_GATE
+    taken = gate.acquire(blocking=False) if bg else gate.acquire(timeout=_BC_GATE_WAIT)
+    if not taken:
+        return jsonify(error="busy"), 503
+    try:
+        artist = bandcamp.artist(ref)
+    except bandcamp.InvalidRef as e:
+        log.warning("bandcamp artist bad ref %r: %s", ref, e)
+        return jsonify(error="bc_bad_ref"), 400
+    except Exception as e:
+        log.warning("bandcamp artist failed for %r: %s", ref, e)
+        return jsonify(error="bc_artist_failed"), 502
+    finally:
+        gate.release()
+    if not bg:
+        with _BC_LOCK:
+            _BC_CACHE[key] = (time.time(), artist)
+            while len(_BC_CACHE) > _BC_LIMIT:
+                _BC_CACHE.popitem(last=False)
+    return jsonify(artist)
 
 
 @app.get("/bc/album")

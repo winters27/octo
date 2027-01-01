@@ -135,7 +135,8 @@ def test_search_maps_rows_and_round_trips_refs(monkeypatch):
     album_ref = "bc:a:" + bandcamp._b64e(ALBUM_URL)
     assert rows == [{
         "mediaRef": track_ref, "albumRef": album_ref, "title": "Linguistics",
-        "artists": [ALBUM_ARTIST], "album": ALBUM_TITLE, "durationSeconds": 193,
+        "artists": [ALBUM_ARTIST], "artistRef": "bc:b:" + bandcamp._b64e("https://linguistics.bandcamp.com"),
+        "album": ALBUM_TITLE, "durationSeconds": 193,
         "url": TRACK_URL, "artworkUrl": ART,
     }]
     assert ("POST", "https://bandcamp.com/api/bcsearch_public_api/1/autocomplete_elastic") in session.calls
@@ -156,14 +157,19 @@ def test_album_returns_ordered_tracks(monkeypatch):
 
     assert album == {
         "title": ALBUM_TITLE, "artist": ALBUM_ARTIST,
+        "artistRef": "bc:b:" + bandcamp._b64e("https://linguistics.bandcamp.com"),
         "coverArtUrl": "https://f4.bcbits.com/img/3718120825_10.jpg",
         "tracks": [
             {"mediaRef": "bc:t:" + bandcamp._b64e(TRACK_URL), "albumRef": ref,
-             "title": "Linguistics", "artists": [ALBUM_ARTIST], "album": ALBUM_TITLE,
-             "durationSeconds": 193, "trackNumber": 1},
+             "title": "Linguistics", "artists": [ALBUM_ARTIST],
+             "artistRef": "bc:b:" + bandcamp._b64e("https://linguistics.bandcamp.com"),
+             "album": ALBUM_TITLE, "durationSeconds": 193, "trackNumber": 1,
+             "artworkUrl": "https://f4.bcbits.com/img/3718120825_10.jpg"},
             {"mediaRef": "bc:t:" + bandcamp._b64e("https://linguistics.bandcamp.com/track/free-speech-ep"),
              "albumRef": ref, "title": "Free Speech EP", "artists": [ALBUM_ARTIST],
-             "album": ALBUM_TITLE, "durationSeconds": 195, "trackNumber": 2},
+             "artistRef": "bc:b:" + bandcamp._b64e("https://linguistics.bandcamp.com"),
+             "album": ALBUM_TITLE, "durationSeconds": 195, "trackNumber": 2,
+             "artworkUrl": "https://f4.bcbits.com/img/3718120825_10.jpg"},
         ],
     }
 
@@ -379,3 +385,153 @@ def test_album_route_rejects_a_malformed_ref(client):
     bad = client.get("/bc/album?ref=not-a-ref")
     assert bad.status_code == 400
     assert bad.get_json() == {"error": "bc_bad_ref"}
+
+
+def test_search_albums_maps_autocomplete_albums_without_page_fetch(monkeypatch):
+    results = [
+        {"type": "a", "id": 1563053691, "name": ALBUM_TITLE, "band_name": ALBUM_ARTIST,
+         "item_url_root": "https://linguistics.bandcamp.com",
+         "item_url_path": ALBUM_URL, "img": ART},
+        {"type": "a", "id": 2, "name": ALBUM_TITLE, "band_name": ALBUM_ARTIST,
+         "item_url_root": "https://linguistics.bandcamp.com",
+         "item_url_path": ALBUM_URL, "img": ART},
+        {"type": "a", "id": 3, "name": "Relative", "band_name": "Relative Band",
+         "item_url_root": "https://relative.bandcamp.com",
+         "item_url_path": "/album/relative", "img": None},
+        {"type": "t", "id": 4, "name": "Track", "band_name": "X",
+         "item_url_root": "https://x.bandcamp.com", "item_url_path": "/track/x"},
+    ]
+    session = FakeSession(results, {})
+    monkeypatch.setattr(bandcamp, "_session", lambda: session)
+
+    rows = bandcamp.search_albums("Linguistics", 5)
+
+    assert rows == [
+        {"albumRef": "bc:a:" + bandcamp._b64e(ALBUM_URL), "title": ALBUM_TITLE,
+         "artists": [ALBUM_ARTIST],
+         "artistRef": "bc:b:" + bandcamp._b64e("https://linguistics.bandcamp.com"),
+         "coverArtUrl": ART, "url": ALBUM_URL},
+        {"albumRef": "bc:a:" + bandcamp._b64e("https://relative.bandcamp.com/album/relative"),
+         "title": "Relative", "artists": ["Relative Band"],
+         "artistRef": "bc:b:" + bandcamp._b64e("https://relative.bandcamp.com"),
+         "coverArtUrl": None, "url": "https://relative.bandcamp.com/album/relative"},
+    ]
+    assert [method for method, _ in session.calls] == ["POST"]
+
+
+def test_search_artists_maps_bands_and_skips_labels(monkeypatch):
+    results = [
+        {"type": "b", "id": 1, "name": "Linguistics", "is_label": False,
+         "item_url_root": "https://linguistics.bandcamp.com", "img": ART},
+        {"type": "b", "id": 2, "name": "Linguistics", "is_label": False,
+         "item_url_root": "https://linguistics.bandcamp.com", "img": ART},
+        {"type": "b", "id": 3, "name": "Linguistics Records", "is_label": True,
+         "item_url_root": "https://linguisticsrecords.bandcamp.com", "img": ART},
+        {"type": "b", "id": 4, "name": "Burial", "is_label": False,
+         "item_url_root": "https://burial.bandcamp.com", "img": None},
+        {"type": "a", "id": 5, "name": "Untrue", "band_name": "Burial",
+         "item_url_root": "https://burial.bandcamp.com", "item_url_path": "/album/untrue"},
+    ]
+    session = FakeSession(results, {})
+    monkeypatch.setattr(bandcamp, "_session", lambda: session)
+
+    rows = bandcamp.search_artists("Linguistics", 5)
+
+    assert rows == [
+        {"artistRef": "bc:b:" + bandcamp._b64e("https://linguistics.bandcamp.com"),
+         "name": "Linguistics", "imageUrl": ART,
+         "url": "https://linguistics.bandcamp.com"},
+        {"artistRef": "bc:b:" + bandcamp._b64e("https://burial.bandcamp.com"),
+         "name": "Burial", "imageUrl": None, "url": "https://burial.bandcamp.com"},
+    ]
+
+
+def artist_music_page():
+    return """<html><head>
+<title>Music | Linguistics</title>
+<meta property="og:title" content="Linguistics" />
+<meta property="og:image" content="https://f4.bcbits.com/img/0001689803_23.jpg" />
+</head><body>
+<li data-item-id="album-1146447065" data-band-id="2013037933" class="music-grid-item square">
+  <a href="/album/ups-and-downs-ep">
+    <div class="art"><img src="https://f4.bcbits.com/img/a1474586949_2.jpg" alt="" /></div>
+    <p class="title">Ups and Downs EP</p>
+  </a>
+</li>
+<li class="music-grid-item square">
+  <a href="/album/free-speech-ep">
+    <div class="art"><img src="https://f4.bcbits.com/img/a3718120825_2.jpg" alt="" /></div>
+    <p class="title">Free Speech EP</p>
+  </a>
+</li>
+</body></html>"""
+
+
+def test_artist_parses_music_page_albums_titles_and_covers(monkeypatch):
+    music = "https://linguistics.bandcamp.com/music"
+    session = FakeSession([], {music: FakeResponse(text=artist_music_page())})
+    monkeypatch.setattr(bandcamp, "_session", lambda: session)
+    bandcamp.reset_cache()
+
+    artist = bandcamp.artist("bc:b:" + bandcamp._b64e("https://linguistics.bandcamp.com"))
+
+    assert artist == {
+        "name": "Linguistics",
+        "imageUrl": "https://f4.bcbits.com/img/0001689803_23.jpg",
+        "albums": [
+            {"albumRef": "bc:a:" + bandcamp._b64e("https://linguistics.bandcamp.com/album/ups-and-downs-ep"),
+             "title": "Ups and Downs EP", "artists": ["Linguistics"],
+             "artistRef": "bc:b:" + bandcamp._b64e("https://linguistics.bandcamp.com"),
+             "coverArtUrl": "https://f4.bcbits.com/img/a1474586949_2.jpg",
+             "url": "https://linguistics.bandcamp.com/album/ups-and-downs-ep"},
+            {"albumRef": "bc:a:" + bandcamp._b64e(ALBUM_URL),
+             "title": "Free Speech EP", "artists": ["Linguistics"],
+             "artistRef": "bc:b:" + bandcamp._b64e("https://linguistics.bandcamp.com"),
+             "coverArtUrl": "https://f4.bcbits.com/img/a3718120825_2.jpg",
+             "url": ALBUM_URL},
+        ],
+    }
+    assert session.calls == [("GET", music)]
+
+
+def test_artist_challenge_answers_source_failure(monkeypatch):
+    music = "https://linguistics.bandcamp.com/music"
+    session = FakeSession([], {music: FakeResponse(text="<html>Client Challenge</html>")})
+    monkeypatch.setattr(bandcamp, "_session", lambda: session)
+    with pytest.raises(bandcamp.BandcampError):
+        bandcamp.artist("bc:b:" + bandcamp._b64e("https://linguistics.bandcamp.com"))
+
+
+def test_artist_ref_validates_band_root():
+    ref = bandcamp.artist_ref("https://linguistics.bandcamp.com")
+    assert ref == "bc:b:" + bandcamp._b64e("https://linguistics.bandcamp.com")
+    assert bandcamp.validate_ref(ref) == "b"
+    with pytest.raises(bandcamp.BandcampError):
+        bandcamp.artist_ref("https://bandcamp.com")
+    with pytest.raises(bandcamp.InvalidRef):
+        bandcamp.validate_ref("bc:b:!!!")
+
+
+def test_bc_search_kind_and_artist_routes(client, monkeypatch):
+    calls = []
+    monkeypatch.setattr(app.bandcamp, "search",
+                        lambda q, n: calls.append(("tracks", q, n)) or [{"mediaRef": "bc:t:x"}])
+    monkeypatch.setattr(app.bandcamp, "search_albums",
+                        lambda q, n: calls.append(("albums", q, n)) or [{"albumRef": "bc:a:x"}])
+    monkeypatch.setattr(app.bandcamp, "search_artists",
+                        lambda q, n: calls.append(("artists", q, n)) or [{"artistRef": "bc:b:x"}])
+    assert client.get("/bc/search?q=Roads").get_json() == {"tracks": [{"mediaRef": "bc:t:x"}]}
+    assert client.get("/bc/search?q=Roads&kind=albums").get_json() == {"albums": [{"albumRef": "bc:a:x"}]}
+    assert client.get("/bc/search?q=Roads&kind=artists").get_json() == {"artists": [{"artistRef": "bc:b:x"}]}
+    assert calls == [("tracks", "Roads", 5), ("albums", "Roads", 5), ("artists", "Roads", 5)]
+    assert client.get("/bc/search?q=Roads&kind=bad").status_code == 400
+
+    album = {"name": "Linguistics", "imageUrl": None, "albums": []}
+    monkeypatch.setattr(app.bandcamp, "artist", lambda ref: album)
+    assert client.get("/bc/artist?ref=bc:b:x").get_json() == album
+    monkeypatch.setattr(app.bandcamp, "artist",
+                        lambda ref: (_ for _ in ()).throw(app.bandcamp.InvalidRef("bad")))
+    assert client.get("/bc/artist?ref=bad").status_code == 400
+    monkeypatch.setattr(app.bandcamp, "artist",
+                        lambda ref: (_ for _ in ()).throw(app.bandcamp.BandcampError("challenge")))
+    assert client.get("/bc/artist?ref=bc:b:missing").status_code == 502
