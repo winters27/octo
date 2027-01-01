@@ -1,24 +1,32 @@
 """Bandcamp search, track pages and album pages for Octo's discovery search."""
 import base64
+import collections
 import html
 import json
 import re
 import threading
+import time
 import urllib.parse
 
 import curl_cffi.requests as cffi_requests
 
 _SEARCH = "https://bandcamp.com/api/bcsearch_public_api/1/autocomplete_elastic"
 _TIMEOUT = 20
+_SEARCH_BUDGET = 2.5
 _BROWSER = "chrome136"
+_PAGE_CACHE_LIMIT = 256
 
 _local = threading.local()
 _lock = threading.Lock()
-_track_pages = {}
-_album_pages = {}
+_track_pages: "collections.OrderedDict[str, dict]" = collections.OrderedDict()
+_album_pages: "collections.OrderedDict[str, dict]" = collections.OrderedDict()
 
 
 class BandcampError(Exception):
+    pass
+
+
+class InvalidRef(BandcampError):
     pass
 
 
@@ -42,40 +50,99 @@ def _b64e(value: str) -> str:
 
 def _b64d(value: str) -> str:
     try:
-        return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)).decode()
+        raw = base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
+        return raw.decode()
     except Exception as e:
-        raise BandcampError("bad media ref") from e
+        raise InvalidRef("bad media ref") from e
 
 
-def _check_url(url: str) -> str:
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or not parsed.netloc.endswith("bandcamp.com"):
+def _https_host(parsed, allowed) -> bool:
+    host = (parsed.hostname or "").lower()
+    return (
+        parsed.scheme == "https"
+        and not parsed.username
+        and not parsed.password
+        and parsed.port in (None, 443)
+        and any(host == suffix or host.endswith("." + suffix) for suffix in allowed)
+    )
+
+
+def _check_page_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    if not _https_host(parsed, ("bandcamp.com",)):
         raise BandcampError("not a Bandcamp URL")
     return url
 
 
+def check_stream_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    if not _https_host(parsed, ("bandcamp.com", "bcbits.com")):
+        raise BandcampError("not a Bandcamp stream URL")
+    return url
+
+
 def track_ref(url: str) -> str:
-    return "bc:t:" + _b64e(_check_url(url))
+    return "bc:t:" + _b64e(_check_page_url(url))
 
 
 def album_ref(url: str) -> str:
-    return "bc:a:" + _b64e(_check_url(url))
+    return "bc:a:" + _b64e(_check_page_url(url))
 
 
 def _decode(ref: str, kind: str) -> str:
     prefix = f"bc:{kind}:"
     if not ref.startswith(prefix):
-        raise BandcampError("wrong media ref kind")
-    return _check_url(_b64d(ref[len(prefix):]))
+        raise InvalidRef("wrong media ref kind")
+    return _check_page_url(_b64d(ref[len(prefix):]))
 
 
-def _tralbum(url: str, cache: dict, refresh: bool = False) -> dict:
+def _cache_get(cache, url: str):
+    with _lock:
+        hit = cache.get(url)
+        if hit is not None:
+            cache.move_to_end(url)
+        return hit
+
+
+def _cache_put(cache, url: str, data: dict) -> None:
+    with _lock:
+        cache[url] = data
+        cache.move_to_end(url)
+        while len(cache) > _PAGE_CACHE_LIMIT:
+            cache.popitem(last=False)
+
+
+def _get_page(url: str, timeout: float):
+    current = _check_page_url(url)
+    for _ in range(4):
+        response = _session().get(
+            current,
+            headers={"Accept-Language": "en-AU,en;q=0.9"},
+            timeout=timeout,
+            allow_redirects=False,
+        )
+        if response.status_code in (301, 302, 303, 307, 308):
+            headers = getattr(response, "headers", {}) or {}
+            location = headers.get("location") or headers.get("Location")
+            if not location:
+                raise BandcampError("redirect without a location")
+            current = _check_page_url(urllib.parse.urljoin(current, location))
+            continue
+        return response
+    raise BandcampError("too many redirects")
+
+
+def _tralbum(url: str, cache, refresh: bool = False, timeout: float = _TIMEOUT) -> dict:
     if not refresh:
-        with _lock:
-            hit = cache.get(url)
+        hit = _cache_get(cache, url)
         if hit is not None:
             return hit
-    response = _session().get(url, headers={"Accept-Language": "en-AU,en;q=0.9"}, timeout=_TIMEOUT)
+    try:
+        response = _get_page(url, timeout)
+    except BandcampError:
+        raise
+    except Exception as e:
+        raise BandcampError(f"request failed: {type(e).__name__}") from e
     if response.status_code != 200:
         raise BandcampError(f"page answered {response.status_code}")
     if "Client Challenge" in response.text:
@@ -87,17 +154,16 @@ def _tralbum(url: str, cache: dict, refresh: bool = False) -> dict:
         data = json.loads(html.unescape(match.group(1)))
     except json.JSONDecodeError as e:
         raise BandcampError("bad data-tralbum") from e
-    with _lock:
-        cache[url] = data
+    _cache_put(cache, url, data)
     return data
 
 
-def _track_page(url: str, refresh: bool = False) -> dict:
-    return _tralbum(url, _track_pages, refresh)
+def _track_page(url: str, refresh: bool = False, timeout: float = _TIMEOUT) -> dict:
+    return _tralbum(url, _track_pages, refresh, timeout)
 
 
-def _album_page(url: str, refresh: bool = False) -> dict:
-    return _tralbum(url, _album_pages, refresh)
+def _album_page(url: str, refresh: bool = False, timeout: float = _TIMEOUT) -> dict:
+    return _tralbum(url, _album_pages, refresh, timeout)
 
 
 def _seconds(value) -> int | None:
@@ -106,8 +172,18 @@ def _seconds(value) -> int | None:
     return None
 
 
-def _track_row(url: str) -> dict:
-    data = _track_page(url)
+def _album_url_for(track_url: str, raw) -> str | None:
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    try:
+        return _check_page_url(urllib.parse.urljoin(track_url, raw))
+    except BandcampError:
+        return None
+
+
+def _track_row(url: str, timeout: float = _TIMEOUT) -> dict:
+    data = _track_page(url, timeout=timeout)
     tracks = data.get("trackinfo") or []
     if not tracks:
         raise BandcampError("track page has no track")
@@ -118,12 +194,12 @@ def _track_row(url: str) -> dict:
     artist = (track.get("artist") or data.get("artist") or "").strip()
     if not artist:
         raise BandcampError("track has no artist")
-    album_url = urllib.parse.urljoin(url, data.get("album_url") or "")
+    album_url = _album_url_for(url, data.get("album_url"))
     album = None
     cover = None
     if album_url:
         try:
-            album_data = _album_page(album_url)
+            album_data = _album_page(album_url, timeout=timeout)
             album = ((album_data.get("current") or {}).get("title") or "").strip() or None
             art_id = album_data.get("art_id")
             cover = f"https://f4.bcbits.com/img/{art_id}_10.jpg" if art_id else None
@@ -144,15 +220,25 @@ def _track_row(url: str) -> dict:
 def search(query: str, limit: int = 5) -> list[dict]:
     if not query.strip():
         return []
-    response = _session().post(
-        _SEARCH,
-        json={"search_text": query, "search_filter": "", "full_page": True, "fan_id": None},
-        timeout=_TIMEOUT,
-    )
-    response.raise_for_status()
-    results = ((response.json() or {}).get("auto") or {}).get("results") or []
+    deadline = time.monotonic() + _SEARCH_BUDGET
+
+    def remaining() -> float:
+        return max(0.05, deadline - time.monotonic())
+
+    try:
+        response = _session().post(
+            _SEARCH,
+            json={"search_text": query, "search_filter": "", "full_page": True, "fan_id": None},
+            timeout=min(_TIMEOUT, _SEARCH_BUDGET),
+        )
+        response.raise_for_status()
+        results = ((response.json() or {}).get("auto") or {}).get("results") or []
+    except Exception as e:
+        raise BandcampError(f"search failed: {type(e).__name__}") from e
     rows = []
-    for item in results:
+    for item in results[: max(limit * 2, 10)]:
+        if len(rows) >= limit or time.monotonic() >= deadline:
+            break
         if item.get("type") != "t":
             continue
         url = (item.get("item_url_path") or "").strip()
@@ -161,14 +247,12 @@ def search(query: str, limit: int = 5) -> list[dict]:
             path = item.get("item_url_path") or ""
             url = root + (path if path.startswith("/") else "/" + path)
         try:
-            row = _track_row(url)
+            row = _track_row(url, timeout=remaining())
         except BandcampError:
             continue
         if item.get("img"):
             row["artworkUrl"] = item["img"]
         rows.append(row)
-        if len(rows) >= limit:
-            break
     return rows
 
 
@@ -188,7 +272,10 @@ def album(ref: str) -> dict:
         track_title = (track.get("title") or "").strip()
         if not track_id or not title_link or not track_title:
             continue
-        track_url = urllib.parse.urljoin(album_url, title_link)
+        try:
+            track_url = _check_page_url(urllib.parse.urljoin(album_url, title_link))
+        except BandcampError:
+            continue
         tracks.append({
             "mediaRef": track_ref(track_url),
             "albumRef": ref,
@@ -198,6 +285,8 @@ def album(ref: str) -> dict:
             "durationSeconds": _seconds(track.get("duration")),
             "trackNumber": track.get("track_num"),
         })
+    if not tracks:
+        raise BandcampError("album has no tracks")
     return {
         "title": title,
         "artist": artist,
@@ -215,10 +304,11 @@ def track(ref: str, refresh: bool = False) -> dict:
     item = tracks[0]
     title = (item.get("title") or "").strip()
     artist = (item.get("artist") or data.get("artist") or "").strip()
-    stream_url = ((item.get("file") or {}).get("mp3-128") or "").strip()
-    if not title or not artist or not stream_url:
+    raw_stream = ((item.get("file") or {}).get("mp3-128") or "").strip()
+    if not title or not artist or not raw_stream:
         raise BandcampError("track page has no playable stream")
-    album_url = urllib.parse.urljoin(url, data.get("album_url") or "")
+    stream_url = check_stream_url(raw_stream)
+    album_url = _album_url_for(url, data.get("album_url"))
     album_title = None
     if album_url:
         try:

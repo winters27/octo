@@ -62,7 +62,7 @@ def test_bandcamp_stream_reports_url_and_refreshes(monkeypatch):
 
     def track(ref, refresh=False):
         calls.append((ref, refresh))
-        return {"streamUrl": "https://bc.example/track.mp3", "durationSeconds": 193}
+        return {"streamUrl": "https://p4.bcbits.com/track.mp3", "durationSeconds": 193}
 
     monkeypatch.setattr(extra_media.bandcamp, "track", track)
     monkeypatch.setattr(extra_media, "_probe_size", lambda url: 3148537)
@@ -71,7 +71,7 @@ def test_bandcamp_stream_reports_url_and_refreshes(monkeypatch):
     first = extra_media.bandcamp_stream("bc:t:abc")
     second = extra_media.bandcamp_stream("bc:t:abc", refresh=True)
 
-    assert first == {"url": "https://bc.example/track.mp3", "size": 3148537, "seconds": 193,
+    assert first == {"url": "https://p4.bcbits.com/track.mp3", "size": 3148537, "seconds": 193,
                      "ext": "mp3", "abr": 128}
     assert second == first
     assert calls == [("bc:t:abc", False), ("bc:t:abc", True)]
@@ -80,7 +80,7 @@ def test_bandcamp_stream_reports_url_and_refreshes(monkeypatch):
 def test_facts_for_extra_refs(tmp_path, monkeypatch):
     client = app.app.test_client()
     monkeypatch.setattr(extra_media, "bandcamp_stream", lambda ref, refresh=False: {
-        "url": "https://bc.example/track.mp3", "size": 1000, "seconds": 193, "ext": "mp3", "abr": 128,
+        "url": "https://p4.bcbits.com/track.mp3", "size": 1000, "seconds": 193, "ext": "mp3", "abr": 128,
     })
     response = client.get("/facts?id=bc:t:abc")
     assert response.status_code == 200
@@ -99,6 +99,13 @@ def test_facts_for_extra_refs(tmp_path, monkeypatch):
     assert sc.get_json()["size"] == 10
     assert sc.get_json()["ext"] == "m4a"
     assert sc.get_json()["seconds"] == 196
+
+    assert client.get("/facts?id=bc:a:not-a-track").status_code == 400
+    monkeypatch.setattr(extra_media, "soundcloud_file",
+                        lambda track_id: (_ for _ in ()).throw(app.GateFull()))
+    busy = client.get("/facts?id=sc:123")
+    assert busy.status_code == 503
+    assert busy.get_json() == {"error": "busy"}
 
 
 def test_soundcloud_stream_serves_ranges_from_cache(tmp_path, monkeypatch):
@@ -119,12 +126,13 @@ def test_soundcloud_stream_serves_ranges_from_cache(tmp_path, monkeypatch):
 
 def test_bandcamp_stream_proxies_range_and_refreshes_once(monkeypatch):
     client = app.app.test_client()
-    meta = {"url": "https://bc.example/one.mp3", "size": 1000, "seconds": 193, "ext": "mp3", "abr": 128}
+    urls = ["https://p4.bcbits.com/one.mp3", "https://p4.bcbits.com/two.mp3"]
     calls = []
 
     def bandcamp_stream(ref, refresh=False):
         calls.append((ref, refresh))
-        return dict(meta)
+        return {"url": urls[1 if refresh else 0], "size": 1000, "seconds": 193,
+                "ext": "mp3", "abr": 128}
 
     monkeypatch.setattr(extra_media, "bandcamp_stream", bandcamp_stream)
     first = FakeResponse(status=410)
@@ -132,7 +140,10 @@ def test_bandcamp_stream_proxies_range_and_refreshes_once(monkeypatch):
         "Content-Type": "audio/mpeg", "Content-Length": "10", "Content-Range": "bytes 0-9/1000",
     }, body=b"0123456789")
     opened = []
-    monkeypatch.setattr(app, "_open_upstream", lambda url, headers, vid: opened.append((url, dict(headers))) or (first if len(opened) == 1 else second))
+    monkeypatch.setattr(
+        app, "_open_upstream",
+        lambda url, headers, vid, **kw: opened.append((url, dict(headers))) or (first if len(opened) == 1 else second),
+    )
     response = client.get("/stream?id=bc:t:abc", headers={"Range": "bytes=0-9"})
     assert response.status_code == 206
     assert response.data == b"0123456789"
@@ -140,7 +151,44 @@ def test_bandcamp_stream_proxies_range_and_refreshes_once(monkeypatch):
     assert response.headers["X-Octo-Seconds"] == "193"
     assert calls == [("bc:t:abc", False), ("bc:t:abc", True)]
     assert first.closed
-    assert [h["Range"] for _, h in opened] == ["bytes=0-9", "bytes=0-9"]
+    assert opened == [("https://p4.bcbits.com/one.mp3", {"Range": "bytes=0-9"}),
+                      ("https://p4.bcbits.com/two.mp3", {"Range": "bytes=0-9"})]
+
+
+def test_bandcamp_stream_resumes_midstream_after_interruption(monkeypatch):
+    client = app.app.test_client()
+    calls = []
+
+    def bandcamp_stream(ref, refresh=False):
+        calls.append((ref, refresh))
+        return {"url": "https://p4.bcbits.com/one.mp3" if not refresh else "https://p4.bcbits.com/two.mp3",
+                "size": 10, "seconds": 193, "ext": "mp3", "abr": 128}
+
+    class Breaking(FakeResponse):
+        def iter_content(self, chunk_size):
+            yield b"abcd"
+            raise RuntimeError("connection reset")
+
+    first = Breaking(status=200, headers={"Content-Type": "audio/mpeg", "Content-Length": "10"}, body=b"")
+    second = FakeResponse(
+        status=206,
+        headers={"Content-Type": "audio/mpeg", "Content-Length": "6", "Content-Range": "bytes 4-9/10"},
+        body=b"efghij",
+    )
+    opened = []
+    monkeypatch.setattr(extra_media, "bandcamp_stream", bandcamp_stream)
+    monkeypatch.setattr(
+        app, "_open_upstream",
+        lambda url, headers, vid, **kw: opened.append((url, dict(headers))) or (first if len(opened) == 1 else second),
+    )
+    response = client.get("/stream?id=bc:t:abc")
+    assert response.status_code == 200
+    assert response.data == b"abcdefghij"
+    assert calls == [("bc:t:abc", False), ("bc:t:abc", True)]
+    assert opened == [
+        ("https://p4.bcbits.com/one.mp3", {}),
+        ("https://p4.bcbits.com/two.mp3", {"Range": "bytes=4-"}),
+    ]
 
 
 def test_download_extra_refs_land_files_and_confine_dest(monkeypatch, tmp_path):
@@ -163,7 +211,7 @@ def test_download_extra_refs_land_files_and_confine_dest(monkeypatch, tmp_path):
 
     monkeypatch.setattr(extra_media, "_download_bytes", lambda url: b"bc-mp3-audio")
     monkeypatch.setattr(extra_media, "bandcamp_stream", lambda ref, refresh=False: {
-        "url": "https://bc.example/track.mp3", "size": 11, "seconds": 193, "ext": "mp3", "abr": 128,
+        "url": "https://p4.bcbits.com/track.mp3", "size": 11, "seconds": 193, "ext": "mp3", "abr": 128,
     })
     bc = client.get(f"/download?id=bc:t:abc&dest={tmp_path}/bc-track&format=mp3")
     assert bc.status_code == 200
@@ -173,3 +221,35 @@ def test_download_extra_refs_land_files_and_confine_dest(monkeypatch, tmp_path):
     denied = client.get(f"/download?id=bc:t:abc&dest={outside}&format=mp3")
     assert denied.status_code == 400
     assert not outside.with_suffix(".mp3").exists()
+
+    root = client.get(f"/download?id=bc:t:abc&dest={tmp_path}&format=mp3")
+    assert root.status_code == 400
+    assert not Path(str(tmp_path) + ".source.mp3").exists()
+    assert not Path(str(tmp_path) + ".mp3").exists()
+
+
+def test_bandcamp_download_refreshes_an_expired_url_once(monkeypatch, tmp_path):
+    monkeypatch.setattr(app, "_DOWNLOAD_ROOT", str(tmp_path))
+    client = app.app.test_client()
+    extra_media.reset_cache()
+    streams = []
+    seen = []
+
+    def bandcamp_stream(ref, refresh=False):
+        streams.append(refresh)
+        return {"url": "https://p4.bcbits.com/two.mp3" if refresh else "https://p4.bcbits.com/one.mp3",
+                "size": 5, "seconds": 193, "ext": "mp3", "abr": 128}
+
+    def download_bytes(url):
+        seen.append(url)
+        if len(seen) == 1:
+            raise extra_media.ExpiredStream()
+        return b"fresh"
+
+    monkeypatch.setattr(extra_media, "bandcamp_stream", bandcamp_stream)
+    monkeypatch.setattr(extra_media, "_download_bytes", download_bytes)
+    response = client.get(f"/download?id=bc:t:abc&dest={tmp_path}/track&format=mp3")
+    assert response.status_code == 200
+    assert Path(response.get_json()["path"]).read_bytes() == b"fresh"
+    assert streams == [False, True]
+    assert seen == ["https://p4.bcbits.com/one.mp3", "https://p4.bcbits.com/two.mp3"]

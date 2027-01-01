@@ -13,10 +13,11 @@ import bandcamp
 
 
 class FakeResponse:
-    def __init__(self, status=200, payload=None, text=""):
+    def __init__(self, status=200, payload=None, text="", headers=None):
         self.status_code = status
         self._payload = payload
         self.text = text
+        self.headers = headers or {}
 
     def json(self):
         return self._payload
@@ -36,17 +37,22 @@ class FakeSession:
         self.api_results = api_results
         self.pages = pages
         self.calls = []
+        self.posts = []
         self.headers = {}
 
     def post(self, url, json=None, timeout=None):
         self.calls.append(("POST", url))
+        self.posts.append(json)
         return FakeResponse(payload={"auto": {"results": self.api_results}})
 
-    def get(self, url, headers=None, timeout=None):
+    def get(self, url, headers=None, timeout=None, allow_redirects=None):
         self.calls.append(("GET", url))
-        if url not in self.pages:
+        page = self.pages.get(url)
+        if page is None:
             return FakeResponse(status=404, text="missing")
-        return self.pages[url]
+        if isinstance(page, Exception):
+            raise page
+        return page
 
 
 ALBUM_URL = "https://linguistics.bandcamp.com/album/free-speech-ep"
@@ -64,7 +70,7 @@ def track_page():
         "trackinfo": [{
             "id": 1179454253, "track_id": 1179454253, "title": "Linguistics",
             "artist": None, "duration": 193.0, "track_num": 1,
-            "title_link": "/track/linguistics-2", "file": {"mp3-128": "https://bc.example/linguistics.mp3"},
+            "title_link": "/track/linguistics-2", "file": {"mp3-128": "https://p4.bcbits.com/download/linguistics.mp3"},
         }],
     }
     return tralbum_page(data)
@@ -79,10 +85,10 @@ def album_page():
         "trackinfo": [
             {"id": 1179454253, "track_id": 1179454253, "title": "Linguistics",
              "artist": None, "duration": 193.0, "track_num": 1,
-             "title_link": "/track/linguistics-2", "file": {"mp3-128": "https://bc.example/linguistics.mp3"}},
+             "title_link": "/track/linguistics-2", "file": {"mp3-128": "https://p4.bcbits.com/download/linguistics.mp3"}},
             {"id": 3993819690, "track_id": 3993819690, "title": "Free Speech EP",
              "artist": None, "duration": 195.0, "track_num": 2,
-             "title_link": "/track/free-speech-ep", "file": {"mp3-128": "https://bc.example/free-speech.mp3"}},
+             "title_link": "/track/free-speech-ep", "file": {"mp3-128": "https://p4.bcbits.com/download/free-speech.mp3"}},
         ],
     }
     return tralbum_page(data)
@@ -98,6 +104,10 @@ def search_results():
          "album_name": ALBUM_TITLE, "album_id": 1563053691,
          "item_url_root": "https://linguistics.bandcamp.com",
          "item_url_path": "https://linguistics.bandcamp.com/track/challenged", "img": ART},
+        {"type": "t", "id": 1000, "name": "Offline", "band_name": ALBUM_ARTIST,
+         "album_name": ALBUM_TITLE, "album_id": 1563053691,
+         "item_url_root": "https://linguistics.bandcamp.com",
+         "item_url_path": "https://linguistics.bandcamp.com/track/offline", "img": ART},
         {"type": "a", "id": 1563053691, "name": ALBUM_TITLE, "band_name": ALBUM_ARTIST,
          "item_url_root": "https://linguistics.bandcamp.com",
          "item_url_path": ALBUM_URL, "img": ART},
@@ -109,6 +119,7 @@ def fake_search_session():
         TRACK_URL: FakeResponse(text=track_page()),
         ALBUM_URL: FakeResponse(text=album_page()),
         "https://linguistics.bandcamp.com/track/challenged": FakeResponse(text="<html>Client Challenge</html>"),
+        "https://linguistics.bandcamp.com/track/offline": RuntimeError("connection reset"),
     }
     return FakeSession(search_results(), pages)
 
@@ -128,6 +139,9 @@ def test_search_maps_rows_and_round_trips_refs(monkeypatch):
         "url": TRACK_URL, "artworkUrl": ART,
     }]
     assert ("POST", "https://bandcamp.com/api/bcsearch_public_api/1/autocomplete_elastic") in session.calls
+    assert session.posts == [{
+        "search_text": "Linguistics Free Speech", "search_filter": "", "full_page": True, "fan_id": None,
+    }]
     assert ("GET", TRACK_URL) in session.calls
     assert ("GET", ALBUM_URL) in session.calls
 
@@ -163,7 +177,7 @@ def test_track_returns_stream_url_and_refreshes_on_request(monkeypatch):
     track = bandcamp.track(ref)
     assert track == {
         "title": "Linguistics", "artists": [ALBUM_ARTIST], "album": ALBUM_TITLE,
-        "durationSeconds": 193, "streamUrl": "https://bc.example/linguistics.mp3",
+        "durationSeconds": 193, "streamUrl": "https://p4.bcbits.com/download/linguistics.mp3",
         "size": None, "url": TRACK_URL,
     }
     calls = len(session.calls)
@@ -187,6 +201,59 @@ def test_session_uses_chrome136_impersonation(monkeypatch):
     assert made == ["chrome136"]
 
 
+def test_standalone_track_has_no_album_ref_and_leaves_no_fake_album(monkeypatch):
+    data = {
+        "artist": "Solo Artist",
+        "album_url": None,
+        "current": {"title": "Single", "type": "track"},
+        "trackinfo": [{
+            "id": 7, "track_id": 7, "title": "Single", "artist": "Solo Artist",
+            "duration": 120.0, "title_link": "/track/single",
+            "file": {"mp3-128": "https://p4.bcbits.com/download/single.mp3"},
+        }],
+    }
+    session = FakeSession([], {
+        TRACK_URL: FakeResponse(text=tralbum_page(data)),
+    })
+    monkeypatch.setattr(bandcamp, "_session", lambda: session)
+    bandcamp.reset_cache()
+
+    row = bandcamp._track_row(TRACK_URL)
+    track = bandcamp.track(bandcamp.track_ref(TRACK_URL))
+
+    assert row["album"] is None
+    assert row["albumRef"] is None
+    assert track["album"] is None
+    assert [url for method, url in session.calls if method == "GET"] == [TRACK_URL]
+
+
+def test_bad_hosts_and_redirects_are_refused(monkeypatch):
+    for url in (
+        "https://evilbandcamp.com/track/x",
+        "http://linguistics.bandcamp.com/track/x",
+        "https://bandcamp.com.evil.example/track/x",
+        "https://user@linguistics.bandcamp.com/track/x",
+    ):
+        with pytest.raises(bandcamp.BandcampError):
+            bandcamp.track_ref(url)
+    with pytest.raises(bandcamp.InvalidRef):
+        bandcamp.track("bc:t:!!!")
+    with pytest.raises(bandcamp.BandcampError):
+        bandcamp.check_stream_url("https://169.254.169.254/latest/meta-data")
+    with pytest.raises(bandcamp.BandcampError):
+        bandcamp.check_stream_url("https://evilbcbits.com/x.mp3")
+
+    session = FakeSession([], {
+        TRACK_URL: FakeResponse(
+            status=302, text="", headers={"location": "https://169.254.169.254/latest"}
+        ),
+    })
+    monkeypatch.setattr(bandcamp, "_session", lambda: session)
+    bandcamp.reset_cache()
+    with pytest.raises(bandcamp.BandcampError):
+        bandcamp._track_page(TRACK_URL)
+
+
 @pytest.fixture
 def client():
     with app._BC_LOCK:
@@ -206,6 +273,16 @@ def test_search_route_validates_caches_and_maps_failure(client, monkeypatch):
     assert calls == [("Roads", 5)]
     assert client.get("/bc/search").status_code == 400
 
+    calls.clear()
+    background = client.get("/bc/search?q=bg-only&limit=5&bg=1")
+    assert background.status_code == 200
+    assert calls == [("bg-only", 5)]
+    calls.clear()
+    assert client.get("/bc/search?q=bg-only&limit=5").get_json() == {"tracks": [{"mediaRef": "bc:t:x", "title": "bg-only"}]}
+    assert len(calls) == 1
+    assert client.get("/bc/search?q=bg-only&limit=5").status_code == 200
+    assert len(calls) == 1
+
     monkeypatch.setattr(app.bandcamp, "search", lambda *_: (_ for _ in ()).throw(RuntimeError("boom")))
     response = client.get("/bc/search?q=broken")
     assert response.status_code == 502
@@ -214,15 +291,26 @@ def test_search_route_validates_caches_and_maps_failure(client, monkeypatch):
 
 def test_album_route_answers_404_when_missing(client, monkeypatch):
     calls = []
-    monkeypatch.setattr(app.bandcamp, "album",
-                        lambda ref: calls.append(ref) or {"title": "T", "artist": "A", "tracks": []})
+    album = {"title": "T", "artist": "A", "tracks": [{"mediaRef": "bc:t:x", "title": "X"}]}
+    monkeypatch.setattr(app.bandcamp, "album", lambda ref: calls.append(ref) or album)
     response = client.get("/bc/album?ref=bc:a:x")
     assert response.status_code == 200
-    assert response.get_json() == {"title": "T", "artist": "A", "tracks": []}
+    assert response.get_json() == album
     assert calls == ["bc:a:x"]
     assert client.get("/bc/album").status_code == 400
+
+    monkeypatch.setattr(app.bandcamp, "album", lambda *_: {"title": "T", "artist": "A", "tracks": []})
+    empty = client.get("/bc/album?ref=bc:a:empty")
+    assert empty.status_code == 404
+    assert empty.get_json() == {"error": "bc_album_missing"}
 
     monkeypatch.setattr(app.bandcamp, "album", lambda *_: (_ for _ in ()).throw(RuntimeError("challenge")))
     missing = client.get("/bc/album?ref=bc:a:missing")
     assert missing.status_code == 404
     assert missing.get_json() == {"error": "bc_album_missing"}
+
+
+def test_album_route_rejects_a_malformed_ref(client):
+    bad = client.get("/bc/album?ref=not-a-ref")
+    assert bad.status_code == 400
+    assert bad.get_json() == {"error": "bc_bad_ref"}

@@ -1,4 +1,5 @@
 """Streaming and download support for SoundCloud and Bandcamp media refs."""
+import collections
 import glob
 import os
 import subprocess
@@ -9,20 +10,26 @@ import soundcloud
 from facts import total_from_content_range
 
 CACHE_DIR = os.environ.get("EXTRA_MEDIA_CACHE_DIR", "/tmp/octo-shim-media")
+_META_LIMIT = 256
+_SC_CACHE_FILES = 200
+_DOWNLOAD_MAX = 200 * 1024 * 1024
 
 _lock = threading.Lock()
-_locks = {}
-_sc_meta = {}
-_bc_meta = {}
+_LOCK_STRIPES = [threading.Lock() for _ in range(64)]
+_sc_meta: "collections.OrderedDict[str, dict]" = collections.OrderedDict()
+_bc_meta: "collections.OrderedDict[str, dict]" = collections.OrderedDict()
 
 
 class ExtraMediaError(Exception):
     pass
 
 
+class ExpiredStream(Exception):
+    pass
+
+
 def reset_cache() -> None:
     with _lock:
-        _locks.clear()
         _sc_meta.clear()
         _bc_meta.clear()
 
@@ -32,29 +39,62 @@ def is_extra_ref(media_id: str) -> bool:
 
 
 def _ref_lock(key: str) -> threading.Lock:
+    return _LOCK_STRIPES[hash(key) % len(_LOCK_STRIPES)]
+
+
+def _meta_get(cache, key: str):
     with _lock:
-        lock = _locks.get(key)
-        if lock is None:
-            lock = _locks[key] = threading.Lock()
-        return lock
+        hit = cache.get(key)
+        if hit is not None:
+            cache.move_to_end(key)
+        return hit
+
+
+def _meta_put(cache, key: str, value: dict) -> None:
+    with _lock:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > _META_LIMIT:
+            cache.popitem(last=False)
 
 
 def _run_ytdlp(args: list, timeout: int, label: str):
     import app as shim
-    return shim._run(args, timeout=timeout, label=label, bg=True, capture=True)
+    return shim._run(args, timeout=timeout, label=label, bg=True, capture=True, youtube=False)
 
 
 def _download_bytes(url: str) -> bytes:
     import app as shim
-    response = shim._SESSION.get(url, timeout=(8, 30))
-    response.raise_for_status()
-    return response.content
+    url = bandcamp.check_stream_url(url)
+    response = shim._SESSION.get(url, timeout=(8, 30), stream=True, allow_redirects=False)
+    try:
+        if response.status_code in (403, 410):
+            raise ExpiredStream(f"stream answered {response.status_code}")
+        response.raise_for_status()
+        chunks = []
+        total = 0
+        for chunk in response.iter_content(chunk_size=64 * 1024):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > _DOWNLOAD_MAX:
+                raise ExtraMediaError("stream is too large")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        try:
+            response.close()
+        except Exception:
+            pass
 
 
 def _probe_size(url: str):
     import app as shim
     try:
-        response = shim._SESSION.get(url, headers={"Range": "bytes=0-0"}, stream=True, timeout=(8, 30))
+        url = bandcamp.check_stream_url(url)
+        response = shim._SESSION.get(
+            url, headers={"Range": "bytes=0-0"}, stream=True, timeout=(8, 30), allow_redirects=False
+        )
     except Exception:
         return None
     try:
@@ -80,6 +120,40 @@ def _clean_temp(pattern: str) -> None:
             pass
 
 
+def _audio_bitrate(path: str) -> int:
+    try:
+        cp = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+             "stream=bit_rate", "-of", "default=nw=1:nk=1", path],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        lines = (cp.stdout or "").strip().splitlines()
+        if cp.returncode == 0 and lines:
+            return max(1, round(int(lines[0].strip()) / 1000))
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    return 160
+
+
+def _prune_soundcloud_cache(keep: str) -> None:
+    files = []
+    for path in glob.glob(os.path.join(CACHE_DIR, "sc-*.m4a")):
+        try:
+            files.append((os.path.getmtime(path), path))
+        except OSError:
+            continue
+    if len(files) <= _SC_CACHE_FILES:
+        return
+    files.sort()
+    for _, path in files[: len(files) - _SC_CACHE_FILES]:
+        if path == keep:
+            continue
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
 def soundcloud_file(track_id: str) -> dict:
     track_id = str(track_id).strip()
     if not track_id:
@@ -88,8 +162,7 @@ def soundcloud_file(track_id: str) -> dict:
     target = os.path.join(CACHE_DIR, f"sc-{track_id}.m4a")
     with _ref_lock(f"sc:{track_id}"):
         if os.path.exists(target):
-            with _lock:
-                cached = _sc_meta.get(track_id)
+            cached = _meta_get(_sc_meta, track_id)
             if cached is not None:
                 return dict(cached)
             track = soundcloud.track(track_id)
@@ -100,10 +173,9 @@ def soundcloud_file(track_id: str) -> dict:
                 "ext": "m4a",
                 "abr": 160,
             }
-            with _lock:
-                _sc_meta[track_id] = dict(result)
+            _meta_put(_sc_meta, track_id, dict(result))
             return result
-        meta = _sc_meta.get(track_id)
+        meta = _meta_get(_sc_meta, track_id)
         if meta is None:
             track = soundcloud.track(track_id)
             url = (track.get("url") or "").strip()
@@ -125,12 +197,20 @@ def soundcloud_file(track_id: str) -> dict:
             source = files[0]
             if not source.endswith(".m4a"):
                 converted = os.path.join(CACHE_DIR, f"sc-{track_id}-conv.m4a")
-                rc = subprocess.run(
-                    ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", source,
-                     "-vn", "-c:a", "copy", converted],
-                    timeout=120, check=False,
-                ).returncode
+                try:
+                    rc = subprocess.run(
+                        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", source,
+                         "-vn", "-c:a", "copy", converted],
+                        timeout=120, check=False,
+                    ).returncode
+                except (OSError, subprocess.TimeoutExpired):
+                    rc = 1
                 if rc != 0 or not os.path.exists(converted):
+                    _clean_temp(pattern.replace("%(ext)s", "*"))
+                    try:
+                        os.remove(converted)
+                    except OSError:
+                        pass
                     raise ExtraMediaError("SoundCloud audio could not be packaged as m4a")
                 os.replace(converted, target)
                 try:
@@ -140,29 +220,29 @@ def soundcloud_file(track_id: str) -> dict:
             else:
                 os.replace(source, target)
             _clean_temp(pattern.replace("%(ext)s", "*"))
+            _prune_soundcloud_cache(target)
         result = {
             "path": target,
             "size": os.path.getsize(target),
             "seconds": meta.get("seconds"),
             "ext": "m4a",
-            "abr": 160,
+            "abr": _audio_bitrate(target),
         }
-        with _lock:
-            _sc_meta[track_id] = dict(result)
+        _meta_put(_sc_meta, track_id, dict(result))
         return result
 
 
 def bandcamp_stream(media_ref: str, refresh: bool = False) -> dict:
     if not media_ref.startswith("bc:t:"):
         raise ExtraMediaError("not a Bandcamp track ref")
-    with _lock:
-        cached = None if refresh else _bc_meta.get(media_ref)
+    cached = None if refresh else _meta_get(_bc_meta, media_ref)
     if cached is not None:
         return dict(cached)
     track = bandcamp.track(media_ref, refresh=refresh)
     url = (track.get("streamUrl") or "").strip()
     if not url:
         raise ExtraMediaError("Bandcamp track has no stream URL")
+    url = bandcamp.check_stream_url(url)
     result = {
         "url": url,
         "size": _probe_size(url),
@@ -170,8 +250,7 @@ def bandcamp_stream(media_ref: str, refresh: bool = False) -> dict:
         "ext": "mp3",
         "abr": 128,
     }
-    with _lock:
-        _bc_meta[media_ref] = dict(result)
+    _meta_put(_bc_meta, media_ref, dict(result))
     return result
 
 
@@ -184,10 +263,13 @@ def _convert_with_ffmpeg(source: str, full_dest: str, fmt: str) -> str | None:
         args = ["-vn", "-c:a", "libmp3lame", "-q:a", "0"]
     else:
         args = ["-vn", "-c:a", "libopus", "-b:a", "160k"]
-    rc = subprocess.run(
-        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", source, *args, target],
-        timeout=180, check=False,
-    ).returncode
+    try:
+        rc = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", source, *args, target],
+            timeout=180, check=False,
+        ).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     if rc != 0 or not os.path.exists(target):
         return None
     return target
@@ -224,7 +306,11 @@ def download(media_id: str, full_dest: str, fmt: str) -> str | None:
     if media_id.startswith("bc:t:"):
         try:
             meta = bandcamp_stream(media_id)
-            data = _download_bytes(meta["url"])
+            try:
+                data = _download_bytes(meta["url"])
+            except ExpiredStream:
+                meta = bandcamp_stream(media_id, refresh=True)
+                data = _download_bytes(meta["url"])
         except Exception:
             return None
         source = full_dest + ".source.mp3"
