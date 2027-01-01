@@ -1165,7 +1165,7 @@ impl CatalogClip {
             },
         };
         if is_extra_media_ref(&id) {
-            return Settled::last(ClipReading::Unclear);
+            return Settled::last(ClipReading::ThisSong);
         }
         let artist = routing.artist.clone().unwrap_or_default();
         let names = clip_check::artist_names(&artist, &r.artist_names);

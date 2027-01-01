@@ -403,7 +403,7 @@ async fn the_songs_own_clip_on_the_artists_channel_reads_this_song_and_its_audio
 }
 
 #[tokio::test]
-async fn the_channel_guard_reads_unclear_for_discovery_refs() {
+async fn the_channel_guard_reads_this_song_for_discovery_refs() {
     let s = setup().await;
     help_on_deezer(&s.server, &fixture("clip/help-2009-clip.json")).await;
     let source = HeardSource::Video {
@@ -441,7 +441,7 @@ async fn the_channel_guard_reads_unclear_for_discovery_refs() {
                 lengths(&help())
             )
             .await,
-        ClipReading::Unclear
+        ClipReading::ThisSong
     );
     assert_eq!(
         asked(&s.server, "/facts").await,
