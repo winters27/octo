@@ -15,7 +15,7 @@ use wiremock::matchers::{any, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::*;
-use crate::services::discovery_sources::{BANDCAMP_LABEL, DiscoverySourcesClient};
+use crate::services::discovery_sources::{BANDCAMP_LABEL, DiscoverySourcesClient, SOUNDCLOUD_LABEL};
 use crate::services::metadata::{DeezerRateLimitHandler, DeezerRateLimiter};
 use octo_core::settings::SettingsStore;
 
@@ -273,6 +273,30 @@ async fn get_song_stream_ref_carries_the_album_id_the_search_row_shows() {
     let album_routing = h.lookup(&expected);
     assert_eq!(album_routing.stream_ref.as_deref(), Some("bc:a:def"));
     assert_eq!(album_routing.discovery_source.as_deref(), Some(BANDCAMP_LABEL));
+}
+
+#[tokio::test]
+async fn get_song_discovery_rows_without_an_album_route_have_no_album_id() {
+    let h = build_service(Vec::new()).await;
+    for (source, stream_ref, album_ref) in [
+        (SOUNDCLOUD_LABEL, "sc:123", None),
+        (BANDCAMP_LABEL, "bc:t:abc", None),
+    ] {
+        let id = h.registry.register(SoulseekRouting {
+            kind: RoutingKind::Song,
+            artist: Some("Linguistics".into()),
+            title: Some("Free Speech".into()),
+            album: Some("Free Speech EP".into()),
+            stream_ref: Some(stream_ref.into()),
+            album_stream_ref: album_ref.map(str::to_string),
+            discovery_source: Some(source.into()),
+            duration: Some(193),
+            video_pick: SoulseekRouting::VIDEO_NAMED,
+            ..Default::default()
+        });
+        let song = h.service.get_song(PROVIDER, &id).await.expect("a song");
+        assert_eq!(song.album_id, None, "{source}");
+    }
 }
 
 #[tokio::test]

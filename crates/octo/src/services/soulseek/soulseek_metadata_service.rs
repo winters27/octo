@@ -2151,24 +2151,30 @@ impl IMusicMetadataService for SoulseekMetadataService {
             .id_registry
             .resolve_song(external_id, false)?
             .snapshot();
-        let album_id = if routing.has_stream_ref() || routing.album_stream_ref.is_some() {
+        let album_ref = routing.album_stream_ref.clone().or_else(|| {
+            routing
+                .stream_ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|stream_ref| stream_ref.starts_with("bc:a:"))
+                .map(str::to_string)
+        });
+        let album_id = album_ref.map(|album_ref| {
             let album_name = routing
                 .album
                 .clone()
                 .filter(|album| !dotnet::is_blank(album))
                 .or_else(|| routing.title.clone())
                 .unwrap_or_default();
-            Some(self.inner.id_registry.register(SoulseekRouting {
+            self.inner.id_registry.register(SoulseekRouting {
                 kind: RoutingKind::Album,
                 artist: routing.artist.clone(),
                 album: Some(album_name),
-                stream_ref: routing.album_stream_ref.clone(),
+                stream_ref: Some(album_ref),
                 discovery_source: routing.discovery_source.clone(),
                 ..Default::default()
-            }))
-        } else {
-            None
-        };
+            })
+        });
 
         Some(Song {
             id: external_id.to_string(),
