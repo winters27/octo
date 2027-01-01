@@ -1,4 +1,4 @@
-"""SoundCloud public search and track lookup for Octo's discovery search."""
+"""SoundCloud public search, albums and artists for Octo's discovery search."""
 import re
 import threading
 import time
@@ -10,6 +10,7 @@ _API = "https://api-v2.soundcloud.com"
 _WEB = "https://soundcloud.com/"
 _TIMEOUT = 6
 _USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/136 Safari/537.36"
+_TRACK_LIMIT = 100
 
 _local = threading.local()
 _lock = threading.Lock()
@@ -20,6 +21,14 @@ _API_CLIENT = re.compile(
 
 
 class SoundCloudError(Exception):
+    pass
+
+
+class InvalidRef(SoundCloudError):
+    pass
+
+
+class NoTracks(SoundCloudError):
     pass
 
 
@@ -105,6 +114,14 @@ def _artist(item: dict) -> str:
     return (user.get("username") or "").strip()
 
 
+def _user_ref(user_id) -> str | None:
+    if isinstance(user_id, int) and user_id > 0:
+        return f"sc:u:{user_id}"
+    if isinstance(user_id, str) and user_id.strip().isdigit():
+        return f"sc:u:{int(user_id.strip())}"
+    return None
+
+
 def _seconds(milliseconds) -> int | None:
     if isinstance(milliseconds, (int, float)) and milliseconds > 0:
         return round(milliseconds / 1000)
@@ -127,6 +144,74 @@ def _playable(item: dict) -> bool:
     return False
 
 
+def _track_row(item: dict, album: str | None = None, album_ref: str | None = None,
+               track_number: int | None = None, fallback_art: str | None = None) -> dict | None:
+    title = (item.get("title") or "").strip()
+    artist = _artist(item)
+    url = (item.get("permalink_url") or "").strip()
+    track_id = item.get("id")
+    if not title or not artist or not url or not track_id:
+        return None
+    user = item.get("user") or {}
+    row = {
+        "mediaRef": f"sc:{track_id}",
+        "title": title,
+        "artists": [artist],
+        "artistRef": _user_ref(user.get("id")),
+        "album": album,
+        "durationSeconds": _seconds(item.get("duration")),
+        "artworkUrl": item.get("artwork_url") or fallback_art or user.get("avatar_url"),
+    }
+    if album_ref is not None:
+        row["albumRef"] = album_ref
+        row["trackNumber"] = track_number
+    else:
+        row["url"] = url
+    return row
+
+
+def _album_row(item: dict) -> dict | None:
+    playlist_id = item.get("id")
+    title = (item.get("title") or "").strip()
+    user = item.get("user") or {}
+    artist = (user.get("username") or "").strip()
+    url = (item.get("permalink_url") or "").strip()
+    track_count = item.get("track_count")
+    if not playlist_id or not title or not artist or not url:
+        return None
+    if isinstance(track_count, int) and track_count <= 0:
+        return None
+    artwork = item.get("artwork_url") or user.get("avatar_url")
+    return {
+        "albumRef": f"sc:p:{playlist_id}",
+        "title": title,
+        "artists": [artist],
+        "artistRef": _user_ref(user.get("id")),
+        "coverArtUrl": artwork,
+        "trackCount": track_count if isinstance(track_count, int) else None,
+        "url": url,
+    }
+
+
+def _artist_row(item: dict) -> dict | None:
+    user_id = item.get("id")
+    name = (item.get("username") or "").strip()
+    url = (item.get("permalink_url") or "").strip()
+    if not user_id or not name or not url:
+        return None
+    tracks = item.get("track_count")
+    playlists = item.get("playlist_count")
+    if isinstance(tracks, int) and isinstance(playlists, int) and tracks <= 0 and playlists <= 0:
+        return None
+    return {
+        "artistRef": f"sc:u:{user_id}",
+        "name": name,
+        "imageUrl": item.get("avatar_url"),
+        "trackCount": tracks if isinstance(tracks, int) else None,
+        "url": url,
+    }
+
+
 def search(query: str, limit: int = 5) -> list[dict]:
     if not query.strip():
         return []
@@ -138,27 +223,151 @@ def search(query: str, limit: int = 5) -> list[dict]:
     for item in data.get("collection") or []:
         if not _playable(item):
             continue
-        title = (item.get("title") or "").strip()
-        artist = _artist(item)
-        url = (item.get("permalink_url") or "").strip()
-        if not title or not artist or not url:
+        row = _track_row(item)
+        if row is None or row["mediaRef"] in seen:
             continue
-        track_id = item.get("id")
-        if not track_id or track_id in seen:
-            continue
-        seen.add(track_id)
-        rows.append({
-            "mediaRef": f"sc:{track_id}",
-            "title": title,
-            "artists": [artist],
-            "album": None,
-            "durationSeconds": _seconds(item.get("duration")),
-            "url": url,
-            "artworkUrl": item.get("artwork_url"),
-        })
+        seen.add(row["mediaRef"])
+        rows.append(row)
         if len(rows) >= wanted:
             break
     return rows
+
+
+def search_playlists(query: str, limit: int = 5) -> list[dict]:
+    if not query.strip():
+        return []
+    wanted = max(limit, 1)
+    fetch = min(max(wanted * 3, 10), 50)
+    data = _get_json("/search/playlists", {"q": query, "limit": fetch, "offset": 0})
+    rows = []
+    seen = set()
+    for item in data.get("collection") or []:
+        row = _album_row(item)
+        if row is None or row["albumRef"] in seen:
+            continue
+        seen.add(row["albumRef"])
+        rows.append(row)
+        if len(rows) >= wanted:
+            break
+    return rows
+
+
+def search_users(query: str, limit: int = 5) -> list[dict]:
+    if not query.strip():
+        return []
+    wanted = max(limit, 1)
+    fetch = min(max(wanted * 3, 10), 50)
+    data = _get_json("/search/users", {"q": query, "limit": fetch, "offset": 0})
+    rows = []
+    seen = set()
+    for item in data.get("collection") or []:
+        row = _artist_row(item)
+        if row is None or row["artistRef"] in seen:
+            continue
+        seen.add(row["artistRef"])
+        rows.append(row)
+        if len(rows) >= wanted:
+            break
+    return rows
+
+
+def _digits(value: str, prefix: str) -> str:
+    if not value.startswith(prefix):
+        raise InvalidRef("bad media ref")
+    body = value[len(prefix):].strip()
+    if not body.isdigit():
+        raise InvalidRef("bad media ref")
+    return body
+
+
+def _album_tracks(items, album: str, album_ref: str, fallback_art: str | None) -> list[dict]:
+    rows = []
+    seen = set()
+    for item in items or []:
+        if not _playable(item):
+            continue
+        row = _track_row(item, album=album, album_ref=album_ref,
+                         track_number=len(rows) + 1, fallback_art=fallback_art)
+        if row is None or row["mediaRef"] in seen:
+            continue
+        seen.add(row["mediaRef"])
+        rows.append(row)
+        if len(rows) >= _TRACK_LIMIT:
+            break
+    return rows
+
+
+def album(ref: str) -> dict:
+    ref = (ref or "").strip()
+    if ref.startswith("sc:p:"):
+        playlist_id = _digits(ref, "sc:p:")
+        data = _get_json(f"/playlists/{playlist_id}")
+        title = (data.get("title") or "").strip()
+        user = data.get("user") or {}
+        artist = (user.get("username") or "").strip()
+        if not title or not artist:
+            raise SoundCloudError("playlist has no title or artist")
+        art = data.get("artwork_url") or user.get("avatar_url")
+        rows = _album_tracks(data.get("tracks"), title, ref, art)
+        if not rows:
+            raise NoTracks("no_tracks")
+        return {
+            "title": title,
+            "artist": artist,
+            "artistRef": _user_ref(user.get("id")),
+            "coverArtUrl": art,
+            "tracks": rows,
+        }
+    if ref.startswith("sc:ua:"):
+        user_id = _digits(ref, "sc:ua:")
+        user = _get_json(f"/users/{user_id}")
+        artist = (user.get("username") or "").strip()
+        if not artist:
+            raise SoundCloudError("user has no name")
+        art = user.get("avatar_url")
+        tracks = _get_json(f"/users/{user_id}/tracks", {"limit": _TRACK_LIMIT, "offset": 0})
+        rows = _album_tracks((tracks or {}).get("collection"), "All tracks", ref, art)
+        if not rows:
+            raise NoTracks("no_tracks")
+        return {
+            "title": "All tracks",
+            "artist": artist,
+            "artistRef": _user_ref(user_id),
+            "coverArtUrl": art,
+            "tracks": rows,
+        }
+    raise InvalidRef("bad album ref")
+
+
+def artist(ref: str) -> dict:
+    user_id = _digits((ref or "").strip(), "sc:u:")
+    user = _get_json(f"/users/{user_id}")
+    name = (user.get("username") or "").strip()
+    if not name:
+        raise SoundCloudError("user has no name")
+    image = user.get("avatar_url")
+    data = _get_json(f"/users/{user_id}/playlists", {"limit": 20, "offset": 0})
+    albums = []
+    seen = set()
+    for item in (data or {}).get("collection") or []:
+        row = _album_row(item)
+        if row is None or row["albumRef"] in seen:
+            continue
+        seen.add(row["albumRef"])
+        albums.append(row)
+        if len(albums) >= 20:
+            break
+    if not albums and isinstance(user.get("track_count"), int) and user["track_count"] > 0:
+        albums = [{
+            "albumRef": f"sc:ua:{user_id}",
+            "title": "All tracks",
+            "artists": [name],
+            "artistRef": f"sc:u:{user_id}",
+            "coverArtUrl": image,
+            "trackCount": user.get("track_count"),
+            "url": user.get("permalink_url") or "",
+        }]
+    return {"name": name, "imageUrl": image, "albums": albums}
 
 
 def track(track_id: str) -> dict:

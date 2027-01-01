@@ -2499,20 +2499,28 @@ def sc_search():
     q = request.args.get("q", "").strip()
     if not q:
         abort(400, "missing q")
+    kind = (request.args.get("kind", "tracks").strip() or "tracks")
+    if kind not in ("tracks", "albums", "artists"):
+        abort(400, "bad kind")
     limit = _arg_int("limit", 5, 1, 10)
-    key = (q.lower(), limit)
+    key = ("search", kind, q.lower(), limit)
     with _SC_LOCK:
         hit = _SC_CACHE.get(key)
         if hit and time.time() - hit[0] < _SC_TTL:
             _SC_CACHE.move_to_end(key)
-            return jsonify(tracks=hit[1])
+            return jsonify(**{kind: hit[1]})
     bg = _is_bg()
     gate = _SC_BG_GATE if bg else _SC_GATE
     taken = gate.acquire(blocking=False) if bg else gate.acquire(timeout=_SC_GATE_WAIT)
     if not taken:
         return jsonify(error="busy"), 503
     try:
-        rows = soundcloud.search(q, limit)
+        if kind == "albums":
+            rows = soundcloud.search_playlists(q, limit)
+        elif kind == "artists":
+            rows = soundcloud.search_users(q, limit)
+        else:
+            rows = soundcloud.search(q, limit)
     except Exception as e:
         log.warning("soundcloud search failed for %r: %s", q, e)
         return jsonify(error="sc_failed"), 502
@@ -2523,7 +2531,77 @@ def sc_search():
             _SC_CACHE[key] = (time.time(), rows)
             while len(_SC_CACHE) > _SC_LIMIT:
                 _SC_CACHE.popitem(last=False)
-    return jsonify(tracks=rows)
+    return jsonify(**{kind: rows})
+
+
+@app.get("/sc/album")
+def sc_album():
+    ref = request.args.get("ref", "").strip()
+    if not ref:
+        abort(400, "missing ref")
+    key = ("album", ref)
+    with _SC_LOCK:
+        hit = _SC_CACHE.get(key)
+        if hit and time.time() - hit[0] < _SC_TTL:
+            _SC_CACHE.move_to_end(key)
+            return jsonify(hit[1])
+    bg = _is_bg()
+    gate = _SC_BG_GATE if bg else _SC_GATE
+    taken = gate.acquire(blocking=False) if bg else gate.acquire(timeout=_SC_GATE_WAIT)
+    if not taken:
+        return jsonify(error="busy"), 503
+    try:
+        album = soundcloud.album(ref)
+    except soundcloud.InvalidRef as e:
+        log.warning("soundcloud album bad ref %r: %s", ref, e)
+        return jsonify(error="sc_bad_ref"), 400
+    except soundcloud.NoTracks:
+        return jsonify(error="no_tracks"), 404
+    except Exception as e:
+        log.warning("soundcloud album failed for %r: %s", ref, e)
+        return jsonify(error="sc_failed"), 502
+    finally:
+        gate.release()
+    if not bg:
+        with _SC_LOCK:
+            _SC_CACHE[key] = (time.time(), album)
+            while len(_SC_CACHE) > _SC_LIMIT:
+                _SC_CACHE.popitem(last=False)
+    return jsonify(album)
+
+
+@app.get("/sc/artist")
+def sc_artist():
+    ref = request.args.get("ref", "").strip()
+    if not ref:
+        abort(400, "missing ref")
+    key = ("artist", ref)
+    with _SC_LOCK:
+        hit = _SC_CACHE.get(key)
+        if hit and time.time() - hit[0] < _SC_TTL:
+            _SC_CACHE.move_to_end(key)
+            return jsonify(hit[1])
+    bg = _is_bg()
+    gate = _SC_BG_GATE if bg else _SC_GATE
+    taken = gate.acquire(blocking=False) if bg else gate.acquire(timeout=_SC_GATE_WAIT)
+    if not taken:
+        return jsonify(error="busy"), 503
+    try:
+        artist = soundcloud.artist(ref)
+    except soundcloud.InvalidRef as e:
+        log.warning("soundcloud artist bad ref %r: %s", ref, e)
+        return jsonify(error="sc_bad_ref"), 400
+    except Exception as e:
+        log.warning("soundcloud artist failed for %r: %s", ref, e)
+        return jsonify(error="sc_failed"), 502
+    finally:
+        gate.release()
+    if not bg:
+        with _SC_LOCK:
+            _SC_CACHE[key] = (time.time(), artist)
+            while len(_SC_CACHE) > _SC_LIMIT:
+                _SC_CACHE.popitem(last=False)
+    return jsonify(artist)
 
 
 _BC_GATE = threading.BoundedSemaphore(int(os.environ.get("BC_MAX_CONCURRENT", "2")))

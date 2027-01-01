@@ -48,7 +48,8 @@ def test_search_maps_playable_rows_and_converts_milliseconds(monkeypatch):
         "collection": [
             {"id": 133642975, "title": "White Rhino (Higher)", "streamable": True,
              "duration": 150646, "permalink_url": "https://soundcloud.com/kmacg4b/white-rhino-higher",
-             "artwork_url": "https://i1.sndcdn.com/a.jpg", "user": {"username": "KMAC (G4B)"},
+             "artwork_url": "https://i1.sndcdn.com/a.jpg",
+             "user": {"id": 640692, "username": "KMAC (G4B)"},
              "media": _transcodings("hls")},
             {"id": 2, "title": "Blocked", "streamable": False, "duration": 1000,
              "user": {"username": "Nobody"}},
@@ -56,7 +57,7 @@ def test_search_maps_playable_rows_and_converts_milliseconds(monkeypatch):
              "media": _transcodings("hls")},
             {"id": 4, "title": "No duration", "streamable": True,
              "permalink_url": "https://soundcloud.com/x/no-duration",
-             "user": {"username": "X"}, "media": _transcodings("progressive")},
+             "user": {"id": 8, "username": "X"}, "media": _transcodings("progressive")},
             {"id": 5, "title": "DRM only", "streamable": True, "duration": 1000,
              "permalink_url": "https://soundcloud.com/x/drm",
              "user": {"username": "X"},
@@ -66,7 +67,7 @@ def test_search_maps_playable_rows_and_converts_milliseconds(monkeypatch):
              "user": {"username": "X"}, "media": _transcodings("hls")},
             {"id": 7, "title": "Encrypted and playable", "streamable": True, "duration": 1000,
              "permalink_url": "https://soundcloud.com/x/both",
-             "user": {"username": "X"},
+             "user": {"id": 9, "username": "X", "avatar_url": "https://i1.sndcdn.com/avatar.jpg"},
              "media": _transcodings("cbc-encrypted-hls", "hls")},
         ]
     }
@@ -78,15 +79,17 @@ def test_search_maps_playable_rows_and_converts_milliseconds(monkeypatch):
 
     assert rows == [
         {"mediaRef": "sc:133642975", "title": "White Rhino (Higher)", "artists": ["KMAC (G4B)"],
-         "album": None, "durationSeconds": 151,
+         "artistRef": "sc:u:640692", "album": None, "durationSeconds": 151,
          "url": "https://soundcloud.com/kmacg4b/white-rhino-higher",
          "artworkUrl": "https://i1.sndcdn.com/a.jpg"},
-        {"mediaRef": "sc:4", "title": "No duration", "artists": ["X"], "album": None,
+        {"mediaRef": "sc:4", "title": "No duration", "artists": ["X"],
+         "artistRef": "sc:u:8", "album": None,
          "durationSeconds": None, "url": "https://soundcloud.com/x/no-duration",
          "artworkUrl": None},
         {"mediaRef": "sc:7", "title": "Encrypted and playable", "artists": ["X"],
-         "album": None, "durationSeconds": 1, "url": "https://soundcloud.com/x/both",
-         "artworkUrl": None},
+         "artistRef": "sc:u:9", "album": None, "durationSeconds": 1,
+         "url": "https://soundcloud.com/x/both",
+         "artworkUrl": "https://i1.sndcdn.com/avatar.jpg"},
     ]
     assert session.calls == [
         ("https://api-v2.soundcloud.com/search/tracks",
@@ -94,10 +97,69 @@ def test_search_maps_playable_rows_and_converts_milliseconds(monkeypatch):
     ]
 
 
+def test_search_playlists_maps_album_rows_and_skips_empty_sets(monkeypatch):
+    payload = {
+        "collection": [
+            {"id": 560825, "title": "Free Speech EP", "track_count": 8,
+             "permalink_url": "https://soundcloud.com/linguistics/sets/free-speech-ep",
+             "artwork_url": "https://i1.sndcdn.com/set.jpg",
+             "user": {"id": 640692, "username": "Linguistics"}},
+            {"id": 561, "title": "Empty", "track_count": 0,
+             "permalink_url": "https://soundcloud.com/x/sets/empty",
+             "user": {"id": 1, "username": "X"}},
+            {"id": 562, "title": "No art", "track_count": 2,
+             "permalink_url": "https://soundcloud.com/x/sets/no-art",
+             "artwork_url": None,
+             "user": {"id": 2, "username": "X", "avatar_url": "https://i1.sndcdn.com/av.jpg"}},
+        ]
+    }
+    session = FakeSession([FakeResponse(payload=payload)])
+    monkeypatch.setattr(soundcloud, "_session", lambda: session)
+    monkeypatch.setattr(soundcloud, "_client", lambda: "cid")
+
+    rows = soundcloud.search_playlists("Linguistics", 5)
+
+    assert rows == [
+        {"albumRef": "sc:p:560825", "title": "Free Speech EP", "artists": ["Linguistics"],
+         "artistRef": "sc:u:640692", "coverArtUrl": "https://i1.sndcdn.com/set.jpg",
+         "trackCount": 8, "url": "https://soundcloud.com/linguistics/sets/free-speech-ep"},
+        {"albumRef": "sc:p:562", "title": "No art", "artists": ["X"],
+         "artistRef": "sc:u:2", "coverArtUrl": "https://i1.sndcdn.com/av.jpg",
+         "trackCount": 2, "url": "https://soundcloud.com/x/sets/no-art"},
+    ]
+
+
+def test_search_users_maps_artist_rows_and_skips_empty_users(monkeypatch):
+    payload = {
+        "collection": [
+            {"id": 640692, "username": "Linguistics", "track_count": 21, "playlist_count": 2,
+             "permalink_url": "https://soundcloud.com/linguistics",
+             "avatar_url": "https://i1.sndcdn.com/av.jpg"},
+            {"id": 1, "username": "Empty", "track_count": 0, "playlist_count": 0,
+             "permalink_url": "https://soundcloud.com/empty", "avatar_url": None},
+            {"id": 2, "username": "No name", "track_count": 3, "playlist_count": 0,
+             "permalink_url": "https://soundcloud.com/no-name", "avatar_url": None},
+        ]
+    }
+    session = FakeSession([FakeResponse(payload=payload)])
+    monkeypatch.setattr(soundcloud, "_session", lambda: session)
+    monkeypatch.setattr(soundcloud, "_client", lambda: "cid")
+
+    rows = soundcloud.search_users("Linguistics", 5)
+
+    assert rows == [
+        {"artistRef": "sc:u:640692", "name": "Linguistics",
+         "imageUrl": "https://i1.sndcdn.com/av.jpg", "trackCount": 21,
+         "url": "https://soundcloud.com/linguistics"},
+        {"artistRef": "sc:u:2", "name": "No name", "imageUrl": None, "trackCount": 3,
+         "url": "https://soundcloud.com/no-name"},
+    ]
+
+
 def test_search_refreshes_client_id_once_on_401(monkeypatch):
     payload = {"collection": [{"id": 1, "title": "Free Speech", "streamable": True,
                                "duration": 195000, "permalink_url": "https://soundcloud.com/l/free-speech",
-                               "user": {"username": "Linguistics"},
+                               "user": {"id": 5, "username": "Linguistics"},
                                "media": _transcodings("hls")}]}
     session = FakeSession([FakeResponse(status=401), FakeResponse(payload=payload)])
     seen = []
@@ -116,8 +178,137 @@ def test_search_refreshes_client_id_once_on_401(monkeypatch):
     rows = soundcloud.search("Linguistics Free Speech", 5)
 
     assert [r["mediaRef"] for r in rows] == ["sc:1"]
+    assert rows[0]["artistRef"] == "sc:u:5"
     assert seen == ["old", "new"]
     assert [call[1]["client_id"] for call in session.calls] == ["old", "new"]
+
+
+def test_soundcloud_album_returns_ordered_playable_tracks(monkeypatch):
+    payload = {
+        "id": 560825,
+        "title": "Free Speech EP",
+        "artwork_url": "https://i1.sndcdn.com/set.jpg",
+        "user": {"id": 640692, "username": "Linguistics", "avatar_url": "https://i1.sndcdn.com/av.jpg"},
+        "tracks": [
+            {"id": 101, "title": "First", "duration": 120000, "streamable": True,
+             "permalink_url": "https://soundcloud.com/linguistics/first",
+             "artwork_url": "https://i1.sndcdn.com/t1.jpg",
+             "user": {"id": 640692, "username": "Linguistics"},
+             "media": _transcodings("hls")},
+            {"id": 102, "title": "DRM", "duration": 120000, "streamable": True,
+             "permalink_url": "https://soundcloud.com/linguistics/drm",
+             "user": {"id": 640692, "username": "Linguistics"},
+             "media": _transcodings("cbc-encrypted-hls")},
+            {"id": 103, "title": "Second", "duration": 180000, "streamable": True,
+             "permalink_url": "https://soundcloud.com/linguistics/second",
+             "artwork_url": None,
+             "user": {"id": 640692, "username": "Linguistics"},
+             "media": _transcodings("hls")},
+        ],
+    }
+    session = FakeSession([FakeResponse(payload=payload)])
+    monkeypatch.setattr(soundcloud, "_session", lambda: session)
+    monkeypatch.setattr(soundcloud, "_client", lambda: "cid")
+
+    album = soundcloud.album("sc:p:560825")
+
+    assert album == {
+        "title": "Free Speech EP",
+        "artist": "Linguistics",
+        "artistRef": "sc:u:640692",
+        "coverArtUrl": "https://i1.sndcdn.com/set.jpg",
+        "tracks": [
+            {"mediaRef": "sc:101", "albumRef": "sc:p:560825", "title": "First",
+             "artists": ["Linguistics"], "artistRef": "sc:u:640692",
+             "album": "Free Speech EP", "durationSeconds": 120,
+             "artworkUrl": "https://i1.sndcdn.com/t1.jpg", "trackNumber": 1},
+            {"mediaRef": "sc:103", "albumRef": "sc:p:560825", "title": "Second",
+             "artists": ["Linguistics"], "artistRef": "sc:u:640692",
+             "album": "Free Speech EP", "durationSeconds": 180,
+             "artworkUrl": "https://i1.sndcdn.com/set.jpg", "trackNumber": 2},
+        ],
+    }
+    assert session.calls[0][0] == "https://api-v2.soundcloud.com/playlists/560825"
+
+
+def test_soundcloud_album_all_tracks_uses_user_tracks_and_caps_100(monkeypatch):
+    tracks = [
+        {"id": 1000 + i, "title": f"Track {i}", "duration": 60000, "streamable": True,
+         "permalink_url": f"https://soundcloud.com/u/t{i}",
+         "user": {"id": 77, "username": "U"},
+         "media": _transcodings("hls")}
+        for i in range(105)
+    ]
+    user = {"id": 77, "username": "U", "avatar_url": "https://i1.sndcdn.com/u.jpg",
+            "track_count": 105, "permalink_url": "https://soundcloud.com/u"}
+    session = FakeSession([
+        FakeResponse(payload=user),
+        FakeResponse(payload={"collection": tracks}),
+    ])
+    monkeypatch.setattr(soundcloud, "_session", lambda: session)
+    monkeypatch.setattr(soundcloud, "_client", lambda: "cid")
+
+    album = soundcloud.album("sc:ua:77")
+
+    assert album["title"] == "All tracks"
+    assert album["artist"] == "U"
+    assert album["artistRef"] == "sc:u:77"
+    assert album["coverArtUrl"] == "https://i1.sndcdn.com/u.jpg"
+    assert len(album["tracks"]) == 100
+    assert album["tracks"][0]["mediaRef"] == "sc:1000"
+    assert album["tracks"][99]["trackNumber"] == 100
+    assert session.calls[1] == ("https://api-v2.soundcloud.com/users/77/tracks",
+                                {"limit": 100, "offset": 0, "client_id": "cid"})
+
+
+def test_soundcloud_album_no_tracks_raises(monkeypatch):
+    payload = {"id": 1, "title": "Empty", "user": {"id": 1, "username": "U"}, "tracks": []}
+    session = FakeSession([FakeResponse(payload=payload)])
+    monkeypatch.setattr(soundcloud, "_session", lambda: session)
+    monkeypatch.setattr(soundcloud, "_client", lambda: "cid")
+
+    with pytest.raises(soundcloud.NoTracks):
+        soundcloud.album("sc:p:1")
+
+
+def test_soundcloud_artist_lists_sets_and_falls_back_to_all_tracks(monkeypatch):
+    user = {"id": 640692, "username": "Linguistics", "avatar_url": "https://i1.sndcdn.com/av.jpg",
+            "track_count": 21, "permalink_url": "https://soundcloud.com/linguistics"}
+    playlist = {"id": 560825, "title": "Free Speech EP", "track_count": 8,
+                "permalink_url": "https://soundcloud.com/linguistics/sets/free-speech-ep",
+                "artwork_url": None,
+                "user": {"id": 640692, "username": "Linguistics",
+                         "avatar_url": "https://i1.sndcdn.com/av.jpg"}}
+    session = FakeSession([
+        FakeResponse(payload=user),
+        FakeResponse(payload={"collection": [playlist]}),
+    ])
+    monkeypatch.setattr(soundcloud, "_session", lambda: session)
+    monkeypatch.setattr(soundcloud, "_client", lambda: "cid")
+
+    artist = soundcloud.artist("sc:u:640692")
+
+    assert artist == {
+        "name": "Linguistics",
+        "imageUrl": "https://i1.sndcdn.com/av.jpg",
+        "albums": [{
+            "albumRef": "sc:p:560825", "title": "Free Speech EP", "artists": ["Linguistics"],
+            "artistRef": "sc:u:640692", "coverArtUrl": "https://i1.sndcdn.com/av.jpg",
+            "trackCount": 8, "url": "https://soundcloud.com/linguistics/sets/free-speech-ep",
+        }],
+    }
+
+    session = FakeSession([
+        FakeResponse(payload=user),
+        FakeResponse(payload={"collection": []}),
+    ])
+    monkeypatch.setattr(soundcloud, "_session", lambda: session)
+    artist = soundcloud.artist("sc:u:640692")
+    assert artist["albums"] == [{
+        "albumRef": "sc:ua:640692", "title": "All tracks", "artists": ["Linguistics"],
+        "artistRef": "sc:u:640692", "coverArtUrl": "https://i1.sndcdn.com/av.jpg",
+        "trackCount": 21, "url": "https://soundcloud.com/linguistics",
+    }]
 
 
 def test_fetch_client_id_reads_hydrated_api_client(monkeypatch):
@@ -203,6 +394,52 @@ def test_route_answers_502_on_source_failure(client, monkeypatch):
     response = client.get("/sc/search?q=broken")
     assert response.status_code == 502
     assert response.get_json() == {"error": "sc_failed"}
+
+
+def test_sc_search_kind_switches_payload_and_cache_key(client, monkeypatch):
+    calls = []
+    monkeypatch.setattr(app.soundcloud, "search",
+                        lambda q, n: calls.append(("tracks", q, n)) or [{"mediaRef": "sc:1"}])
+    monkeypatch.setattr(app.soundcloud, "search_playlists",
+                        lambda q, n: calls.append(("albums", q, n)) or [{"albumRef": "sc:p:2"}])
+    monkeypatch.setattr(app.soundcloud, "search_users",
+                        lambda q, n: calls.append(("artists", q, n)) or [{"artistRef": "sc:u:3"}])
+    assert client.get("/sc/search?q=Roads").get_json() == {"tracks": [{"mediaRef": "sc:1"}]}
+    assert client.get("/sc/search?q=Roads&kind=albums").get_json() == {"albums": [{"albumRef": "sc:p:2"}]}
+    assert client.get("/sc/search?q=Roads&kind=artists").get_json() == {"artists": [{"artistRef": "sc:u:3"}]}
+    assert calls == [("tracks", "Roads", 5), ("albums", "Roads", 5), ("artists", "Roads", 5)]
+    assert client.get("/sc/search?q=Roads&kind=bad").status_code == 400
+
+
+def test_route_album_and_artist_pages_cache_and_validate(client, monkeypatch):
+    monkeypatch.setattr(app.soundcloud, "album", lambda ref: {
+        "title": "Set", "artist": "A", "artistRef": "sc:u:1", "coverArtUrl": None,
+        "tracks": [{"mediaRef": "sc:9"}],
+    })
+    monkeypatch.setattr(app.soundcloud, "artist", lambda ref: {"name": "A", "imageUrl": None, "albums": []})
+    assert client.get("/sc/album?ref=sc:p:2").get_json()["title"] == "Set"
+    assert client.get("/sc/album?ref=sc:p:2").get_json()["title"] == "Set"
+    assert client.get("/sc/artist?ref=sc:u:1").get_json() == {"name": "A", "imageUrl": None, "albums": []}
+    assert client.get("/sc/album").status_code == 400
+    assert client.get("/sc/artist").status_code == 400
+
+
+def test_sc_album_no_tracks_answers_404(client, monkeypatch):
+    def empty(ref):
+        raise app.soundcloud.NoTracks("no_tracks")
+    monkeypatch.setattr(app.soundcloud, "album", empty)
+    response = client.get("/sc/album?ref=sc:p:2")
+    assert response.status_code == 404
+    assert response.get_json() == {"error": "no_tracks"}
+
+
+def test_sc_album_bad_ref_answers_400(client, monkeypatch):
+    def bad(ref):
+        raise app.soundcloud.InvalidRef("bad ref")
+    monkeypatch.setattr(app.soundcloud, "album", bad)
+    monkeypatch.setattr(app.soundcloud, "artist", bad)
+    assert client.get("/sc/album?ref=bc:a:abc").status_code == 400
+    assert client.get("/sc/artist?ref=sc:p:2").status_code == 400
 
 
 def test_route_answers_busy_when_gate_is_held(client, monkeypatch):
