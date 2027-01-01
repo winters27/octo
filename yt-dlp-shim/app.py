@@ -104,6 +104,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from flask import Flask, Response, abort, has_request_context, jsonify, request, stream_with_context
 
+import soundcloud
 import ytm
 import ytdlp_unpack
 
@@ -2470,6 +2471,42 @@ def ytm_search():
         return jsonify(error="ytm_failed"), 502
     if rows is None:
         return jsonify(error="busy"), 503
+    return jsonify(tracks=rows)
+
+
+_SC_GATE = threading.BoundedSemaphore(int(os.environ.get("SC_MAX_CONCURRENT", "3")))
+_SC_GATE_WAIT = float(os.environ.get("SC_GATE_WAIT_SEC", "5"))
+_SC_CACHE: "OrderedDict[tuple, tuple[float, list]]" = OrderedDict()
+_SC_LIMIT = 500
+_SC_TTL = 24 * 3600
+_SC_LOCK = threading.Lock()
+
+
+@app.get("/sc/search")
+def sc_search():
+    q = request.args.get("q", "").strip()
+    if not q:
+        abort(400, "missing q")
+    limit = _arg_int("limit", 5, 1, 10)
+    key = (q.lower(), limit)
+    with _SC_LOCK:
+        hit = _SC_CACHE.get(key)
+        if hit and time.time() - hit[0] < _SC_TTL:
+            _SC_CACHE.move_to_end(key)
+            return jsonify(tracks=hit[1])
+    if not _SC_GATE.acquire(timeout=_SC_GATE_WAIT):
+        return jsonify(error="busy"), 503
+    try:
+        rows = soundcloud.search(q, limit)
+    except Exception as e:
+        log.warning("soundcloud search failed for %r: %s", q, e)
+        return jsonify(error="sc_failed"), 502
+    finally:
+        _SC_GATE.release()
+    with _SC_LOCK:
+        _SC_CACHE[key] = (time.time(), rows)
+        while len(_SC_CACHE) > _SC_LIMIT:
+            _SC_CACHE.popitem(last=False)
     return jsonify(tracks=rows)
 
 
