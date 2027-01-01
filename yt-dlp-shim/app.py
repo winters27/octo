@@ -105,6 +105,7 @@ from requests.adapters import HTTPAdapter
 from flask import Flask, Response, abort, has_request_context, jsonify, request, stream_with_context
 
 import bandcamp
+import extra_media
 import soundcloud
 import ytm
 import ytdlp_unpack
@@ -2808,6 +2809,159 @@ def _fresh_facts(video_id: str):
     )
 
 
+def _extra_stream_headers(meta: dict) -> dict:
+    headers = {"Accept-Ranges": "bytes", "Cache-Control": "no-store"}
+    seconds = meta.get("seconds")
+    if seconds is not None:
+        headers["X-Octo-Seconds"] = str(seconds)
+        headers["X-Octo-Seconds-From"] = "listed"
+    return headers
+
+
+def _extra_facts(video_id: str):
+    try:
+        if video_id.startswith("sc:"):
+            meta = extra_media.soundcloud_file(video_id[3:])
+        elif video_id.startswith("bc:t:"):
+            meta = extra_media.bandcamp_stream(video_id)
+        else:
+            abort(400, "not a playable ref")
+    except Exception as e:
+        log.warning("extra facts %s failed: %s", video_id, e)
+        return jsonify(error="no_audio_url"), 502
+    seconds = meta.get("seconds")
+    return jsonify(
+        video_id=video_id,
+        itag=None,
+        size=meta.get("size"),
+        ext=meta.get("ext"),
+        abr=meta.get("abr"),
+        seconds=seconds,
+        seconds_from="listed" if seconds is not None else None,
+        seconds_itag=None,
+        **_loudness_fields(video_id),
+    )
+
+
+def _serve_extra_file(meta: dict, video_id: str):
+    path = meta["path"]
+    size = os.path.getsize(path)
+    range_header = request.headers.get("Range")
+    status = 200
+    content_range = None
+    start, end = 0, size - 1
+    if range_header:
+        wanted = stream_info.parse_range(range_header)
+        if wanted is None:
+            return Response(b"", status=416, headers={"Content-Range": f"bytes */{size}",
+                                                       **_extra_stream_headers(meta)})
+        first, last = wanted
+        if first is None:
+            length = last or 0
+            start, end = max(size - length, 0), size - 1
+        else:
+            start = first
+            end = size - 1 if last is None else min(last, size - 1)
+        if start < 0 or start >= size or end < start:
+            return Response(b"", status=416, headers={"Content-Range": f"bytes */{size}",
+                                                       **_extra_stream_headers(meta)})
+        status = 206
+        content_range = f"bytes {start}-{end}/{size}"
+    length = end - start + 1 if size else 0
+    content_type = "audio/mp4" if meta.get("ext") == "m4a" else "audio/mpeg"
+    headers = {
+        "Content-Type": content_type,
+        "Content-Length": str(length),
+        **_extra_stream_headers(meta),
+    }
+    if content_range:
+        headers["Content-Range"] = content_range
+    if request.method == "HEAD":
+        return Response(iter(()), status=status, headers=headers)
+
+    def generator():
+        _count("active_streams", 1)
+        try:
+            with open(path, "rb") as audio:
+                audio.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = audio.read(min(64 * 1024, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    yield chunk
+        finally:
+            _count("active_streams", -1)
+
+    return Response(generator(), status=status, headers=headers)
+
+
+def _stream_bandcamp(video_id: str):
+    try:
+        meta = extra_media.bandcamp_stream(video_id)
+    except Exception as e:
+        log.warning("bandcamp stream %s failed: %s", video_id, e)
+        return jsonify(error="no_audio_url"), 502
+    incoming_range = request.headers.get("Range")
+
+    def open_upstream():
+        headers = {"Range": incoming_range} if incoming_range else {}
+        return _open_upstream(meta["url"], headers, video_id)
+
+    upstream = open_upstream()
+    if upstream is not None and upstream.status_code in (403, 410):
+        upstream.close()
+        try:
+            meta = extra_media.bandcamp_stream(video_id, refresh=True)
+        except Exception as e:
+            log.warning("bandcamp stream %s refresh failed: %s", video_id, e)
+            return jsonify(error="no_audio_url"), 502
+        upstream = open_upstream()
+    if upstream is None:
+        return jsonify(error="upstream_failed"), 502
+    if upstream.status_code == 416:
+        total = stream_info.total_from_content_range(upstream.headers.get("Content-Range"))
+        upstream.close()
+        headers = {"Content-Length": "0", **_extra_stream_headers(meta)}
+        if total is not None:
+            headers["Content-Range"] = f"bytes */{total}"
+        return Response(b"", status=416, headers=headers)
+    if upstream.status_code not in (200, 206):
+        code = upstream.status_code
+        upstream.close()
+        log.warning("bandcamp stream upstream %s for %s", code, video_id)
+        return jsonify(error="upstream_failed"), 502
+
+    headers = {
+        "Content-Type": upstream.headers.get("Content-Type", "audio/mpeg"),
+        **_extra_stream_headers(meta),
+    }
+    for name in ("Content-Length", "Content-Range"):
+        value = upstream.headers.get(name)
+        if value is not None:
+            headers[name] = value
+    if request.method == "HEAD":
+        upstream.close()
+        return Response(iter(()), status=upstream.status_code, headers=headers)
+
+    @stream_with_context
+    def generator():
+        _count("active_streams", 1)
+        try:
+            for chunk in upstream.iter_content(chunk_size=64 * 1024):
+                if chunk:
+                    yield chunk
+        finally:
+            _count("active_streams", -1)
+            try:
+                upstream.close()
+            except Exception:
+                pass
+
+    return Response(generator(), status=upstream.status_code, headers=headers)
+
+
 @app.get("/facts")
 def stream_facts():
     """What /stream would send for a video: {video_id, itag, size, ext, abr}, its length
@@ -2823,6 +2977,8 @@ def stream_facts():
     video_id = request.args.get("id", "").strip()
     if not video_id:
         abort(400, "missing id")
+    if extra_media.is_extra_ref(video_id):
+        return _extra_facts(video_id)
     if not stream_info.is_video_id(video_id):
         abort(400, "not a video id")
     if _in_fresh_request():
@@ -2853,6 +3009,17 @@ def stream():
     video_id = request.args.get("id", "").strip()
     if not video_id:
         abort(400, "missing id")
+    if extra_media.is_extra_ref(video_id):
+        if video_id.startswith("sc:"):
+            try:
+                meta = extra_media.soundcloud_file(video_id[3:])
+            except Exception as e:
+                log.warning("soundcloud stream %s failed: %s", video_id, e)
+                return jsonify(error="no_audio_url"), 502
+            return _serve_extra_file(meta, video_id)
+        if video_id.startswith("bc:t:"):
+            return _stream_bandcamp(video_id)
+        abort(400, "not a playable ref")
     t_enter = time.monotonic()
 
     # Work nobody waits on (bg=1, such as Octo's library check) resolves in the background
@@ -3194,6 +3361,31 @@ def download_progress():
     return jsonify(fraction=fraction)
 
 
+def _finish_download(full_dest: str, path: str, artist: str, title: str, video_id: str):
+    if artist or title:
+        tagged = f"{full_dest}.tagged{os.path.splitext(path)[1]}"
+        meta = []
+        if artist:
+            meta += ["-metadata", f"artist={artist}", "-metadata", f"album_artist={artist}"]
+        if title:
+            meta += ["-metadata", f"title={title}"]
+        try:
+            rc = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                 "-i", path, "-map", "0", "-map_metadata", "0", "-codec", "copy",
+                 *meta, tagged],
+                timeout=60, check=False,
+            ).returncode
+            if rc == 0 and os.path.exists(tagged):
+                os.replace(tagged, path)
+            elif os.path.exists(tagged):
+                os.remove(tagged)
+        except Exception as e:
+            log.warning("retag failed for %s: %s", video_id, e)
+    log.info("downloaded %s -> %s", video_id, path)
+    return jsonify(path=path)
+
+
 @app.get("/download")
 def download():
     """Download a YouTube video's audio, tagged, to <dest>.<ext>.
@@ -3218,6 +3410,12 @@ def download():
     if not (full_dest == _DOWNLOAD_ROOT or full_dest.startswith(_DOWNLOAD_ROOT + os.sep)):
         abort(400, "dest outside download root")
     os.makedirs(os.path.dirname(full_dest) or ".", exist_ok=True)
+
+    if extra_media.is_extra_ref(video_id):
+        path = extra_media.download(video_id, full_dest, fmt)
+        if path is None:
+            return jsonify(error="download_failed", expected=full_dest + _DOWNLOAD_FORMATS[fmt]["exts"][0]), 502
+        return _finish_download(full_dest, path, artist, title, video_id)
 
     ytdlp_args = _download_args(fmt, full_dest, video_id)
 
@@ -3271,33 +3469,7 @@ def download():
         _sweep_partials()
         return jsonify(error="download_failed", expected=full_dest + _DOWNLOAD_FORMATS[fmt]["exts"][0]), 502
 
-    # Overwrite yt-dlp's video-derived title/artist with the clean values Octo
-    # passed, so Navidrome groups the track correctly. Codec-copy keeps the audio
-    # and the embedded cover; list args are quoting-safe for spaces. Best-effort:
-    # on failure we keep the original file.
-    if artist or title:
-        tagged = f"{full_dest}.tagged{os.path.splitext(path)[1]}"
-        meta = []
-        if artist:
-            meta += ["-metadata", f"artist={artist}", "-metadata", f"album_artist={artist}"]
-        if title:
-            meta += ["-metadata", f"title={title}"]
-        try:
-            rc = subprocess.run(
-                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                 "-i", path, "-map", "0", "-map_metadata", "0", "-codec", "copy",
-                 *meta, tagged],
-                timeout=60, check=False,
-            ).returncode
-            if rc == 0 and os.path.exists(tagged):
-                os.replace(tagged, path)
-            elif os.path.exists(tagged):
-                os.remove(tagged)
-        except Exception as e:
-            log.warning("retag failed for %s: %s", video_id, e)
-
-    log.info("downloaded %s -> %s", video_id, path)
-    return jsonify(path=path)
+    return _finish_download(full_dest, path, artist, title, video_id)
 
 
 # Runs under gunicorn too, where __main__ never fires. Seeding must happen
