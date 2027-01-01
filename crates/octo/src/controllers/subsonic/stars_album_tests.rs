@@ -518,6 +518,32 @@ async fn a_bandcamp_heart_follows_its_album_through_the_shim() {
 }
 
 #[tokio::test]
+async fn a_bandcamp_row_without_an_album_page_saves_only_the_song() {
+    let fixture = Fixture::new(true, true).await;
+    let song = register_discovery_song(
+        &fixture.state,
+        "Free Speech EP",
+        Some("Free Speech EP"),
+        "bc:t:abc",
+        "Bandcamp",
+        None,
+    );
+    let sources = fixture
+        .state
+        .settings
+        .current()
+        .subsonic
+        .heart_download_sources
+        .clone();
+
+    assert_eq!(album_to_follow(&fixture.state, &sources, "item", &song), None);
+    let reply = fixture.star(&song).await;
+    assert_eq!(reply["subsonic-response"]["status"], "ok", "{reply}");
+    assert_eq!(fixture.queued().await, vec![song]);
+    assert!(fixture.albums().is_empty());
+}
+
+#[tokio::test]
 async fn a_challenged_bandcamp_album_still_saves_the_hearted_song() {
     let shim = MockServer::start().await;
     Mock::given(path("/bc/album"))

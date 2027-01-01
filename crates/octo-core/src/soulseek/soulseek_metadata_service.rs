@@ -416,13 +416,24 @@ impl SoulseekRouting {
         self.you_tube_id.as_deref().is_some_and(|id| !id.is_empty())
     }
 
+    /// Whether the routing carries a non-YouTube media reference of its own.
+    pub fn has_stream_ref(&self) -> bool {
+        self.stream_ref.as_deref().is_some_and(|id| !id.trim().is_empty())
+    }
+
     /// The media reference playback and the shim use: the SoundCloud or Bandcamp ref when
     /// present, else the YouTube video id.
     pub fn pinned_stream(&self) -> Option<&str> {
         self.stream_ref
             .as_deref()
-            .filter(|id| !id.trim().is_empty())
-            .or_else(|| self.you_tube_id.as_deref().filter(|id| !id.trim().is_empty()))
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                self.you_tube_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+            })
     }
 
     /// What is known of the pinned video's stream. A stored gain makes its loudness known.

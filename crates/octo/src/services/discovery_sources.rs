@@ -157,9 +157,7 @@ impl DiscoverySourcesClient {
     }
 
     async fn get_json(&self, path_and_query: &str) -> Option<Value> {
-        let Some(shim) = self.shim_url.as_deref().filter(|url| !url.is_empty()) else {
-            return None;
-        };
+        let shim = self.shim_url.as_deref().filter(|url| !url.is_empty())?;
         let response = match self.http.get(format!("{shim}{path_and_query}")).send().await {
             Ok(response) => response,
             Err(e) => {
@@ -172,7 +170,13 @@ impl DiscoverySourcesClient {
             debug!("discovery source {path_and_query} answered {}", status.as_u16());
             return None;
         }
-        let body = response.text().await.ok()?;
+        let body = match response.text().await {
+            Ok(body) => body,
+            Err(e) => {
+                debug!("discovery source {path_and_query} body failed: {e}");
+                return None;
+            }
+        };
         match serde_json::from_str(&body) {
             Ok(root) => Some(root),
             Err(e) => {

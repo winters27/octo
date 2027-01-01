@@ -602,10 +602,11 @@ impl KeepReadyService {
 /// The video the song under `id` plays for new work (a person's chosen version included), when
 /// one is known; picks none.
 pub(crate) fn known_video_in(registry: &ExternalIdRegistry, id: &str) -> Option<String> {
-    registry
-        .lookup_quiet(id)
-        .and_then(|routing| registry.song_video(&routing))
-        .filter(|video| !video.is_empty())
+    let routing = registry.lookup_quiet(id)?;
+    if routing.has_stream_ref() {
+        return None;
+    }
+    registry.song_video(&routing).filter(|video| !video.is_empty())
 }
 
 /// The lists, plays and videos as the app has them.

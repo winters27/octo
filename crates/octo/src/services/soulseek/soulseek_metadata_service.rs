@@ -28,7 +28,7 @@ use tracing::{debug, warn};
 
 use super::external_id_registry::{ExternalIdRegistry, SharedRouting, TakeOffer};
 use crate::services::cover_art::CoverArtAggregator;
-use crate::services::discovery_sources::DiscoverySourcesClient;
+use crate::services::discovery_sources::{BANDCAMP_LABEL, DiscoverySourcesClient, SOUNDCLOUD_LABEL};
 use crate::services::framework::InFlight;
 use crate::services::i_music_metadata_service::{
     ArtistPage, ArtistPageOf, CatalogHit, IMusicMetadataService,
@@ -2020,7 +2020,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
             .filter_map(|id| inner.lookup(id).map(|routing| (id.clone(), routing)))
             .filter(|(_, routing)| {
                 let r = routing.lock();
-                r.kind == RoutingKind::Song && r.has_artist_title()
+                r.kind == RoutingKind::Song && r.has_artist_title() && !r.has_stream_ref()
             })
             .take(count)
             .collect();
@@ -2178,9 +2178,15 @@ impl IMusicMetadataService for SoulseekMetadataService {
         if let Some(album_ref) = routing
             .stream_ref
             .as_deref()
+            .map(str::trim)
             .filter(|stream_ref| stream_ref.starts_with("bc:a:"))
         {
             return inner.bandcamp_album(external_id, album_ref, &routing).await;
+        }
+        if routing.discovery_source.as_deref() == Some(BANDCAMP_LABEL)
+            || routing.discovery_source.as_deref() == Some(SOUNDCLOUD_LABEL)
+        {
+            return None;
         }
 
         let placeholder = routing

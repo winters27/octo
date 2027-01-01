@@ -3727,6 +3727,53 @@ async fn a_pinned_soundcloud_ref_downloads_through_the_shim_without_a_you_tube_s
 }
 
 #[tokio::test]
+async fn a_failed_pinned_soundcloud_download_never_falls_back_to_youtube() {
+    let root = Root::new("octo-discovery-dl-fail-");
+    let walk = build_with(&root, false, DownloadSource::YouTube, |_| {
+        Arc::new(|_: &str| Vec::new())
+    })
+    .await;
+    let id = walk.songs[3].external_id.clone().expect("an id");
+    {
+        let routing = walk.registry.lookup(&id).expect("known");
+        let mut r = routing.lock();
+        r.stream_ref = Some("sc:123".into());
+        r.discovery_source = Some("SoundCloud".into());
+        r.video_pick = SoulseekRouting::VIDEO_NAMED;
+    }
+    {
+        let mut state = walk.slskd.state.lock();
+        state.failing_downloads.insert("sc:123".into());
+        state.search_videos = vec!["yt-fallback".into()];
+        state.ytm_tracks = Some(json!([{
+            "videoId": "ytm-fallback", "title": walk.songs[3].title, "artists": [walk.songs[3].artist],
+            "durationSeconds": 180, "videoType": "MUSIC_VIDEO_TYPE_ATV",
+        }]));
+    }
+
+    let error = acquire(&walk, &id, None)
+        .await
+        .expect_err("the pinned copy fails");
+    assert_eq!(
+        error.to_string(),
+        "No playable source found for 'Drake - Started'"
+    );
+    assert_eq!(walk.slskd.state.lock().you_tube_downloads, Vec::<String>::new());
+    let asked: Vec<String> = walk
+        ._server
+        .received_requests()
+        .await
+        .expect("recording")
+        .iter()
+        .map(|r| r.url.path().to_string())
+        .collect();
+    assert!(
+        asked.iter().all(|p| p != "/search" && p != "/ytm/search"),
+        "{asked:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_video_whose_download_fails_gives_way_to_the_next() {
     let root = Root::new("octo-youtube-");
     let walk = build_with(&root, false, DownloadSource::YouTube, |_| {

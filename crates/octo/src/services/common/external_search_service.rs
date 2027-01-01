@@ -20,7 +20,9 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
-use crate::services::discovery_sources::{DiscoveryRow, DiscoverySourcesClient};
+use crate::services::discovery_sources::{
+    BANDCAMP_LABEL, DiscoveryRow, DiscoverySourcesClient, SOUNDCLOUD_LABEL,
+};
 use crate::services::i_music_metadata_service::{CatalogHit, IMusicMetadataService};
 use crate::services::last_fm::LastFmService;
 use crate::services::soulseek::ExternalIdRegistry;
@@ -764,19 +766,40 @@ struct ExtraSong {
 
 /// The extra discovery half: SoundCloud then Bandcamp, each capped at 5 rows, split into the
 /// query's own rows and the rest. A source that could not answer contributes no rows.
+const EXTRA_SOURCE_WAIT: Duration = Duration::from_secs(3);
+
+async fn extra_source(
+    label: &'static str,
+    search: impl Future<Output = anyhow::Result<Option<Vec<DiscoveryRow>>>>,
+) -> Vec<DiscoveryRow> {
+    match tokio::time::timeout(EXTRA_SOURCE_WAIT, search).await {
+        Ok(Ok(Some(rows))) => rows,
+        Ok(Ok(None)) => {
+            debug!("discovery source {label} answered nothing");
+            Vec::new()
+        }
+        Ok(Err(e)) => {
+            debug!("discovery source {label} failed: {e}");
+            Vec::new()
+        }
+        Err(_) => {
+            debug!(
+                "discovery source {label} missed its {}s wait",
+                EXTRA_SOURCE_WAIT.as_secs()
+            );
+            Vec::new()
+        }
+    }
+}
+
 async fn extra_songs(query: &str, sources: &ExtraSources) -> (Vec<ExtraSong>, Vec<ExtraSong>) {
     let (soundcloud, bandcamp) = tokio::join!(
-        sources.discovery.search_soundcloud(query, 5),
-        sources.discovery.search_bandcamp(query, 5),
+        extra_source(SOUNDCLOUD_LABEL, sources.discovery.search_soundcloud(query, 5)),
+        extra_source(BANDCAMP_LABEL, sources.discovery.search_bandcamp(query, 5)),
     );
     let mut seen = HashSet::new();
     let mut rows = Vec::new();
-    for row in soundcloud
-        .unwrap_or_default()
-        .unwrap_or_default()
-        .into_iter()
-        .chain(bandcamp.unwrap_or_default().unwrap_or_default())
-    {
+    for row in soundcloud.into_iter().chain(bandcamp) {
         if !seen.insert(row.media_ref.clone()) {
             continue;
         }
@@ -807,6 +830,7 @@ fn extra_song(registry: &ExternalIdRegistry, query: &str, row: DiscoveryRow) -> 
         return None;
     }
     let matched = names_query(query, &artists, &title);
+    let album_link = album_ref.clone();
     let routing = SoulseekRouting {
         kind: RoutingKind::Song,
         stream_ref: Some(media_ref),
@@ -830,6 +854,19 @@ fn extra_song(registry: &ExternalIdRegistry, query: &str, row: DiscoveryRow) -> 
     };
     let mut registered = register_discovery_row(registry, song, routing);
     registered.suggested_by = Some(source.to_string());
+    let album_name = if dotnet::is_blank(&registered.album) {
+        registered.title.clone()
+    } else {
+        registered.album.clone()
+    };
+    registered.album_id = Some(registry.register(SoulseekRouting {
+        kind: RoutingKind::Album,
+        artist: Some(registered.artist.clone()),
+        album: Some(album_name),
+        stream_ref: album_link,
+        discovery_source: Some(source.to_string()),
+        ..Default::default()
+    }));
     Some(ExtraSong {
         song: registered,
         matched,

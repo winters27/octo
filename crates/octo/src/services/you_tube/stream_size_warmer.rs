@@ -843,6 +843,13 @@ impl StreamSizeWarmer {
         let Some(raw) = self.registry.row_facts_raw(song_id).filter(|raw| raw.registered) else {
             return false;
         };
+        if raw
+            .pinned
+            .as_deref()
+            .is_some_and(|pinned| pinned.starts_with("sc:") || pinned.starts_with("bc:"))
+        {
+            return false;
+        }
         let lacks = self.wanted_of(&raw);
         let size = wanted.size && lacks.size && (raw.video.is_some() || search);
         let seconds = wanted.seconds && lacks.seconds;

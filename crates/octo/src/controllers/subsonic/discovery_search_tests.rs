@@ -4,6 +4,7 @@
 
 use axum::http::StatusCode;
 use octo_core::settings::{AppSettings, SubsonicSettings};
+use octo_core::soulseek::{RoutingKind, SoulseekRouting};
 use wiremock::matchers::{any, path, query_param};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -131,6 +132,66 @@ async fn a_search3_answer_labels_its_discovery_rows_by_service() {
     assert_eq!(rows[video]["duration"], 619);
     // The song row is its own row beside it, the release's album on it.
     assert_eq!(rows[song]["album"], "Weightless Orbit");
+}
+
+/// SoundCloud and Bandcamp rows carry their source badge, the shim's duration, and a Bandcamp
+/// album id that opens the same album page the heart follow resolves.
+#[tokio::test]
+async fn a_search3_answer_carries_soundcloud_and_bandcamp_rows_with_durations_and_album_ref() {
+    let (shim, state, app) = labeled_discovery().await;
+    Mock::given(path("/sc/search"))
+        .and(query_param("q", "Linguistics Free Speech"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"tracks":[
+                {"mediaRef":"sc:151","title":"Linguistics","artists":["Linguistics & Charlie P"],
+                 "album":null,"durationSeconds":151}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/bc/search"))
+        .and(query_param("q", "Linguistics Free Speech"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"tracks":[
+                {"mediaRef":"bc:t:abc","albumRef":"bc:a:def","title":"Free Speech",
+                 "artists":["Linguistics & Charlie P"],"album":"Free Speech EP",
+                 "durationSeconds":193}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+
+    let reply = get(
+        &app,
+        "/rest/search3?query=Linguistics%20Free%20Speech&songCount=20&songOffset=0&albumCount=0&artistCount=0&u=tester&t=token&s=salt&v=1.16.1&c=test&f=json",
+    )
+    .await;
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let rows = songs_of(&reply);
+    let by_label = |label: &str| {
+        rows.iter()
+            .find(|row| row["octoSuggestedBy"].as_str() == Some(label))
+            .unwrap_or_else(|| panic!("a {label} row: {rows:?}"))
+    };
+    let soundcloud = by_label("SoundCloud");
+    assert_eq!(soundcloud["title"], "Linguistics");
+    assert_eq!(soundcloud["duration"], 151);
+    assert_eq!(soundcloud["genre"], "SoundCloud");
+    let bandcamp = by_label("Bandcamp");
+    assert_eq!(bandcamp["title"], "Free Speech");
+    assert_eq!(bandcamp["album"], "Free Speech EP");
+    assert_eq!(bandcamp["duration"], 193);
+    assert_eq!(bandcamp["genre"], "Bandcamp");
+    let expected_album = state.external_id_registry.register(SoulseekRouting {
+        kind: RoutingKind::Album,
+        artist: Some("Linguistics & Charlie P".into()),
+        album: Some("Free Speech EP".into()),
+        stream_ref: Some("bc:a:def".into()),
+        discovery_source: Some("Bandcamp".into()),
+        ..Default::default()
+    });
+    assert_eq!(bandcamp["albumId"], expected_album);
 }
 
 /// The native `/api/song?title=...` search answers with the same labeled rows under the same

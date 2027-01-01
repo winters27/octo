@@ -830,21 +830,40 @@ fn album_to_follow(
             || routing
                 .stream_ref
                 .as_deref()
-                .is_some_and(|stream_ref| stream_ref.starts_with("sc:"));
+                .is_some_and(|stream_ref| stream_ref.trim().starts_with("sc:"));
         if is_soundcloud {
             info!(
                 "Starred song {item_id} with DownloadAlbumOnSongStar on, but SoundCloud tracks are saved on their own; only the song is fetched"
             );
             return None;
         }
-        let is_discovery = routing.discovery_source.is_some()
+        let is_bandcamp = routing.discovery_source.as_deref()
+            == Some(crate::services::discovery_sources::BANDCAMP_LABEL)
             || routing
                 .stream_ref
                 .as_deref()
-                .is_some_and(|stream_ref| !stream_ref.trim().is_empty());
+                .is_some_and(|stream_ref| stream_ref.trim().starts_with("bc:"));
+        if is_bandcamp
+            && !routing
+                .album_stream_ref
+                .as_deref()
+                .is_some_and(|album_ref| album_ref.trim().starts_with("bc:a:"))
+        {
+            info!(
+                "Starred song {item_id} with DownloadAlbumOnSongStar on, but the Bandcamp row names no album page; only the song is fetched"
+            );
+            return None;
+        }
+        let is_discovery = routing.discovery_source.is_some() || routing.has_stream_ref();
         if is_discovery && routing.album.as_deref().is_none_or(is_blank) {
             info!(
                 "Starred song {item_id} with DownloadAlbumOnSongStar on, but the discovery row names no album; only the song is fetched"
+            );
+            return None;
+        }
+        if routing.has_stream_ref() && !is_bandcamp {
+            info!(
+                "Starred song {item_id} with DownloadAlbumOnSongStar on, but its source has no album page; only the song is fetched"
             );
             return None;
         }

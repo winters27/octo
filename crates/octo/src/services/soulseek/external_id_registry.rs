@@ -1881,7 +1881,7 @@ impl ExternalIdRegistry {
         };
         {
             let mut r = routing.lock();
-            if r.kind != RoutingKind::Song || r.you_tube_id.as_deref() != Some(video) {
+            if r.kind != RoutingKind::Song || r.pinned_stream() != Some(video) {
                 return false;
             }
             let before = r.stream_facts();
@@ -1906,7 +1906,7 @@ impl ExternalIdRegistry {
         }
         let routing = self.peek(short_id)?;
         let r = routing.lock();
-        if r.kind != RoutingKind::Song || !r.has_you_tube() {
+        if r.kind != RoutingKind::Song || r.pinned_stream().is_none() {
             return None;
         }
         Some(r.stream_facts()).filter(|facts| !facts.is_empty())
@@ -2528,7 +2528,7 @@ impl ExternalIdRegistry {
     /// binding of it, a heard record of it, or the waiting video's listed length.
     pub(crate) fn seconds_on(r: &SoulseekRouting, video: &str) -> Option<i32> {
         let positive = |seconds: Option<i32>| seconds.filter(|s| *s > 0);
-        if r.you_tube_id.as_deref() == Some(video)
+        if r.pinned_stream() == Some(video)
             && let Some(seconds) = positive(r.stream_seconds)
         {
             return Some(seconds);
@@ -2755,7 +2755,7 @@ impl ExternalIdRegistry {
         /// `ExplicitStatus.CleanWord`: the version a clean edit carries.
         const CLEAN_WORD: &str = "clean";
         let text = |s: &Option<String>| s.clone().unwrap_or_default();
-        let stream_ref = r.stream_ref.as_deref().unwrap_or_default();
+        let stream_ref = r.stream_ref.as_deref().map(str::trim).unwrap_or_default();
         let seed = match r.kind {
             RoutingKind::Album if !stream_ref.is_empty() => format!(
                 "k:album|a:{}|al:{}|sr:{stream_ref}",

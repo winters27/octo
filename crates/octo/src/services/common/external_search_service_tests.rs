@@ -1669,6 +1669,60 @@ async fn a_failed_extra_source_leaves_the_other_extra_rows_standing() {
 }
 
 #[tokio::test]
+async fn a_slow_extra_source_leaves_the_fast_source_and_catalog_rows_standing() {
+    let (last_fm, _last_fm_server) = one_hit_last_fm().await;
+    let shim = MockServer::start().await;
+    Mock::given(path("/ytm/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"tracks":[]}"#))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/sc/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"tracks":[
+                {"mediaRef":"sc:200","title":"Song","artists":["Artist"],"durationSeconds":150}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/bc/search"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(5))
+                .set_body_string(r#"{"tracks":[]}"#),
+        )
+        .mount(&shim)
+        .await;
+    let search = ExternalSearchService::new(
+        one_song_metadata(),
+        Some(last_fm),
+        waiting(false),
+        Arc::new(YouTubeMusicClient::with_shim_url(Some(&shim.uri()))),
+        Arc::new(DiscoverySourcesClient::with_shim_url(Some(&shim.uri()))),
+        Arc::new(ExternalIdRegistry::in_memory()),
+    );
+
+    let started = std::time::Instant::now();
+    let songs = search.get("Artist Song").await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "a slow Bandcamp search held the build for {elapsed:?}"
+    );
+    let labels: Vec<(String, Option<&str>)> = songs
+        .iter()
+        .map(|song| (song.title.clone(), song.suggested_by.as_deref()))
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            ("Song".to_string(), Some("SoundCloud")),
+            ("Song".to_string(), None),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn both_failed_extra_sources_leave_the_catalog_answer_unchanged() {
     let shim = MockServer::start().await;
     Mock::given(path("/ytm/search"))
