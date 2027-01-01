@@ -95,6 +95,19 @@ def test_search_refreshes_client_id_once_on_401(monkeypatch):
     assert [call[1]["client_id"] for call in session.calls] == ["old", "new"]
 
 
+def test_fetch_client_id_reads_hydrated_api_client(monkeypatch):
+    page = (
+        '<script>window.__sc_hydration = [{"hydratable":"apiClient",'
+        '"data":{"id":"12345678901234567890","isExpiring":true}}];</script>'
+    )
+    session = FakeSession([FakeResponse(text=page)])
+    monkeypatch.setattr(soundcloud, "_session", lambda: session)
+    monkeypatch.setattr(soundcloud, "_client_id", None)
+
+    assert soundcloud._fetch_client_id() == "12345678901234567890"
+    assert session.calls == [("https://soundcloud.com/", None)]
+
+
 def test_fetch_client_id_skips_third_party_and_failing_assets(monkeypatch):
     page = (
         '<script src="https://cdn.cookielaw.org/consent/x.js"></script>'

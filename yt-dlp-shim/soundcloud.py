@@ -13,6 +13,9 @@ _USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/136 Saf
 _local = threading.local()
 _lock = threading.Lock()
 _client_id = None
+_API_CLIENT = re.compile(
+    r'"hydratable"\s*:\s*"apiClient"\s*,\s*"data"\s*:\s*\{\s*"id"\s*:\s*"([0-9A-Za-z]{20,})"'
+)
 
 
 class SoundCloudError(Exception):
@@ -41,6 +44,9 @@ def _soundcloud_asset(url: str) -> bool:
 def _fetch_client_id() -> str:
     page = _session().get(_WEB, timeout=_TIMEOUT)
     page.raise_for_status()
+    match = _API_CLIENT.search(page.text)
+    if match:
+        return match.group(1)
     assets = re.findall(r'src="(https://[^"]+\.js[^"]*)"', page.text)
     for asset in assets:
         if not _soundcloud_asset(asset):
