@@ -2426,10 +2426,10 @@ _YTM_GATE_WAIT = float(os.environ.get("YTM_GATE_WAIT_SEC", "3"))
 # Background searches share one slot, so they never crowd out a radio someone is waiting on.
 _YTM_BG_GATE = threading.BoundedSemaphore(1)
 # One cache per kind, so a burst of radios never pushes the searches out.
-_YTM_CACHE: "dict[str, OrderedDict]" = {"search": OrderedDict(), "radio": OrderedDict(), "artist": OrderedDict()}
-_YTM_LIMIT = {"search": 2000, "radio": 500, "artist": 500}
+_YTM_CACHE: "dict[str, OrderedDict]" = {"search": OrderedDict(), "radio": OrderedDict(), "artist": OrderedDict(), "album": OrderedDict()}
+_YTM_LIMIT = {"search": 2000, "radio": 500, "artist": 500, "album": 500}
 _YTM_LOCK = threading.Lock()
-_YTM_TTL = {"search": 24 * 3600, "radio": 3600, "artist": 3600}
+_YTM_TTL = {"search": 24 * 3600, "radio": 3600, "artist": 3600, "album": 3600}
 
 
 def _arg_int(name, default, low, high):
@@ -2471,8 +2471,8 @@ def ytm_search():
     if not q:
         abort(400, "missing q")
     filter_name = request.args.get("filter", "songs")
-    if filter_name not in ("songs", "videos"):
-        abort(400, "filter must be songs or videos")
+    if filter_name not in ("songs", "videos", "albums", "artists"):
+        abort(400, "filter must be songs, videos, albums or artists")
     limit = _arg_int("limit", 10, 1, 20)
     try:
         rows = _ytm_cached("search", (q.lower(), filter_name, limit), lambda: ytm.search(q, filter_name, limit),
@@ -2482,7 +2482,51 @@ def ytm_search():
         return jsonify(error="ytm_failed"), 502
     if rows is None:
         return jsonify(error="busy"), 503
+    if filter_name == "albums":
+        return jsonify(albums=rows)
+    if filter_name == "artists":
+        return jsonify(artists=rows)
     return jsonify(tracks=rows)
+
+
+@app.get("/ytm/album")
+def ytm_album():
+    ref = request.args.get("ref", "").strip()
+    if not ref:
+        abort(400, "missing ref")
+    try:
+        album = _ytm_cached("album", ("ref", ref), lambda: ytm.album(ref), bg=_is_bg())
+    except ytm.InvalidRef as e:
+        log.warning("ytm album bad ref %r: %s", ref, e)
+        return jsonify(error="ytm_bad_ref"), 400
+    except ytm.NoTracks:
+        return jsonify(error="no_tracks"), 404
+    except Exception as e:
+        log.warning("ytm album failed for %r: %s", ref, e)
+        return jsonify(error="ytm_failed"), 502
+    if album is None:
+        return jsonify(error="busy"), 503
+    return jsonify(album)
+
+
+@app.get("/ytm/artist")
+def ytm_artist():
+    ref = request.args.get("ref", "").strip()
+    if not ref:
+        abort(400, "missing ref")
+    try:
+        artist = _ytm_cached("artist", ("ref", ref), lambda: ytm.artist(ref), bg=_is_bg())
+    except ytm.InvalidRef as e:
+        log.warning("ytm artist bad ref %r: %s", ref, e)
+        return jsonify(error="ytm_bad_ref"), 400
+    except ytm.NoTracks:
+        return jsonify(error="ytm_failed"), 502
+    except Exception as e:
+        log.warning("ytm artist failed for %r: %s", ref, e)
+        return jsonify(error="ytm_failed"), 502
+    if artist is None:
+        return jsonify(error="busy"), 503
+    return jsonify(artist)
 
 
 _SC_GATE = threading.BoundedSemaphore(int(os.environ.get("SC_MAX_CONCURRENT", "3")))
