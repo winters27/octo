@@ -876,8 +876,8 @@ impl ExternalIdRegistry {
             });
         }
         let pin = r
-            .you_tube_id
-            .clone()
+            .pinned_stream()
+            .map(str::to_string)
             .filter(|video| !video.is_empty() && !self.refused_for(r, video))?;
         Some(NextVideo {
             seconds: Self::seconds_on(r, &pin),

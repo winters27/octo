@@ -1185,20 +1185,20 @@ impl SoulseekDownloadService {
                     .cloned(),
                 None if !takes.is_empty() => first_with_takes(
                     &heard_videos(download),
-                    r.you_tube_id.as_deref(),
+                    r.pinned_stream(),
                     &takes,
                     &skip,
                     |video| self.denied_for_gates(download, YOUTUBE_PEER, video),
                 ),
                 None => r
-                    .you_tube_id
-                    .clone()
+                    .pinned_stream()
+                    .map(str::to_string)
                     .filter(|v| !v.is_empty() && !skip.contains(v)),
             };
             // What is known of a video looked up here; a pinned one is known by its id alone.
             let mut picked: Option<PreviewFacts> = None;
             if video_id.is_none() && yt.chosen.is_none() {
-                let pinned = r.you_tube_id.clone().filter(|v| !v.is_empty());
+                let pinned = r.pinned_stream().map(str::to_string);
                 let pin = if pinned.as_deref().is_some_and(|v| takes.marks(v)) {
                     Pin::Fill
                 } else if pinned.as_ref().is_some_and(|v| skip.contains(v)) {
@@ -4299,8 +4299,7 @@ impl SoulseekDownloadService {
         // The format is the pinned video's, when the song is pinned to the video that played.
         let itag = {
             let now = routing.snapshot();
-            now.you_tube_id
-                .as_deref()
+            now.pinned_stream()
                 .filter(|pinned| *pinned == video_id)
                 .and(now.stream_itag.as_deref())
                 .and_then(|itag| itag.trim().parse::<u32>().ok())
@@ -4521,7 +4520,7 @@ impl DownloadBackend for SoulseekDownloadService {
         // and by a song with no video yet; a video the current ranking prefers only at a play's
         // start from the first byte. A play already bound keeps its video either way, so no player
         // is ever given bytes of two videos.
-        let unpinned = !routing.lock().has_you_tube();
+        let unpinned = routing.lock().pinned_stream().is_none();
         let left = self.picker().apply_start(
             &routing,
             switches || decision == PlayStart::Peek || unpinned,
@@ -4542,8 +4541,8 @@ impl DownloadBackend for SoulseekDownloadService {
         let video_id = match &held {
             Some(bound) => Some(bound.video.clone()),
             None => match r
-                .you_tube_id
-                .clone()
+                .pinned_stream()
+                .map(str::to_string)
                 .filter(|v| !v.is_empty() && !r.refuses_video(v))
             {
                 Some(video) => Some(video),

@@ -2476,7 +2476,7 @@ impl ExternalIdRegistry {
             return None;
         }
         let next = self.next_video(&r);
-        let pinned = r.you_tube_id.clone().filter(|v| !v.is_empty());
+        let pinned = r.pinned_stream().map(str::to_string);
         let video = next.as_ref().map(|next| next.video.clone());
         let seconds = next.as_ref().and_then(|next| next.seconds);
         let from = next.as_ref().map(|next| next.from);

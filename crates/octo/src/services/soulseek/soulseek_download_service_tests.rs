@@ -3683,6 +3683,50 @@ async fn a_refused_video_is_not_downloaded_again() {
 /// A video the shim could not save is no reason to give up: the next video is tried, for every
 /// origin, and its copy is kept.
 #[tokio::test]
+async fn a_pinned_soundcloud_ref_downloads_through_the_shim_without_a_you_tube_search() {
+    let root = Root::new("octo-discovery-dl-");
+    let walk = build_with(&root, false, DownloadSource::YouTube, |_| {
+        Arc::new(|_: &str| Vec::new())
+    })
+    .await;
+    let id = walk.songs[3].external_id.clone().expect("an id");
+    {
+        let routing = walk.registry.lookup(&id).expect("known");
+        let mut r = routing.lock();
+        r.stream_ref = Some("sc:123".into());
+        r.discovery_source = Some("SoundCloud".into());
+        r.video_pick = SoulseekRouting::VIDEO_NAMED;
+    }
+
+    let path = acquire(&walk, &id, None)
+        .await
+        .expect("the SoundCloud copy lands");
+
+    assert!(
+        path.ends_with(".mp3") && std::path::Path::new(&path).is_file(),
+        "{path}"
+    );
+    {
+        let state = walk.slskd.state.lock();
+        assert_eq!(state.last_download, "sc:123");
+        assert_eq!(state.you_tube_downloads.len(), 1);
+    }
+    let asked: Vec<String> = walk
+        ._server
+        .received_requests()
+        .await
+        .expect("recording")
+        .iter()
+        .map(|r| r.url.path().to_string())
+        .collect();
+    assert!(
+        asked.iter().all(|p| p != "/search" && p != "/ytm/search"),
+        "{asked:?}"
+    );
+    assert!(asked.iter().any(|p| p == "/download"), "{asked:?}");
+}
+
+#[tokio::test]
 async fn a_video_whose_download_fails_gives_way_to_the_next() {
     let root = Root::new("octo-youtube-");
     let walk = build_with(&root, false, DownloadSource::YouTube, |_| {

@@ -1744,7 +1744,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
     fn prefetch_top_videos(&self, songs: &[Song]) {
         for song in songs
             .iter()
-            .filter(|s| !s.is_local)
+            .filter(|s| !s.is_local && !self.inner.pins_a_stream(&s.id))
             .take(TOP_DURATION_RESOLVE_LIMIT)
         {
             self.inner.youtube.prefetch_music_song(&song.artist, &song.title);
@@ -1903,7 +1903,9 @@ impl IMusicMetadataService for SoulseekMetadataService {
             .filter_map(|id| inner.lookup(id).map(|routing| (id.clone(), routing)))
             .filter(|(_, routing)| {
                 let r = routing.lock();
-                r.you_tube_id.as_deref().is_none_or(str::is_empty) && r.has_artist_title()
+                r.stream_ref.as_deref().is_none_or(str::is_empty)
+                    && r.you_tube_id.as_deref().is_none_or(str::is_empty)
+                    && r.has_artist_title()
             })
             .take(top_n)
             .collect();

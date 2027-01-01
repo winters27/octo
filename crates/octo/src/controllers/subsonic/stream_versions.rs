@@ -97,6 +97,13 @@ fn outside_song(state: &AppState, id: &str) -> Option<OutsideSong> {
     if routing.kind != RoutingKind::Song {
         return None;
     }
+    if routing
+        .stream_ref
+        .as_deref()
+        .is_some_and(|stream_ref| !stream_ref.trim().is_empty())
+    {
+        return None;
+    }
     let key = StreamChoices::key_of(&routing)?;
     Some(OutsideSong {
         id: id.to_string(),

@@ -1531,7 +1531,7 @@ pub(crate) fn stand_in_video(
         None => {
             let pinned = routing
                 .as_ref()
-                .and_then(|routing| routing.snapshot().you_tube_id)
+                .and_then(|routing| routing.snapshot().pinned_stream().map(str::to_string))
                 .filter(|video| !video.trim().is_empty());
             let confirmed = registry
                 .song_stream_facts(external_id)
