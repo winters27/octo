@@ -57,6 +57,42 @@ def test_soundcloud_file_caches_one_download(monkeypatch, tmp_path):
     assert len(calls) == 1
 
 
+def test_soundcloud_file_transcodes_an_mp3_fallback_to_aac_m4a(monkeypatch, tmp_path):
+    monkeypatch.setattr(extra_media, "CACHE_DIR", str(tmp_path))
+    ffmpeg = []
+
+    def run(args, timeout, label, background=True):
+        pattern = args[args.index("-o") + 1]
+        Path(pattern.replace("%(ext)s", "mp3")).write_bytes(b"mp3-audio")
+        return type("Done", (), {"returncode": 0, "stderr": ""})()
+
+    def fake_ffmpeg(cmd, timeout, check=False):
+        ffmpeg.append(list(cmd))
+        Path(cmd[-1]).write_bytes(b"aac-audio")
+        return type("Done", (), {"returncode": 0})()
+
+    monkeypatch.setattr(extra_media, "_run_ytdlp", run)
+    monkeypatch.setattr(extra_media.subprocess, "run", fake_ffmpeg)
+    monkeypatch.setattr(extra_media.soundcloud, "track",
+                        lambda track_id, background=True: {"url": "https://soundcloud.com/x/y", "durationSeconds": 195})
+    monkeypatch.setattr(extra_media, "_audio_bitrate", lambda path: 160)
+    extra_media.reset_cache()
+
+    result = extra_media.soundcloud_file("124")
+
+    assert ffmpeg == [[
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(tmp_path / "sc-124-tmp.mp3"),
+        "-vn", "-c:a", "aac", "-b:a", "160k",
+        str(tmp_path / "sc-124-conv.m4a"),
+    ]]
+    assert result == {"path": str(tmp_path / "sc-124.m4a"), "size": 9, "seconds": 195,
+                      "ext": "m4a", "abr": 160}
+    assert (tmp_path / "sc-124.m4a").read_bytes() == b"aac-audio"
+    assert not (tmp_path / "sc-124-tmp.mp3").exists()
+    assert not (tmp_path / "sc-124-conv.m4a").exists()
+
+
 def test_bandcamp_stream_reports_url_and_refreshes(monkeypatch):
     calls = []
 

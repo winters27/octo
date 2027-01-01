@@ -307,21 +307,11 @@ def soundcloud_file(track_id: str, background: bool = True) -> dict:
             raise ExtraMediaError("SoundCloud audio file landed nowhere")
         source = files[0]
         if not source.endswith(".m4a"):
-            converted = os.path.join(CACHE_DIR, f"sc-{track_id}-conv.m4a")
-            try:
-                rc = subprocess.run(
-                    ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", source,
-                     "-vn", "-c:a", "copy", converted],
-                    timeout=120, check=False,
-                ).returncode
-            except (OSError, subprocess.TimeoutExpired):
-                rc = 1
-            if rc != 0 or not os.path.exists(converted):
+            converted = _convert_with_ffmpeg(
+                source, os.path.join(CACHE_DIR, f"sc-{track_id}-conv"), "m4a"
+            )
+            if converted is None:
                 _clean_temp(pattern.replace("%(ext)s", "*"))
-                try:
-                    os.remove(converted)
-                except OSError:
-                    pass
                 raise ExtraMediaError("SoundCloud audio could not be packaged as m4a")
             os.replace(converted, target)
             try:

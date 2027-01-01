@@ -111,6 +111,22 @@ def _seconds(milliseconds) -> int | None:
     return None
 
 
+def _playable(item: dict) -> bool:
+    if not item.get("streamable") or item.get("policy") == "BLOCK":
+        return False
+    media = item.get("media")
+    if not isinstance(media, dict):
+        return False
+    for transcoding in media.get("transcodings") or []:
+        if not transcoding.get("url"):
+            continue
+        preset = (transcoding.get("preset") or "").partition("_")[0]
+        protocol = ((transcoding.get("format") or {}).get("protocol") or "").lower()
+        if preset != "abr" and not protocol.startswith(("cbc-", "ctr-")):
+            return True
+    return False
+
+
 def search(query: str, limit: int = 5) -> list[dict]:
     if not query.strip():
         return []
@@ -120,7 +136,7 @@ def search(query: str, limit: int = 5) -> list[dict]:
     rows = []
     seen = set()
     for item in data.get("collection") or []:
-        if not item.get("streamable"):
+        if not _playable(item):
             continue
         title = (item.get("title") or "").strip()
         artist = _artist(item)

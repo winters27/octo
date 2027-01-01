@@ -35,18 +35,39 @@ class FakeSession:
         return self.responses.pop(0)
 
 
+def _transcodings(*protocols):
+    return {"transcodings": [
+        {"url": "https://api-v2.soundcloud.com/media/t/stream", "preset": "aac_160k",
+         "format": {"protocol": protocol, "mime_type": "audio/mp4"}}
+        for protocol in protocols
+    ]}
+
+
 def test_search_maps_playable_rows_and_converts_milliseconds(monkeypatch):
     payload = {
         "collection": [
             {"id": 133642975, "title": "White Rhino (Higher)", "streamable": True,
              "duration": 150646, "permalink_url": "https://soundcloud.com/kmacg4b/white-rhino-higher",
-             "artwork_url": "https://i1.sndcdn.com/a.jpg", "user": {"username": "KMAC (G4B)"}},
+             "artwork_url": "https://i1.sndcdn.com/a.jpg", "user": {"username": "KMAC (G4B)"},
+             "media": _transcodings("hls")},
             {"id": 2, "title": "Blocked", "streamable": False, "duration": 1000,
              "user": {"username": "Nobody"}},
-            {"id": 3, "title": "No artist", "streamable": True, "duration": 1000, "user": {}},
+            {"id": 3, "title": "No artist", "streamable": True, "duration": 1000, "user": {},
+             "media": _transcodings("hls")},
             {"id": 4, "title": "No duration", "streamable": True,
              "permalink_url": "https://soundcloud.com/x/no-duration",
-             "user": {"username": "X"}},
+             "user": {"username": "X"}, "media": _transcodings("progressive")},
+            {"id": 5, "title": "DRM only", "streamable": True, "duration": 1000,
+             "permalink_url": "https://soundcloud.com/x/drm",
+             "user": {"username": "X"},
+             "media": _transcodings("cbc-encrypted-hls", "ctr-encrypted-hls")},
+            {"id": 6, "title": "Geo blocked", "streamable": True, "duration": 1000,
+             "permalink_url": "https://soundcloud.com/x/geo", "policy": "BLOCK",
+             "user": {"username": "X"}, "media": _transcodings("hls")},
+            {"id": 7, "title": "Encrypted and playable", "streamable": True, "duration": 1000,
+             "permalink_url": "https://soundcloud.com/x/both",
+             "user": {"username": "X"},
+             "media": _transcodings("cbc-encrypted-hls", "hls")},
         ]
     }
     session = FakeSession([FakeResponse(payload=payload)])
@@ -63,6 +84,9 @@ def test_search_maps_playable_rows_and_converts_milliseconds(monkeypatch):
         {"mediaRef": "sc:4", "title": "No duration", "artists": ["X"], "album": None,
          "durationSeconds": None, "url": "https://soundcloud.com/x/no-duration",
          "artworkUrl": None},
+        {"mediaRef": "sc:7", "title": "Encrypted and playable", "artists": ["X"],
+         "album": None, "durationSeconds": 1, "url": "https://soundcloud.com/x/both",
+         "artworkUrl": None},
     ]
     assert session.calls == [
         ("https://api-v2.soundcloud.com/search/tracks",
@@ -73,7 +97,8 @@ def test_search_maps_playable_rows_and_converts_milliseconds(monkeypatch):
 def test_search_refreshes_client_id_once_on_401(monkeypatch):
     payload = {"collection": [{"id": 1, "title": "Free Speech", "streamable": True,
                                "duration": 195000, "permalink_url": "https://soundcloud.com/l/free-speech",
-                               "user": {"username": "Linguistics"}}]}
+                               "user": {"username": "Linguistics"},
+                               "media": _transcodings("hls")}]}
     session = FakeSession([FakeResponse(status=401), FakeResponse(payload=payload)])
     seen = []
     monkeypatch.setattr(soundcloud, "_session", lambda: session)
