@@ -10,14 +10,15 @@ use http_body_util::BodyExt;
 use octo_core::settings::{DownloadSource, HeartDownloadSource, HeartDownloadStep};
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
 use tokio_util::sync::CancellationToken;
-use wiremock::matchers::path;
-use wiremock::{Mock, MockServer};
+use wiremock::matchers::{path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
 use crate::app::{AppState, TestServices};
 use crate::controllers::subsonic::test_app::{NAVIDROME_OK, navidrome_json, settings};
 use crate::services::common::test_fakes::{FakeDownloads, until};
 use crate::services::common::{AcquisitionRequest, TrackAcquisitionQueue};
+use crate::services::i_music_metadata_service::IMusicMetadataService;
 
 struct Fixture {
     state: octo_gate_ticket::Guarded<AppState>,
@@ -30,6 +31,10 @@ impl Fixture {
     /// Teardrop, on Mezzanine. YouTube only, so the chains start at once rather than waiting
     /// out Soulseek.
     async fn new(album_on_song_star: bool, album_hearts: bool) -> Fixture {
+        Self::new_with_shim(album_on_song_star, album_hearts, None).await
+    }
+
+    async fn new_with_shim(album_on_song_star: bool, album_hearts: bool, shim_url: Option<&str>) -> Fixture {
         let navidrome = MockServer::start().await;
         Mock::given(path("/rest/ping"))
             .respond_with(navidrome_json(NAVIDROME_OK))
@@ -44,13 +49,14 @@ impl Fixture {
             ..Default::default()
         }];
         let downloads = Arc::new(FakeDownloads::default());
-        let state = AppState::for_tests_with(
-            app,
-            TestServices {
-                download_service: Some(downloads.clone()),
-                ..Default::default()
-            },
-        );
+        let mut services = TestServices {
+            download_service: Some(downloads.clone()),
+            ..Default::default()
+        };
+        if let Some(url) = shim_url {
+            services.raw_settings.push(("YouTube:ShimUrl".into(), url.into()));
+        }
+        let state = AppState::for_tests_with(app, services);
         let song = register_song(&state, "Teardrop", Some("Mezzanine"));
         Fixture {
             state,
@@ -110,6 +116,27 @@ fn register_song(state: &AppState, title: &str, album: Option<&str>) -> String {
         artist: Some("Massive Attack".into()),
         title: Some(title.into()),
         album: album.map(str::to_string),
+        ..Default::default()
+    })
+}
+
+fn register_discovery_song(
+    state: &AppState,
+    title: &str,
+    album: Option<&str>,
+    stream_ref: &str,
+    source: &str,
+    album_stream_ref: Option<&str>,
+) -> String {
+    state.external_id_registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Linguistics".into()),
+        title: Some(title.into()),
+        album: album.map(str::to_string),
+        stream_ref: Some(stream_ref.into()),
+        album_stream_ref: album_stream_ref.map(str::to_string),
+        discovery_source: Some(source.into()),
+        video_pick: SoulseekRouting::VIDEO_NAMED,
         ..Default::default()
     })
 }
@@ -353,5 +380,177 @@ async fn disabled_heart_sources_and_external_playlists_return_clear_errors() {
     assert_eq!(
         ext_playlist["subsonic-response"]["error"]["message"],
         "External playlists cannot be favorited."
+    );
+}
+
+#[tokio::test]
+async fn a_soundcloud_heart_saves_only_the_track_and_never_guesses_an_album() {
+    let fixture = Fixture::new(true, true).await;
+    let song = register_discovery_song(&fixture.state, "Free Speech", None, "sc:123", "SoundCloud", None);
+    let sources = fixture
+        .state
+        .settings
+        .current()
+        .subsonic
+        .heart_download_sources
+        .clone();
+
+    assert_eq!(album_to_follow(&fixture.state, &sources, "item", &song), None);
+    let reply = fixture.star(&song).await;
+    assert_eq!(reply["subsonic-response"]["status"], "ok", "{reply}");
+    assert_eq!(fixture.queued().await, vec![song.clone()]);
+    assert!(fixture.albums().is_empty());
+}
+
+#[tokio::test]
+async fn a_blank_album_discovery_row_does_not_fall_back_to_its_title() {
+    let fixture = Fixture::new(true, true).await;
+    let song = fixture.state.external_id_registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Tree".into()),
+        title: Some("Tully".into()),
+        you_tube_id: Some("vid12345678".into()),
+        discovery_source: Some("YouTube Music (video)".into()),
+        video_pick: SoulseekRouting::VIDEO_NAMED,
+        ..Default::default()
+    });
+    let sources = fixture
+        .state
+        .settings
+        .current()
+        .subsonic
+        .heart_download_sources
+        .clone();
+
+    assert_eq!(album_to_follow(&fixture.state, &sources, "item", &song), None);
+}
+
+#[tokio::test]
+async fn a_bandcamp_heart_follows_its_album_through_the_shim() {
+    let shim = MockServer::start().await;
+    Mock::given(path("/bc/album"))
+        .and(query_param("ref", "bc:a:def"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"title":"Free Speech EP","artist":"Linguistics & Charlie P",
+                "coverArtUrl":"https://f4.bcbits.com/img/3718120825_10.jpg",
+                "tracks":[
+                  {"mediaRef":"bc:t:abc","albumRef":"bc:a:def","title":"Linguistics",
+                   "artists":["Linguistics & Charlie P"],"album":"Free Speech EP",
+                   "durationSeconds":193,"trackNumber":1},
+                  {"mediaRef":"bc:t:second","albumRef":"bc:a:def","title":"In-sight",
+                   "artists":["Linguistics & Charlie P"],"album":"Free Speech EP",
+                   "durationSeconds":208,"trackNumber":2},
+                  {"mediaRef":"bc:t:third","albumRef":"bc:a:def","title":"Free Speech",
+                   "artists":["Linguistics & Charlie P"],"album":"Free Speech EP",
+                   "durationSeconds":217,"trackNumber":3}
+                ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    let fixture = Fixture::new_with_shim(true, true, Some(&shim.uri())).await;
+    let song = register_discovery_song(
+        &fixture.state,
+        "Free Speech EP",
+        Some("Free Speech EP"),
+        "bc:t:abc",
+        "Bandcamp",
+        Some("bc:a:def"),
+    );
+    let sources = fixture
+        .state
+        .settings
+        .current()
+        .subsonic
+        .heart_download_sources
+        .clone();
+
+    let album = album_to_follow(&fixture.state, &sources, "item", &song).expect("the album follows");
+    let routing = fixture
+        .state
+        .external_id_registry
+        .lookup(&album)
+        .expect("registered")
+        .snapshot();
+    assert_eq!(routing.stream_ref.as_deref(), Some("bc:a:def"));
+
+    let reply = fixture.star(&song).await;
+    assert_eq!(reply["subsonic-response"]["status"], "ok", "{reply}");
+    let request = next_queued(&fixture.state.track_acquisition_queue)
+        .await
+        .expect("the hearted track is queued");
+    assert_eq!(request.external_id, song);
+    land(&fixture, &request);
+    until(|| !fixture.albums().is_empty()).await;
+    assert_eq!(
+        fixture.albums(),
+        [("soulseek".to_string(), album.clone(), DownloadSource::YouTube)]
+    );
+
+    let listed = fixture
+        .state
+        .music_metadata
+        .get_album("soulseek", &album)
+        .await
+        .expect("the Bandcamp album");
+    assert_eq!(listed.title, "Free Speech EP");
+    assert_eq!(listed.artist, "Linguistics & Charlie P");
+    assert_eq!(
+        listed
+            .songs
+            .iter()
+            .map(|s| (s.title.as_str(), s.track))
+            .collect::<Vec<_>>(),
+        vec![
+            ("Linguistics", Some(1)),
+            ("In-sight", Some(2)),
+            ("Free Speech", Some(3))
+        ]
+    );
+    for (track, expected_ref) in listed.songs.iter().zip(["bc:t:abc", "bc:t:second", "bc:t:third"]) {
+        let track_routing = fixture
+            .state
+            .external_id_registry
+            .lookup(&track.id)
+            .expect("track registered")
+            .snapshot();
+        assert_eq!(track_routing.stream_ref.as_deref(), Some(expected_ref));
+    }
+}
+
+#[tokio::test]
+async fn a_challenged_bandcamp_album_still_saves_the_hearted_song() {
+    let shim = MockServer::start().await;
+    Mock::given(path("/bc/album"))
+        .respond_with(ResponseTemplate::new(404).set_body_string(r#"{"error":"bc_album_missing"}"#))
+        .mount(&shim)
+        .await;
+    let fixture = Fixture::new_with_shim(true, true, Some(&shim.uri())).await;
+    let song = register_discovery_song(
+        &fixture.state,
+        "Free Speech EP",
+        Some("Free Speech EP"),
+        "bc:t:abc",
+        "Bandcamp",
+        Some("bc:a:def"),
+    );
+
+    let reply = fixture.star(&song).await;
+    assert_eq!(reply["subsonic-response"]["status"], "ok", "{reply}");
+    assert_eq!(fixture.queued().await, vec![song.clone()]);
+    let sources = fixture
+        .state
+        .settings
+        .current()
+        .subsonic
+        .heart_download_sources
+        .clone();
+    let album = album_to_follow(&fixture.state, &sources, "item", &song).expect("album id exists");
+    assert!(
+        fixture
+            .state
+            .music_metadata
+            .get_album("soulseek", &album)
+            .await
+            .is_none()
     );
 }

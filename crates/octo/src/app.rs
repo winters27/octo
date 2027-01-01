@@ -3459,6 +3459,14 @@ impl SoulseekServices {
         let slskd: Arc<dyn ISlskdShares> = Arc::new(client.clone());
         let port_check = Arc::new(SoulseekPortCheck::new(Arc::clone(settings)));
         let share_switch = Arc::new(SoulseekShareSwitch::new(slskd.clone(), Arc::clone(settings)));
+        let metadata = Arc::new(SoulseekMetadataService::new(
+            Arc::clone(&stores.you_tube_resolver),
+            Arc::clone(&stores.external_id_registry),
+            Arc::clone(&clients.deezer_metadata),
+            Arc::clone(&clients.cover_art_aggregator),
+            Some(Arc::clone(last_fm) as Arc<dyn LastFmTrackLengths>),
+        ));
+        metadata.use_discovery(Arc::clone(&clients.discovery_sources));
         SoulseekServices {
             sharing: Arc::new(SoulseekSharing::new(
                 slskd,
@@ -3469,13 +3477,7 @@ impl SoulseekServices {
             port_check,
             share_switch,
             link: Arc::new(SoulseekLink::new(client.clone(), Arc::clone(settings))),
-            metadata: Arc::new(SoulseekMetadataService::new(
-                Arc::clone(&stores.you_tube_resolver),
-                Arc::clone(&stores.external_id_registry),
-                Arc::clone(&clients.deezer_metadata),
-                Arc::clone(&clients.cover_art_aggregator),
-                Some(Arc::clone(last_fm) as Arc<dyn LastFmTrackLengths>),
-            )),
+            metadata,
             validator: Arc::new(SoulseekStartupValidator::new(
                 settings,
                 client.clone(),

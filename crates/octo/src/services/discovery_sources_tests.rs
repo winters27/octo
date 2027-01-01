@@ -43,6 +43,7 @@ async fn soundcloud_search_maps_rows() {
                 artists: vec!["KMAC (G4B)".into()],
                 album: None,
                 duration_seconds: Some(151),
+                track_number: None,
             },
             DiscoveryRow {
                 source: SOUNDCLOUD_LABEL,
@@ -52,6 +53,7 @@ async fn soundcloud_search_maps_rows() {
                 artists: vec!["X".into()],
                 album: None,
                 duration_seconds: None,
+                track_number: None,
             },
         ]
     );
@@ -90,6 +92,7 @@ async fn bandcamp_search_maps_rows_with_album_ref() {
             artists: vec!["Linguistics & Charlie P".into()],
             album: Some("Free Speech EP".into()),
             duration_seconds: Some(193),
+            track_number: None,
         }]
     );
 }
@@ -131,11 +134,18 @@ async fn bandcamp_album_maps_ordered_tracks() {
         album
             .tracks
             .iter()
-            .map(|t| (t.media_ref.as_str(), t.title.as_str(), t.duration_seconds))
+            .map(|t| {
+                (
+                    t.media_ref.as_str(),
+                    t.title.as_str(),
+                    t.duration_seconds,
+                    t.track_number,
+                )
+            })
             .collect::<Vec<_>>(),
         vec![
-            ("bc:t:abc", "Linguistics", Some(193)),
-            ("bc:t:second", "In-sight", Some(208)),
+            ("bc:t:abc", "Linguistics", Some(193), Some(1)),
+            ("bc:t:second", "In-sight", Some(208), Some(2)),
         ]
     );
     assert!(album.tracks.iter().all(|t| t.source == BANDCAMP_LABEL));

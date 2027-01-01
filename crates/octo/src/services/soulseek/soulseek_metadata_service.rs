@@ -28,6 +28,7 @@ use tracing::{debug, warn};
 
 use super::external_id_registry::{ExternalIdRegistry, SharedRouting, TakeOffer};
 use crate::services::cover_art::CoverArtAggregator;
+use crate::services::discovery_sources::DiscoverySourcesClient;
 use crate::services::framework::InFlight;
 use crate::services::i_music_metadata_service::{
     ArtistPage, ArtistPageOf, CatalogHit, IMusicMetadataService,
@@ -145,6 +146,9 @@ struct Inner {
 
     /// The background learner a length lookup hands a song to once no catalog knows it.
     warmer: std::sync::OnceLock<Arc<StreamSizeWarmer>>,
+
+    /// SoundCloud and Bandcamp discovery through the shim.
+    discovery: std::sync::OnceLock<Arc<DiscoverySourcesClient>>,
 }
 
 /// What the foreground durations pass settled before its answer went out: whether it went out,
@@ -453,6 +457,7 @@ impl SoulseekMetadataService {
                 release_walks: InFlight::new(),
                 count_walks: InFlight::new(),
                 warmer: std::sync::OnceLock::new(),
+                discovery: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -460,6 +465,11 @@ impl SoulseekMetadataService {
     /// Gives the service the background learner its length lookups hand songs to. Once only.
     pub fn use_warmer(&self, warmer: Arc<StreamSizeWarmer>) {
         let _ = self.inner.warmer.set(warmer);
+    }
+
+    /// Gives the service the discovery client Bandcamp album lookups use. Once only.
+    pub fn use_discovery(&self, client: Arc<DiscoverySourcesClient>) {
+        let _ = self.inner.discovery.set(client);
     }
 
     /// Whether the background learner was given.
@@ -1378,6 +1388,74 @@ impl Inner {
         self.to_page(artist_name, &walk)
     }
 
+    async fn bandcamp_album(
+        &self,
+        external_id: &str,
+        album_ref: &str,
+        routing: &SoulseekRouting,
+    ) -> Option<Album> {
+        let client = self.discovery.get()?;
+        let data = client.bandcamp_album(album_ref).await.ok().flatten()?;
+        let artist_id = self.id_registry.register(SoulseekRouting {
+            kind: RoutingKind::Artist,
+            artist: Some(data.artist.clone()),
+            ..Default::default()
+        });
+        let mut album = Album {
+            id: external_id.to_string(),
+            title: data.title.clone(),
+            artist: data.artist.clone(),
+            artist_id: Some(artist_id.clone()),
+            cover_art_url: data.cover_art_url.clone(),
+            explicit_content_lyrics: routing.explicit_content,
+            is_local: false,
+            external_provider: Some(SoulseekMetadataService::PROVIDER_NAME.to_string()),
+            external_id: Some(external_id.to_string()),
+            ..Default::default()
+        };
+        let total_tracks = i32::try_from(data.tracks.len()).ok();
+        for (index, track) in data.tracks.iter().enumerate() {
+            let artist = track.artists.join(", ");
+            if artist.trim().is_empty() || track.title.trim().is_empty() || track.media_ref.trim().is_empty()
+            {
+                continue;
+            }
+            let track_number = track.track_number.or_else(|| i32::try_from(index + 1).ok());
+            let track_routing = SoulseekRouting {
+                kind: RoutingKind::Song,
+                stream_ref: Some(track.media_ref.clone()),
+                album_stream_ref: Some(album_ref.to_string()),
+                discovery_source: Some(track.source.to_string()),
+                artist: Some(artist.clone()),
+                artists: track.artists.clone(),
+                title: Some(track.title.clone()),
+                album: Some(data.title.clone()),
+                duration: track.duration_seconds,
+                track: track_number,
+                total_tracks,
+                video_pick: SoulseekRouting::VIDEO_NAMED,
+                ..Default::default()
+            };
+            let song = Song {
+                artist,
+                title: track.title.clone(),
+                album: data.title.clone(),
+                duration: track.duration_seconds,
+                is_local: false,
+                ..Default::default()
+            };
+            let mut song = register_discovery_row(&self.id_registry, song, track_routing);
+            song.artist_id = Some(artist_id.clone());
+            song.album_id = Some(external_id.to_string());
+            song.cover_art_url = data.cover_art_url.clone();
+            song.track = track_number;
+            song.catalog_seconds = track.duration_seconds.filter(|seconds| *seconds > 0);
+            album.songs.push(song);
+        }
+        album.song_count = Some(album.songs.len() as i32);
+        Some(album)
+    }
+
     /// An album the catalog cannot list still has the songs Octo showed under it: at least the
     /// one whose row named it. Listing those instead of nothing is what keeps a client that
     /// opens the album of the song it is playing (Tempo, #59) from finding it empty.
@@ -2097,6 +2175,13 @@ impl IMusicMetadataService for SoulseekMetadataService {
         }
         let inner = &self.inner;
         let routing = inner.lookup(external_id)?.snapshot();
+        if let Some(album_ref) = routing
+            .stream_ref
+            .as_deref()
+            .filter(|stream_ref| stream_ref.starts_with("bc:a:"))
+        {
+            return inner.bandcamp_album(external_id, album_ref, &routing).await;
+        }
 
         let placeholder = routing
             .album

@@ -796,6 +796,7 @@ fn extra_song(registry: &ExternalIdRegistry, query: &str, row: DiscoveryRow) -> 
         artists,
         album,
         duration_seconds,
+        track_number: _,
     } = row;
     let artist = artists.join(", ");
     if artist.trim().is_empty()

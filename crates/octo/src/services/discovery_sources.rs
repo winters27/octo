@@ -26,6 +26,7 @@ pub struct DiscoveryRow {
     pub artists: Vec<String>,
     pub album: Option<String>,
     pub duration_seconds: Option<i32>,
+    pub track_number: Option<i32>,
 }
 
 /// A Bandcamp album as its page describes it.
@@ -224,6 +225,11 @@ fn row_from(value: &Value, source: &'static str) -> Option<DiscoveryRow> {
         .and_then(Value::as_i64)
         .and_then(|seconds| i32::try_from(seconds).ok())
         .filter(|seconds| *seconds > 0);
+    let track_number = value
+        .get("trackNumber")
+        .and_then(Value::as_i64)
+        .and_then(|number| i32::try_from(number).ok())
+        .filter(|number| *number > 0);
     Some(DiscoveryRow {
         source,
         media_ref,
@@ -232,6 +238,7 @@ fn row_from(value: &Value, source: &'static str) -> Option<DiscoveryRow> {
         artists,
         album,
         duration_seconds,
+        track_number,
     })
 }
 

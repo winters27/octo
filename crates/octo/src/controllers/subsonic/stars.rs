@@ -820,6 +820,35 @@ fn album_to_follow(
     if !state.settings.current().subsonic.download_album_on_song_star {
         return None;
     }
+    if let Some(routing) = state
+        .external_id_registry
+        .lookup(external_id)
+        .map(|r| r.snapshot())
+    {
+        let is_soundcloud = routing.discovery_source.as_deref()
+            == Some(crate::services::discovery_sources::SOUNDCLOUD_LABEL)
+            || routing
+                .stream_ref
+                .as_deref()
+                .is_some_and(|stream_ref| stream_ref.starts_with("sc:"));
+        if is_soundcloud {
+            info!(
+                "Starred song {item_id} with DownloadAlbumOnSongStar on, but SoundCloud tracks are saved on their own; only the song is fetched"
+            );
+            return None;
+        }
+        let is_discovery = routing.discovery_source.is_some()
+            || routing
+                .stream_ref
+                .as_deref()
+                .is_some_and(|stream_ref| !stream_ref.trim().is_empty());
+        if is_discovery && routing.album.as_deref().is_none_or(is_blank) {
+            info!(
+                "Starred song {item_id} with DownloadAlbumOnSongStar on, but the discovery row names no album; only the song is fetched"
+            );
+            return None;
+        }
+    }
     let Some(album_id) = album_of_song(state, external_id) else {
         info!(
             "Starred song {item_id} with DownloadAlbumOnSongStar on, but Octo knows no album for it; only the song is fetched"
@@ -851,6 +880,8 @@ fn album_of_song(state: &AppState, external_id: &str) -> Option<String> {
         kind: RoutingKind::Album,
         artist: Some(artist),
         album: Some(album),
+        stream_ref: routing.album_stream_ref.clone(),
+        discovery_source: routing.discovery_source.clone(),
         ..Default::default()
     }))
 }
