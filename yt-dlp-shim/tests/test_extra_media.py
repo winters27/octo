@@ -108,6 +108,30 @@ def test_facts_for_extra_refs(tmp_path, monkeypatch):
     assert busy.get_json() == {"error": "busy"}
 
 
+def test_fresh_facts_for_extra_refs_say_fresh(tmp_path, monkeypatch):
+    client = app.app.test_client()
+    ref = "bc:t:aHR0cHM6Ly9saW5ndWlzdGljcy5iYW5kY2FtcC5jb20vdHJhY2svbGluZ3Vpc3RpY3MtMg"
+    monkeypatch.setattr(extra_media, "bandcamp_stream", lambda ref, refresh=False: {
+        "url": "https://p4.bcbits.com/track.mp3", "size": 1000, "seconds": 193, "ext": "mp3", "abr": 128,
+    })
+    response = client.get(f"/facts?id={ref}&fresh=1&bg=1")
+    assert response.status_code == 200
+    assert response.get_json()["fresh"] is True
+    assert response.headers["X-Octo-Fresh"] == "1"
+
+    monkeypatch.setattr(extra_media, "soundcloud_file",
+                        lambda track_id, background=True: (_ for _ in ()).throw(app.GateFull()))
+    busy = client.get("/facts?id=sc:123&fresh=1&bg=1")
+    assert busy.status_code == 503
+    assert busy.get_json() == {"error": "busy", "fresh": True}
+
+    monkeypatch.setattr(extra_media, "bandcamp_stream",
+                        lambda ref, refresh=False: (_ for _ in ()).throw(extra_media.ExtraMediaError("gone")))
+    failed = client.get(f"/facts?id={ref}&fresh=1&bg=1")
+    assert failed.status_code == 502
+    assert failed.get_json() == {"error": "no_audio_url", "fresh": True}
+
+
 def test_soundcloud_stream_serves_ranges_from_cache(tmp_path, monkeypatch):
     audio = tmp_path / "track.m4a"
     audio.write_bytes(b"0123456789")

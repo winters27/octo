@@ -569,7 +569,10 @@ class GateFull(Exception):
 
 @app.errorhandler(GateFull)
 def _gate_full(_error):
-    return jsonify(error="busy"), 503
+    body = {"error": "busy"}
+    if _in_fresh_request():
+        body["fresh"] = True
+    return jsonify(body), 503
 
 
 class VideoUnavailable(Exception):
@@ -2872,8 +2875,12 @@ def _extra_facts(video_id: str):
         abort(400, "bad media ref")
     except Exception as e:
         log.warning("extra facts %s failed: %s", video_id, e)
-        return jsonify(error="no_audio_url"), 502
+        body = {"error": "no_audio_url"}
+        if _in_fresh_request():
+            body["fresh"] = True
+        return jsonify(**body), 502
     seconds = meta.get("seconds")
+    body = {"fresh": True} if _in_fresh_request() else {}
     return jsonify(
         video_id=video_id,
         itag=None,
@@ -2884,6 +2891,7 @@ def _extra_facts(video_id: str):
         seconds_from="listed" if seconds is not None else None,
         seconds_itag=None,
         **_loudness_fields(video_id),
+        **body,
     )
 
 
