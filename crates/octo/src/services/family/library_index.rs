@@ -760,6 +760,8 @@ pub struct ScopeView {
     apart: bool,
     /// Each member's own library id and their name.
     owners: HashMap<i64, String>,
+    /// The members, for the shared libraries each of them sees.
+    members: Vec<Member>,
     members_path: String,
     index: Arc<LibraryIndex>,
 }
@@ -812,6 +814,7 @@ impl ScopeResolver {
             } else {
                 HashMap::new()
             },
+            members: if apart { self.store.members() } else { Vec::new() },
             members_path: self.index.members_path(),
             index: Arc::clone(&self.index),
         }
@@ -881,22 +884,37 @@ impl ScopeView {
     /// The member whose own library holds this song, from the index, a file Octo just placed,
     /// or the file's path. None for a shared song (or one Octo does not know yet).
     fn owner_of(&self, song_id: Option<&str>, full: Option<&str>) -> Option<String> {
-        let library = song_id
-            .and_then(|id| self.index.library_of(id))
-            .or_else(|| full.and_then(|path| self.index.placed_library_of(path)));
-        if let Some(owner) = library.and_then(|id| self.owners.get(&id)) {
+        if let Some(owner) = self.library_of(song_id, full).and_then(|id| self.owners.get(&id)) {
             return Some(owner.clone());
         }
         full.and_then(|path| path_owner_under(&self.members_path, path))
     }
 
-    /// Whether a song (by id, path, or both) is in `scope`.
+    /// The library this song is in, from the index or a file Octo just placed.
+    fn library_of(&self, song_id: Option<&str>, full: Option<&str>) -> Option<i64> {
+        song_id
+            .and_then(|id| self.index.library_of(id))
+            .or_else(|| full.and_then(|path| self.index.placed_library_of(path)))
+    }
+
+    /// Whether `viewer` sees the shared library `library`. Anyone who is not a member (the
+    /// owner) sees every one.
+    fn sees_shared(&self, viewer: &str, library: Option<i64>) -> bool {
+        self.members
+            .iter()
+            .find(|member| eq_ignore_case(&member.username, viewer))
+            .is_none_or(|member| self.index.member_sees(member, library))
+    }
+
+    /// Whether a song (by id, path, or both) is in `scope`. A shared song is in a member's only
+    /// when they see the shared library it is in.
     pub fn allows(&self, scope: &LibraryScope, song_id: Option<&str>, full: Option<&str>) -> bool {
         if !self.apart {
             return true;
         }
         match (self.owner_of(song_id, full), scope) {
-            (None, _) => true,
+            (None, LibraryScope::Shared) => true,
+            (None, LibraryScope::Viewer(viewer)) => self.sees_shared(viewer, self.library_of(song_id, full)),
             (Some(_), LibraryScope::Shared) => false,
             (Some(owner), LibraryScope::Viewer(viewer)) => {
                 !owner.is_empty() && eq_ignore_case(&owner, viewer)
@@ -910,7 +928,8 @@ impl ScopeView {
             return true;
         }
         match (self.owners.get(&library_id), scope) {
-            (None, _) => true,
+            (None, LibraryScope::Shared) => true,
+            (None, LibraryScope::Viewer(viewer)) => self.sees_shared(viewer, Some(library_id)),
             (Some(_), LibraryScope::Shared) => false,
             (Some(owner), LibraryScope::Viewer(viewer)) => eq_ignore_case(owner, viewer),
         }
@@ -1313,6 +1332,45 @@ mod tests {
         assert!(scope.allows_library(&alex, 3));
         assert!(scope.allows_library(&LibraryScope::Shared, 1));
         assert_eq!(scope.personal_library_ids(), vec![3, 4]);
+    }
+
+    /// A member's heart on a song of a shared library they cannot see must not count it as theirs:
+    /// it would be favorited where they never find it.
+    #[tokio::test]
+    async fn a_shared_song_is_in_a_members_scope_only_when_they_see_its_library() {
+        let server = navidrome().await;
+        mount_songs(
+            &server,
+            json!([
+                song("one", 1, "/music", "A/B/1.flac", "", 1),
+                song("two", 2, "/more", "A/B/2.flac", "", 1),
+                song("alex1", 3, "/members/alex", "A/B/3.flac", "", 1),
+            ]),
+        )
+        .await;
+        let (index, settings) = index_for(&server.uri());
+        index.refresh().await.expect("read");
+        let store = Arc::new(FamilyStore::in_memory());
+        let mut alex = member("alex", 3);
+        alex.shared_libraries = SharedLibraries::Ids(vec![2]);
+        store.upsert_member(alex);
+        store.upsert_member(member("sam", 4));
+        turn_family(&settings, true);
+        let scope = ScopeResolver::new(settings, store, index);
+
+        let alex = LibraryScope::Viewer("Alex".into());
+        assert!(!scope.allows(&alex, Some("one"), None));
+        assert!(scope.allows(&alex, Some("two"), None));
+        assert!(scope.allows(&alex, Some("alex1"), None));
+        assert!(!scope.allows_library(&alex, 1));
+        assert!(scope.allows_library(&alex, 2));
+        // Someone who sees every shared library, the owner, and library-wide work are as before.
+        for viewer in ["sam", "winters"] {
+            let viewer = LibraryScope::Viewer(viewer.into());
+            assert!(scope.allows(&viewer, Some("one"), None));
+            assert!(!scope.allows(&viewer, Some("alex1"), None));
+        }
+        assert!(scope.allows(&LibraryScope::Shared, Some("one"), None));
     }
 
     #[tokio::test]
