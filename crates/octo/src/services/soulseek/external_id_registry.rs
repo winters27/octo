@@ -618,10 +618,19 @@ impl ExternalIdRegistry {
         let live = self.live_keys();
         // Read the earlier routing under its own lock, then let it go before taking the
         // new one's, so two registrations never hold both.
-        let (prev_album_id, (seconds, source), prev_isrc, prev_artist_id, prev_explicit, prev_album) = {
+        let (
+            prev_album_id,
+            prev_album_external_id,
+            (seconds, source),
+            prev_isrc,
+            prev_artist_id,
+            prev_explicit,
+            prev_album,
+        ) = {
             let p = previous.lock();
             (
                 p.external_album_id.clone(),
+                p.album_external_id.clone(),
                 SongLength::shown(&p),
                 p.isrc.clone(),
                 p.external_artist_id.clone(),
@@ -629,11 +638,28 @@ impl ExternalIdRegistry {
                 p.album.clone(),
             )
         };
-        let (prev_video, prev_stream, prev_refused, prev_pick, prev_contexts, prev_heard, prev_plays) = {
+        let (
+            prev_video,
+            prev_stream,
+            prev_stream_ref,
+            prev_album_stream_ref,
+            prev_discovery_source,
+            prev_refused,
+            prev_pick,
+            prev_contexts,
+            prev_heard,
+            prev_plays,
+        ) = {
             let p = previous.lock();
             (
                 p.you_tube_id.clone().filter(|v| !v.is_empty()),
                 p.stream_facts(),
+                p.stream_ref
+                    .clone()
+                    .filter(|r| !r.trim().is_empty())
+                    .map(|r| r.trim().to_string()),
+                p.album_stream_ref.clone().filter(|r| !r.trim().is_empty()),
+                p.discovery_source.clone().filter(|s| !s.trim().is_empty()),
                 p.refused_videos.clone(),
                 p.video_pick,
                 p.contexts.clone(),
@@ -645,9 +671,17 @@ impl ExternalIdRegistry {
             let p = previous.lock();
             (p.clone(), p.pending.clone(), p.song_row_video)
         };
+        let prev_artwork_url = previous.lock().artwork_url.clone();
+        let prev_artist_ref = previous.lock().artist_ref.clone();
         let prev_proven = previous.lock().proven.clone();
         let prev_artists = previous.lock().artists.clone();
         let mut r = routing.lock();
+        if r.artwork_url.is_none() {
+            r.artwork_url = prev_artwork_url;
+        }
+        if r.artist_ref.is_none() {
+            r.artist_ref = prev_artist_ref;
+        }
         // A song row mints an album routing with no Deezer id (`convert_song_to_json`), and
         // it hashes to the same id as the one an album search already resolved. Registering
         // it must not erase that id. Best-effort only: this is an optimization, and losing
@@ -699,6 +733,21 @@ impl ExternalIdRegistry {
         {
             r.album = prev_album;
         }
+        if r.album_stream_ref
+            .as_deref()
+            .is_none_or(|album_ref| album_ref.trim().is_empty())
+        {
+            r.album_stream_ref = prev_album_stream_ref;
+        }
+        if r.album_external_id.is_none() {
+            r.album_external_id = prev_album_external_id;
+        }
+        if r.discovery_source
+            .as_deref()
+            .is_none_or(|source| source.trim().is_empty())
+        {
+            r.discovery_source = prev_discovery_source;
+        }
         // And the videos found to be another song: a fresh mint must not take one again.
         if !prev_refused.is_empty() {
             r.keep_refused_videos(&prev_refused);
@@ -706,6 +755,18 @@ impl ExternalIdRegistry {
         // And the catalog's length for this track (a stronger source replaces a weaker one), the
         // mark that no copy could be proven, and the latest served-value stamp.
         r.take_learned(&prev_learned);
+        // A pinned discovery row's media reference is not a YouTube video, so its stream facts
+        // and wait state ride on the matching stream_ref instead.
+        if r.has_stream_ref() && r.stream_ref.as_deref().map(str::trim) == prev_stream_ref.as_deref() {
+            r.merge_stream_facts(&prev_stream);
+            if r.pending.is_none() {
+                r.pending = prev_pending.clone();
+            }
+            if r.video_pick == 0 {
+                r.video_pick = prev_pick;
+            }
+            r.song_row_video |= prev_song_row;
+        }
         // And the video a play or a lookup pinned, with what is known of its stream (its length
         // too) and the video the recheck found better: a search mints the song again with no
         // video, and what a client was told has to stay what the video that plays is. Facts
@@ -788,11 +849,40 @@ impl ExternalIdRegistry {
         {
             k.album = n.album.clone();
         }
+        if k.album_stream_ref
+            .as_deref()
+            .is_none_or(|album_ref| album_ref.trim().is_empty())
+        {
+            k.album_stream_ref = n.album_stream_ref.clone();
+        }
+        if k.album_external_id.is_none() {
+            k.album_external_id = n.album_external_id.clone();
+        }
+        if k.discovery_source
+            .as_deref()
+            .is_none_or(|source| source.trim().is_empty())
+        {
+            k.discovery_source = n.discovery_source.clone();
+        }
+        if k.has_stream_ref()
+            && k.stream_ref.as_deref().map(str::trim) == n.stream_ref.as_deref().map(str::trim)
+        {
+            k.fill_stream_facts(&n.stream_facts());
+            if k.video_pick == 0 {
+                k.video_pick = n.video_pick;
+            }
+        }
         if k.isrc.is_none() {
             k.isrc = n.isrc.clone();
         }
         if k.artists.is_empty() {
             k.artists = n.artists.clone();
+        }
+        if k.artwork_url.is_none() {
+            k.artwork_url = n.artwork_url.clone();
+        }
+        if k.artist_ref.is_none() {
+            k.artist_ref = n.artist_ref.clone();
         }
         if k.external_artist_id.is_none() {
             k.external_artist_id = n.external_artist_id.clone();
@@ -1881,7 +1971,7 @@ impl ExternalIdRegistry {
         };
         {
             let mut r = routing.lock();
-            if r.kind != RoutingKind::Song || r.you_tube_id.as_deref() != Some(video) {
+            if r.kind != RoutingKind::Song || r.pinned_stream() != Some(video) {
                 return false;
             }
             let before = r.stream_facts();
@@ -1906,7 +1996,7 @@ impl ExternalIdRegistry {
         }
         let routing = self.peek(short_id)?;
         let r = routing.lock();
-        if r.kind != RoutingKind::Song || !r.has_you_tube() {
+        if r.kind != RoutingKind::Song || r.pinned_stream().is_none() {
             return None;
         }
         Some(r.stream_facts()).filter(|facts| !facts.is_empty())
@@ -2476,7 +2566,7 @@ impl ExternalIdRegistry {
             return None;
         }
         let next = self.next_video(&r);
-        let pinned = r.you_tube_id.clone().filter(|v| !v.is_empty());
+        let pinned = r.pinned_stream().map(str::to_string);
         let video = next.as_ref().map(|next| next.video.clone());
         let seconds = next.as_ref().and_then(|next| next.seconds);
         let from = next.as_ref().map(|next| next.from);
@@ -2528,7 +2618,7 @@ impl ExternalIdRegistry {
     /// binding of it, a heard record of it, or the waiting video's listed length.
     pub(crate) fn seconds_on(r: &SoulseekRouting, video: &str) -> Option<i32> {
         let positive = |seconds: Option<i32>| seconds.filter(|s| *s > 0);
-        if r.you_tube_id.as_deref() == Some(video)
+        if r.pinned_stream() == Some(video)
             && let Some(seconds) = positive(r.stream_seconds)
         {
             return Some(seconds);
@@ -2755,9 +2845,13 @@ impl ExternalIdRegistry {
         /// `ExplicitStatus.CleanWord`: the version a clean edit carries.
         const CLEAN_WORD: &str = "clean";
         let text = |s: &Option<String>| s.clone().unwrap_or_default();
+        let stream_ref = r.stream_ref.as_deref().map(str::trim).unwrap_or_default();
         let seed = match r.kind {
+            RoutingKind::Album if !stream_ref.is_empty() => format!("k:album|sr:{stream_ref}"),
             RoutingKind::Album => format!("k:album|a:{}|al:{}", text(&r.artist), text(&r.album)),
+            RoutingKind::Artist if !stream_ref.is_empty() => format!("k:artist|sr:{stream_ref}"),
             RoutingKind::Artist => format!("k:artist|a:{}", text(&r.artist)),
+            RoutingKind::Song if !stream_ref.is_empty() => format!("k:song|sr:{stream_ref}"),
             RoutingKind::Song => format!(
                 "k:song|yt:{}|a:{}|t:{}|d:{}",
                 text(&r.you_tube_id),

@@ -13,6 +13,7 @@ use tokio::io::AsyncWriteExt;
 use super::soulseek_gate::remux_audio_with_pass;
 use super::*;
 use crate::services::common::acquisition_tracker::AcquisitionTracker;
+use crate::services::discovery_sources::{is_extra_media_ref, media_file_token};
 use crate::services::gate::library_read::open_tags;
 use crate::services::gate::{GatedFsError, OsErrno, PassSet, RootFileError, RootMatch, UNROOTED, gated_fs};
 use crate::services::prefetch::preview_copies::{PreviewSource, WholePreview, write_whole_counted};
@@ -386,7 +387,10 @@ pub(crate) async fn fetch_streams_with_pass(
             );
             continue;
         }
-        let part = combine(folder, &format!("{video_id}-{}.stream", new_guid()));
+        let part = combine(
+            folder,
+            &format!("{}-{}.stream", media_file_token(video_id), new_guid()),
+        );
         let Some((_, content_type)) =
             write_whole_with_pass(whole, Path::new(&part), stall, passes, on_bytes).await?
         else {
@@ -524,38 +528,46 @@ impl SoulseekDownloadService {
         on_bytes: &mut (dyn FnMut(u64, u64) + Send),
         on_fraction: &mut (dyn FnMut(f64) + Send),
     ) -> Result<Option<String>, GatedFsError> {
-        match fetch_with_pass(
-            self.youtube.as_ref(),
-            video_id,
-            format,
-            incoming,
-            FETCH_STALL,
-            passes,
-            on_bytes,
-        )
-        .await?
-        {
-            YouTubeAudio::Saved(path) => Ok(Some(path)),
-            YouTubeAudio::Gone => Ok(None),
-            YouTubeAudio::NotNow => {
-                create_dir_all_with_pass(passes, incoming)?;
-                // The fresh fetch may have counted bytes before it failed; the shim's own
-                // download starts over, so the ring starts over with it.
-                on_fraction(0.0);
-                let dest_without_ext = combine(incoming, &format!("{video_id}-{}", new_guid()));
-                Ok(self
-                    .youtube
-                    .download(
-                        video_id,
-                        &dest_without_ext,
-                        format.shim_name(),
-                        routing.artist.as_deref(),
-                        routing.title.as_deref(),
-                        on_fraction,
-                    )
-                    .await)
+        if !is_extra_media_ref(video_id) {
+            match fetch_with_pass(
+                self.youtube.as_ref(),
+                video_id,
+                format,
+                incoming,
+                FETCH_STALL,
+                passes,
+                on_bytes,
+            )
+            .await?
+            {
+                YouTubeAudio::Saved(path) => return Ok(Some(path)),
+                YouTubeAudio::Gone => return Ok(None),
+                YouTubeAudio::NotNow => {
+                    create_dir_all_with_pass(passes, incoming)?;
+                    // The fresh fetch may have counted bytes before it failed; the shim's own
+                    // download starts over, so the ring starts over with it.
+                    on_fraction(0.0);
+                }
             }
+        } else {
+            create_dir_all_with_pass(passes, incoming)?;
+            on_fraction(0.0);
         }
+        let dest_without_ext = combine(
+            incoming,
+            &format!("{}-{}", media_file_token(video_id), new_guid()),
+        );
+        Ok(self
+            .youtube
+            .download(
+                video_id,
+                &dest_without_ext,
+                format.shim_name(),
+                routing.artist.as_deref(),
+                routing.title.as_deref(),
+                on_fraction,
+            )
+            .await)
     }
 }
 
@@ -568,7 +580,10 @@ pub(crate) async fn encode_mp3_with_pass(
     passes: Option<&PassSet>,
 ) -> Result<Option<String>, GatedFsError> {
     create_dir_all_with_pass(passes, folder)?;
-    let out = combine(folder, &format!("{video_id}-{}.mp3", new_guid()));
+    let out = combine(
+        folder,
+        &format!("{}-{}.mp3", media_file_token(video_id), new_guid()),
+    );
     let run = tokio::time::timeout(
         std::time::Duration::from_secs(180),
         tokio::process::Command::new("ffmpeg")

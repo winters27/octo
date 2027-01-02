@@ -926,7 +926,7 @@ fn pinned_video(state: &AppState, external_id: &str) -> Option<String> {
     state
         .external_id_registry
         .resolve_song(external_id, false)
-        .and_then(|routing| routing.snapshot().you_tube_id)
+        .and_then(|routing| routing.snapshot().pinned_stream().map(str::to_string))
         .filter(|video| !video.trim().is_empty())
 }
 

@@ -154,6 +154,9 @@ impl VideoPicker {
         lane: Lane,
         skip: &[String],
     ) -> VideoPick {
+        if routing.lock().has_stream_ref() {
+            return VideoPick::None;
+        }
         let mut skip: Vec<String> = skip.to_vec();
         for _ in 0..2 {
             let r = routing.snapshot();
@@ -329,6 +332,9 @@ impl VideoPicker {
     /// answer.
     pub async fn pick_for_imitation(&self, id: &str, routing: &SharedRouting, skip: &[String]) -> VideoPick {
         let r = routing.snapshot();
+        if r.has_stream_ref() {
+            return VideoPick::None;
+        }
         // The song's takes, read from the copy with no routing locked.
         let takes = if self.registry.pin_guarded(&r) {
             Takes::default()
@@ -396,6 +402,9 @@ impl VideoPicker {
     /// nothing and answers [`VideoPick::None`] (a marked pin is queued for the recheck).
     pub async fn warm_pick(&self, id: &str, routing: &SharedRouting, lane: Lane) -> VideoPick {
         let r = routing.snapshot();
+        if r.has_stream_ref() {
+            return VideoPick::None;
+        }
         // The song's takes, read from the copy with no routing locked.
         let takes = if self.registry.pin_guarded(&r) {
             Takes::default()

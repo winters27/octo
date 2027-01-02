@@ -41,6 +41,7 @@ use tokio::io::AsyncWriteExt;
 use tracing::{debug, info};
 
 use crate::services::common::soulseek_hold_store::{HeldAcquisition, Holder, SoulseekHoldStore};
+use crate::services::discovery_sources::is_extra_media_ref;
 use crate::services::fingerprint::music_brainz_client::{Lane, Linked, MusicBrainzClient};
 use crate::services::metadata::deezer_metadata_service::{DeezerAsked, DeezerMetadataService, DeezerTrack};
 use crate::services::prefetch::heard_samples::{
@@ -1163,6 +1164,9 @@ impl CatalogClip {
                 None => return Settled::open(ClipReading::Unclear),
             },
         };
+        if is_extra_media_ref(&id) {
+            return Settled::last(ClipReading::ThisSong);
+        }
         let artist = routing.artist.clone().unwrap_or_default();
         let names = clip_check::artist_names(&artist, &r.artist_names);
         let facts = match self.youtube.facts_fresh(&id).await {

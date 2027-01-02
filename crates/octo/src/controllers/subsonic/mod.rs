@@ -57,6 +57,10 @@ mod connect_tests;
 #[cfg(test)]
 mod cover_cache_tests;
 #[cfg(test)]
+mod discovery_search_tests;
+#[cfg(test)]
+mod discovery_stream_tests;
+#[cfg(test)]
 mod extensions_tests;
 #[cfg(test)]
 mod family_lists_tests;

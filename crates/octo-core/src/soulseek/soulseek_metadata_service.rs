@@ -97,6 +97,20 @@ pub struct ProvenIds {
 pub struct SoulseekRouting {
     pub kind: RoutingKind,
     pub you_tube_id: Option<String>,
+    /// Opaque shim media reference for a discovery row outside YouTube (`sc:<id>`,
+    /// `bc:t:<base64url>`). None for YouTube rows, which use `you_tube_id`.
+    pub stream_ref: Option<String>,
+    /// The album page reference for a Bandcamp discovery row, so its album can be followed.
+    pub album_stream_ref: Option<String>,
+    /// The album routing id shown beside a discovery row, when it has an album route or a
+    /// placeholder of its own. Not part of the id; keeps getSong on the album id its row showed.
+    pub album_external_id: Option<String>,
+    /// The discovery source label a row came from (`SoundCloud`, `Bandcamp`, YouTube Music).
+    pub discovery_source: Option<String>,
+    /// Source artwork URL for a discovery song, album or artist.
+    pub artwork_url: Option<String>,
+    /// Primary source artist reference for a discovery song or album.
+    pub artist_ref: Option<String>,
     pub artist: Option<String>,
     /// The names `artist` joins, when the source that minted a song listed its artists apart.
     /// Served as one artist entry each; not part of the id, which stays the joined name's.
@@ -409,6 +423,26 @@ impl SoulseekRouting {
         self.you_tube_id.as_deref().is_some_and(|id| !id.is_empty())
     }
 
+    /// Whether the routing carries a non-YouTube media reference of its own.
+    pub fn has_stream_ref(&self) -> bool {
+        self.stream_ref.as_deref().is_some_and(|id| !id.trim().is_empty())
+    }
+
+    /// The media reference playback and the shim use: the SoundCloud or Bandcamp ref when
+    /// present, else the YouTube video id.
+    pub fn pinned_stream(&self) -> Option<&str> {
+        self.stream_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                self.you_tube_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+            })
+    }
+
     /// What is known of the pinned video's stream. A stored gain makes its loudness known.
     pub fn stream_facts(&self) -> StreamFacts {
         StreamFacts {
@@ -682,6 +716,10 @@ impl<'de> Deserialize<'de> for SoulseekRouting {
 impl Serialize for SoulseekRouting {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let stream_fields = [
+            self.stream_ref.is_some(),
+            self.album_stream_ref.is_some(),
+            self.album_external_id.is_some(),
+            self.discovery_source.is_some(),
             self.stream_size.is_some(),
             self.stream_size_confirmed,
             self.replaces_library_file,
@@ -705,6 +743,8 @@ impl Serialize for SoulseekRouting {
             self.not_provable,
             self.song_row_video,
             !self.artists.is_empty(),
+            self.artwork_url.is_some(),
+            self.artist_ref.is_some(),
         ]
         .into_iter()
         .filter(|known| *known)
@@ -714,6 +754,24 @@ impl Serialize for SoulseekRouting {
             serializer.serialize_struct("SoulseekRouting", 18 + stream_fields + usize::from(from_file))?;
         s.serialize_field("Kind", &self.kind)?;
         s.serialize_field("YouTubeId", &self.you_tube_id)?;
+        if let Some(stream_ref) = &self.stream_ref {
+            s.serialize_field("StreamRef", stream_ref)?;
+        }
+        if let Some(album_stream_ref) = &self.album_stream_ref {
+            s.serialize_field("AlbumStreamRef", album_stream_ref)?;
+        }
+        if let Some(album_external_id) = &self.album_external_id {
+            s.serialize_field("AlbumExternalId", album_external_id)?;
+        }
+        if let Some(discovery_source) = &self.discovery_source {
+            s.serialize_field("DiscoverySource", discovery_source)?;
+        }
+        if let Some(artwork_url) = &self.artwork_url {
+            s.serialize_field("ArtworkUrl", artwork_url)?;
+        }
+        if let Some(artist_ref) = &self.artist_ref {
+            s.serialize_field("ArtistRef", artist_ref)?;
+        }
         s.serialize_field("Artist", &self.artist)?;
         s.serialize_field("Title", &self.title)?;
         s.serialize_field("Album", &self.album)?;
@@ -1324,6 +1382,39 @@ mod tests {
         );
         let back: SoulseekRouting = serde_json::from_str(&json).expect("reads back");
         assert_eq!(back, routing);
+    }
+
+    #[test]
+    fn stream_ref_fields_are_optional_and_pinned_stream_prefers_them() {
+        let youtube = SoulseekRouting {
+            you_tube_id: Some("dQw4w9WgXcQ".into()),
+            ..Default::default()
+        };
+        assert_eq!(youtube.pinned_stream(), Some("dQw4w9WgXcQ"));
+        let youtube_json = crate::json::to_string(&youtube);
+        assert!(!youtube_json.contains("StreamRef"), "{youtube_json}");
+        assert!(!youtube_json.contains("AlbumStreamRef"), "{youtube_json}");
+        assert!(!youtube_json.contains("DiscoverySource"), "{youtube_json}");
+
+        let extra = SoulseekRouting {
+            stream_ref: Some("sc:123".into()),
+            album_stream_ref: Some("bc:a:abc".into()),
+            discovery_source: Some("SoundCloud".into()),
+            ..Default::default()
+        };
+        assert_eq!(extra.pinned_stream(), Some("sc:123"));
+        let extra_json = crate::json::to_string(&extra);
+        assert!(extra_json.contains(r#""StreamRef":"sc:123""#), "{extra_json}");
+        assert!(
+            extra_json.contains(r#""AlbumStreamRef":"bc:a:abc""#),
+            "{extra_json}"
+        );
+        assert!(
+            extra_json.contains(r#""DiscoverySource":"SoundCloud""#),
+            "{extra_json}"
+        );
+        let back: SoulseekRouting = serde_json::from_str(&extra_json).expect("reads back");
+        assert_eq!(back, extra);
     }
 }
 

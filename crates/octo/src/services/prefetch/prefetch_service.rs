@@ -712,6 +712,9 @@ impl PrefetchService {
             && let Some(routing) = names.peek(external_id)
         {
             let routing = routing.snapshot();
+            if routing.has_stream_ref() {
+                return false;
+            }
             if names.pin_guarded(&routing)
                 && let Some(video) = names.song_video(&routing)
                 && self.parts.store.drop_misjudged(provider, external_id, &video)

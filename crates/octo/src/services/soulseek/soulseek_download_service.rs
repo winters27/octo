@@ -1117,8 +1117,10 @@ impl SoulseekDownloadService {
             // While a person's choice of the song's version stands, the download takes the video
             // its own gates heard (another person's heart keeps what that person heard), then the
             // chosen video, and never a searched or another pinned video.
-            let (chosen, chosen_imported): (Option<Vec<String>>, bool) = {
-                let snapshot = routing.snapshot();
+            let snapshot = routing.snapshot();
+            let (chosen, chosen_imported): (Option<Vec<String>>, bool) = if snapshot.has_stream_ref() {
+                (None, false)
+            } else {
                 let imported = matches!(self.id_registry.pick_for(&snapshot), PickState::Imported);
                 let chosen = self.id_registry.pin_guarded(&snapshot).then(|| {
                     let heard = download
@@ -1173,7 +1175,8 @@ impl SoulseekDownloadService {
                 .collect();
             // The song's takes, read from the copy with no routing locked (none while a choice holds
             // the song). With marks on them a video a gate heard goes first, then a pin no take marks.
-            let takes = if yt.chosen.is_none() {
+            let pinned_discovery = r.has_stream_ref();
+            let takes = if yt.chosen.is_none() && !pinned_discovery {
                 self.id_registry.takes_for(&r)
             } else {
                 TakeMarks::default()
@@ -1183,22 +1186,22 @@ impl SoulseekDownloadService {
                     .iter()
                     .find(|v| !skip.contains(v) && !self.denied_for_gates(download, YOUTUBE_PEER, v))
                     .cloned(),
-                None if !takes.is_empty() => first_with_takes(
+                None if !pinned_discovery && !takes.is_empty() => first_with_takes(
                     &heard_videos(download),
-                    r.you_tube_id.as_deref(),
+                    r.pinned_stream(),
                     &takes,
                     &skip,
                     |video| self.denied_for_gates(download, YOUTUBE_PEER, video),
                 ),
                 None => r
-                    .you_tube_id
-                    .clone()
+                    .pinned_stream()
+                    .map(str::to_string)
                     .filter(|v| !v.is_empty() && !skip.contains(v)),
             };
             // What is known of a video looked up here; a pinned one is known by its id alone.
             let mut picked: Option<PreviewFacts> = None;
-            if video_id.is_none() && yt.chosen.is_none() {
-                let pinned = r.you_tube_id.clone().filter(|v| !v.is_empty());
+            if video_id.is_none() && yt.chosen.is_none() && !pinned_discovery {
+                let pinned = r.pinned_stream().map(str::to_string);
                 let pin = if pinned.as_deref().is_some_and(|v| takes.marks(v)) {
                     Pin::Fill
                 } else if pinned.as_ref().is_some_and(|v| skip.contains(v)) {
@@ -1354,10 +1357,12 @@ impl SoulseekDownloadService {
             let takes = self.verification.takes_for_routing(&r);
             if gated(download) {
                 let length_known = r.duration.is_some_and(|s| s > 0);
-                match self
+                download.pinned_source = r.has_stream_ref();
+                let judged = self
                     .judge_file(base, &r, download, &path, None, length_known)
-                    .await
-                {
+                    .await;
+                download.pinned_source = false;
+                match judged {
                     FileJudged::Keep(verdict) => {
                         verdict.apply_tags_to(&mut download.song);
                         download.song.verification = Some(Box::new(verdict));
@@ -1404,10 +1409,12 @@ impl SoulseekDownloadService {
                             && names_another_recording(&verdict, &artist, &title, r.duration, &takes)
                         {
                             // Another recording altogether: refused for the song, as for any download.
-                            routing.lock().refuse_video(&video_id);
-                            self.id_registry.mark_changed_routing(routing);
-                            self.id_registry.refuse_video(&track_key, &video_id);
-                            self.id_registry.refuse_song_video(&artist, &title, &video_id);
+                            if !pinned_discovery {
+                                routing.lock().refuse_video(&video_id);
+                                self.id_registry.mark_changed_routing(routing);
+                                self.id_registry.refuse_video(&track_key, &video_id);
+                                self.id_registry.refuse_song_video(&artist, &title, &video_id);
+                            }
                         } else {
                             self.deny_for_gates(download, &refused, YOUTUBE_PEER, &video_id, &reason);
                         }
@@ -1569,10 +1576,12 @@ impl SoulseekDownloadService {
                     }
                     KeylessStep::Refuse { reason, verdict: _ } => {
                         let _ = remove_file_with_pass(download.passes.as_ref(), &path);
-                        routing.lock().refuse_video(&video_id);
-                        self.id_registry.mark_changed_routing(routing);
-                        self.id_registry.refuse_video(&track_key, &video_id);
-                        self.id_registry.refuse_song_video(&artist, &title, &video_id);
+                        if !pinned_discovery {
+                            routing.lock().refuse_video(&video_id);
+                            self.id_registry.mark_changed_routing(routing);
+                            self.id_registry.refuse_video(&track_key, &video_id);
+                            self.id_registry.refuse_song_video(&artist, &title, &video_id);
+                        }
                         let gates_r: Vec<HeardRecording> = soulseek_gate::shipped_gates(download)
                             .into_iter()
                             .map(|gate| gate.r.clone().unwrap_or_default())
@@ -1632,10 +1641,12 @@ impl SoulseekDownloadService {
                         verdict.heard(),
                     );
                     let _ = remove_file_with_pass(download.passes.as_ref(), &path);
-                    routing.lock().refuse_video(&video_id);
-                    self.id_registry.mark_changed_routing(routing);
-                    self.id_registry.refuse_video(&track_key, &video_id);
-                    self.id_registry.refuse_song_video(&artist, &title, &video_id);
+                    if !pinned_discovery {
+                        routing.lock().refuse_video(&video_id);
+                        self.id_registry.mark_changed_routing(routing);
+                        self.id_registry.refuse_video(&track_key, &video_id);
+                        self.id_registry.refuse_song_video(&artist, &title, &video_id);
+                    }
                     yt.last_refusal = Some(format!(
                         "AcoustID identified YouTube's video for '{artist} - {title}' as {}",
                         verdict.describe()
@@ -1702,9 +1713,13 @@ impl SoulseekDownloadService {
             };
             return Err(file_not_found(msg.to_string()));
         }
-        Err(file_not_found(yt.last_refusal.unwrap_or_else(|| {
-            format!("No YouTube match for '{artist} - {title}'")
-        })))
+        let pinned_discovery = routing.lock().has_stream_ref();
+        Err(file_not_found(if pinned_discovery {
+            format!("No playable source found for '{artist} - {title}'")
+        } else {
+            yt.last_refusal
+                .unwrap_or_else(|| format!("No YouTube match for '{artist} - {title}'"))
+        }))
     }
 
     // =========================================================================
@@ -1731,6 +1746,10 @@ impl SoulseekDownloadService {
         identity: &AskedIdentity,
     ) -> PreviewSays {
         let (artist, title) = names(routing);
+        if routing.has_stream_ref() {
+            info!("no preview check for '{artist} - {title}': its pinned source is not YouTube");
+            return PreviewSays::Keep(verdict);
+        }
         // The video the song plays for new work: a person's choice when one stands. A video the
         // song's takes mark is never the reference (none for a song a choice guards).
         let video = self.id_registry.song_video(routing);
@@ -2343,6 +2362,9 @@ impl SoulseekDownloadService {
     }
 
     fn refuse_youtube_video(&self, track_key: &str, routing: &SoulseekRouting, video_id: &str) {
+        if routing.has_stream_ref() {
+            return;
+        }
         let (artist, title) = names(routing);
         if let Some(shared) = self.id_registry.peek_song(track_key) {
             shared.lock().refuse_video(video_id);
@@ -3857,10 +3879,17 @@ impl SoulseekDownloadService {
                     },
                 }
             }
-            match self
+            download.pinned_source = routing.has_stream_ref()
+                && origins.iter().any(|origin| {
+                    origin.path == file
+                        && origin.source == "youtube"
+                        && origin.candidate.as_deref() == routing.stream_ref.as_deref()
+                });
+            let judged = self
                 .judge_file(base, routing, download, &file, None, length_known)
-                .await
-            {
+                .await;
+            download.pinned_source = false;
+            match judged {
                 FileJudged::Keep(verdict) => {
                     info!("Resumed with its held file: {file}");
                     if let Some(origin) = origins.iter().find(|origin| origin.path == file) {
@@ -4127,6 +4156,9 @@ impl SoulseekDownloadService {
     /// [`Pin::Adopt`]): a video pinned meanwhile is adopted and is what plays. A video refused for
     /// the song is never taken.
     async fn pick_video(&self, external_id: &str, routing: &SharedRouting) -> Option<String> {
+        if routing.lock().has_stream_ref() {
+            return None;
+        }
         // The play's own pick, registered so a settle of this song joins it; a settle's pick
         // running meanwhile meets this one in the adopting write. Keyed by the id the song is
         // registered under, as settle keys its own.
@@ -4182,7 +4214,7 @@ impl SoulseekDownloadService {
     ) -> Option<(String, ShimStream)> {
         const MAX_DEAD_FALLBACKS: usize = 2;
 
-        if !can_fallback {
+        if !can_fallback || routing.lock().has_stream_ref() {
             return None;
         }
         let mut tried = vec![video.to_string()];
@@ -4252,7 +4284,14 @@ impl SoulseekDownloadService {
         );
         // A listed length (the shim named no stream length) stays a listed one, with no format.
         let streamed = opened.seconds_from == Some(SecondsFrom::Stream);
-        if size.is_some() || opened.seconds.is_some() {
+        let (ext, bit_rate) = if r.has_stream_ref() && opened.content_type.starts_with("audio/mpeg") {
+            (Some("mp3".to_string()), Some(128))
+        } else if r.has_stream_ref() && opened.content_type.starts_with("audio/mp4") {
+            (Some("m4a".to_string()), Some(160))
+        } else {
+            (None, None)
+        };
+        if size.is_some() || opened.seconds.is_some() || ext.is_some() {
             self.id_registry.remember_stream(
                 external_id,
                 &video_id,
@@ -4265,6 +4304,8 @@ impl SoulseekDownloadService {
                         .itag
                         .clone()
                         .filter(|_| streamed && opened.seconds.is_some()),
+                    ext,
+                    bit_rate,
                     ..Default::default()
                 },
             );
@@ -4299,8 +4340,7 @@ impl SoulseekDownloadService {
         // The format is the pinned video's, when the song is pinned to the video that played.
         let itag = {
             let now = routing.snapshot();
-            now.you_tube_id
-                .as_deref()
+            now.pinned_stream()
                 .filter(|pinned| *pinned == video_id)
                 .and(now.stream_itag.as_deref())
                 .and_then(|itag| itag.trim().parse::<u32>().ok())
@@ -4521,7 +4561,7 @@ impl DownloadBackend for SoulseekDownloadService {
         // and by a song with no video yet; a video the current ranking prefers only at a play's
         // start from the first byte. A play already bound keeps its video either way, so no player
         // is ever given bytes of two videos.
-        let unpinned = !routing.lock().has_you_tube();
+        let unpinned = routing.lock().pinned_stream().is_none();
         let left = self.picker().apply_start(
             &routing,
             switches || decision == PlayStart::Peek || unpinned,
@@ -4542,8 +4582,8 @@ impl DownloadBackend for SoulseekDownloadService {
         let video_id = match &held {
             Some(bound) => Some(bound.video.clone()),
             None => match r
-                .you_tube_id
-                .clone()
+                .pinned_stream()
+                .map(str::to_string)
                 .filter(|v| !v.is_empty() && !r.refuses_video(v))
             {
                 Some(video) => Some(video),
@@ -4641,6 +4681,12 @@ impl DownloadBackend for SoulseekDownloadService {
         use crate::services::common::heart_acquisition_coordinator::HeartGates;
         self.verification.heart_ready()
             && HeartGates::owned_passes(self.verification.as_ref(), path, gate).await
+    }
+
+    fn owns_pinned_track(&self, _provider: &str, external_id: &str) -> bool {
+        self.id_registry
+            .peek_song(external_id)
+            .is_some_and(|routing| routing.lock().has_stream_ref())
     }
 
     async fn judge_landed(
@@ -6959,6 +7005,7 @@ mod card13_candidate_tests {
             replacing_path,
             fetched_from: None,
             fetched_video: None,
+            pinned_source: false,
             muted: false,
             flac_only: false,
             ahead: false,

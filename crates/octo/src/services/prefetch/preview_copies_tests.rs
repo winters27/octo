@@ -508,6 +508,43 @@ async fn a_flac_stand_in_is_built_once_counts_toward_the_cap_and_goes_with_its_c
     assert_eq!(copies.built_flac(VIDEO), None);
 }
 
+/// A pinned SoundCloud or Bandcamp ref is copied, served, stood in as FLAC and removed like a
+/// video id, with a short safe file name even when the ref carries a long page URL.
+#[tokio::test]
+async fn an_extra_media_ref_keeps_serves_and_removes_its_copy_and_flac_stand_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let (clock, _) = clock();
+    let preview = wav();
+    let media_ref = format!("bc:t:{}", "A".repeat(200));
+    let copies = copies(&dir, Arc::new(FakeSource::new(preview.clone())), clock, u64::MAX);
+
+    assert!(copies.start(&media_ref, Some(preview.len() as u64)));
+    wait_ready(&copies, &media_ref).await;
+    let answer = copies
+        .serve(&media_ref, Some("bytes=0-9"), None)
+        .await
+        .expect("an extra ref is served from its copy");
+    assert_eq!(body(answer).await.len(), 10);
+
+    let flac = copies
+        .flac_stand_in(&media_ref, Some(preview.len() as u64))
+        .await
+        .expect("ffmpeg made the stand-in");
+    assert!(std::fs::read(&flac).unwrap().starts_with(b"fLaC"));
+    let copy_name = std::fs::read_dir(dir.path().join("previews"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .find(|name| name.ends_with(".preview"))
+        .expect("the copy file");
+    assert!(copy_name.len() < 40, "{copy_name}");
+    assert!(!copy_name.contains(':'), "{copy_name}");
+
+    copies.drop_copy(&media_ref);
+    assert!(!flac.exists(), "the stand-in goes with its copy");
+    assert!(!copies.is_ready(&media_ref));
+}
+
 #[tokio::test]
 async fn kept_copies_stop_starting_once_they_fill_their_room() {
     let dir = tempfile::tempdir().unwrap();

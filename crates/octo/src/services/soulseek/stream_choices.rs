@@ -427,7 +427,7 @@ impl StreamChoices {
     /// [`ExternalIdRegistry::song_key`] reads them, with `\nclean` for a clean edit. None for
     /// anything but a song, or a song without both names.
     pub fn key_of(routing: &SoulseekRouting) -> Option<String> {
-        if routing.kind != RoutingKind::Song {
+        if routing.kind != RoutingKind::Song || routing.has_stream_ref() {
             return None;
         }
         let key = ExternalIdRegistry::song_key(

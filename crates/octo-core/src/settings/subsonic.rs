@@ -286,6 +286,13 @@ pub struct SubsonicSettings {
     /// stations are unaffected either way.
     pub enable_search_discovery: bool,
 
+    /// Search SoundCloud, Bandcamp and YouTube Music discovery sources (default: false).
+    /// Environment variable: ENABLE_DEEP_SEARCH
+    ///
+    /// Off, searches make no calls to those sources and return no discovery songs, albums or
+    /// artists from them. Existing library, catalog and external playlist results are unchanged.
+    pub enable_deep_search: bool,
+
     /// Wait for exact song lengths (default: true): search3/search2 wait for the YouTube
     /// lengths of their top outside rows, and getSong and the Navidrome API's song lookup wait
     /// for the song's next play to be settled, so the length they answer with is the length of
@@ -560,6 +567,7 @@ impl Default for SubsonicSettings {
             cache_duration_hours: 1,
             enable_external_playlists: true,
             enable_search_discovery: true,
+            enable_deep_search: false,
             wait_for_search_durations: true,
             search_duration_wait_ms: 1000,
             search_last_fm_wait_ms: 1000,
@@ -608,6 +616,10 @@ impl SubsonicSettings {
 
     pub fn search_discovery_on(&self) -> bool {
         self.enable_search_discovery && self.outside_music.shows_outside()
+    }
+
+    pub fn deep_search_on(&self) -> bool {
+        self.enable_deep_search && self.search_discovery_on()
     }
 
     pub fn external_playlists_on(&self) -> bool {
@@ -984,6 +996,33 @@ mod tests {
         assert!(!switched_off.search_discovery_on());
         assert!(!switched_off.external_playlists_on());
         assert!(!switched_off.sync_catalog_on());
+    }
+
+    #[test]
+    fn deep_search_defaults_off_and_needs_search_discovery_and_outside_music() {
+        assert!(!SubsonicSettings::default().enable_deep_search);
+        assert!(!SubsonicSettings::default().deep_search_on());
+        let on = SubsonicSettings {
+            enable_deep_search: true,
+            ..Default::default()
+        };
+        assert!(on.deep_search_on());
+        assert!(
+            !SubsonicSettings {
+                enable_deep_search: true,
+                enable_search_discovery: false,
+                ..Default::default()
+            }
+            .deep_search_on()
+        );
+        assert!(
+            !SubsonicSettings {
+                enable_deep_search: true,
+                outside_music: OutsideMusic::Off,
+                ..Default::default()
+            }
+            .deep_search_on()
+        );
     }
 
     #[test]

@@ -112,6 +112,10 @@ fn words(verdict: &GateVerdict) -> String {
         GateVerdict::Accept {
             by: Acceptance::Isrc, ..
         } => "accept: its ISRC".into(),
+        GateVerdict::Accept {
+            by: Acceptance::PinnedSource,
+            ..
+        } => "accept: its pinned source".into(),
         GateVerdict::Refuse(Refusal::DiffersFromHeard) => "refuse: proof 2".into(),
         GateVerdict::Refuse(Refusal::Label) => "refuse: a label names another recording".into(),
         GateVerdict::Refuse(Refusal::AnotherRecording) => "refuse: AcoustID names another recording".into(),

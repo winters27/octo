@@ -119,6 +119,10 @@ fn verdict_words(verdict: &GateVerdict, made: bool) -> (&'static str, &'static s
                 "Its ISRC names the recording",
                 "MusicBrainz files its code under the song's recording, with the same title and length",
             ),
+            octo_core::fingerprint::heart_gate::Acceptance::PinnedSource => (
+                "From the source you picked",
+                "It is the track that SoundCloud or Bandcamp row names",
+            ),
         },
         GateVerdict::Refuse(Refusal::NotTheSong) => (
             "Not the song; thrown away",
@@ -175,6 +179,10 @@ fn made_verdict_words(verdict: &GateVerdict) -> (&'static str, &'static str) {
             octo_core::fingerprint::heart_gate::Acceptance::Isrc => (
                 "Its ISRC names the recording",
                 "MusicBrainz files its code under the song's recording, with the same title and length",
+            ),
+            octo_core::fingerprint::heart_gate::Acceptance::PinnedSource => (
+                "From the source you picked",
+                "It is the track that SoundCloud or Bandcamp row names",
             ),
         },
         GateVerdict::Refuse(Refusal::NotTheSong) => (
@@ -513,6 +521,9 @@ pub(crate) fn title_only_says(
     if verdict.verdict == VerificationVerdict::Confirmed {
         return TitleOnlySays::Keep(verdict);
     }
+    if title_only_names_another(own_artist, artist, title, identity) {
+        return TitleOnlySays::Refuse(verdict);
+    }
     let decision = match own_artist {
         Some(own) => octo_core::fingerprint::name_check::artist_decision(
             identity,
@@ -536,6 +547,27 @@ pub(crate) fn title_only_says(
             ..verdict
         })),
     }
+}
+
+/// Whether a title-only hit's own artist names another artist than the song's `artist`.
+fn title_only_names_another(
+    own_artist: Option<&str>,
+    artist: &str,
+    title: &str,
+    identity: &AskedIdentity,
+) -> bool {
+    let Some(own) = own_artist else {
+        return false;
+    };
+    octo_core::fingerprint::name_check::artist_decision(
+        identity,
+        artist,
+        title,
+        own,
+        &[],
+        &[],
+        ArtistTest::Shipped,
+    ) == NameDecision::Differ
 }
 
 /// The artist a file's own tags name: its artist, else its album artist, a placeholder read as
@@ -949,10 +981,24 @@ impl SoulseekDownloadService {
             .any(|gate| gate.origin == AcquisitionOrigin::AlbumHeart)
             .then(|| album_gates::title_and_length(path));
         for gate in &download.gates {
-            let mut check = self
-                .verification
-                .verify_for_heart(Path::new(path), &candidate, gate)
-                .await;
+            let pinned = download.pinned_source && personal(gate);
+            let mut check = if pinned {
+                HeartCheck {
+                    verdict: GateVerdict::Accept {
+                        by: octo_core::fingerprint::heart_gate::Acceptance::PinnedSource,
+                        tags: TagClaim::SongOnly,
+                    },
+                    reading: None,
+                    verification: VerificationResult {
+                        verdict: VerificationVerdict::Confirmed,
+                        ..Default::default()
+                    },
+                }
+            } else {
+                self.verification
+                    .verify_for_heart(Path::new(path), &candidate, gate)
+                    .await
+            };
             if let (AcquisitionOrigin::AlbumHeart, Some((title, seconds))) = (gate.origin, &album_file) {
                 check.verdict = album_track_verdict(gate, &check, &download.song, title.as_deref(), *seconds);
             }
@@ -1018,6 +1064,35 @@ impl SoulseekDownloadService {
                 download.song.music_brainz_recording_id = None;
             }
             return FileJudged::Keep(kept);
+        }
+
+        let gate_identity = asked_identity(download.origin, &download.gates);
+        if download.artist_free
+            && self.verification.remembers_rejections()
+            && title_only_names_another(
+                own_artist(path, &candidate.labels).as_deref(),
+                &download.song.artist,
+                &download.song.title,
+                &gate_identity,
+            )
+        {
+            warn!(
+                "The file of {track_key} came from a search by its title alone and its own tags name another artist; refusing it: {path}"
+            );
+            base.log_step(
+                &track_key,
+                acquisition_event_kinds::CHECK,
+                "Another artist; thrown away",
+                Some("Its own tags name another artist than the song's"),
+            );
+            let mut verdict = checks[0].1.verification.clone();
+            verdict.deny_reason = ANOTHER_ARTIST_BY_TAGS.to_string();
+            return FileJudged::Refuse {
+                reason: ANOTHER_ARTIST_BY_TAGS.to_string(),
+                shared: true,
+                verdict,
+                refused: Vec::new(),
+            };
         }
 
         let holding: Vec<&(HeartGate, _)> = checks
@@ -2196,13 +2271,23 @@ pub(crate) async fn remux_audio_with_pass(
     video_id: &str,
     passes: Option<&PassSet>,
 ) -> Result<Option<String>, GatedFsError> {
-    let extension = if content_type.to_ascii_lowercase().contains("webm") {
+    let content_type = content_type.to_ascii_lowercase();
+    let extension = if content_type.contains("webm") {
         "opus"
+    } else if content_type.contains("mpeg") || content_type.contains("mp3") {
+        "mp3"
     } else {
         "m4a"
     };
     create_dir_all_with_pass(passes, folder)?;
-    let out = combine(folder, &format!("{video_id}-{}.{extension}", new_guid()));
+    let out = combine(
+        folder,
+        &format!(
+            "{}-{}.{extension}",
+            crate::services::discovery_sources::media_file_token(video_id),
+            new_guid()
+        ),
+    );
     let run = tokio::time::timeout(
         std::time::Duration::from_secs(120),
         tokio::process::Command::new("ffmpeg")

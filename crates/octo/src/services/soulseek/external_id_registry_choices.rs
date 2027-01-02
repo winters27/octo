@@ -200,6 +200,9 @@ impl ExternalIdRegistry {
     /// a copy fetched ahead): a person's choice when one applies, Octo's pick when one applies to a
     /// routing still marked chosen, else the routing's own video.
     pub fn song_video(&self, routing: &SoulseekRouting) -> Option<String> {
+        if routing.has_stream_ref() {
+            return routing.pinned_stream().map(str::to_string);
+        }
         match self.pick_for(routing) {
             PickState::Person(record) => Some(record.video),
             PickState::Octo(record) if routing.video_pick == SoulseekRouting::VIDEO_CHOSEN => {
@@ -214,7 +217,7 @@ impl ExternalIdRegistry {
     pub fn song_stream_facts(&self, id: &str) -> Option<StreamFacts> {
         let facts = self.stream_facts(id)?;
         let routing = self.peek(id)?.snapshot();
-        let pinned = routing.you_tube_id.clone().filter(|video| !video.is_empty());
+        let pinned = routing.pinned_stream().map(str::to_string);
         (self.song_video(&routing) == pinned).then_some(facts)
     }
 
@@ -225,7 +228,7 @@ impl ExternalIdRegistry {
         };
         let routing = routing.snapshot();
         self.song_video(&routing)
-            .is_some_and(|video| routing.you_tube_id.as_deref() != Some(video.as_str()))
+            .is_some_and(|video| routing.pinned_stream() != Some(video.as_str()))
     }
 
     /// Every id of the song `id` names that a choice of it reaches: `id` first, then the routings
@@ -485,6 +488,9 @@ impl ExternalIdRegistry {
     /// more, so its copy can go. A changed video is written down at once.
     pub fn apply_choice_at_start(&self, routing: &SharedRouting) -> Option<String> {
         let snapshot = routing.snapshot();
+        if snapshot.has_stream_ref() {
+            return None;
+        }
         let (target, mark) = match self.pick_for(&snapshot) {
             PickState::Person(record) => (record, SoulseekRouting::VIDEO_CHOSEN),
             PickState::Octo(record) if snapshot.video_pick == SoulseekRouting::VIDEO_CHOSEN => {
@@ -846,6 +852,14 @@ impl ExternalIdRegistry {
         if r.kind != RoutingKind::Song {
             return None;
         }
+        if r.has_stream_ref() {
+            let pin = r.pinned_stream().map(str::to_string)?;
+            return Some(NextVideo {
+                seconds: Self::seconds_on(r, &pin),
+                video: pin,
+                from: NextFrom::Pin,
+            });
+        }
         let state = self.pick_for(r);
         let chosen = match &state {
             PickState::Person(record) => Some(record.clone()),
@@ -876,8 +890,8 @@ impl ExternalIdRegistry {
             });
         }
         let pin = r
-            .you_tube_id
-            .clone()
+            .pinned_stream()
+            .map(str::to_string)
             .filter(|video| !video.is_empty() && !self.refused_for(r, video))?;
         Some(NextVideo {
             seconds: Self::seconds_on(r, &pin),

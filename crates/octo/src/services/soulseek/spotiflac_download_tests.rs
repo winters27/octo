@@ -88,6 +88,8 @@ struct FakeSpotiflac {
     search_fails: bool,
     /// After the first health read, example-ext's last try failed writing into the job's folder.
     write_refused: bool,
+    /// A temporary error the first job fails with, before the next job runs normally.
+    fail_first_job: Option<&'static str>,
 }
 
 /// The answer for read number `read` of `answers`: the last one repeats.
@@ -155,13 +157,21 @@ impl Respond for FakeSpotiflac {
         if path == "/api/v1/downloads" && method == "POST" {
             let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
             let folder = body["output_dir"].as_str().unwrap_or_default().to_string();
+            let attempt = self
+                .events
+                .lock()
+                .iter()
+                .filter(|event| event.starts_with("spotiflac download "))
+                .count();
             self.events.lock().push(format!(
                 "spotiflac download {}",
                 body["url"].as_str().unwrap_or_default()
             ));
             *self.job_folder.lock() = folder.clone();
-            if let Some((name, bytes)) = &self.file {
-                std::fs::write(std::path::Path::new(&folder).join(name), bytes).expect("written");
+            if attempt > 0 || self.fail_first_job.is_none() {
+                if let Some((name, bytes)) = &self.file {
+                    std::fs::write(std::path::Path::new(&folder).join(name), bytes).expect("written");
+                }
             }
             return json_answer(
                 &json!({"id": "job-1", "status": "queued", "created_at": 1.0}),
@@ -169,6 +179,22 @@ impl Respond for FakeSpotiflac {
             );
         }
         if path == "/api/v1/downloads/job-1" {
+            let attempt = self
+                .events
+                .lock()
+                .iter()
+                .filter(|event| event.starts_with("spotiflac download "))
+                .count();
+            if attempt <= 1
+                && let Some(problem) = self.fail_first_job
+            {
+                return json_answer(
+                    &json!({"id": "job-1", "status": "failed", "created_at": 1.0, "error": problem,
+                        "payload": {"items_detail": [{"status": "FAILED", "error": problem,
+                            "provider": "tidal"}]}}),
+                    200,
+                );
+            }
             if let Some(item_status) = self.item_status {
                 let result = format!("{}/song.flac", self.job_folder.lock());
                 return json_answer(
@@ -323,6 +349,7 @@ impl Setup {
                 provider: None,
                 search_fails: false,
                 write_refused: false,
+                fail_first_job: None,
             },
             artist: "Drake",
             title: "Take Care",
@@ -723,6 +750,23 @@ async fn a_failed_job_says_why_in_spotiflacs_words() {
         error.to_string().contains("no extension had this track"),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn a_temporary_provider_failure_is_asked_again_and_lands() {
+    let events: Events = Arc::default();
+    let mut setup = Setup::new(&events);
+    setup.fake.fail_first_job = Some("HTTP 503 for /dl/tid");
+    let fetch = setup.build(events).await;
+
+    fetch.acquire().await.expect("the retry lands");
+
+    let downloads = fetch
+        .events()
+        .iter()
+        .filter(|event| event.starts_with("spotiflac download "))
+        .count();
+    assert_eq!(downloads, 2);
 }
 
 #[tokio::test]

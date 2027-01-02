@@ -62,7 +62,7 @@ use crate::services::common::IAcquisitionActivity;
 use crate::services::common::TopSongsService;
 use crate::services::common::album_gates::AlbumGates;
 use crate::services::config_folder::ConfigFolder;
-use crate::services::cover_art::{AnimatedArt, ArtworkHints, HintedArtwork};
+use crate::services::cover_art::{AnimatedArt, ArtworkHints, HintedArtwork, SourceArtworkLookup};
 use crate::services::family::LibraryWriteGate as FamilyWriteGate;
 use crate::services::family::family_playlist_store::FamilyKept;
 use crate::services::family::pool::MemberStars;
@@ -1911,6 +1911,9 @@ impl Acquisition {
             music_metadata,
             Some(integrations.last_fm.clone()),
             Some(settings.clone()),
+            clients.you_tube_music.clone(),
+            clients.discovery_sources.clone(),
+            stores.external_id_registry.clone(),
         ));
         Acquisition {
             download_service,
@@ -2761,6 +2764,11 @@ struct MetadataClients {
     cover_art_archive: Arc<CoverArtArchiveLookup>,
     /// The covers the charts named for their songs, served first by the aggregator.
     artwork_hints: Arc<ArtworkHints>,
+    /// `YouTubeMusicClient`: the one client both the external search and the radio's YouTube
+    /// Music source use, so the two spend one shim.
+    you_tube_music: Arc<YouTubeMusicClient>,
+    /// SoundCloud and Bandcamp discovery through the shim.
+    discovery_sources: Arc<crate::services::discovery_sources::DiscoverySourcesClient>,
     /// The catalog the expected lengths are asked of: None is Deezer's (`deezer_metadata`).
     lengths: Option<Arc<dyn crate::services::common::expected_length::LengthCatalog>>,
     /// What Last.fm takes, method by method: shared by the Last.fm reads, the cover-art lookup
@@ -2807,7 +2815,9 @@ impl MetadataClients {
         let artwork_hints = Arc::new(ArtworkHints::new());
         let last_fm_key = Arc::new(LastFmKey::new(Arc::clone(settings)));
         let sources: Vec<Arc<dyn ICoverArtSource>> = vec![
-            // A chart's own artwork first: it names the cover exactly; the rest search by name.
+            // A discovery row's source artwork first: it names the exact cover.
+            Arc::new(SourceArtworkLookup::new()) as Arc<dyn ICoverArtSource>,
+            // A chart's artwork next: it names the cover exactly; the rest search by name.
             Arc::new(HintedArtwork::new(Arc::clone(&artwork_hints))) as Arc<dyn ICoverArtSource>,
             Arc::new(DeezerCoverArtLookup::new(
                 Arc::clone(&deezer_client),
@@ -2831,6 +2841,10 @@ impl MetadataClients {
             cover_art_aggregator: Arc::new(CoverArtAggregator::new(sources)),
             cover_art_archive: Arc::new(CoverArtArchiveLookup::new()),
             artwork_hints,
+            you_tube_music: Arc::new(YouTubeMusicClient::new(settings)),
+            discovery_sources: Arc::new(crate::services::discovery_sources::DiscoverySourcesClient::new(
+                settings,
+            )),
             lengths: None,
             last_fm_key,
         }
@@ -3447,6 +3461,14 @@ impl SoulseekServices {
         let slskd: Arc<dyn ISlskdShares> = Arc::new(client.clone());
         let port_check = Arc::new(SoulseekPortCheck::new(Arc::clone(settings)));
         let share_switch = Arc::new(SoulseekShareSwitch::new(slskd.clone(), Arc::clone(settings)));
+        let metadata = Arc::new(SoulseekMetadataService::new(
+            Arc::clone(&stores.you_tube_resolver),
+            Arc::clone(&stores.external_id_registry),
+            Arc::clone(&clients.deezer_metadata),
+            Arc::clone(&clients.cover_art_aggregator),
+            Some(Arc::clone(last_fm) as Arc<dyn LastFmTrackLengths>),
+        ));
+        metadata.use_discovery(Arc::clone(&clients.discovery_sources));
         SoulseekServices {
             sharing: Arc::new(SoulseekSharing::new(
                 slskd,
@@ -3457,13 +3479,7 @@ impl SoulseekServices {
             port_check,
             share_switch,
             link: Arc::new(SoulseekLink::new(client.clone(), Arc::clone(settings))),
-            metadata: Arc::new(SoulseekMetadataService::new(
-                Arc::clone(&stores.you_tube_resolver),
-                Arc::clone(&stores.external_id_registry),
-                Arc::clone(&clients.deezer_metadata),
-                Arc::clone(&clients.cover_art_aggregator),
-                Some(Arc::clone(last_fm) as Arc<dyn LastFmTrackLengths>),
-            )),
+            metadata,
             validator: Arc::new(SoulseekStartupValidator::new(
                 settings,
                 client.clone(),
@@ -3506,6 +3522,7 @@ impl Radio {
         deezer: &Arc<DeezerMetadataService>,
         acquisition: &Acquisition,
         music_brainz: &Arc<MusicBrainzClient>,
+        you_tube_music: Arc<YouTubeMusicClient>,
     ) -> Radio {
         // Where radio's state files go: Octo:StateDirectory when set (tests point it at their own
         // folder), else beside the settings.
@@ -3607,10 +3624,7 @@ impl Radio {
         ));
         let source_list: Vec<Arc<dyn IRadioSource>> = vec![
             Arc::new(LastFmRadioSource::new(integrations.last_fm.clone())),
-            Arc::new(YouTubeMusicRadioSource::new(
-                Arc::new(YouTubeMusicClient::new(settings)),
-                settings.clone(),
-            )),
+            Arc::new(YouTubeMusicRadioSource::new(you_tube_music, settings.clone())),
             Arc::new(ListenBrainzRadioSource::new(listen_brainz, settings.clone())),
             Arc::new(OpenMusicGraphRadioSource::new(
                 music_graph_store.clone(),
@@ -4981,6 +4995,7 @@ impl AppState {
             &clients.deezer_metadata,
             &acquisition,
             &clients.music_brainz,
+            clients.you_tube_music.clone(),
         );
         radio.register_workers(&workers);
         let prefetch = prefetch_service(
@@ -6091,6 +6106,7 @@ impl AppState {
             &clients.deezer_metadata,
             &acquisition,
             &clients.music_brainz,
+            clients.you_tube_music.clone(),
         );
         let prefetch = prefetch_service(
             &settings,

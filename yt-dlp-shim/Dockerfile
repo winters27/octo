@@ -54,7 +54,7 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 # one here is a ModuleNotFoundError at startup and total loss of playback. CI
 # builds this image only to publish it, after a merge, so no pull request
 # check would catch that.
-COPY app.py cooldown.py dlprogress.py facts.py gate.py loudness.py ytdlp_unpack.py ytm.py /app/
+COPY app.py bandcamp.py cooldown.py dlprogress.py extra_media.py facts.py gate.py loudness.py soundcloud.py ytdlp_unpack.py ytm.py /app/
 
 # An unpacked copy of the yt-dlp above, with its bytecode compiled. Python never keeps bytecode
 # for a module run from a zip, so every start of the zip compiles yt-dlp again (about 2 s on a

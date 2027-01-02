@@ -3,8 +3,9 @@
 use octo_core::common::song_identity::{SongMatchOptions, SongRef};
 use octo_core::common::{SongIdentity, dotnet};
 use octo_core::json::element::{ElementResult, enumerate_array, get_int32, try_get_property};
+use octo_core::models::domain::Song;
 use octo_core::settings::SettingsStore;
-use octo_core::soulseek::SongLength;
+use octo_core::soulseek::{RoutingKind, SongLength, SoulseekRouting};
 use serde_json::Value;
 use tracing::debug;
 
@@ -23,6 +24,8 @@ pub struct YtmRow {
     pub album: Option<String>,
     pub duration_seconds: Option<i32>,
     pub video_type: Option<String>,
+    pub artwork_url: Option<String>,
+    pub artist_ref: Option<String>,
 }
 
 pub struct YouTubeMusicClient {
@@ -226,6 +229,16 @@ pub fn rows(root: &Value) -> ElementResult<Vec<YtmRow>> {
             Some(value @ Value::Number(_)) => Some(get_int32(value)?),
             _ => None,
         };
+        let artwork_url =
+            text(row, "artworkUrl")?.filter(|url| crate::services::cover_art::valid_artwork_url(url));
+        let artist_ref = text(row, "artistRef")?.filter(|reference| {
+            let reference = reference.as_str();
+            crate::services::discovery_sources::is_extra_artist_ref(reference)
+                && crate::services::discovery_sources::artist_ref_fits(
+                    crate::services::discovery_sources::YOUTUBE_MUSIC_LABEL,
+                    reference,
+                )
+        });
         rows.push(YtmRow {
             video_id: id,
             title,
@@ -233,9 +246,46 @@ pub fn rows(root: &Value) -> ElementResult<Vec<YtmRow>> {
             album: text(row, "album")?,
             duration_seconds: seconds,
             video_type: text(row, "videoType")?,
+            artwork_url,
+            artist_ref,
         });
     }
     Ok(rows)
+}
+
+/// A `YtmRow` (from either filter, `songs` or `videos`) as the search pipeline takes it: the
+/// song the row becomes, and the routing minted with the row's video and its length from the
+/// start — the video and the length are part of the registry id, so the row is seed-stable and
+/// nothing later replaces them. A catalog row is the contrast: it mints with no video
+/// and resolves one lazily. The song's `id` is empty here; the registry fills it when it
+/// registers the routing. The first artist is the main one and the rest follow it, as
+/// [`pick_song`] reads the row's artists.
+pub fn song_and_routing(row: &YtmRow) -> (Song, SoulseekRouting) {
+    let artist = row.artists.join(", ");
+    let routing = SoulseekRouting {
+        kind: RoutingKind::Song,
+        you_tube_id: Some(row.video_id.clone()),
+        artist: Some(artist.clone()),
+        title: Some(row.title.clone()),
+        album: row.album.clone(),
+        duration: row.duration_seconds,
+        artwork_url: row.artwork_url.clone(),
+        artist_ref: row.artist_ref.clone(),
+        ..Default::default()
+    };
+    (
+        Song {
+            artist,
+            title: row.title.clone(),
+            album: row.album.clone().unwrap_or_default(),
+            duration: row.duration_seconds,
+            cover_art_url: row.artwork_url.clone(),
+            cover_art_url_large: row.artwork_url.clone(),
+            is_local: false,
+            ..Default::default()
+        },
+        routing,
+    )
 }
 
 /// `video_type` of a release's own audio track.
@@ -310,6 +360,13 @@ mod tests {
         assert_eq!(read[0].duration_seconds, Some(200));
         assert_eq!(read[0].album.as_deref(), Some("X"));
         assert_eq!(read[1].duration_seconds, None);
+        let refs = rows(&json!({"tracks": [
+            {"videoId": "v4", "title": "Cross source", "artistRef": "bc:b:band"},
+            {"videoId": "v5", "title": "Same source", "artistRef": "ytm:artist:UC_1"}
+        ]}))
+        .expect("reads");
+        assert_eq!(refs[0].artist_ref, None);
+        assert_eq!(refs[1].artist_ref.as_deref(), Some("ytm:artist:UC_1"));
         assert!(rows(&json!({"tracks": [{"videoId": "v", "title": "T", "durationSeconds": 1.5}]})).is_err());
         assert!(rows(&json!({"tracks": "none"})).expect("reads").is_empty());
         assert!(rows(&json!([])).is_err());
@@ -326,6 +383,8 @@ mod tests {
             album: None,
             duration_seconds: seconds,
             video_type: kind.map(str::to_string),
+            artwork_url: None,
+            artist_ref: None,
         }
     }
 

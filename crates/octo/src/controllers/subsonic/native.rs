@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use octo_core::common::{dotnet, skipped_takes};
+use octo_core::common::dotnet;
 use octo_core::fingerprint::heart_gate::NATIVE_CLIENT;
 use octo_core::json::datetime::format_utc;
 use octo_core::json::dom::Node;
@@ -21,7 +21,9 @@ use octo_core::soulseek::RoutingKind;
 use octo_subsonic::Parameters;
 use octo_subsonic::subsonic_model_mapper::album_key;
 use octo_subsonic::subsonic_response_builder::IdRegistry;
+use octo_subsonic::subsonic_response_builder::{genres_with_source, source_genre_for};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::action_helpers::{
     error_object, file_reply, int_try_parse, is_octo_playlist_id, materialize_station, native_username,
@@ -614,7 +616,7 @@ fn native_song_object_with(state: &AppState, song: &Song, seconds: Option<i32>) 
         "id": song.id,
         "path": format!("{}/{}/{}.{suffix}", sanitize(&song.artist), sanitize(&song.album), sanitize(&song.title)),
         "title": song.title,
-        "album": song.album,
+        "album": if song.album.trim().is_empty() { song.title.clone() } else { song.album.clone() },
         "artist": song.artist,
         "artistId": artist_id,
         "albumArtist": album_artist,
@@ -637,8 +639,37 @@ fn native_song_object_with(state: &AppState, song: &Song, seconds: Option<i32>) 
     if let Some(year) = song.year.filter(|year| *year > 0) {
         fields.insert("year".into(), year.into());
     }
-    if let Some(genre) = song.genre.as_deref().filter(|genre| !genre.is_empty()) {
-        fields.insert("genre".into(), genre.into());
+    // The source badge: an outside discovery row's origin doubles as a genre, the one field
+    // every client renders (Feishin's Genre column reads `genres`). The same rule the Subsonic
+    // serializer applies, through the same mapping: only the discovery labels map — a radio
+    // row's source label does not — and the row's own genres keep their place with the source
+    // appended after them, never twice.
+    let source_genre = if song.is_local {
+        None
+    } else {
+        song.suggested_by
+            .as_deref()
+            .filter(|by| !by.is_empty())
+            .and_then(source_genre_for)
+    };
+    match source_genre {
+        Some(source) => {
+            let (genre, genres) = genres_with_source(song.genre.as_deref(), source);
+            fields.insert("genre".into(), genre.into());
+            fields.insert("genres".into(), Value::Array(genres));
+        }
+        None => {
+            if let Some(genre) = song.genre.as_deref().filter(|genre| !genre.is_empty()) {
+                fields.insert("genre".into(), genre.into());
+            }
+        }
+    }
+    // Which service a discovery row came from (a YouTube Music song or a YouTube Music video),
+    // under the same name the Subsonic serializer gives it (`octoSuggestedBy`, the badge the
+    // radio answers made a convention): a video and a song are two different rows, and the
+    // choice between them belongs to the user.
+    if let Some(by) = song.suggested_by.as_deref().filter(|by| !by.is_empty()) {
+        fields.insert("octoSuggestedBy".into(), by.into());
     }
     if let Some((gain, peak)) = facts.gain {
         fields.insert("rgTrackGain".into(), json!(gain));
@@ -707,10 +738,10 @@ async fn try_inject_native_album_search(state: &AppState, request: &NativeReques
         return None;
     }
 
-    let external_albums = skipped_takes::listed_albums(
-        state.metadata_service.search_albums(&term, target as i32).await,
-        state.settings.current().soulseek.skip_covers_and_instrumentals,
-    );
+    let external_albums = state
+        .external_search
+        .get_albums_native(&term, target as i32)
+        .await;
     if external_albums.is_empty() {
         return None;
     }
@@ -740,7 +771,7 @@ async fn try_inject_native_album_search(state: &AppState, request: &NativeReques
         .collect();
 
     let mut added = 0;
-    for album in &external_albums {
+    for album in external_albums.iter() {
         if album_key(Some(&album.artist), Some(&album.title)).is_some_and(|key| local_keys.contains(&key)) {
             continue;
         }
@@ -1001,6 +1032,17 @@ pub(crate) fn native_album_object_with(album: &Album, library_id: i32, duration:
     let fields = object.as_object_mut().expect("an object");
     if let Some(genre) = album.genre.as_deref().filter(|genre| !genre.is_empty()) {
         fields.insert("genre".into(), genre.into());
+    }
+    if let Some(art) = album
+        .cover_art_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|art| !art.is_empty())
+    {
+        let digest = Sha256::digest(art.as_bytes());
+        fields.insert("imageHash".into(), hex::encode(&digest[..8]).into());
+        fields.insert("imageWidth".into(), 500.into());
+        fields.insert("imageHeight".into(), 500.into());
     }
     // Navidrome's own album JSON carries the release types among its tags, in the tag's
     // lowercase words, and a Navidrome-mode client groups an artist's page by them.

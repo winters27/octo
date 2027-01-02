@@ -73,7 +73,8 @@ impl SoulseekDownloadService {
         Box::pin(self.download_via_soulseek(base, routing, download, profile, ct))
     }
 
-    /// [`Self::download_via_spotiflac`] built on the heap, as [`Self::soulseek_boxed`].
+    /// [`Self::download_via_spotiflac`] built on the heap, retried after a temporary provider
+    /// failure.
     fn spotiflac_boxed<'a>(
         &'a self,
         base: &'a BaseDownloadService,
@@ -82,7 +83,41 @@ impl SoulseekDownloadService {
         download: &'a mut TrackDownload,
         ct: &'a CancellationToken,
     ) -> futures::future::BoxFuture<'a, anyhow::Result<String>> {
-        Box::pin(self.download_via_spotiflac(base, client, routing, download, ct))
+        Box::pin(async move {
+            let mut retries = 0;
+            loop {
+                match self
+                    .download_via_spotiflac(base, client, routing, download, ct)
+                    .await
+                {
+                    Err(e) if retries < MORNYE_TEMPORARY_RETRY_WAITS.len() && temporarily_unavailable(&e) => {
+                        let wait = MORNYE_TEMPORARY_RETRY_WAITS[retries];
+                        retries += 1;
+                        let (artist, title) = names(routing);
+                        info!(
+                            "Mornye failed for '{artist} - {title}' with a temporary provider error; asking again in {} seconds",
+                            wait.as_secs()
+                        );
+                        let track_key = download.song.external_id.clone().unwrap_or_default();
+                        base.log_step(
+                            &track_key,
+                            acquisition_event_kinds::NOTE,
+                            "Mornye failed; trying again",
+                            Some(&format!(
+                                "Waiting {} seconds before asking Mornye again",
+                                wait.as_secs()
+                            )),
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = ct.cancelled() => return Err(OperationCanceled.into()),
+                            _ = tokio::time::sleep(wait) => {}
+                        }
+                    }
+                    other => return other,
+                }
+            }
+        })
     }
 
     /// [`Self::download_lossless`] built on the heap, as [`Self::soulseek_boxed`].
@@ -817,6 +852,41 @@ impl SoulseekDownloadService {
         info!("Mornye download complete: {path}");
         Ok(path.to_string())
     }
+}
+
+/// How long Octo waits before asking Mornye again after a provider error another attempt can
+/// pass (HTTP 429/503, an expired signed session, or an unreachable Mornye).
+#[cfg(not(test))]
+const MORNYE_TEMPORARY_RETRY_WAITS: [Duration; 2] = [Duration::from_secs(20), Duration::from_secs(45)];
+#[cfg(test)]
+const MORNYE_TEMPORARY_RETRY_WAITS: [Duration; 2] = [Duration::from_millis(1), Duration::from_millis(1)];
+
+/// Whether Mornye's failure is temporary: a provider's rate limit or error, an expired signed
+/// session, or Mornye not answering. A check wait, a held file, cancellation and a gated
+/// filesystem error are not.
+fn temporarily_unavailable(error: &anyhow::Error) -> bool {
+    if is_gate_fs_error(error)
+        || error.downcast_ref::<AcquisitionHeld>().is_some()
+        || error.downcast_ref::<MornyeWaiting>().is_some()
+        || error.downcast_ref::<OperationCanceled>().is_some()
+    {
+        return false;
+    }
+    let text = format!("{error:#}").to_ascii_lowercase();
+    [
+        "http 429",
+        "http 503",
+        "http 502",
+        "http 504",
+        "http 401",
+        "signed request failed",
+        "too many requests",
+        "service unavailable",
+        "mornye stopped answering",
+        "mornye did not take the download",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
 }
 
 /// Whether a lossless source's failure lets the other one be asked: not when its file waits in the

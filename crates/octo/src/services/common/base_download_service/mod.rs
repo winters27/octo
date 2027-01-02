@@ -242,6 +242,9 @@ pub struct TrackDownload {
     /// The YouTube video the song's file was made from, when a backend fetched it from one: a
     /// copy fetched ahead keeps it, so a check of what played can read that video's channel.
     pub fetched_video: Option<String>,
+    /// The file just downloaded came from the discovery row's own pinned SoundCloud or Bandcamp
+    /// source, so its personal gates accept it without a catalog proof.
+    pub pinned_source: bool,
     /// The backend asked for the song to land without a notice of its own (a Lidarr album's songs
     /// that nobody hearted, and the songs of an album heart, which gets one for the album).
     pub muted: bool,
@@ -484,6 +487,12 @@ pub trait DownloadBackend: Send + Sync + 'static {
     /// Whether `gate` proves the library copy at `path` is the version its person heard (an
     /// album track's own recording, for a hearted album's walk). The default proves nothing.
     async fn owned_passes(&self, _path: &str, _gate: &HeartGate) -> bool {
+        false
+    }
+
+    /// Whether the song is a discovery row pinned to its own SoundCloud or Bandcamp source, whose
+    /// library copy needs no catalog proof. The default says no such source.
+    fn owns_pinned_track(&self, _provider: &str, _external_id: &str) -> bool {
         false
     }
 
@@ -4475,9 +4484,13 @@ impl BaseDownloadService {
             return Ok(false);
         }
         let provider = self.provider_name().to_string();
-        info!(
-            "Starting background download for album {album_external_id} (excluding track {exclude_track_external_id})"
-        );
+        if exclude_track_external_id.is_empty() {
+            info!("Starting background download for album {album_external_id}");
+        } else {
+            info!(
+                "Starting background download for album {album_external_id} (excluding track {exclude_track_external_id})"
+            );
+        }
 
         let album = self.metadata.get_album(&provider, album_external_id).await;
         if let Some(refusal) = Self::album_walk_refusal(album.as_ref()) {
@@ -4619,6 +4632,9 @@ impl BaseDownloadService {
             if let Some(album_gates) = &self.services.album_gates {
                 let mut unproven = Vec::new();
                 for (id, copy) in &owned {
+                    if self.backend.owns_pinned_track(&provider, id) {
+                        continue;
+                    }
                     let mut gates = album_gates.track_gates(&provider, album_external_id, &askers, id);
                     self.settle_for_judging(id, &mut gates).await;
                     for gate in &gates {
@@ -4891,7 +4907,9 @@ impl BaseDownloadService {
                 .get_local_path_for_external_song_as(Some(&gate.user), provider, track_id)
                 .await
                 .filter(|path| file_exists(path))?;
-            if !self.backend.owned_passes(&theirs, gate).await {
+            if !self.backend.owns_pinned_track(provider, track_id)
+                && !self.backend.owned_passes(&theirs, gate).await
+            {
                 debug!(
                     "Track {track_id} has a copy in the library ({theirs}) nothing proves is the recording {} hearted; it is fetched",
                     gate.user
@@ -5623,6 +5641,7 @@ impl DownloadState {
             replacing_path: options.replacement.as_ref().map(|r| r.original_path.clone()),
             fetched_from: None,
             fetched_video: None,
+            pinned_source: false,
             muted: false,
             flac_only: self.flac_only,
             ahead: options.prefetch,

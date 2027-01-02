@@ -270,6 +270,9 @@ pub(crate) async fn imitate(
     let Some(routing) = parts.registry.resolve_song(external_id, true) else {
         return Imitation::NoVideo { skipped: false };
     };
+    if routing.lock().has_stream_ref() {
+        return Imitation::NoVideo { skipped: false };
+    }
     let _turn = match parts.lane.try_turn() {
         Some(turn) => turn,
         None => {

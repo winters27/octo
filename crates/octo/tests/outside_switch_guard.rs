@@ -310,8 +310,10 @@ fn rust_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
 }
 
 static RAW_READ: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\.\s*(enable_search_discovery|enable_external_playlists|enable_sync_catalog)\b")
-        .expect("a pattern")
+    Regex::new(
+        r"\.\s*(enable_search_discovery|enable_external_playlists|enable_sync_catalog|enable_deep_search)\b",
+    )
+    .expect("a pattern")
 });
 
 const ALLOWED_FILES: [&str; 2] = [

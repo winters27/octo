@@ -525,7 +525,18 @@ impl OutsideHearts<'_> {
         let requested_by = requester_for(Some(who));
         let mut follows: Vec<(String, Vec<&SongHeart>)> = Vec::new();
         for heart in &ready {
-            let album = album_to_follow(state, self.sources, &heart.item_id, &heart.external_id);
+            let album = match album_to_follow(state, self.sources, &heart.item_id, &heart.external_id) {
+                Some(album)
+                    if is_discovery_album(state, &album) && !discovery_album_ready(state, &album).await =>
+                {
+                    info!(
+                        "Starred song {} with DownloadAlbumOnSongStar on, but its album page could not be read; only the song is fetched",
+                        heart.item_id
+                    );
+                    None
+                }
+                album => album,
+            };
             match album {
                 Some(album) if self.albums.contains(&album) => {
                     info!(
@@ -820,6 +831,54 @@ fn album_to_follow(
     if !state.settings.current().subsonic.download_album_on_song_star {
         return None;
     }
+    if let Some(routing) = state
+        .external_id_registry
+        .lookup(external_id)
+        .map(|r| r.snapshot())
+    {
+        let is_soundcloud = routing.discovery_source.as_deref()
+            == Some(crate::services::discovery_sources::SOUNDCLOUD_LABEL)
+            || routing
+                .stream_ref
+                .as_deref()
+                .is_some_and(|stream_ref| stream_ref.trim().starts_with("sc:"));
+        if is_soundcloud {
+            info!(
+                "Starred song {item_id} with DownloadAlbumOnSongStar on, but SoundCloud tracks are saved on their own; only the song is fetched"
+            );
+            return None;
+        }
+        let is_bandcamp = routing.discovery_source.as_deref()
+            == Some(crate::services::discovery_sources::BANDCAMP_LABEL)
+            || routing
+                .stream_ref
+                .as_deref()
+                .is_some_and(|stream_ref| stream_ref.trim().starts_with("bc:"));
+        if is_bandcamp
+            && !routing
+                .album_stream_ref
+                .as_deref()
+                .is_some_and(|album_ref| album_ref.trim().starts_with("bc:a:"))
+        {
+            info!(
+                "Starred song {item_id} with DownloadAlbumOnSongStar on, but the Bandcamp row names no album page; only the song is fetched"
+            );
+            return None;
+        }
+        let is_discovery = routing.discovery_source.is_some() || routing.has_stream_ref();
+        if is_discovery && routing.album.as_deref().is_none_or(is_blank) {
+            info!(
+                "Starred song {item_id} with DownloadAlbumOnSongStar on, but the discovery row names no album; only the song is fetched"
+            );
+            return None;
+        }
+        if routing.has_stream_ref() && !is_bandcamp {
+            info!(
+                "Starred song {item_id} with DownloadAlbumOnSongStar on, but its source has no album page; only the song is fetched"
+            );
+            return None;
+        }
+    }
     let Some(album_id) = album_of_song(state, external_id) else {
         info!(
             "Starred song {item_id} with DownloadAlbumOnSongStar on, but Octo knows no album for it; only the song is fetched"
@@ -834,6 +893,36 @@ fn album_to_follow(
     }
     info!("Starred song {item_id} with DownloadAlbumOnSongStar on; album {album_id} follows it");
     Some(album_id)
+}
+
+/// Whether `album_id` is a Bandcamp album route whose page must be read before its follow is
+/// queued.
+fn is_discovery_album(state: &AppState, album_id: &str) -> bool {
+    state
+        .external_id_registry
+        .lookup(album_id)
+        .map(|routing| routing.snapshot())
+        .is_some_and(|routing| {
+            routing
+                .stream_ref
+                .as_deref()
+                .is_some_and(|stream_ref| stream_ref.trim().starts_with("bc:a:"))
+        })
+}
+
+/// Whether the Bandcamp album page lists at least one track, so an album heart has something to
+/// walk. A challenged or missing page leaves only the song heart.
+async fn discovery_album_ready(state: &AppState, album_id: &str) -> bool {
+    state
+        .music_metadata
+        .get_album(SoulseekMetadataService::PROVIDER_NAME, album_id)
+        .await
+        .is_some_and(|album| {
+            album
+                .songs
+                .iter()
+                .any(|song| song.external_id.as_deref().is_some_and(|id| !id.is_empty()))
+        })
 }
 
 /// The album id a client sees beside an outside song, minted the same way the song row mints
@@ -851,6 +940,8 @@ fn album_of_song(state: &AppState, external_id: &str) -> Option<String> {
         kind: RoutingKind::Album,
         artist: Some(artist),
         album: Some(album),
+        stream_ref: routing.album_stream_ref.clone(),
+        discovery_source: routing.discovery_source.clone(),
         ..Default::default()
     }))
 }

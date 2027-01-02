@@ -87,6 +87,8 @@ struct Options {
     clip_host: bool,
     /// The length of "Started" in the walk's routing and song, in seconds, when it is not `TITLES`'s 180.
     started_seconds: Option<i32>,
+    /// Search answers come only from a query that names no artist, so every hit is title-only.
+    title_only: bool,
 }
 
 /// A 180 s FLAC whose sound is named, with `isrc` as its own tag.
@@ -195,12 +197,13 @@ async fn gated_with(root: &Root, source: DownloadSource, peers: Vec<Peer>, optio
             )
         })
         .collect();
+    let title_only = options.title_only;
     let slskd = FakeSlskd {
         root: root.path(),
         responses_for: Arc::new(move |text: &str| {
             listed
                 .iter()
-                .filter(|(title, _)| text.contains(title))
+                .filter(|(title, _)| text.contains(title) && (!title_only || !text.contains("Drake")))
                 .map(|(_, listing)| listing.clone())
                 .collect()
         }),
@@ -1470,6 +1473,99 @@ fn aac_stream() -> Vec<u8> {
         .expect("ffmpeg runs: the gate needs it");
     assert!(made.success());
     std::fs::read(&out).expect("made")
+}
+
+/// Real MP3 audio, as Bandcamp serves a stream.
+fn mp3_stream() -> Vec<u8> {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let out = dir.path().join("stream.mp3");
+    let made = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=3",
+        ])
+        .args(["-c:a", "libmp3lame", "-b:a", "128k", "-f", "mp3"])
+        .arg(&out)
+        .status()
+        .expect("ffmpeg runs: the gate needs it");
+    assert!(made.success());
+    std::fs::read(&out).expect("made")
+}
+
+/// What a discovery heart keeps from the heard pinned stream, with AcoustID off.
+async fn extra_stream_copy_kept(
+    media_ref: &str,
+    source_label: &str,
+    stream: Vec<u8>,
+    content_type: &str,
+) -> anyhow::Result<String> {
+    let root = Root::new("octo-gate-extra-");
+    let g = gated(&root, DownloadSource::YouTube, "off", Vec::new()).await;
+    {
+        let routing = g.walk.registry.lookup(&g.started()).expect("known");
+        let mut r = routing.lock();
+        r.stream_ref = Some(media_ref.into());
+        r.discovery_source = Some(source_label.into());
+    }
+    let size = stream.len() as u64;
+    Mock::given(path("/stream"))
+        .and(query_param("id", media_ref))
+        .and(query_param("fresh", "1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("X-Octo-Fresh", "1")
+                .set_body_raw(stream, content_type),
+        )
+        .with_priority(1)
+        .mount(&g.walk._server)
+        .await;
+    let heard = HeardRecord {
+        heard_at: Utc::now(),
+        source: HeardSource::Video {
+            id: media_ref.into(),
+            size: Some(size),
+            content_type: content_type.into(),
+            itag: None,
+        },
+        sample_id: None,
+        seconds: None,
+        server_made: false,
+    };
+    let gate = gate_of("brandon", Some(heard), HeardReading::OnlyHeardOrMaster);
+    let kept = acquire_as(
+        &g,
+        DownloadSource::YouTube,
+        heart_place(vec![gate], &GateLedger::default()),
+    )
+    .await;
+    assert!(
+        g.walk.slskd.state.lock().you_tube_downloads.is_empty(),
+        "the heard stream is used, not the shim's /download"
+    );
+    if let Ok(path) = &kept {
+        assert!(std::path::Path::new(path).is_file(), "{path}");
+    }
+    kept
+}
+
+/// A discovery heart whose AcoustID answer proves only what played keeps the pinned stream itself,
+/// as the heard audio: SoundCloud's m4a and Bandcamp's MP3, never asked to fetch a YouTube format.
+#[tokio::test]
+async fn a_discovery_heart_keeps_the_pinned_stream_it_heard_with_acoustid_off() {
+    let m4a = extra_stream_copy_kept("sc:123", "SoundCloud", aac_stream(), "audio/mp4")
+        .await
+        .expect("the SoundCloud heard stream is kept");
+    assert!(m4a.ends_with(".m4a"), "{m4a}");
+
+    let mp3 = extra_stream_copy_kept("bc:t:abc", "Bandcamp", mp3_stream(), "audio/mpeg")
+        .await
+        .expect("the Bandcamp heard stream is kept");
+    assert!(mp3.ends_with(".mp3"), "{mp3}");
 }
 
 /// What a YouTube heart kept from the heard video's own stream, with AcoustID off: the heard video

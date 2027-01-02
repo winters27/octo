@@ -111,7 +111,15 @@ fn make_cache_key(r: &SoulseekRouting) -> String {
         RoutingKind::Album => "Album",
         RoutingKind::Artist => "Artist",
     };
-    format!("{kind}|{artist}|{album_or_title}")
+    match r
+        .artwork_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
+        Some(url) => format!("{kind}|{artist}|{album_or_title}|src:{url}"),
+        None => format!("{kind}|{artist}|{album_or_title}"),
+    }
 }
 
 #[cfg(test)]
@@ -176,6 +184,15 @@ mod tests {
         assert_eq!(hit.asked.load(Ordering::SeqCst), 1);
         assert_eq!(never.asked.load(Ordering::SeqCst), 0);
         assert_eq!(make_cache_key(&routing), "Album|air|moon safari");
+        let with_source = SoulseekRouting {
+            artwork_url: Some("https://f4.bcbits.com/img/a_10.jpg".into()),
+            ..routing.clone()
+        };
+        assert_eq!(
+            make_cache_key(&with_source),
+            "Album|air|moon safari|src:https://f4.bcbits.com/img/a_10.jpg"
+        );
+        assert_ne!(make_cache_key(&with_source), make_cache_key(&routing));
 
         let miss = fake("deezer", None);
         let aggregator = CoverArtAggregator::new(vec![miss.clone()]);

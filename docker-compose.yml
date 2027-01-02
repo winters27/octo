@@ -96,6 +96,8 @@ services:
       Subsonic__CacheDurationHours: ${CACHE_DURATION_HOURS:-1}
       Subsonic__EnableExternalPlaylists: ${ENABLE_EXTERNAL_PLAYLISTS:-false}
       Subsonic__EnableSearchDiscovery: ${ENABLE_SEARCH_DISCOVERY:-true}
+      # Deep Search: SoundCloud, Bandcamp and YouTube Music songs, albums and artists in search.
+      Subsonic__EnableDeepSearch: ${ENABLE_DEEP_SEARCH:-false}
       # Wait for exact song lengths: search, and getSong when a song starts, wait up to
       # SEARCH_DURATION_WAIT_MS for the length of the audio that plays. false: getSong never waits.
       Subsonic__WaitForSearchDurations: ${WAIT_FOR_SEARCH_DURATIONS:-true}

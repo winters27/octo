@@ -11,10 +11,11 @@ use std::time::Duration;
 use octo_core::settings::AppSettings;
 use octo_core::soulseek::catalog_length::CatalogSource;
 use parking_lot::Mutex;
-use wiremock::matchers::any;
+use wiremock::matchers::{any, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::*;
+use crate::services::discovery_sources::{BANDCAMP_LABEL, DiscoverySourcesClient, SOUNDCLOUD_LABEL};
 use crate::services::metadata::{DeezerRateLimitHandler, DeezerRateLimiter};
 use octo_core::settings::SettingsStore;
 
@@ -243,6 +244,187 @@ async fn search_album_rows_fold_repeat_editions_and_search_albums_keeps_them() {
 }
 
 #[tokio::test]
+async fn get_song_stream_ref_carries_the_album_id_the_search_row_shows() {
+    let h = build_service(Vec::new()).await;
+    let id = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Linguistics & Charlie P".into()),
+        title: Some("Free Speech".into()),
+        album: Some("Free Speech EP".into()),
+        stream_ref: Some("bc:t:abc".into()),
+        album_stream_ref: Some("bc:a:def".into()),
+        discovery_source: Some(BANDCAMP_LABEL.into()),
+        duration: Some(193),
+        video_pick: SoulseekRouting::VIDEO_NAMED,
+        ..Default::default()
+    });
+
+    let song = h.service.get_song(PROVIDER, &id).await.expect("a song");
+
+    let expected = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Album,
+        artist: Some("Linguistics & Charlie P".into()),
+        album: Some("Free Speech EP".into()),
+        stream_ref: Some("bc:a:def".into()),
+        discovery_source: Some(BANDCAMP_LABEL.into()),
+        ..Default::default()
+    });
+    assert_eq!(song.album_id.as_deref(), Some(expected.as_str()));
+    let album_routing = h.lookup(&expected);
+    assert_eq!(album_routing.stream_ref.as_deref(), Some("bc:a:def"));
+    assert_eq!(album_routing.discovery_source.as_deref(), Some(BANDCAMP_LABEL));
+}
+
+#[tokio::test]
+async fn get_song_discovery_rows_without_an_album_route_share_one_placeholder_album() {
+    let h = build_service(Vec::new()).await;
+    for (source, stream_ref, album) in [
+        (SOUNDCLOUD_LABEL, "sc:123", None),
+        (BANDCAMP_LABEL, "bc:t:abc", Some("Free Speech EP")),
+    ] {
+        let id = h.registry.register(SoulseekRouting {
+            kind: RoutingKind::Song,
+            artist: Some("Linguistics".into()),
+            title: Some("Free Speech".into()),
+            album: album.map(str::to_string),
+            stream_ref: Some(stream_ref.into()),
+            discovery_source: Some(source.into()),
+            artwork_url: Some("https://i1.sndcdn.com/art.jpg".into()),
+            duration: Some(193),
+            video_pick: SoulseekRouting::VIDEO_NAMED,
+            ..Default::default()
+        });
+        let song = h.service.get_song(PROVIDER, &id).await.expect("a song");
+        assert_eq!(
+            song.cover_art_url.as_deref(),
+            Some("https://i1.sndcdn.com/art.jpg")
+        );
+        let placeholder = format!("{id}-al");
+        assert_eq!(song.album_id.as_deref(), Some(placeholder.as_str()), "{source}");
+        assert_eq!(song.album, album.unwrap_or("Free Speech"), "{source}");
+        let opened = h
+            .service
+            .get_album(PROVIDER, &placeholder)
+            .await
+            .expect("the placeholder album opens");
+        assert_eq!(opened.id, placeholder);
+        assert_eq!(opened.title, album.unwrap_or("Free Speech"));
+        assert_eq!(opened.songs.len(), 1);
+        assert_eq!(opened.songs[0].id, id);
+        assert_eq!(opened.songs[0].album_id.as_deref(), Some(placeholder.as_str()));
+        assert_eq!(opened.cover_art_url.as_deref(), song.cover_art_url.as_deref());
+    }
+}
+
+#[tokio::test]
+async fn get_song_discovery_row_carries_source_artwork_and_artist_id() {
+    let h = build_service(Vec::new()).await;
+    let artist_id = register_discovery_artist(
+        &h.registry,
+        SOUNDCLOUD_LABEL,
+        "KMAC (G4B)",
+        Some("sc:u:640692"),
+        Some("https://i1.sndcdn.com/avatar.jpg"),
+    );
+    let id = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("KMAC (G4B)".into()),
+        artist_ref: Some("sc:u:640692".into()),
+        title: Some("White Rhino (Higher)".into()),
+        stream_ref: Some("sc:133642975".into()),
+        discovery_source: Some(SOUNDCLOUD_LABEL.into()),
+        artwork_url: Some("https://i1.sndcdn.com/art.jpg".into()),
+        video_pick: SoulseekRouting::VIDEO_NAMED,
+        ..Default::default()
+    });
+    let song = h.service.get_song(PROVIDER, &id).await.expect("a song");
+    assert_eq!(
+        song.cover_art_url.as_deref(),
+        Some("https://i1.sndcdn.com/art.jpg")
+    );
+    assert_eq!(
+        song.cover_art_url_large.as_deref(),
+        Some("https://i1.sndcdn.com/art.jpg")
+    );
+    assert_eq!(song.artist_id.as_deref(), Some(artist_id.as_str()));
+    let artist = h.lookup(&artist_id);
+    assert_eq!(artist.kind, RoutingKind::Artist);
+    assert_eq!(artist.stream_ref.as_deref(), Some("sc:u:640692"));
+    assert_eq!(
+        artist.artwork_url.as_deref(),
+        Some("https://i1.sndcdn.com/avatar.jpg")
+    );
+}
+
+#[tokio::test]
+async fn register_discovery_album_carries_artwork_and_artist_ref() {
+    let h = build_service(Vec::new()).await;
+    let album_id = register_discovery_album(
+        &h.registry,
+        BANDCAMP_LABEL,
+        Some("Def Letter"),
+        Some("bc:b:band"),
+        "Social Introduction",
+        "bc:a:album",
+        Some("https://f4.bcbits.com/img/a_10.jpg"),
+    );
+    let routing = h.lookup(&album_id);
+    assert_eq!(routing.kind, RoutingKind::Album);
+    assert_eq!(routing.album.as_deref(), Some("Social Introduction"));
+    assert_eq!(routing.stream_ref.as_deref(), Some("bc:a:album"));
+    assert_eq!(routing.artist_ref.as_deref(), Some("bc:b:band"));
+    assert_eq!(
+        routing.artwork_url.as_deref(),
+        Some("https://f4.bcbits.com/img/a_10.jpg")
+    );
+}
+
+#[tokio::test]
+async fn discovery_song_ids_follow_the_media_ref_not_its_metadata() {
+    let h = build_service(Vec::new()).await;
+    let id = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Linguistics & Charlie P".into()),
+        title: Some("Linguistics".into()),
+        stream_ref: Some("bc:t:abc".into()),
+        duration: Some(193),
+        discovery_source: Some(BANDCAMP_LABEL.into()),
+        ..Default::default()
+    });
+    let again = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Linguistics".into()),
+        title: Some("Linguistics".into()),
+        stream_ref: Some("bc:t:abc".into()),
+        duration: None,
+        discovery_source: Some(BANDCAMP_LABEL.into()),
+        ..Default::default()
+    });
+    assert_eq!(id, again, "the media ref alone seeds a discovery song id");
+
+    let album = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Album,
+        artist: Some("Linguistics & Charlie P".into()),
+        album: Some("Free Speech EP".into()),
+        stream_ref: Some("bc:a:def".into()),
+        discovery_source: Some(BANDCAMP_LABEL.into()),
+        ..Default::default()
+    });
+    let album_again = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Album,
+        artist: Some("Linguistics".into()),
+        album: Some("Free Speech".into()),
+        stream_ref: Some("bc:a:def".into()),
+        discovery_source: Some(BANDCAMP_LABEL.into()),
+        ..Default::default()
+    });
+    assert_eq!(
+        album, album_again,
+        "the album page ref alone seeds a discovery album id"
+    );
+}
+
+#[tokio::test]
 async fn get_album_populates_songs_with_album_id_and_registry_ids() {
     let h = build_service(full_album_routes()).await;
     let album_id = only_album_id(&h).await;
@@ -386,6 +568,180 @@ async fn get_album_tracklist_throttled_lists_no_filed_songs() {
     let album = open_album_with_a_filed_song(ALBUM_DETAIL_JSON, DEEZER_QUOTA).await;
 
     assert!(album.songs.is_empty());
+}
+
+#[tokio::test]
+async fn get_album_bandcamp_ref_lists_the_album_tracks_and_refs() {
+    let h = build_service(Vec::new()).await;
+    let shim = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/bc/album"))
+        .and(query_param("ref", "bc:a:def"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"title":"Free Speech EP","artist":"Linguistics & Charlie P",
+                "coverArtUrl":"https://f4.bcbits.com/img/3718120825_10.jpg",
+                "tracks":[
+                  {"mediaRef":"bc:t:abc","albumRef":"bc:a:def","title":"Linguistics",
+                   "artists":["Linguistics & Charlie P"],"album":"Free Speech EP",
+                   "durationSeconds":193,"trackNumber":1},
+                  {"mediaRef":"bc:t:second","albumRef":"bc:a:def","title":"In-sight",
+                   "artists":["Linguistics & Charlie P"],"album":"Free Speech EP",
+                   "durationSeconds":208,"trackNumber":2},
+                  {"mediaRef":"bc:t:second","albumRef":"bc:a:def","title":"In-sight",
+                   "artists":["Linguistics & Charlie P"],"album":"Free Speech EP",
+                   "durationSeconds":208,"trackNumber":2}
+                ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    h.service
+        .use_discovery(Arc::new(DiscoverySourcesClient::with_shim_url(Some(&shim.uri()))));
+    let album_id = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Album,
+        artist: Some("Linguistics & Charlie P".into()),
+        album: Some("Free Speech EP".into()),
+        stream_ref: Some("bc:a:def".into()),
+        discovery_source: Some(BANDCAMP_LABEL.into()),
+        ..Default::default()
+    });
+
+    let album = h.service.get_album(PROVIDER, &album_id).await.expect("an album");
+
+    assert_eq!(album.id, album_id);
+    assert_eq!(album.title, "Free Speech EP");
+    assert_eq!(album.artist, "Linguistics & Charlie P");
+    assert_eq!(album.external_provider.as_deref(), Some(PROVIDER));
+    assert_eq!(album.external_id.as_deref(), Some(album_id.as_str()));
+    assert_eq!(
+        album.cover_art_url.as_deref(),
+        Some("https://f4.bcbits.com/img/3718120825_10.jpg")
+    );
+    assert_eq!(album.song_count, Some(2));
+    assert!(!album.is_local);
+    let artist_id = album.artist_id.clone().expect("an artist id");
+    let artist_routing = h.lookup(&artist_id);
+    assert_eq!(artist_routing.kind, RoutingKind::Artist);
+    assert_eq!(artist_routing.artist.as_deref(), Some("Linguistics & Charlie P"));
+
+    assert_eq!(album.songs.len(), 2);
+    for (song, (expected_ref, expected_track, expected_title, expected_seconds)) in album.songs.iter().zip([
+        ("bc:t:abc", 1, "Linguistics", 193),
+        ("bc:t:second", 2, "In-sight", 208),
+    ]) {
+        assert_eq!(song.title, expected_title);
+        assert_eq!(song.artist, "Linguistics & Charlie P");
+        assert_eq!(song.album, "Free Speech EP");
+        assert_eq!(song.album_id.as_deref(), Some(album_id.as_str()));
+        assert_eq!(song.artist_id.as_deref(), Some(artist_id.as_str()));
+        assert_eq!(song.external_provider.as_deref(), Some(PROVIDER));
+        assert_eq!(song.external_id.as_deref(), Some(song.id.as_str()));
+        assert_eq!(song.duration, Some(expected_seconds));
+        assert_eq!(song.catalog_seconds, Some(expected_seconds));
+        assert_eq!(song.track, Some(expected_track));
+        let routing = h.lookup(&song.id);
+        assert_eq!(routing.kind, RoutingKind::Song);
+        assert_eq!(routing.stream_ref.as_deref(), Some(expected_ref));
+        assert_eq!(routing.album_stream_ref.as_deref(), Some("bc:a:def"));
+        assert_eq!(routing.discovery_source.as_deref(), Some(BANDCAMP_LABEL));
+        assert_eq!(routing.artist.as_deref(), Some("Linguistics & Charlie P"));
+        assert_eq!(routing.title.as_deref(), Some(expected_title));
+        assert_eq!(routing.album.as_deref(), Some("Free Speech EP"));
+        assert_eq!(routing.duration, Some(expected_seconds));
+        assert_eq!(routing.track, Some(expected_track));
+        assert_eq!(routing.total_tracks, Some(2));
+        assert_eq!(routing.video_pick, SoulseekRouting::VIDEO_NAMED);
+    }
+}
+
+#[tokio::test]
+async fn bandcamp_album_tracks_keep_the_album_id_when_their_artist_differs() {
+    let h = build_service(Vec::new()).await;
+    let shim = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/bc/album"))
+        .and(query_param("ref", "bc:a:mix"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"title":"Mixed","artist":"Album Artist","tracks":[
+                {"mediaRef":"bc:t:t1","albumRef":"bc:a:mix","title":"One",
+                 "artists":["Album Artist"],"album":"Mixed","durationSeconds":100},
+                {"mediaRef":"bc:t:t2","albumRef":"bc:a:mix","title":"Two",
+                 "artists":["Feature Guest"],"album":"Mixed","durationSeconds":120}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    h.service
+        .use_discovery(Arc::new(DiscoverySourcesClient::with_shim_url(Some(&shim.uri()))));
+    let album_id = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Album,
+        artist: Some("Album Artist".into()),
+        album: Some("Mixed".into()),
+        stream_ref: Some("bc:a:mix".into()),
+        discovery_source: Some(BANDCAMP_LABEL.into()),
+        ..Default::default()
+    });
+
+    let album = h.service.get_album(PROVIDER, &album_id).await.expect("an album");
+    let second = &album.songs[1];
+    assert_eq!(second.artist, "Feature Guest");
+    assert_eq!(second.album_id.as_deref(), Some(album_id.as_str()));
+    let song = h.service.get_song(PROVIDER, &second.id).await.expect("a song");
+    assert_eq!(song.album_id.as_deref(), Some(album_id.as_str()));
+    assert_eq!(
+        h.lookup(&second.id).album_external_id.as_deref(),
+        Some(album_id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn get_album_bandcamp_ref_missing_returns_null_without_a_catalog_lookup() {
+    let h = build_service(Vec::new()).await;
+    let shim = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/bc/album"))
+        .and(query_param("ref", "bc:a:missing"))
+        .respond_with(ResponseTemplate::new(404).set_body_string(r#"{"error":"bc_album_missing"}"#))
+        .mount(&shim)
+        .await;
+    h.service
+        .use_discovery(Arc::new(DiscoverySourcesClient::with_shim_url(Some(&shim.uri()))));
+    let album_id = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Album,
+        artist: Some("Linguistics & Charlie P".into()),
+        album: Some("Free Speech EP".into()),
+        stream_ref: Some("bc:a:missing".into()),
+        discovery_source: Some(BANDCAMP_LABEL.into()),
+        ..Default::default()
+    });
+
+    assert!(h.service.get_album(PROVIDER, &album_id).await.is_none());
+    assert!(h.catalog.calls.lock().is_empty(), "Deezer was not asked");
+}
+
+#[tokio::test]
+async fn get_album_for_an_ordinary_row_still_uses_the_catalog_path() {
+    let h = build_service(full_album_routes()).await;
+    let shim = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/bc/album"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"{"title":"Wrong Album","artist":"Wrong Artist","tracks":[]}"#),
+        )
+        .mount(&shim)
+        .await;
+    h.service
+        .use_discovery(Arc::new(DiscoverySourcesClient::with_shim_url(Some(&shim.uri()))));
+    let album_id = only_album_id(&h).await;
+
+    let album = h.service.get_album(PROVIDER, &album_id).await.expect("an album");
+
+    assert_eq!(album.title, "Test Album");
+    assert_eq!(titles(&album.songs), ["Track One", "Track Two"]);
+    assert!(
+        shim.received_requests().await.expect("requests").is_empty(),
+        "the shim was not asked for an ordinary album"
+    );
 }
 
 #[tokio::test]
@@ -2215,6 +2571,417 @@ async fn a_slow_album_year_is_answered_without_and_filled_in_the_background() {
     let mut again = hello_row(&h).await;
     h.service.complete_song_year(&mut again).await;
     assert_eq!(again.year, Some(2015));
+}
+
+#[tokio::test]
+async fn get_album_soundcloud_playlist_returns_ordered_tracks_and_art() {
+    let h = build_service(Vec::new()).await;
+    let shim = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/sc/album"))
+        .and(query_param("ref", "sc:p:560825"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"title":"Free Speech EP","artist":"Linguistics","artistRef":"sc:u:640692",
+                "coverArtUrl":"https://i1.sndcdn.com/set.jpg","tracks":[
+                  {"mediaRef":"sc:101","albumRef":"sc:p:560825","title":"First",
+                   "artists":["Linguistics"],"artistRef":"sc:u:640692","album":"Free Speech EP",
+                   "durationSeconds":120,"artworkUrl":"https://i1.sndcdn.com/t1.jpg","trackNumber":1},
+                  {"mediaRef":"sc:102","albumRef":"sc:p:560825","title":"Second",
+                   "artists":["Linguistics"],"artistRef":"sc:u:640692","album":"Free Speech EP",
+                   "durationSeconds":180,"artworkUrl":null,"trackNumber":2}
+                ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    h.service
+        .use_discovery(Arc::new(DiscoverySourcesClient::with_shim_url(Some(&shim.uri()))));
+    let album_id = register_discovery_album(
+        &h.registry,
+        SOUNDCLOUD_LABEL,
+        Some("Linguistics"),
+        Some("sc:u:640692"),
+        "Free Speech EP",
+        "sc:p:560825",
+        None,
+    );
+
+    let album = h.service.get_album(PROVIDER, &album_id).await.expect("an album");
+
+    assert_eq!(album.id, album_id);
+    assert_eq!(album.title, "Free Speech EP");
+    assert_eq!(album.artist, "Linguistics");
+    assert_eq!(
+        album.cover_art_url.as_deref(),
+        Some("https://i1.sndcdn.com/set.jpg")
+    );
+    assert_eq!(
+        h.lookup(&album_id).artwork_url.as_deref(),
+        Some("https://i1.sndcdn.com/set.jpg"),
+        "the album page supplies the artwork its card lacked"
+    );
+    assert_eq!(album.song_count, Some(2));
+    let artist_id = album.artist_id.clone().expect("an artist id");
+    assert_eq!(h.lookup(&artist_id).stream_ref.as_deref(), Some("sc:u:640692"));
+    assert_eq!(album.songs.len(), 2);
+    for (song, (reference, title, seconds)) in album
+        .songs
+        .iter()
+        .zip([("sc:101", "First", 120), ("sc:102", "Second", 180)])
+    {
+        assert_eq!(song.title, title);
+        assert_eq!(song.album_id.as_deref(), Some(album_id.as_str()));
+        assert_eq!(song.duration, Some(seconds));
+        assert_eq!(
+            song.cover_art_url.as_deref(),
+            Some(if title == "First" {
+                "https://i1.sndcdn.com/t1.jpg"
+            } else {
+                "https://i1.sndcdn.com/set.jpg"
+            })
+        );
+        assert_eq!(song.suggested_by.as_deref(), Some(SOUNDCLOUD_LABEL));
+        let routing = h.lookup(&song.id);
+        assert_eq!(routing.stream_ref.as_deref(), Some(reference));
+        assert_eq!(routing.album_stream_ref.as_deref(), Some("sc:p:560825"));
+        assert_eq!(routing.discovery_source.as_deref(), Some(SOUNDCLOUD_LABEL));
+        assert_eq!(routing.artist.as_deref(), Some("Linguistics"));
+        assert_eq!(routing.album.as_deref(), Some("Free Speech EP"));
+        assert_eq!(routing.total_tracks, Some(2));
+    }
+}
+
+#[tokio::test]
+async fn get_album_youtube_music_returns_playable_tracks_with_matching_ids() {
+    let h = build_service(Vec::new()).await;
+    let shim = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/ytm/album"))
+        .and(query_param("ref", "ytm:album:MPREb_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"title":"Syro","artists":["Aphex Twin"],"artistRef":"ytm:artist:UC_1",
+                "coverArtUrl":"https://i/544","year":2014,"releaseType":"album",
+                "tracks":[{"youTubeId":"v1","title":"minipops","artists":["Aphex Twin"],
+                  "artistRef":"ytm:artist:UC_1","album":"Syro","durationSeconds":288,
+                  "trackNumber":1,"artworkUrl":"https://i/544","videoType":"MUSIC_VIDEO_TYPE_ATV"}]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/ytm/album"))
+        .and(query_param("ref", "ytm:top:UC_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"title":"Top songs","artists":["Aphex Twin"],"artistRef":"ytm:artist:UC_1",
+                "coverArtUrl":"https://i/artist","year":null,"releaseType":null,
+                "tracks":[{"youTubeId":"v2","title":"Xtal","artists":["Aphex Twin"],
+                  "artistRef":"ytm:artist:UC_1","album":"Selected Ambient Works",
+                  "durationSeconds":295,"trackNumber":1,"artworkUrl":"https://i/artist",
+                  "videoType":"MUSIC_VIDEO_TYPE_ATV"}]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    h.service
+        .use_discovery(Arc::new(DiscoverySourcesClient::with_shim_url(Some(&shim.uri()))));
+    let album_id = register_discovery_album(
+        &h.registry,
+        crate::services::discovery_sources::YOUTUBE_MUSIC_LABEL,
+        Some("Aphex Twin"),
+        Some("ytm:artist:UC_1"),
+        "Syro",
+        "ytm:album:MPREb_1",
+        Some("https://i/544"),
+    );
+
+    let album = h.service.get_album(PROVIDER, &album_id).await.expect("an album");
+    assert_eq!(album.title, "Syro");
+    assert_eq!(album.year, Some(2014));
+    assert_eq!(album.release_types, vec!["album"]);
+    assert_eq!(album.songs.len(), 1);
+    let song = &album.songs[0];
+    assert_eq!(song.title, "minipops");
+    let (_, search_routing) = song_and_routing(&YtmRow {
+        video_id: "v1".into(),
+        title: "minipops".into(),
+        artists: vec!["Aphex Twin".into()],
+        album: Some("Syro".into()),
+        duration_seconds: Some(288),
+        video_type: Some(YTM_RELEASE.into()),
+        artwork_url: Some("https://i/544".into()),
+        artist_ref: Some("ytm:artist:UC_1".into()),
+    });
+    assert_eq!(
+        song.id,
+        h.registry.register(search_routing),
+        "the album track has the same id as the matching search row"
+    );
+    assert_eq!(song.suggested_by.as_deref(), Some("YouTube Music (song)"));
+    assert_eq!(song.cover_art_url.as_deref(), Some("https://i/544"));
+    let routing = h.lookup(&song.id);
+    assert_eq!(routing.you_tube_id.as_deref(), Some("v1"));
+    assert_eq!(routing.album_stream_ref.as_deref(), Some("ytm:album:MPREb_1"));
+    assert_eq!(routing.album_external_id.as_deref(), Some(album_id.as_str()));
+    assert_eq!(routing.discovery_source.as_deref(), Some("YouTube Music (song)"));
+
+    let top_id = register_discovery_album(
+        &h.registry,
+        crate::services::discovery_sources::YOUTUBE_MUSIC_LABEL,
+        Some("Aphex Twin"),
+        Some("ytm:artist:UC_1"),
+        "Top songs",
+        "ytm:top:UC_1",
+        Some("https://i/artist"),
+    );
+    let top = h.service.get_album(PROVIDER, &top_id).await.expect("top songs");
+    assert_eq!(top.songs[0].title, "Xtal");
+    assert_eq!(h.lookup(&top.songs[0].id).you_tube_id.as_deref(), Some("v2"));
+}
+
+#[tokio::test]
+async fn get_album_missing_discovery_page_returns_null() {
+    let h = build_service(Vec::new()).await;
+    let shim = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/bc/album"))
+        .and(query_param("ref", "bc:a:missing"))
+        .respond_with(ResponseTemplate::new(404).set_body_string(r#"{"error":"bc_album_missing"}"#))
+        .mount(&shim)
+        .await;
+    h.service
+        .use_discovery(Arc::new(DiscoverySourcesClient::with_shim_url(Some(&shim.uri()))));
+    let album_id = register_discovery_album(
+        &h.registry,
+        BANDCAMP_LABEL,
+        Some("Band"),
+        Some("bc:b:band"),
+        "Missing",
+        "bc:a:missing",
+        None,
+    );
+    assert!(h.service.get_album(PROVIDER, &album_id).await.is_none());
+}
+
+#[tokio::test]
+async fn get_artist_discovery_page_lists_source_albums_without_catalog_lookup() {
+    let h = build_service(Vec::new()).await;
+    let shim = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/sc/artist"))
+        .and(query_param("ref", "sc:u:640692"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"name":"Linguistics","imageUrl":"https://i1.sndcdn.com/av.jpg",
+                "albums":[{"albumRef":"sc:p:560825","title":"Free Speech EP",
+                  "artists":["Linguistics"],"artistRef":"sc:u:640692",
+                  "coverArtUrl":"https://i1.sndcdn.com/set.jpg","trackCount":8,
+                  "url":"https://soundcloud.com/linguistics/sets/free-speech-ep"}]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    h.service
+        .use_discovery(Arc::new(DiscoverySourcesClient::with_shim_url(Some(&shim.uri()))));
+    let artist_id = register_discovery_artist(
+        &h.registry,
+        SOUNDCLOUD_LABEL,
+        "Linguistics",
+        Some("sc:u:640692"),
+        None,
+    );
+
+    let artist = h
+        .service
+        .get_artist(PROVIDER, &artist_id)
+        .await
+        .expect("an artist");
+    assert_eq!(artist.name, "Linguistics");
+    assert_eq!(artist.image_url.as_deref(), Some("https://i1.sndcdn.com/av.jpg"));
+    assert_eq!(artist.album_count, Some(1));
+    assert_eq!(
+        h.lookup(&artist_id).artwork_url.as_deref(),
+        Some("https://i1.sndcdn.com/av.jpg"),
+        "the artist page supplies the artwork its song rows lacked"
+    );
+
+    let albums = h.service.get_artist_albums(PROVIDER, &artist_id).await;
+    assert_eq!(albums.len(), 1);
+    assert_eq!(albums[0].title, "Free Speech EP");
+    assert_eq!(albums[0].artist_id.as_deref(), Some(artist_id.as_str()));
+    assert_eq!(
+        albums[0].cover_art_url.as_deref(),
+        Some("https://i1.sndcdn.com/set.jpg")
+    );
+    let routing = h.lookup(&albums[0].id);
+    assert_eq!(routing.stream_ref.as_deref(), Some("sc:p:560825"));
+    assert_eq!(
+        routing.artwork_url.as_deref(),
+        Some("https://i1.sndcdn.com/set.jpg")
+    );
+
+    let page = h
+        .service
+        .get_artist_page(ArtistPageOf::Named {
+            provider: PROVIDER,
+            id: &artist_id,
+            library_titles: None,
+            strict: false,
+        })
+        .await;
+    assert_eq!(page.albums.len(), 1);
+    assert!(!page.more_coming);
+}
+
+#[tokio::test]
+async fn get_artist_discovery_page_missing_returns_empty_albums() {
+    let h = build_service(Vec::new()).await;
+    let shim = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/ytm/artist"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&shim)
+        .await;
+    h.service
+        .use_discovery(Arc::new(DiscoverySourcesClient::with_shim_url(Some(&shim.uri()))));
+    let artist_id = register_discovery_artist(
+        &h.registry,
+        crate::services::discovery_sources::YOUTUBE_MUSIC_LABEL,
+        "Aphex Twin",
+        Some("ytm:artist:UC_1"),
+        Some("https://i/artist"),
+    );
+    let artist = h
+        .service
+        .get_artist(PROVIDER, &artist_id)
+        .await
+        .expect("an artist");
+    assert_eq!(artist.name, "Aphex Twin");
+    assert_eq!(artist.image_url.as_deref(), Some("https://i/artist"));
+    assert_eq!(artist.album_count, None);
+    assert!(h.service.get_artist_albums(PROVIDER, &artist_id).await.is_empty());
+}
+
+#[tokio::test]
+async fn placeholder_album_still_opens_after_an_album_page_upgrades_the_song_routing() {
+    let h = build_service(Vec::new()).await;
+    let shim = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/sc/album"))
+        .and(query_param("ref", "sc:p:55"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"title":"Set","artist":"A","coverArtUrl":null,"tracks":[
+                {"mediaRef":"sc:101","albumRef":"sc:p:55","title":"T","artists":["A"],
+                 "album":"Set","durationSeconds":100,"trackNumber":1}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    h.service
+        .use_discovery(Arc::new(DiscoverySourcesClient::with_shim_url(Some(&shim.uri()))));
+    let song_id = register_discovery_row(
+        &h.registry,
+        Song {
+            artist: "A".into(),
+            title: "T".into(),
+            duration: Some(100),
+            ..Default::default()
+        },
+        SoulseekRouting {
+            kind: RoutingKind::Song,
+            stream_ref: Some("sc:101".into()),
+            artist: Some("A".into()),
+            title: Some("T".into()),
+            duration: Some(100),
+            discovery_source: Some(SOUNDCLOUD_LABEL.into()),
+            video_pick: SoulseekRouting::VIDEO_NAMED,
+            ..Default::default()
+        },
+    )
+    .id;
+    let placeholder = format!("{song_id}-al");
+    assert!(
+        h.service.get_album(PROVIDER, &placeholder).await.is_some(),
+        "the row's placeholder opens before any album page"
+    );
+
+    let album_id = register_discovery_album(
+        &h.registry,
+        SOUNDCLOUD_LABEL,
+        Some("A"),
+        None,
+        "Set",
+        "sc:p:55",
+        None,
+    );
+    let album = h
+        .service
+        .get_album(PROVIDER, &album_id)
+        .await
+        .expect("the album page");
+    assert_eq!(album.songs[0].id, song_id);
+
+    let opened = h
+        .service
+        .get_album(PROVIDER, &placeholder)
+        .await
+        .expect("the old placeholder link still opens");
+    assert_eq!(opened.id, placeholder);
+    assert_eq!(opened.songs.len(), 1);
+    assert_eq!(opened.songs[0].id, song_id);
+}
+
+#[tokio::test]
+async fn get_song_leaves_album_artist_empty_like_catalog_rows() {
+    let h = build_service(Vec::new()).await;
+    let id = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("A".into()),
+        title: Some("T".into()),
+        stream_ref: Some("sc:123".into()),
+        discovery_source: Some(SOUNDCLOUD_LABEL.into()),
+        ..Default::default()
+    });
+    let song = h.service.get_song(PROVIDER, &id).await.expect("a song");
+    assert_eq!(song.album_artist, None);
+}
+
+#[tokio::test]
+async fn discovery_artist_without_a_ref_never_resolves_to_a_catalog_namesake() {
+    let h = build_service(Vec::new()).await;
+    let id = register_discovery_artist(&h.registry, BANDCAMP_LABEL, "Linguistics", None, None);
+    let artist = h.service.get_artist(PROVIDER, &id).await.expect("an artist row");
+    assert_eq!(artist.name, "Linguistics");
+    assert_eq!(artist.image_url, None);
+    assert_eq!(artist.album_count, None);
+    assert!(h.service.get_artist_albums(PROVIDER, &id).await.is_empty());
+    assert!(h.service.get_related_artists(PROVIDER, &id, 5).await.is_empty());
+    assert_eq!(h.calls("/search/artist"), 0);
+    assert_eq!(h.catalog.calls.lock().len(), 0);
+}
+
+#[tokio::test]
+async fn discovery_song_artist_id_without_a_ref_uses_the_primary_artist_name() {
+    let h = build_service(Vec::new()).await;
+    let expected = h.registry.register(SoulseekRouting {
+        kind: RoutingKind::Artist,
+        artist: Some("A".into()),
+        ..Default::default()
+    });
+    let id = register_discovery_row(
+        &h.registry,
+        Song {
+            artist: "A, B".into(),
+            title: "T".into(),
+            ..Default::default()
+        },
+        SoulseekRouting {
+            kind: RoutingKind::Song,
+            stream_ref: Some("bc:t:abc".into()),
+            discovery_source: Some(BANDCAMP_LABEL.into()),
+            artist: Some("A, B".into()),
+            artists: vec!["A".into(), "B".into()],
+            title: Some("T".into()),
+            ..Default::default()
+        },
+    )
+    .id;
+    let song = h.service.get_song(PROVIDER, &id).await.expect("a song");
+    assert_eq!(song.artist_id.as_deref(), Some(expected.as_str()));
 }
 
 /// The catalog's own track search gives rows that need no lookup of their own.

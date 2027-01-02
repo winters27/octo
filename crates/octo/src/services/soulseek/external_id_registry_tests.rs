@@ -1118,6 +1118,78 @@ fn a_song_routing_never_takes_the_catalogs_album_id_from_an_older_copy() {
 }
 
 #[test]
+fn discovery_artist_ids_follow_their_source_ref_and_artwork_is_kept() {
+    let registry = ExternalIdRegistry::in_memory();
+    let name_only = registry.register(SoulseekRouting {
+        kind: RoutingKind::Artist,
+        artist: Some("Linguistics".into()),
+        ..Default::default()
+    });
+    let bandcamp = registry.register(SoulseekRouting {
+        kind: RoutingKind::Artist,
+        artist: Some("Linguistics".into()),
+        stream_ref: Some("bc:b:band".into()),
+        discovery_source: Some("Bandcamp".into()),
+        artwork_url: Some("https://f4.bcbits.com/img/band.jpg".into()),
+        ..Default::default()
+    });
+    let soundcloud = registry.register(SoulseekRouting {
+        kind: RoutingKind::Artist,
+        artist: Some("Linguistics".into()),
+        stream_ref: Some("sc:u:640692".into()),
+        discovery_source: Some("SoundCloud".into()),
+        ..Default::default()
+    });
+    assert_ne!(name_only, bandcamp);
+    assert_ne!(bandcamp, soundcloud);
+    assert_eq!(
+        registry
+            .lookup(&bandcamp)
+            .expect("kept")
+            .lock()
+            .artwork_url
+            .as_deref(),
+        Some("https://f4.bcbits.com/img/band.jpg")
+    );
+
+    registry.register(SoulseekRouting {
+        kind: RoutingKind::Artist,
+        artist: Some("Linguistics".into()),
+        stream_ref: Some("bc:b:band".into()),
+        discovery_source: Some("Bandcamp".into()),
+        ..Default::default()
+    });
+    assert_eq!(
+        registry
+            .lookup(&bandcamp)
+            .expect("kept")
+            .lock()
+            .artwork_url
+            .as_deref(),
+        Some("https://f4.bcbits.com/img/band.jpg"),
+        "a re-mint without art keeps it"
+    );
+    registry.register(SoulseekRouting {
+        kind: RoutingKind::Artist,
+        artist: Some("Linguistics".into()),
+        stream_ref: Some("sc:u:640692".into()),
+        discovery_source: Some("SoundCloud".into()),
+        artwork_url: Some("https://i1.sndcdn.com/avatar.jpg".into()),
+        ..Default::default()
+    });
+    assert_eq!(
+        registry
+            .lookup(&soundcloud)
+            .expect("kept")
+            .lock()
+            .artwork_url
+            .as_deref(),
+        Some("https://i1.sndcdn.com/avatar.jpg"),
+        "a later registration fills a missing art URL"
+    );
+}
+
+#[test]
 fn the_pin_hook_hears_each_new_pin_outside_the_registrys_locks() {
     let registry = Arc::new(ExternalIdRegistry::in_memory());
     let told: Arc<Mutex<Vec<String>>> = Arc::default();

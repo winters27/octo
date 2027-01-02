@@ -20,7 +20,7 @@ use octo_core::models::domain::{Album, Artist, Song, explicit_status};
 use octo_core::models::search::SearchResult;
 use octo_core::models::subsonic::ExternalPlaylist;
 use octo_core::soulseek::catalog_length::CatalogSource;
-use octo_core::soulseek::{LengthSource, RoutingKind, SongLength, SoulseekRouting};
+use octo_core::soulseek::{LengthSource, RoutingKind, SecondsFrom, SongLength, SoulseekRouting, StreamFacts};
 use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
@@ -28,12 +28,17 @@ use tracing::{debug, warn};
 
 use super::external_id_registry::{ExternalIdRegistry, SharedRouting, TakeOffer};
 use crate::services::cover_art::CoverArtAggregator;
+use crate::services::discovery_sources::{
+    BANDCAMP_LABEL, DiscoveryAlbum, DiscoveryArtist, DiscoverySourcesClient, SOUNDCLOUD_LABEL,
+    YOUTUBE_MUSIC_LABEL, is_extra_album_ref, is_extra_artist_ref,
+};
 use crate::services::framework::InFlight;
 use crate::services::i_music_metadata_service::{
     ArtistPage, ArtistPageOf, CatalogHit, IMusicMetadataService,
 };
 use crate::services::metadata::deezer_metadata_service::{DeezerAsked, TrackAnswer, fold_editions};
 use crate::services::metadata::{DeezerMetadataService, Raced, WholeList};
+use crate::services::you_tube::you_tube_music_client::{RELEASE as YTM_RELEASE, YtmRow, song_and_routing};
 use crate::services::you_tube::you_tube_resolver::Lookup;
 use crate::services::you_tube::{StreamSizeWarmer, YouTubeHit, YouTubeResolver};
 
@@ -145,6 +150,9 @@ struct Inner {
 
     /// The background learner a length lookup hands a song to once no catalog knows it.
     warmer: std::sync::OnceLock<Arc<StreamSizeWarmer>>,
+
+    /// SoundCloud and Bandcamp discovery through the shim.
+    discovery: std::sync::OnceLock<Arc<DiscoverySourcesClient>>,
 }
 
 /// What the foreground durations pass settled before its answer went out: whether it went out,
@@ -453,6 +461,7 @@ impl SoulseekMetadataService {
                 release_walks: InFlight::new(),
                 count_walks: InFlight::new(),
                 warmer: std::sync::OnceLock::new(),
+                discovery: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -460,6 +469,11 @@ impl SoulseekMetadataService {
     /// Gives the service the background learner its length lookups hand songs to. Once only.
     pub fn use_warmer(&self, warmer: Arc<StreamSizeWarmer>) {
         let _ = self.inner.warmer.set(warmer);
+    }
+
+    /// Gives the service the discovery client Bandcamp album lookups use. Once only.
+    pub fn use_discovery(&self, client: Arc<DiscoverySourcesClient>) {
+        let _ = self.inner.discovery.set(client);
     }
 
     /// Whether the background learner was given.
@@ -516,6 +530,192 @@ impl SoulseekMetadataService {
             ..Default::default()
         })
     }
+}
+
+/// A YouTube Music search row as an outside song: registered at once, with the video and the
+/// length it arrived with — the registration pattern of
+/// [`IMusicMetadataService::search_songs_by_artist_title`], but pinned from the start, so the
+/// routing hashes to the id it keeps and the enrichment pipeline never overwrites its video or
+/// length. A catalog row is the contrast: it mints with no video and resolves one lazily. The
+/// song half of `row` gets its id and provider here.
+pub fn register_discovery_row(
+    registry: &ExternalIdRegistry,
+    mut song: Song,
+    routing: SoulseekRouting,
+) -> Song {
+    let media_ref = routing.pinned_stream().map(str::to_string);
+    let (ext, bit_rate) = match media_ref.as_deref() {
+        Some(stream_ref) if stream_ref.starts_with("sc:") => (Some("m4a".to_string()), Some(160)),
+        Some(stream_ref) if stream_ref.starts_with("bc:t:") => (Some("mp3".to_string()), Some(128)),
+        _ => (None, None),
+    };
+    let id = registry.register(routing);
+    registry.remember_stream(
+        &id,
+        media_ref.as_deref().unwrap_or_default(),
+        &StreamFacts {
+            seconds: song.duration,
+            seconds_from: song.duration.map(|_| SecondsFrom::Listed),
+            ext,
+            bit_rate,
+            ..Default::default()
+        },
+    );
+    song.id = id.clone();
+    song.external_provider = Some(SoulseekMetadataService::PROVIDER_NAME.to_string());
+    song.external_id = Some(id);
+    song
+}
+
+pub fn register_you_tube_row(registry: &ExternalIdRegistry, row: (Song, SoulseekRouting)) -> Song {
+    let (song, routing) = row;
+    register_discovery_row(registry, song, routing)
+}
+
+/// Registers the album route a discovery row opens, under its album page ref.
+pub fn register_discovery_album(
+    registry: &ExternalIdRegistry,
+    source: &str,
+    artist: Option<&str>,
+    artist_ref: Option<&str>,
+    album: &str,
+    album_ref: &str,
+    artwork_url: Option<&str>,
+) -> String {
+    registry.register(SoulseekRouting {
+        kind: RoutingKind::Album,
+        artist: artist.map(str::to_string),
+        artist_ref: artist_ref
+            .map(str::trim)
+            .filter(|reference| !reference.is_empty())
+            .map(str::to_string),
+        album: Some(album.to_string()),
+        stream_ref: Some(album_ref.to_string()),
+        discovery_source: Some(source.to_string()),
+        artwork_url: artwork_url
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_string),
+        ..Default::default()
+    })
+}
+
+/// Registers a discovery source artist, keyed by its source ref when one is known.
+pub fn register_discovery_artist(
+    registry: &ExternalIdRegistry,
+    source: &str,
+    name: &str,
+    artist_ref: Option<&str>,
+    image_url: Option<&str>,
+) -> String {
+    let reference = artist_ref
+        .map(str::trim)
+        .filter(|reference| is_extra_artist_ref(reference));
+    registry.register(SoulseekRouting {
+        kind: RoutingKind::Artist,
+        artist: Some(name.to_string()),
+        stream_ref: reference.map(str::to_string),
+        discovery_source: Some(source.to_string()),
+        artwork_url: image_url
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_string),
+        ..Default::default()
+    })
+}
+
+fn discovery_artist_id(registry: &ExternalIdRegistry, routing: &SoulseekRouting) -> Option<String> {
+    let source = routing.discovery_source.as_deref()?;
+    let artist_ref = routing
+        .artist_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|reference| is_extra_artist_ref(reference));
+    let artist = if artist_ref.is_some() {
+        routing
+            .artist
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())?
+    } else if let Some(first) = routing
+        .artists
+        .iter()
+        .map(|name| name.trim())
+        .find(|name| !name.is_empty())
+    {
+        first
+    } else {
+        let name = routing
+            .artist
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())?;
+        return Some(register_discovery_artist(
+            registry,
+            source,
+            &SongIdentity::primary_artist(name),
+            None,
+            None,
+        ));
+    };
+    Some(register_discovery_artist(
+        registry, source, artist, artist_ref, None,
+    ))
+}
+
+fn is_discovery_source_label(source: &str) -> bool {
+    matches!(
+        source,
+        SOUNDCLOUD_LABEL
+            | BANDCAMP_LABEL
+            | YOUTUBE_MUSIC_LABEL
+            | "YouTube Music (song)"
+            | "YouTube Music (video)"
+    )
+}
+
+fn is_discovery_artist_routing(routing: &SoulseekRouting) -> bool {
+    routing.kind == RoutingKind::Artist
+        && (routing
+            .stream_ref
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(is_extra_artist_ref)
+            || routing
+                .discovery_source
+                .as_deref()
+                .is_some_and(is_discovery_source_label))
+}
+
+fn remember_routing_artwork(registry: &ExternalIdRegistry, id: &str, url: Option<&str>) {
+    let Some(url) = url.map(str::trim).filter(|url| !url.is_empty()) else {
+        return;
+    };
+    let Some(shared) = registry.lookup(id) else {
+        return;
+    };
+    let changed = {
+        let mut routing = shared.lock();
+        if routing
+            .artwork_url
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            routing.artwork_url = Some(url.to_string());
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        registry.register(shared);
+    }
+}
+
+/// The album id a discovery row with no album page shows, so every response for it agrees.
+pub fn discovery_placeholder_album_id(song_id: &str) -> String {
+    format!("{song_id}-al")
 }
 
 /// The catalog ids of the clean copies in an album listing: a release that is not marked
@@ -620,12 +820,22 @@ impl Inner {
         self.id_registry.lookup(id)
     }
 
+    /// Whether the song under `id` was minted with a video (a YouTube Music search row): such a
+    /// row keeps the video and the length it arrived with, and no catalog answer or durations
+    /// pass replaces them.
+    fn pins_a_stream(&self, id: &str) -> bool {
+        self.lookup(id)
+            .is_some_and(|r| r.lock().pinned_stream().is_some())
+    }
+
     /// Reflect a catalog answer onto the song and its shared routing, so getSong stays
     /// consistent, and remember its length. The catalog's album only fills a blank one: the
     /// track it matched can sit on a compilation, and the album the song already names is the
-    /// one it came from.
+    /// one it came from. A row minted with a video keeps the length it arrived with.
     fn apply_track_meta(&self, song: &mut Song, meta: &TrackMeta) {
-        if let Some(d) = meta.duration.filter(|&d| d > 0) {
+        if !self.pins_a_stream(&song.id)
+            && let Some(d) = meta.duration.filter(|&d| d > 0)
+        {
             song.duration = Some(d);
         }
         if dotnet::is_blank(&song.album)
@@ -639,7 +849,9 @@ impl Inner {
     }
 
     fn reflect_on_routing(&self, id: &str, meta: &TrackMeta) {
-        // Reflect onto the shared routing so getSong stays consistent.
+        // Reflect onto the shared routing so getSong stays consistent. A row minted with a
+        // video keeps the length it arrived with: the catalog length is remembered below
+        // only, and a catalog length never outranks a video's.
         if let Some(routing) = self.lookup(id) {
             {
                 let mut r = routing.lock();
@@ -1238,6 +1450,23 @@ impl Inner {
         let Some(routing) = self.lookup(external_id) else {
             return ArtistPage::default();
         };
+        let (discovery_ref, discovery_artist) = {
+            let r = routing.lock();
+            (
+                r.stream_ref
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|reference| is_extra_artist_ref(reference))
+                    .map(str::to_string),
+                is_discovery_artist_routing(&r),
+            )
+        };
+        if let Some(artist_ref) = discovery_ref {
+            return self.discovery_artist_page(external_id, &artist_ref).await;
+        }
+        if discovery_artist {
+            return ArtistPage::default();
+        }
         let Some(name) = non_empty(routing.lock().artist.as_deref()).map(str::to_string) else {
             return ArtistPage::default();
         };
@@ -1331,6 +1560,269 @@ impl Inner {
             })
             .await;
         self.to_page(artist_name, &walk)
+    }
+
+    async fn discovery_album(
+        &self,
+        external_id: &str,
+        album_ref: &str,
+        routing: &SoulseekRouting,
+    ) -> Option<Album> {
+        let client = self.discovery.get()?;
+        let data = if album_ref.starts_with("bc:a:") {
+            client.bandcamp_album(album_ref).await.ok().flatten()?
+        } else if album_ref.starts_with("sc:p:") || album_ref.starts_with("sc:ua:") {
+            client.soundcloud_album(album_ref).await.ok().flatten()?
+        } else if album_ref.starts_with("ytm:album:") || album_ref.starts_with("ytm:top:") {
+            client.youtube_music_album(album_ref).await.ok().flatten()?
+        } else {
+            return None;
+        };
+        self.build_discovery_album(external_id, album_ref, routing, data)
+    }
+
+    fn build_discovery_album(
+        &self,
+        external_id: &str,
+        album_ref: &str,
+        routing: &SoulseekRouting,
+        data: DiscoveryAlbum,
+    ) -> Option<Album> {
+        let artist = data.artist();
+        if artist.trim().is_empty() || data.title.trim().is_empty() {
+            return None;
+        }
+        let source = data.source;
+        remember_routing_artwork(&self.id_registry, external_id, data.cover_art_url.as_deref());
+        let album_artist_id = register_discovery_artist(
+            &self.id_registry,
+            source,
+            &artist,
+            data.artist_ref.as_deref(),
+            None,
+        );
+        let mut album = Album {
+            id: external_id.to_string(),
+            title: data.title.clone(),
+            artist: artist.clone(),
+            artist_id: Some(album_artist_id.clone()),
+            year: data.year,
+            cover_art_url: data.cover_art_url.clone(),
+            release_types: data
+                .release_type
+                .as_deref()
+                .map(|kind| vec![kind.to_string()])
+                .unwrap_or_default(),
+            explicit_content_lyrics: routing.explicit_content,
+            is_local: false,
+            external_provider: Some(SoulseekMetadataService::PROVIDER_NAME.to_string()),
+            external_id: Some(external_id.to_string()),
+            ..Default::default()
+        };
+        let mut seen = HashSet::new();
+        let mut unique = Vec::new();
+        for track in data.tracks.clone() {
+            let key = track
+                .media_ref
+                .clone()
+                .or_else(|| track.you_tube_id.clone())
+                .unwrap_or_default();
+            if key.trim().is_empty() || !seen.insert(key) {
+                continue;
+            }
+            if track.title.trim().is_empty() {
+                continue;
+            }
+            unique.push(track);
+        }
+        let track_cap = if source == SOUNDCLOUD_LABEL || source == YOUTUBE_MUSIC_LABEL {
+            100
+        } else {
+            usize::MAX
+        };
+        let unique: Vec<_> = unique.into_iter().take(track_cap).collect();
+        let total_tracks = i32::try_from(unique.len()).ok();
+        for (index, track) in unique.into_iter().enumerate() {
+            let track_number = track.track_number.or_else(|| i32::try_from(index + 1).ok());
+            let track_art = track.artwork_url.clone().or_else(|| data.cover_art_url.clone());
+            let track_artists = if track.artists.is_empty() {
+                data.artists.clone()
+            } else {
+                track.artists.clone()
+            };
+            let track_artist = track_artists.join(", ");
+            if track_artist.trim().is_empty() {
+                continue;
+            }
+            let track_ref = track.artist_ref.clone().or_else(|| data.artist_ref.clone());
+            let registered_ref = track_ref
+                .as_deref()
+                .filter(|reference| is_extra_artist_ref(reference));
+            let track_artist_name = if registered_ref.is_some() {
+                track_artist.as_str()
+            } else {
+                track_artists
+                    .iter()
+                    .map(|name| name.trim())
+                    .find(|name| !name.is_empty())
+                    .unwrap_or(track_artist.as_str())
+            };
+            let track_artist_id =
+                register_discovery_artist(&self.id_registry, source, track_artist_name, registered_ref, None);
+            let song = if source == YOUTUBE_MUSIC_LABEL {
+                let Some(video_id) = track.you_tube_id.clone() else {
+                    continue;
+                };
+                let video_type = track.video_type.clone().or_else(|| Some(YTM_RELEASE.to_string()));
+                let label = if video_type.is_none() || video_type.as_deref() == Some(YTM_RELEASE) {
+                    "YouTube Music (song)"
+                } else {
+                    "YouTube Music (video)"
+                };
+                let row = YtmRow {
+                    video_id,
+                    title: track.title.clone(),
+                    artists: track_artists.clone(),
+                    album: Some(data.title.clone()),
+                    duration_seconds: track.duration_seconds,
+                    video_type,
+                    artwork_url: track_art.clone(),
+                    artist_ref: registered_ref.map(str::to_string),
+                };
+                let (base_song, mut track_routing) = song_and_routing(&row);
+                track_routing.album_stream_ref = Some(album_ref.to_string());
+                track_routing.album_external_id = Some(external_id.to_string());
+                track_routing.discovery_source = Some(label.to_string());
+                track_routing.artist_ref = registered_ref.map(str::to_string);
+                track_routing.artwork_url = track_art.clone();
+                track_routing.track = track_number;
+                track_routing.total_tracks = total_tracks;
+                let mut registered = register_discovery_row(&self.id_registry, base_song, track_routing);
+                registered.suggested_by = Some(label.to_string());
+                registered.album_id = Some(external_id.to_string());
+                registered.album = data.title.clone();
+                registered.album_artist = Some(artist.clone());
+                registered.track = track_number;
+                registered.total_tracks = total_tracks;
+                registered.year = data.year;
+                registered.cover_art_url = track_art.clone();
+                registered.cover_art_url_large = track_art;
+                registered.catalog_seconds = track.duration_seconds.filter(|seconds| *seconds > 0);
+                registered.artist_id = Some(track_artist_id);
+                registered
+            } else {
+                let Some(media_ref) = track.media_ref.clone() else {
+                    continue;
+                };
+                let track_routing = SoulseekRouting {
+                    kind: RoutingKind::Song,
+                    stream_ref: Some(media_ref),
+                    album_stream_ref: Some(album_ref.to_string()),
+                    album_external_id: Some(external_id.to_string()),
+                    discovery_source: Some(source.to_string()),
+                    artwork_url: track_art.clone(),
+                    artist_ref: registered_ref.map(str::to_string),
+                    artist: Some(track_artist.clone()),
+                    artists: track_artists,
+                    title: Some(track.title.clone()),
+                    album: Some(data.title.clone()),
+                    duration: track.duration_seconds,
+                    track: track_number,
+                    total_tracks,
+                    video_pick: SoulseekRouting::VIDEO_NAMED,
+                    ..Default::default()
+                };
+                let base_song = Song {
+                    artist: track_artist,
+                    artist_id: Some(track_artist_id),
+                    title: track.title.clone(),
+                    album: data.title.clone(),
+                    duration: track.duration_seconds,
+                    cover_art_url: track_art.clone(),
+                    cover_art_url_large: track_art,
+                    album_artist: Some(artist.clone()),
+                    is_local: false,
+                    ..Default::default()
+                };
+                let mut registered = register_discovery_row(&self.id_registry, base_song, track_routing);
+                registered.suggested_by = Some(source.to_string());
+                registered.album_id = Some(external_id.to_string());
+                registered.track = track_number;
+                registered.total_tracks = total_tracks;
+                registered.year = data.year;
+                registered.catalog_seconds = track.duration_seconds.filter(|seconds| *seconds > 0);
+                registered
+            };
+            album.songs.push(song);
+        }
+        if album.songs.is_empty() {
+            return None;
+        }
+        album.song_count = Some(album.songs.len() as i32);
+        Some(album)
+    }
+
+    async fn discovery_artist(&self, artist_ref: &str) -> Option<DiscoveryArtist> {
+        let client = self.discovery.get()?;
+        if artist_ref.starts_with("sc:u:") {
+            client.soundcloud_artist(artist_ref).await.ok().flatten()
+        } else if artist_ref.starts_with("bc:b:") {
+            client.bandcamp_artist(artist_ref).await.ok().flatten()
+        } else if artist_ref.starts_with("ytm:artist:") {
+            client.youtube_music_artist(artist_ref).await.ok().flatten()
+        } else {
+            None
+        }
+    }
+
+    async fn discovery_artist_page(&self, external_id: &str, artist_ref: &str) -> ArtistPage {
+        let Some(data) = self.discovery_artist(artist_ref).await else {
+            return ArtistPage::default();
+        };
+        let artist_name = data.name.clone();
+        let album_cap = if artist_ref.starts_with("sc:u:") { 20 } else { 50 };
+        let mut seen = HashSet::new();
+        let mut albums = Vec::new();
+        for row in data.albums {
+            if albums.len() >= album_cap || !seen.insert(row.album_ref.clone()) {
+                continue;
+            }
+            let artist = if row.artists.is_empty() {
+                artist_name.clone()
+            } else {
+                row.artists.join(", ")
+            };
+            if artist.trim().is_empty() || row.title.trim().is_empty() {
+                continue;
+            }
+            let id = register_discovery_album(
+                &self.id_registry,
+                row.source,
+                Some(&artist),
+                row.artist_ref.as_deref(),
+                &row.title,
+                &row.album_ref,
+                row.cover_art_url.as_deref(),
+            );
+            albums.push(Album {
+                id: id.clone(),
+                title: row.title,
+                artist,
+                artist_id: Some(external_id.to_string()),
+                year: row.year,
+                song_count: row.track_count,
+                cover_art_url: row.cover_art_url,
+                release_types: row.release_type.into_iter().collect(),
+                is_local: false,
+                external_provider: Some(SoulseekMetadataService::PROVIDER_NAME.to_string()),
+                external_id: Some(id),
+                ..Default::default()
+            });
+        }
+        ArtistPage {
+            albums,
+            more_coming: false,
+        }
     }
 
     /// An album the catalog cannot list still has the songs Octo showed under it: at least the
@@ -1669,6 +2161,9 @@ impl IMusicMetadataService for SoulseekMetadataService {
         let tasks = songs
             .iter_mut()
             .filter(|s| !s.is_local)
+            // A row minted with its video (a YouTube Music search row) keeps that video and
+            // its length in every pass, foreground or background.
+            .filter(|s| !inner.pins_a_stream(&s.id))
             .take(TOP_DURATION_RESOLVE_LIMIT)
             .map(|song| async move {
                 // The background pass runs after the client has the results, so a play may already
@@ -1696,7 +2191,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
     fn prefetch_top_videos(&self, songs: &[Song]) {
         for song in songs
             .iter()
-            .filter(|s| !s.is_local)
+            .filter(|s| !s.is_local && !self.inner.pins_a_stream(&s.id))
             .take(TOP_DURATION_RESOLVE_LIMIT)
         {
             self.inner.youtube.prefetch_music_song(&song.artist, &song.title);
@@ -1712,6 +2207,9 @@ impl IMusicMetadataService for SoulseekMetadataService {
             .iter()
             .enumerate()
             .filter(|(_, s)| !s.is_local)
+            // A row minted with its video is left alone: the video it arrived with is the one
+            // it plays, and its length is the video's own.
+            .filter(|(_, s)| !self.inner.pins_a_stream(&s.id))
             .take(TOP_DURATION_RESOLVE_LIMIT)
             .map(|(index, song)| (index, song.clone()))
             .collect();
@@ -1852,7 +2350,9 @@ impl IMusicMetadataService for SoulseekMetadataService {
             .filter_map(|id| inner.lookup(id).map(|routing| (id.clone(), routing)))
             .filter(|(_, routing)| {
                 let r = routing.lock();
-                r.you_tube_id.as_deref().is_none_or(str::is_empty) && r.has_artist_title()
+                r.stream_ref.as_deref().is_none_or(str::is_empty)
+                    && r.you_tube_id.as_deref().is_none_or(str::is_empty)
+                    && r.has_artist_title()
             })
             .take(top_n)
             .collect();
@@ -1889,7 +2389,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
             .filter_map(|id| inner.lookup(id).map(|routing| (id.clone(), routing)))
             .filter(|(_, routing)| {
                 let r = routing.lock();
-                r.kind == RoutingKind::Song && r.has_artist_title()
+                r.kind == RoutingKind::Song && r.has_artist_title() && !r.has_stream_ref()
             })
             .take(count)
             .collect();
@@ -2013,16 +2513,57 @@ impl IMusicMetadataService for SoulseekMetadataService {
             .id_registry
             .resolve_song(external_id, false)?
             .snapshot();
+        let album_ref = routing.album_stream_ref.clone().or_else(|| {
+            routing
+                .stream_ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|stream_ref| stream_ref.starts_with("bc:a:"))
+                .map(str::to_string)
+        });
+        let album_id = routing
+            .album_external_id
+            .clone()
+            .or_else(|| {
+                album_ref.map(|album_ref| {
+                    let album_name = routing
+                        .album
+                        .clone()
+                        .filter(|album| !dotnet::is_blank(album))
+                        .or_else(|| routing.title.clone())
+                        .unwrap_or_default();
+                    register_discovery_album(
+                        &self.inner.id_registry,
+                        routing.discovery_source.as_deref().unwrap_or(BANDCAMP_LABEL),
+                        routing.artist.as_deref(),
+                        routing.artist_ref.as_deref(),
+                        &album_name,
+                        &album_ref,
+                        routing.artwork_url.as_deref(),
+                    )
+                })
+            })
+            .or_else(|| Some(discovery_placeholder_album_id(external_id)));
+        let display_album = routing
+            .album
+            .clone()
+            .filter(|album| !dotnet::is_blank(album))
+            .or_else(|| routing.title.clone())
+            .unwrap_or_default();
+        let artwork = routing.artwork_url.clone();
+        let artist_id = discovery_artist_id(&self.inner.id_registry, &routing);
 
         Some(Song {
             id: external_id.to_string(),
             title: routing.title.clone().unwrap_or_default(),
             artist: routing.artist.clone().unwrap_or_default(),
+            artist_id,
             credited_artists: routing.artists.clone(),
             // Carried from the routing so an album download tags the album the user
             // actually hearted rather than whatever Deezer guesses from artist+title,
             // and keeps its position so the album stays in order.
-            album: routing.album.clone().unwrap_or_default(),
+            album: display_album,
+            album_id,
             track: routing.track,
             disc_number: routing.disc_number,
             total_tracks: routing.total_tracks,
@@ -2031,6 +2572,8 @@ impl IMusicMetadataService for SoulseekMetadataService {
             catalog_seconds: ExternalIdRegistry::catalog_of(&routing),
             isrc: routing.isrc.clone(),
             explicit_content_lyrics: routing.explicit_content,
+            cover_art_url: artwork.clone(),
+            cover_art_url_large: artwork,
             is_local: false,
             external_provider: Some(Self::PROVIDER_NAME.to_string()),
             external_id: Some(external_id.to_string()),
@@ -2043,7 +2586,65 @@ impl IMusicMetadataService for SoulseekMetadataService {
             return None;
         }
         let inner = &self.inner;
+        if let Some(song_id) = external_id.strip_suffix("-al")
+            && let Some(shared) = inner.id_registry.resolve_song(song_id, false)
+        {
+            let song_routing = shared.snapshot();
+            if song_routing.kind == RoutingKind::Song {
+                let song = self.get_song(external_provider, song_id).await?;
+                let title = song_routing
+                    .album
+                    .clone()
+                    .filter(|album| !dotnet::is_blank(album))
+                    .or_else(|| song_routing.title.clone())
+                    .unwrap_or_else(|| song.title.clone());
+                let artist_id = song.artist_id.clone().unwrap_or_else(|| {
+                    let artist_name = song_routing
+                        .artists
+                        .first()
+                        .map(String::as_str)
+                        .or(song_routing.artist.as_deref())
+                        .unwrap_or_default();
+                    register_discovery_artist(
+                        &inner.id_registry,
+                        song_routing.discovery_source.as_deref().unwrap_or(BANDCAMP_LABEL),
+                        artist_name,
+                        song_routing.artist_ref.as_deref(),
+                        None,
+                    )
+                });
+                return Some(Album {
+                    id: external_id.to_string(),
+                    title,
+                    artist: song_routing.artist.clone().unwrap_or_default(),
+                    artist_id: Some(artist_id),
+                    song_count: Some(1),
+                    cover_art_url: song.cover_art_url.clone(),
+                    is_local: false,
+                    external_provider: Some(Self::PROVIDER_NAME.to_string()),
+                    external_id: Some(external_id.to_string()),
+                    songs: vec![song],
+                    ..Default::default()
+                });
+            }
+        }
         let routing = inner.lookup(external_id)?.snapshot();
+        if let Some(album_ref) = routing.stream_ref.as_deref().map(str::trim).filter(|stream_ref| {
+            is_extra_album_ref(stream_ref)
+                && (stream_ref.starts_with("bc:a:")
+                    || stream_ref.starts_with("sc:p:")
+                    || stream_ref.starts_with("sc:ua:")
+                    || stream_ref.starts_with("ytm:album:")
+                    || stream_ref.starts_with("ytm:top:"))
+        }) {
+            return inner.discovery_album(external_id, album_ref, &routing).await;
+        }
+        if matches!(
+            routing.discovery_source.as_deref(),
+            Some(BANDCAMP_LABEL) | Some(SOUNDCLOUD_LABEL) | Some(YOUTUBE_MUSIC_LABEL)
+        ) {
+            return None;
+        }
 
         let placeholder = routing
             .album
@@ -2220,6 +2821,36 @@ impl IMusicMetadataService for SoulseekMetadataService {
         }
         let inner = &self.inner;
         let routing = inner.lookup(external_id)?.snapshot();
+        if is_discovery_artist_routing(&routing) {
+            let artist_ref = routing
+                .stream_ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|reference| is_extra_artist_ref(reference));
+            let data = match artist_ref {
+                Some(artist_ref) => inner.discovery_artist(artist_ref).await,
+                None => None,
+            };
+            let name = data
+                .as_ref()
+                .map(|artist| artist.name.clone())
+                .or_else(|| routing.artist.clone())
+                .unwrap_or_default();
+            let image_url = data
+                .as_ref()
+                .and_then(|artist| artist.image_url.clone())
+                .or_else(|| routing.artwork_url.clone());
+            remember_routing_artwork(&inner.id_registry, external_id, image_url.as_deref());
+            return Some(Artist {
+                id: external_id.to_string(),
+                name,
+                image_url,
+                album_count: data.as_ref().map(|artist| artist.albums.len() as i32),
+                is_local: false,
+                external_provider: Some(Self::PROVIDER_NAME.to_string()),
+                external_id: Some(external_id.to_string()),
+            });
+        }
 
         // The name and picture of the catalog artist this page lists, as the album listing
         // settles it: the id already held, else the one of this exact name more people
@@ -2266,7 +2897,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
         let Some(routing) = inner.lookup(external_id).map(|r| r.snapshot()) else {
             return Vec::new();
         };
-        if routing.kind != RoutingKind::Artist {
+        if routing.kind != RoutingKind::Artist || is_discovery_artist_routing(&routing) {
             return Vec::new();
         }
         let Some(hit) = inner.find_catalog_artist(&routing).await else {

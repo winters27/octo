@@ -288,6 +288,49 @@ async fn at_the_starting_gap_a_hearts_lookup_waits_its_turn() {
     assert_eq!(lookups(&heart).await, 2);
 }
 
+/// A heart on a SoundCloud or Bandcamp row never imitates a YouTube video: its pinned stream_ref
+/// is not a video id, so the gate must not wait for a gone answer from the shim.
+#[tokio::test]
+async fn a_stream_ref_heart_does_not_imitate_a_youtube_video() {
+    let heart = heart(Duration::from_millis(10), None).await;
+    let mut routing = help(Some(139));
+    routing.you_tube_id = None;
+    routing.stream_ref = Some("sc:123".into());
+    let id = heart.rig.registry.register(routing);
+    let known_r = HeardRecording {
+        names_only: true,
+        title: "Help!".into(),
+        artist: "The Beatles".into(),
+        ..Default::default()
+    };
+    let built = heart
+        .service
+        .build_heart_gate_with(
+            "soulseek",
+            &id,
+            "brandon",
+            AcquisitionOrigin::Heart,
+            None,
+            &mut ClipPrints::default(),
+            Some(known_r),
+            Some(139),
+        )
+        .await;
+    assert_eq!(waits(&built), None);
+    let gate = gate_of(built);
+    assert_eq!(gate.r.as_ref().map(|r| r.names_only), Some(true));
+    assert_eq!(gate.heard, None);
+    assert!(
+        heart
+            ._shim
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty(),
+        "no YouTube request for a stream_ref heart"
+    );
+}
+
 /// A family request never holds: with MusicBrainz busy it goes on with the routing's names alone,
 /// where a heart holds for MusicBrainz naming the question.
 #[tokio::test]

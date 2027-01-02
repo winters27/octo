@@ -223,6 +223,10 @@ pub trait KeepReadySources: Send + Sync {
     async fn find_video(&self, id: &str) -> Option<String>;
     /// The video a song plays, when one is known; picks none.
     fn known_video(&self, id: &str) -> Option<String>;
+    /// Whether the song plays from a non-YouTube pinned stream instead of a video.
+    fn is_extra_media(&self, _id: &str) -> bool {
+        false
+    }
 }
 
 /// The FLAC side of playlists kept ready: getting songs ahead.
@@ -544,6 +548,9 @@ impl KeepReadyService {
         let mut started = 0;
         let mut picked = 0;
         for id in missing {
+            if self.sources.is_extra_media(id) {
+                continue;
+            }
             let video = match self.sources.known_video(id) {
                 Some(video) => video,
                 None if picked < NEW_VIDEOS_PER_PASS => {
@@ -602,10 +609,11 @@ impl KeepReadyService {
 /// The video the song under `id` plays for new work (a person's chosen version included), when
 /// one is known; picks none.
 pub(crate) fn known_video_in(registry: &ExternalIdRegistry, id: &str) -> Option<String> {
-    registry
-        .lookup_quiet(id)
-        .and_then(|routing| registry.song_video(&routing))
-        .filter(|video| !video.is_empty())
+    let routing = registry.lookup_quiet(id)?;
+    if routing.has_stream_ref() {
+        return None;
+    }
+    registry.song_video(&routing).filter(|video| !video.is_empty())
 }
 
 /// The lists, plays and videos as the app has them.
@@ -763,5 +771,11 @@ impl KeepReadySources for AppKeepReadySources {
 
     fn known_video(&self, id: &str) -> Option<String> {
         known_video_in(&self.registry, id)
+    }
+
+    fn is_extra_media(&self, id: &str) -> bool {
+        self.registry
+            .lookup_quiet(id)
+            .is_some_and(|routing| routing.has_stream_ref())
     }
 }

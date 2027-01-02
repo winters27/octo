@@ -1371,6 +1371,56 @@ mod keep {
     }
 
     #[tokio::test]
+    async fn choose_a_source_artwork_url_is_the_catalog_cover() {
+        let hosts = hosts_with_base(move |url, _, _| {
+            if url.contains("source.example/art.jpg") {
+                picture(&catalog())
+            } else if url.contains("itunes.apple.com/search") {
+                json(r#"{"resultCount":0,"results":[]}"#.to_string())
+            } else {
+                not_found()
+            }
+        })
+        .await;
+        let song = Song {
+            album: "Dandelion".into(),
+            cover_art_url: Some(hosts.url("source.example/art.jpg")),
+            ..song("Ella Langley", "Choosin' Texas")
+        };
+
+        let choice = choose(&resolver(&hosts, None), &song, CoversOnHand::new(None)).await;
+
+        assert_eq!(choice.source, "the catalog");
+        assert_eq!(cover_image::measure(&choice.bytes), Some((1000, 1000)));
+        assert!(hosts.calls().iter().any(|u| u.contains("source.example/art.jpg")));
+    }
+
+    #[tokio::test]
+    async fn choose_a_failed_source_artwork_url_falls_back_to_the_cover_search() {
+        let hosts = sources(None, None, None, "Dandelion").await;
+        let song = Song {
+            album: "Dandelion".into(),
+            cover_art_url: Some(hosts.url("source.example/missing.jpg")),
+            ..song("Ella Langley", "Choosin' Texas")
+        };
+
+        let choice = choose(
+            &resolver(&hosts, Some(art(1, 1200))),
+            &song,
+            CoversOnHand::new(None),
+        )
+        .await;
+
+        assert_eq!(choice.source, "a cover search");
+        assert!(
+            hosts
+                .calls()
+                .iter()
+                .any(|u| u.contains("source.example/missing.jpg"))
+        );
+    }
+
+    #[tokio::test]
     async fn choose_no_cover_of_its_own_says_so() {
         let hosts = sources(Some(catalog_art()), Some(art(1, 3000)), None, "Dandelion").await;
 

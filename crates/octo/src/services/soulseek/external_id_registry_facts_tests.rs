@@ -33,6 +33,113 @@ fn listed(seconds: i32) -> StreamFacts {
 }
 
 #[test]
+fn a_stream_ref_row_keeps_its_stream_facts_and_ignores_youtube_choices() {
+    let registry = ExternalIdRegistry::in_memory();
+    let id = registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("A".into()),
+        title: Some("T".into()),
+        stream_ref: Some("sc:123".into()),
+        duration: Some(151),
+        video_pick: SoulseekRouting::VIDEO_NAMED,
+        ..Default::default()
+    });
+    assert!(registry.remember_stream(
+        &id,
+        "sc:123",
+        &StreamFacts {
+            size: Some(1234),
+            size_confirmed: true,
+            seconds: Some(151),
+            seconds_from: Some(SecondsFrom::Listed),
+            ..Default::default()
+        },
+    ));
+    let facts = registry.row_facts_raw(&id).expect("a song");
+    assert_eq!(
+        (
+            facts.video.as_deref(),
+            facts.seconds,
+            facts.facts.size,
+            facts.facts.seconds
+        ),
+        (Some("sc:123"), Some(151), Some(1234), Some(151))
+    );
+
+    let youtube = registry.register(song("A", "T"));
+    registry.set_you_tube_id(&youtube, "vid00000000");
+    assert!(
+        registry
+            .choose_stream_video(
+                &youtube,
+                StreamChoice {
+                    video: "chosen00000".into(),
+                    seconds: Some(151),
+                    by: "ede".into(),
+                    at: Utc::now(),
+                    ..Default::default()
+                },
+            )
+            .is_ok()
+    );
+    let routing = registry.lookup(&id).expect("registered");
+    let snapshot = routing.snapshot();
+    assert_eq!(registry.song_video(&snapshot).as_deref(), Some("sc:123"));
+    assert!(!registry.pin_guarded(&snapshot));
+    assert_eq!(registry.song_ids(&id), vec![id.clone()]);
+    assert_eq!(registry.apply_choice_at_start(&routing), None);
+    assert_eq!(routing.snapshot().you_tube_id, None);
+    assert_eq!(registry.song_stream_facts(&id).and_then(|f| f.size), Some(1234));
+}
+
+#[test]
+fn a_stream_ref_re_registration_keeps_its_learned_facts_and_album_link() {
+    let registry = ExternalIdRegistry::in_memory();
+    let base = SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("A".into()),
+        title: Some("T".into()),
+        stream_ref: Some("bc:t:abc".into()),
+        album_stream_ref: Some("bc:a:def".into()),
+        discovery_source: Some("Bandcamp".into()),
+        duration: Some(193),
+        video_pick: SoulseekRouting::VIDEO_NAMED,
+        ..Default::default()
+    };
+    let id = registry.register(base.clone());
+    assert!(registry.remember_stream(
+        &id,
+        "bc:t:abc",
+        &StreamFacts {
+            size: Some(4321),
+            size_confirmed: true,
+            ext: Some("mp3".into()),
+            bit_rate: Some(128),
+            seconds: Some(193),
+            seconds_from: Some(SecondsFrom::Stream),
+            ..Default::default()
+        },
+    ));
+
+    let again = SoulseekRouting {
+        album_stream_ref: None,
+        discovery_source: None,
+        ..base
+    };
+    assert_eq!(registry.register(again), id);
+    let routing = registry.lookup(&id).expect("registered").snapshot();
+    assert_eq!(routing.album_stream_ref.as_deref(), Some("bc:a:def"));
+    assert_eq!(routing.discovery_source.as_deref(), Some("Bandcamp"));
+    let facts = routing.stream_facts();
+    assert_eq!(facts.size, Some(4321));
+    assert!(facts.size_confirmed);
+    assert_eq!(facts.ext.as_deref(), Some("mp3"));
+    assert_eq!(facts.bit_rate, Some(128));
+    assert_eq!(facts.seconds, Some(193));
+    assert_eq!(facts.seconds_from, Some(SecondsFrom::Stream));
+}
+
+#[test]
 fn a_hit_pins_an_unpinned_song_with_its_facts_in_one_write() {
     let registry = ExternalIdRegistry::in_memory();
     let id = registry.register(song("Mr. Oizo", "Positif"));

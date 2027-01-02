@@ -288,62 +288,67 @@ impl SubsonicModelMapper {
         // outside album with an owned count was already weighed against the library and kept
         // (a one-song namesake does not hide its album), so the name does not drop it here.
         // Playlists follow, appearing as albums with genre "Playlist".
-        let mut local_album_keys = HashSet::new();
-        for album in &local_albums {
+        let mut local_album_index = HashMap::new();
+        for (index, album) in local_albums.iter().enumerate() {
             let Row::Json(Value::Object(dict)) = album else {
                 continue;
             };
             let artist = text(dict, "artist");
             let name = text(dict, "name");
             if let Some(key) = album_key(artist.as_deref(), name.as_deref()) {
-                local_album_keys.insert(key.clone());
-                aliases.insert_album_keys(&key, &mut local_album_keys);
+                local_album_index.entry(key.clone()).or_insert(index);
+                aliases.album_alias_indices(&key, index, &mut local_album_index);
             }
         }
 
         let mut merged_albums = local_albums;
-        merged_albums.extend(
-            external_result
-                .albums
-                .iter()
-                .filter(|a| {
-                    a.owned_count.is_some()
-                        || album_key(Some(&a.artist), Some(&a.title))
-                            .is_none_or(|k| !local_album_keys.contains(&k))
-                })
-                .map(|a| {
-                    Row::Json(Value::Object(
-                        self.response_builder.convert_album_to_json_as(a, album_shape),
-                    ))
-                }),
-        );
+        for album in &external_result.albums {
+            let key = album_key(Some(&album.artist), Some(&album.title));
+            let fields = self.response_builder.convert_album_to_json_as(album, album_shape);
+            if let Some(index) = key.as_ref().and_then(|key| local_album_index.get(key))
+                && let Some(Row::Json(Value::Object(dict))) = merged_albums.get_mut(*index)
+            {
+                copy_json_cover(&fields, dict);
+            }
+            if album.owned_count.is_some()
+                || key
+                    .as_ref()
+                    .is_none_or(|key| !local_album_index.contains_key(key))
+            {
+                merged_albums.push(Row::Json(Value::Object(fields)));
+            }
+        }
         merged_albums.extend(
             external_playlists
                 .iter()
                 .map(|p| Row::Json(Value::Object(convert_playlist_to_album_json(p)))),
         );
 
-        // Deduplicate artists by name - prefer local artists over external ones
-        let mut local_artist_names = HashSet::new();
-        for artist in &local_artists {
+        // Deduplicate artists by name - prefer local artists over external ones. A local
+        // artist with no picture keeps the external card's artwork.
+        let mut local_artist_index = HashMap::new();
+        let mut merged_artists = local_artists;
+        for (index, artist) in merged_artists.iter().enumerate() {
             if let Row::Json(Value::Object(dict)) = artist
                 && dict.contains_key("name")
             {
                 let key = SongIdentity::key(text(dict, "name").as_deref().unwrap_or(""));
                 if !key.is_empty() {
-                    aliases.insert_artist_keys(&key, &mut local_artist_names);
+                    aliases.artist_alias_indices(&key, index, &mut local_artist_index);
                 }
-                local_artist_names.insert(key);
+                local_artist_index.entry(key).or_insert(index);
             }
         }
-
-        let mut merged_artists = local_artists;
         for external_artist in &external_result.artists {
-            // Only add external artist if no local artist with same name exists
-            if !local_artist_names.contains(&SongIdentity::key(&external_artist.name)) {
-                merged_artists.push(Row::Json(Value::Object(
-                    self.response_builder.convert_artist_to_json(external_artist),
-                )));
+            let key = SongIdentity::key(&external_artist.name);
+            let fields = self.response_builder.convert_artist_to_json(external_artist);
+            if let Some(index) = local_artist_index.get(&key) {
+                if let Some(Row::Json(Value::Object(dict))) = merged_artists.get_mut(*index) {
+                    copy_json_cover(&fields, dict);
+                    copy_json_artist_image(external_artist.image_url.as_deref(), dict);
+                }
+            } else {
+                merged_artists.push(Row::Json(Value::Object(fields)));
             }
         }
 
@@ -371,50 +376,65 @@ impl SubsonicModelMapper {
             element
         };
 
-        // Deduplicate artists by name - prefer local artists over external ones
-        let mut local_artist_names = HashSet::new();
+        // Deduplicate artists by name - prefer local artists over external ones. A local
+        // artist with no picture keeps the external card's artwork.
+        let mut local_artist_index = HashMap::new();
         let mut merged_artists = Vec::new();
 
         for artist in local_artists.into_iter().filter_map(Row::into_xml) {
+            let index = merged_artists.len();
             if let Some(name) = artist.attribute("name").filter(|n| !n.is_empty()) {
                 let key = SongIdentity::key(name);
                 if !key.is_empty() {
-                    aliases.insert_artist_keys(&key, &mut local_artist_names);
-                    local_artist_names.insert(key);
+                    local_artist_index.entry(key.clone()).or_insert(index);
+                    aliases.artist_alias_indices(&key, index, &mut local_artist_index);
                 }
             }
             merged_artists.push(Row::Xml(rename(artist, "artist")));
         }
 
         for artist in &external_result.artists {
-            // Only add external artist if no local artist with same name exists
-            if !local_artist_names.contains(&SongIdentity::key(&artist.name)) {
-                merged_artists.push(Row::Xml(self.response_builder.convert_artist_to_xml(artist, ns)));
+            let key = SongIdentity::key(&artist.name);
+            let converted = self.response_builder.convert_artist_to_xml(artist, ns);
+            if let Some(index) = local_artist_index.get(&key) {
+                if let Some(Row::Xml(local)) = merged_artists.get_mut(*index) {
+                    copy_xml_cover(&converted, local);
+                    copy_xml_artist_image(artist.image_url.as_deref(), local);
+                }
+            } else {
+                merged_artists.push(Row::Xml(converted));
             }
         }
 
         // Albums, deduplicated by artist+name as the JSON merge does, counted albums aside.
-        let mut local_album_keys = HashSet::new();
+        let mut local_album_index = HashMap::new();
         let mut merged_albums = Vec::new();
         for album in local_albums.into_iter().filter_map(Row::into_xml) {
+            let index = merged_albums.len();
             if let Some(key) = album_key(album.attribute("artist"), album.attribute("name")) {
-                local_album_keys.insert(key.clone());
-                aliases.insert_album_keys(&key, &mut local_album_keys);
+                local_album_index.entry(key.clone()).or_insert(index);
+                aliases.album_alias_indices(&key, index, &mut local_album_index);
             }
             merged_albums.push(Row::Xml(rename(album, "album")));
         }
         for album in &external_result.albums {
+            let key = album_key(Some(&album.artist), Some(&album.title));
+            let converted = self
+                .response_builder
+                .convert_album_to_xml_as(album, ns, album_shape);
+            if let Some(index) = key.as_ref().and_then(|key| local_album_index.get(key))
+                && let Some(Row::Xml(local)) = merged_albums.get_mut(*index)
+            {
+                copy_xml_cover(&converted, local);
+            }
             if album.owned_count.is_none()
-                && album_key(Some(&album.artist), Some(&album.title))
-                    .is_some_and(|key| local_album_keys.contains(&key))
+                && key
+                    .as_ref()
+                    .is_some_and(|key| local_album_index.contains_key(key))
             {
                 continue;
             }
-            merged_albums.push(Row::Xml(self.response_builder.convert_album_to_xml_as(
-                album,
-                ns,
-                album_shape,
-            )));
+            merged_albums.push(Row::Xml(converted));
         }
         // Add playlists as albums
         for playlist in external_playlists {
@@ -512,22 +532,22 @@ impl SearchAliases {
         }
     }
 
-    fn insert_album_keys(&self, own_album_key: &str, out: &mut HashSet<String>) {
+    fn album_alias_indices(&self, own_album_key: &str, index: usize, out: &mut HashMap<String, usize>) {
         if let Some(entries) = self.albums_by_own.get(own_album_key) {
             for (artist, album) in entries {
                 if let Some(key) = album_key(Some(artist), Some(album)) {
-                    out.insert(key);
+                    out.entry(key).or_insert(index);
                 }
             }
         }
     }
 
-    fn insert_artist_keys(&self, own_artist_key: &str, out: &mut HashSet<String>) {
+    fn artist_alias_indices(&self, own_artist_key: &str, index: usize, out: &mut HashMap<String, usize>) {
         if let Some(entries) = self.artists_by_own.get(own_artist_key) {
             for artist in entries {
                 let key = SongIdentity::key(artist);
                 if !key.is_empty() {
-                    out.insert(key);
+                    out.entry(key).or_insert(index);
                 }
             }
         }
@@ -665,6 +685,59 @@ fn song_key(artist: Option<&str>, title: Option<&str>) -> Option<String> {
 
 fn text(dict: &Fields, name: &str) -> Option<String> {
     text_of(dict.get(name))
+}
+
+fn json_cover_missing(dict: &Fields) -> bool {
+    text(dict, "coverArt").is_none_or(|cover| cover.trim().is_empty())
+}
+
+fn xml_cover_missing(element: &XElement) -> bool {
+    element
+        .attribute("coverArt")
+        .is_none_or(|cover| cover.trim().is_empty())
+}
+
+/// Gives a local card with no picture the cover art the external card for it carries.
+fn copy_json_cover(source: &Fields, target: &mut Fields) {
+    if !json_cover_missing(target) {
+        return;
+    }
+    if let Some(cover) = text(source, "coverArt").filter(|cover| !cover.trim().is_empty()) {
+        target.insert("coverArt".into(), Value::String(cover));
+    }
+}
+
+fn copy_xml_cover(source: &XElement, target: &mut XElement) {
+    if !xml_cover_missing(target) {
+        return;
+    }
+    if let Some(cover) = source
+        .attribute("coverArt")
+        .filter(|cover| !cover.trim().is_empty())
+    {
+        target.set_attr("coverArt", cover);
+    }
+}
+
+fn copy_json_artist_image(source: Option<&str>, target: &mut Fields) {
+    if text(target, "artistImageUrl").is_some_and(|url| !url.trim().is_empty()) {
+        return;
+    }
+    if let Some(url) = source.map(str::trim).filter(|url| !url.is_empty()) {
+        target.insert("artistImageUrl".into(), Value::String(url.to_string()));
+    }
+}
+
+fn copy_xml_artist_image(source: Option<&str>, target: &mut XElement) {
+    if target
+        .attribute("artistImageUrl")
+        .is_some_and(|url| !url.trim().is_empty())
+    {
+        return;
+    }
+    if let Some(url) = source.map(str::trim).filter(|url| !url.is_empty()) {
+        target.set_attr("artistImageUrl", url);
+    }
 }
 
 /// Converts an ExternalPlaylist to a JSON object representing an album.

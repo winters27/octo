@@ -104,6 +104,9 @@ import requests
 from requests.adapters import HTTPAdapter
 from flask import Flask, Response, abort, has_request_context, jsonify, request, stream_with_context
 
+import bandcamp
+import extra_media
+import soundcloud
 import ytm
 import ytdlp_unpack
 
@@ -566,7 +569,10 @@ class GateFull(Exception):
 
 @app.errorhandler(GateFull)
 def _gate_full(_error):
-    return jsonify(error="busy"), 503
+    body = {"error": "busy"}
+    if _in_fresh_request():
+        body["fresh"] = True
+    return jsonify(body), 503
 
 
 class VideoUnavailable(Exception):
@@ -835,7 +841,7 @@ def _run_reporting(full: list[str], timeout: int, sink) -> "subprocess.Completed
 
 def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
          bg: bool = False, capture: bool = False, min_wait: float = 0.0,
-         zip_only: bool = False):
+         zip_only: bool = False, youtube: bool = True):
     """Run yt-dlp with a hard timeout. Returns stdout or None on any failure.
 
     With capture=True the CompletedProcess is returned instead, so a caller can
@@ -857,7 +863,7 @@ def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
     resolves are queuing behind background prewarm (grep `gate_wait_ms`), and
     `bg` so the two can actually be told apart in the log.
     """
-    if not zip_only and _held_by_cooldown(args, bg=bg):
+    if youtube and not zip_only and _held_by_cooldown(args, bg=bg):
         return None
     t_acquire = time.monotonic()
     wait = max(min_wait, _BG_GATE_WAIT_SEC if bg else _GATE_WAIT_SEC)
@@ -869,7 +875,7 @@ def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
         return None
     gate_ms = (time.monotonic() - t_acquire) * 1000.0
     try:
-        if not zip_only and _held_by_cooldown(args, starting=True, bg=bg):
+        if youtube and not zip_only and _held_by_cooldown(args, starting=True, bg=bg):
             return None
         # NOTE: --no-cache-dir intentionally removed. The cache stores the
         # player base.js + solved nsig signatures; disabling it forced a
@@ -910,9 +916,13 @@ def _run(args: list[str], timeout: int = 20, label: str = "ytdlp",
                  label, int(bg), gate_ms, wall_ms, cp.returncode)
         poison_interactive = getattr(_RUN_OPTS, "poison_interactive", True)
         video_key = getattr(_RUN_OPTS, "video_key", None)
-        limited, scope = (0, "interactive") if zip_only else _youtube_said(
-            cp.returncode, cp.stderr, label,
-            bg=bg, poison_interactive=poison_interactive, video_key=video_key,
+        limited, scope = (
+            (0, "interactive")
+            if zip_only or not youtube
+            else _youtube_said(
+                cp.returncode, cp.stderr, label,
+                bg=bg, poison_interactive=poison_interactive, video_key=video_key,
+            )
         )
         if cp.returncode != 0:
             log.warning("yt-dlp exit %d (%s): %s", cp.returncode, label, cp.stderr.strip()[:300])
@@ -2220,10 +2230,12 @@ def _measure_stream(video_id: str, url: str) -> tuple:
     return "known", loudness_info.replay_gain(*measured)
 
 
-def _open_upstream(url: str, headers: dict, video_id: str):
+def _open_upstream(url: str, headers: dict, video_id: str, allow_redirects: bool = True):
     _wait_until_ready(url, video_id)
     try:
-        return _SESSION.get(url, stream=True, timeout=(8, 30), headers=headers)
+        return _SESSION.get(
+            url, stream=True, timeout=(8, 30), headers=headers, allow_redirects=allow_redirects
+        )
     except Exception as e:
         log.warning("stream upstream failed for %s: %s", video_id, e)
         return None
@@ -2410,14 +2422,14 @@ def _pieced_answer(video_id, url, upstream_headers, first, wanted, total, synthe
 _YTM_GATE = threading.BoundedSemaphore(int(os.environ.get("YTM_MAX_CONCURRENT", "3")))
 # Octo gives a radio source 8 s; a request still queued past this has no one waiting for it, and
 # would only hold a gunicorn thread that playback needs.
-_YTM_GATE_WAIT = float(os.environ.get("YTM_GATE_WAIT_SEC", "5"))
+_YTM_GATE_WAIT = float(os.environ.get("YTM_GATE_WAIT_SEC", "3"))
 # Background searches share one slot, so they never crowd out a radio someone is waiting on.
 _YTM_BG_GATE = threading.BoundedSemaphore(1)
 # One cache per kind, so a burst of radios never pushes the searches out.
-_YTM_CACHE: "dict[str, OrderedDict]" = {"search": OrderedDict(), "radio": OrderedDict(), "artist": OrderedDict()}
-_YTM_LIMIT = {"search": 2000, "radio": 500, "artist": 500}
+_YTM_CACHE: "dict[str, OrderedDict]" = {"search": OrderedDict(), "radio": OrderedDict(), "artist": OrderedDict(), "album": OrderedDict()}
+_YTM_LIMIT = {"search": 2000, "radio": 500, "artist": 500, "album": 500}
 _YTM_LOCK = threading.Lock()
-_YTM_TTL = {"search": 24 * 3600, "radio": 3600, "artist": 3600}
+_YTM_TTL = {"search": 24 * 3600, "radio": 3600, "artist": 3600, "album": 3600}
 
 
 def _arg_int(name, default, low, high):
@@ -2459,8 +2471,8 @@ def ytm_search():
     if not q:
         abort(400, "missing q")
     filter_name = request.args.get("filter", "songs")
-    if filter_name not in ("songs", "videos"):
-        abort(400, "filter must be songs or videos")
+    if filter_name not in ("songs", "videos", "albums", "artists"):
+        abort(400, "filter must be songs, videos, albums or artists")
     limit = _arg_int("limit", 10, 1, 20)
     try:
         rows = _ytm_cached("search", (q.lower(), filter_name, limit), lambda: ytm.search(q, filter_name, limit),
@@ -2470,7 +2482,289 @@ def ytm_search():
         return jsonify(error="ytm_failed"), 502
     if rows is None:
         return jsonify(error="busy"), 503
+    if filter_name == "albums":
+        return jsonify(albums=rows)
+    if filter_name == "artists":
+        return jsonify(artists=rows)
     return jsonify(tracks=rows)
+
+
+@app.get("/ytm/album")
+def ytm_album():
+    ref = request.args.get("ref", "").strip()
+    if not ref:
+        abort(400, "missing ref")
+    try:
+        album = _ytm_cached("album", ("ref", ref), lambda: ytm.album(ref), bg=_is_bg())
+    except ytm.InvalidRef as e:
+        log.warning("ytm album bad ref %r: %s", ref, e)
+        return jsonify(error="ytm_bad_ref"), 400
+    except ytm.NoTracks:
+        return jsonify(error="no_tracks"), 404
+    except Exception as e:
+        log.warning("ytm album failed for %r: %s", ref, e)
+        return jsonify(error="ytm_failed"), 502
+    if album is None:
+        return jsonify(error="busy"), 503
+    return jsonify(album)
+
+
+@app.get("/ytm/artist")
+def ytm_artist():
+    ref = request.args.get("ref", "").strip()
+    if not ref:
+        abort(400, "missing ref")
+    try:
+        artist = _ytm_cached("artist", ("ref", ref), lambda: ytm.artist(ref), bg=_is_bg())
+    except ytm.InvalidRef as e:
+        log.warning("ytm artist bad ref %r: %s", ref, e)
+        return jsonify(error="ytm_bad_ref"), 400
+    except ytm.NoTracks:
+        return jsonify(error="ytm_failed"), 502
+    except Exception as e:
+        log.warning("ytm artist failed for %r: %s", ref, e)
+        return jsonify(error="ytm_failed"), 502
+    if artist is None:
+        return jsonify(error="busy"), 503
+    return jsonify(artist)
+
+
+_SC_GATE = threading.BoundedSemaphore(int(os.environ.get("SC_MAX_CONCURRENT", "3")))
+_SC_BG_GATE = threading.BoundedSemaphore(1)
+_SC_GATE_WAIT = float(os.environ.get("SC_GATE_WAIT_SEC", "2"))
+_SC_CACHE: "OrderedDict[tuple, tuple[float, list]]" = OrderedDict()
+_SC_LIMIT = 500
+_SC_TTL = 24 * 3600
+_SC_LOCK = threading.Lock()
+
+
+@app.get("/sc/search")
+def sc_search():
+    q = request.args.get("q", "").strip()
+    if not q:
+        abort(400, "missing q")
+    kind = (request.args.get("kind", "tracks").strip() or "tracks")
+    if kind not in ("tracks", "albums", "artists"):
+        abort(400, "bad kind")
+    limit = _arg_int("limit", 5, 1, 10)
+    key = ("search", kind, q.lower(), limit)
+    with _SC_LOCK:
+        hit = _SC_CACHE.get(key)
+        if hit and time.time() - hit[0] < _SC_TTL:
+            _SC_CACHE.move_to_end(key)
+            return jsonify(**{kind: hit[1]})
+    bg = _is_bg()
+    gate = _SC_BG_GATE if bg else _SC_GATE
+    taken = gate.acquire(blocking=False) if bg else gate.acquire(timeout=_SC_GATE_WAIT)
+    if not taken:
+        return jsonify(error="busy"), 503
+    try:
+        if kind == "albums":
+            rows = soundcloud.search_playlists(q, limit)
+        elif kind == "artists":
+            rows = soundcloud.search_users(q, limit)
+        else:
+            rows = soundcloud.search(q, limit)
+    except Exception as e:
+        log.warning("soundcloud search failed for %r: %s", q, e)
+        return jsonify(error="sc_failed"), 502
+    finally:
+        gate.release()
+    if not bg:
+        with _SC_LOCK:
+            _SC_CACHE[key] = (time.time(), rows)
+            while len(_SC_CACHE) > _SC_LIMIT:
+                _SC_CACHE.popitem(last=False)
+    return jsonify(**{kind: rows})
+
+
+@app.get("/sc/album")
+def sc_album():
+    ref = request.args.get("ref", "").strip()
+    if not ref:
+        abort(400, "missing ref")
+    key = ("album", ref)
+    with _SC_LOCK:
+        hit = _SC_CACHE.get(key)
+        if hit and time.time() - hit[0] < _SC_TTL:
+            _SC_CACHE.move_to_end(key)
+            return jsonify(hit[1])
+    bg = _is_bg()
+    gate = _SC_BG_GATE if bg else _SC_GATE
+    taken = gate.acquire(blocking=False) if bg else gate.acquire(timeout=_SC_GATE_WAIT)
+    if not taken:
+        return jsonify(error="busy"), 503
+    try:
+        album = soundcloud.album(ref)
+    except soundcloud.InvalidRef as e:
+        log.warning("soundcloud album bad ref %r: %s", ref, e)
+        return jsonify(error="sc_bad_ref"), 400
+    except soundcloud.NoTracks:
+        return jsonify(error="no_tracks"), 404
+    except Exception as e:
+        log.warning("soundcloud album failed for %r: %s", ref, e)
+        return jsonify(error="sc_failed"), 502
+    finally:
+        gate.release()
+    if not bg:
+        with _SC_LOCK:
+            _SC_CACHE[key] = (time.time(), album)
+            while len(_SC_CACHE) > _SC_LIMIT:
+                _SC_CACHE.popitem(last=False)
+    return jsonify(album)
+
+
+@app.get("/sc/artist")
+def sc_artist():
+    ref = request.args.get("ref", "").strip()
+    if not ref:
+        abort(400, "missing ref")
+    key = ("artist", ref)
+    with _SC_LOCK:
+        hit = _SC_CACHE.get(key)
+        if hit and time.time() - hit[0] < _SC_TTL:
+            _SC_CACHE.move_to_end(key)
+            return jsonify(hit[1])
+    bg = _is_bg()
+    gate = _SC_BG_GATE if bg else _SC_GATE
+    taken = gate.acquire(blocking=False) if bg else gate.acquire(timeout=_SC_GATE_WAIT)
+    if not taken:
+        return jsonify(error="busy"), 503
+    try:
+        artist = soundcloud.artist(ref)
+    except soundcloud.InvalidRef as e:
+        log.warning("soundcloud artist bad ref %r: %s", ref, e)
+        return jsonify(error="sc_bad_ref"), 400
+    except Exception as e:
+        log.warning("soundcloud artist failed for %r: %s", ref, e)
+        return jsonify(error="sc_failed"), 502
+    finally:
+        gate.release()
+    if not bg:
+        with _SC_LOCK:
+            _SC_CACHE[key] = (time.time(), artist)
+            while len(_SC_CACHE) > _SC_LIMIT:
+                _SC_CACHE.popitem(last=False)
+    return jsonify(artist)
+
+
+_BC_GATE = threading.BoundedSemaphore(int(os.environ.get("BC_MAX_CONCURRENT", "2")))
+_BC_BG_GATE = threading.BoundedSemaphore(1)
+_BC_GATE_WAIT = float(os.environ.get("BC_GATE_WAIT_SEC", "2"))
+_BC_CACHE: "OrderedDict[tuple, tuple[float, object]]" = OrderedDict()
+_BC_LIMIT = 200
+_BC_TTL = 24 * 3600
+_BC_LOCK = threading.Lock()
+
+
+@app.get("/bc/search")
+def bc_search():
+    q = request.args.get("q", "").strip()
+    if not q:
+        abort(400, "missing q")
+    kind = (request.args.get("kind", "tracks").strip() or "tracks")
+    if kind not in ("tracks", "albums", "artists"):
+        abort(400, "bad kind")
+    limit = _arg_int("limit", 5, 1, 10)
+    key = ("search", kind, q.lower(), limit)
+    with _BC_LOCK:
+        hit = _BC_CACHE.get(key)
+        if hit and time.time() - hit[0] < _BC_TTL:
+            _BC_CACHE.move_to_end(key)
+            return jsonify(**{kind: hit[1]})
+    bg = _is_bg()
+    gate = _BC_BG_GATE if bg else _BC_GATE
+    taken = gate.acquire(blocking=False) if bg else gate.acquire(timeout=_BC_GATE_WAIT)
+    if not taken:
+        return jsonify(error="busy"), 503
+    try:
+        if kind == "albums":
+            rows = bandcamp.search_albums(q, limit)
+        elif kind == "artists":
+            rows = bandcamp.search_artists(q, limit)
+        else:
+            rows = bandcamp.search(q, limit)
+    except Exception as e:
+        log.warning("bandcamp search failed for %r: %s", q, e)
+        return jsonify(error="bc_failed"), 502
+    finally:
+        gate.release()
+    if not bg:
+        with _BC_LOCK:
+            _BC_CACHE[key] = (time.time(), rows)
+            while len(_BC_CACHE) > _BC_LIMIT:
+                _BC_CACHE.popitem(last=False)
+    return jsonify(**{kind: rows})
+
+
+@app.get("/bc/artist")
+def bc_artist():
+    ref = request.args.get("ref", "").strip()
+    if not ref:
+        abort(400, "missing ref")
+    key = ("artist", ref)
+    with _BC_LOCK:
+        hit = _BC_CACHE.get(key)
+        if hit and time.time() - hit[0] < _BC_TTL:
+            _BC_CACHE.move_to_end(key)
+            return jsonify(hit[1])
+    bg = _is_bg()
+    gate = _BC_BG_GATE if bg else _BC_GATE
+    taken = gate.acquire(blocking=False) if bg else gate.acquire(timeout=_BC_GATE_WAIT)
+    if not taken:
+        return jsonify(error="busy"), 503
+    try:
+        artist = bandcamp.artist(ref)
+    except bandcamp.InvalidRef as e:
+        log.warning("bandcamp artist bad ref %r: %s", ref, e)
+        return jsonify(error="bc_bad_ref"), 400
+    except Exception as e:
+        log.warning("bandcamp artist failed for %r: %s", ref, e)
+        return jsonify(error="bc_artist_failed"), 502
+    finally:
+        gate.release()
+    if not bg:
+        with _BC_LOCK:
+            _BC_CACHE[key] = (time.time(), artist)
+            while len(_BC_CACHE) > _BC_LIMIT:
+                _BC_CACHE.popitem(last=False)
+    return jsonify(artist)
+
+
+@app.get("/bc/album")
+def bc_album():
+    ref = request.args.get("ref", "").strip()
+    if not ref:
+        abort(400, "missing ref")
+    key = ("album", ref)
+    with _BC_LOCK:
+        hit = _BC_CACHE.get(key)
+        if hit and time.time() - hit[0] < _BC_TTL:
+            _BC_CACHE.move_to_end(key)
+            return jsonify(hit[1])
+    bg = _is_bg()
+    gate = _BC_BG_GATE if bg else _BC_GATE
+    taken = gate.acquire(blocking=False) if bg else gate.acquire(timeout=_BC_GATE_WAIT)
+    if not taken:
+        return jsonify(error="busy"), 503
+    try:
+        album = bandcamp.album(ref)
+    except bandcamp.InvalidRef as e:
+        log.warning("bandcamp album bad ref %r: %s", ref, e)
+        return jsonify(error="bc_bad_ref"), 400
+    except Exception as e:
+        log.warning("bandcamp album failed for %r: %s", ref, e)
+        return jsonify(error="bc_album_missing"), 404
+    finally:
+        gate.release()
+    if not album.get("tracks"):
+        return jsonify(error="bc_album_missing"), 404
+    if not bg:
+        with _BC_LOCK:
+            _BC_CACHE[key] = (time.time(), album)
+            while len(_BC_CACHE) > _BC_LIMIT:
+                _BC_CACHE.popitem(last=False)
+    return jsonify(album)
 
 
 @app.get("/ytm/radio")
@@ -2707,6 +3001,307 @@ def _fresh_facts(video_id: str):
     )
 
 
+def _extra_stream_headers(meta: dict) -> dict:
+    headers = {"Accept-Ranges": "bytes", "Cache-Control": "no-store"}
+    seconds = meta.get("seconds")
+    if seconds is not None:
+        headers["X-Octo-Seconds"] = str(seconds)
+        headers["X-Octo-Seconds-From"] = "listed"
+    return headers
+
+
+def _validate_extra_ref(video_id: str) -> None:
+    if video_id.startswith("sc:"):
+        if not video_id[3:].strip().isdigit():
+            abort(400, "bad media ref")
+        return
+    if video_id.startswith("bc:t:"):
+        try:
+            bandcamp.validate_ref(video_id)
+        except bandcamp.InvalidRef:
+            abort(400, "bad media ref")
+        return
+    abort(400, "not a playable ref")
+
+
+def _extra_facts(video_id: str):
+    if not (video_id.startswith("sc:") or video_id.startswith("bc:t:")):
+        abort(400, "not a playable ref")
+    _validate_extra_ref(video_id)
+    try:
+        if video_id.startswith("sc:"):
+            meta = extra_media.soundcloud_facts(video_id[3:])
+        else:
+            meta = extra_media.bandcamp_stream(video_id)
+    except GateFull:
+        raise
+    except (bandcamp.InvalidRef, extra_media.InvalidRef):
+        abort(400, "bad media ref")
+    except Exception as e:
+        log.warning("extra facts %s failed: %s", video_id, e)
+        body = {"error": "no_audio_url"}
+        if _in_fresh_request():
+            body["fresh"] = True
+        return jsonify(**body), 502
+    seconds = meta.get("seconds")
+    body = {"fresh": True} if _in_fresh_request() else {}
+    return jsonify(
+        video_id=video_id,
+        itag=None,
+        size=meta.get("size"),
+        ext=meta.get("ext"),
+        abr=meta.get("abr"),
+        seconds=seconds,
+        seconds_from="listed" if seconds is not None else None,
+        seconds_itag=None,
+        **_loudness_fields(video_id),
+        **body,
+    )
+
+
+
+def _serve_extra_file(meta: dict, video_id: str):
+    path = meta["path"]
+    extra_media.use_file(path)
+    released = False
+
+    def release():
+        nonlocal released
+        if not released:
+            released = True
+            extra_media.release_file(path)
+
+    try:
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            release()
+            return jsonify(error="extra_file_gone"), 404
+        range_header = request.headers.get("Range")
+        status = 200
+        content_range = None
+        start, end = 0, size - 1
+        if range_header:
+            wanted = stream_info.parse_range(range_header)
+            if wanted is None:
+                release()
+                return Response(b"", status=416, headers={"Content-Range": f"bytes */{size}",
+                                                           **_extra_stream_headers(meta)})
+            first, last = wanted
+            if first is None:
+                length = last or 0
+                start, end = max(size - length, 0), size - 1
+            else:
+                start = first
+                end = size - 1 if last is None else min(last, size - 1)
+            if start < 0 or start >= size or end < start:
+                release()
+                return Response(b"", status=416, headers={"Content-Range": f"bytes */{size}",
+                                                           **_extra_stream_headers(meta)})
+            status = 206
+            content_range = f"bytes {start}-{end}/{size}"
+        length = end - start + 1 if size else 0
+        content_type = "audio/mp4" if meta.get("ext") == "m4a" else "audio/mpeg"
+        headers = {
+            "Content-Type": content_type,
+            "Content-Length": str(length),
+            **_extra_stream_headers(meta),
+        }
+        if content_range:
+            headers["Content-Range"] = content_range
+        if request.method == "HEAD":
+            release()
+            return Response(iter(()), status=status, headers=headers)
+
+        def generator():
+            _count("active_streams", 1)
+            try:
+                with open(path, "rb") as audio:
+                    audio.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = audio.read(min(64 * 1024, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                        yield chunk
+            finally:
+                _count("active_streams", -1)
+                release()
+
+        return Response(generator(), status=status, headers=headers)
+    except Exception:
+        release()
+        raise
+
+
+def _content_range_parts(value):
+    if not value:
+        return None
+    value = value.strip()
+    if not value.lower().startswith("bytes "):
+        return None
+    try:
+        span, total = value[6:].split("/", 1)
+        first, last = span.split("-", 1)
+        return int(first), int(last), int(total) if total.isdigit() else None
+    except (TypeError, ValueError):
+        return None
+
+
+
+def _open_bandcamp_upstream(url: str, headers: dict, video_id: str):
+    try:
+        return bandcamp.open_stream(
+            url, headers=headers, timeout=(8, 30), stream=True, allow_redirects=False
+        )
+    except Exception as e:
+        log.warning("bandcamp stream open failed for %s: %s", video_id, e)
+        return None
+
+
+def _bandcamp_page_answer(response) -> bool:
+    content_type = (response.headers.get("Content-Type") or "").lower()
+    return "html" in content_type or content_type.startswith("text/")
+
+
+def _stream_bandcamp(video_id: str):
+    _validate_extra_ref(video_id)
+    try:
+        meta = extra_media.bandcamp_stream(video_id)
+        meta["url"] = bandcamp.check_stream_url(meta["url"])
+    except GateFull:
+        raise
+    except (bandcamp.InvalidRef, extra_media.InvalidRef):
+        abort(400, "bad media ref")
+    except Exception as e:
+        log.warning("bandcamp stream %s failed: %s", video_id, e)
+        return jsonify(error="no_audio_url"), 502
+    incoming_range = request.headers.get("Range")
+
+    def open_upstream(meta_now, range_header):
+        headers = {"Range": range_header} if range_header else {}
+        return _open_bandcamp_upstream(meta_now["url"], headers, video_id)
+
+    upstream = open_upstream(meta, incoming_range)
+    if upstream is not None and (upstream.status_code in (403, 410) or _bandcamp_page_answer(upstream)):
+        upstream.close()
+        try:
+            meta = extra_media.bandcamp_stream(video_id, refresh=True)
+            meta["url"] = bandcamp.check_stream_url(meta["url"])
+        except GateFull:
+            raise
+        except Exception as e:
+            log.warning("bandcamp stream %s refresh failed: %s", video_id, e)
+            return jsonify(error="no_audio_url"), 502
+        upstream = open_upstream(meta, incoming_range)
+    if upstream is None:
+        return jsonify(error="upstream_failed"), 502
+    if upstream.status_code == 416:
+        total = stream_info.total_from_content_range(upstream.headers.get("Content-Range"))
+        upstream.close()
+        headers = {"Content-Length": "0", **_extra_stream_headers(meta)}
+        if total is not None:
+            headers["Content-Range"] = f"bytes */{total}"
+        return Response(b"", status=416, headers=headers)
+    if upstream.status_code not in (200, 206) or _bandcamp_page_answer(upstream):
+        code = upstream.status_code
+        upstream.close()
+        log.warning("bandcamp stream upstream %s for %s", code, video_id)
+        return jsonify(error="upstream_failed"), 502
+
+    headers = {
+        "Content-Type": upstream.headers.get("Content-Type", "audio/mpeg"),
+        **_extra_stream_headers(meta),
+    }
+    for name in ("Content-Length", "Content-Range"):
+        value = upstream.headers.get(name)
+        if value is not None:
+            headers[name] = value
+    if request.method == "HEAD":
+        upstream.close()
+        return Response(iter(()), status=upstream.status_code, headers=headers)
+
+    start_offset = 0
+    end_offset = None
+    total_size = None
+    content_range = upstream.headers.get("Content-Range")
+    if upstream.status_code == 206:
+        parts = _content_range_parts(content_range)
+        if parts is None:
+            upstream.close()
+            log.warning("bandcamp stream %s answered 206 without a byte range", video_id)
+            return jsonify(error="upstream_failed"), 502
+        start_offset, end_offset, total_size = parts
+    expected = None
+    content_length = upstream.headers.get("Content-Length")
+    if content_length and str(content_length).isdigit():
+        expected = int(content_length)
+
+    @stream_with_context
+    def generator():
+        nonlocal meta, upstream
+        _count("active_streams", 1)
+        sent = 0
+        refreshed = False
+        try:
+            while True:
+                try:
+                    for chunk in upstream.iter_content(chunk_size=64 * 1024):
+                        if chunk:
+                            sent += len(chunk)
+                            yield chunk
+                except Exception as e:
+                    log.warning("bandcamp stream %s interrupted: %s", video_id, e)
+                if expected is None or sent >= expected:
+                    break
+                if refreshed:
+                    break
+                refreshed = True
+                try:
+                    upstream.close()
+                except Exception:
+                    pass
+                try:
+                    meta = extra_media.bandcamp_stream(video_id, refresh=True)
+                    meta["url"] = bandcamp.check_stream_url(meta["url"])
+                    resume_at = start_offset + sent
+                    if end_offset is not None:
+                        resume_range = f"bytes={resume_at}-{end_offset}"
+                    else:
+                        resume_range = f"bytes={resume_at}-"
+                    upstream = _open_bandcamp_upstream(
+                        meta["url"], {"Range": resume_range}, video_id
+                    )
+                except Exception as e:
+                    log.warning("bandcamp stream %s mid-stream refresh failed: %s", video_id, e)
+                    break
+                if upstream is None or upstream.status_code != 206:
+                    if upstream is not None:
+                        try:
+                            upstream.close()
+                        except Exception:
+                            pass
+                    log.warning("bandcamp stream %s could not resume at %d", video_id, resume_at)
+                    break
+                parts = _content_range_parts(upstream.headers.get("Content-Range"))
+                if parts is None or parts[0] != resume_at:
+                    try:
+                        upstream.close()
+                    except Exception:
+                        pass
+                    log.warning("bandcamp stream %s resumed at another offset", video_id)
+                    break
+        finally:
+            _count("active_streams", -1)
+            try:
+                upstream.close()
+            except Exception:
+                pass
+
+    return Response(generator(), status=upstream.status_code, headers=headers)
+
+
 @app.get("/facts")
 def stream_facts():
     """What /stream would send for a video: {video_id, itag, size, ext, abr}, its length
@@ -2722,6 +3317,8 @@ def stream_facts():
     video_id = request.args.get("id", "").strip()
     if not video_id:
         abort(400, "missing id")
+    if extra_media.is_extra_ref(video_id):
+        return _extra_facts(video_id)
     if not stream_info.is_video_id(video_id):
         abort(400, "not a video id")
     if _in_fresh_request():
@@ -2752,6 +3349,22 @@ def stream():
     video_id = request.args.get("id", "").strip()
     if not video_id:
         abort(400, "missing id")
+    if extra_media.is_extra_ref(video_id):
+        if video_id.startswith("sc:"):
+            _validate_extra_ref(video_id)
+            try:
+                meta = extra_media.soundcloud_file(video_id[3:], background=bool(_is_bg()))
+            except GateFull:
+                raise
+            except (extra_media.InvalidRef, bandcamp.InvalidRef):
+                abort(400, "bad media ref")
+            except Exception as e:
+                log.warning("soundcloud stream %s failed: %s", video_id, e)
+                return jsonify(error="no_audio_url"), 502
+            return _serve_extra_file(meta, video_id)
+        if video_id.startswith("bc:t:"):
+            return _stream_bandcamp(video_id)
+        abort(400, "not a playable ref")
     t_enter = time.monotonic()
 
     # Work nobody waits on (bg=1, such as Octo's library check) resolves in the background
@@ -3093,6 +3706,31 @@ def download_progress():
     return jsonify(fraction=fraction)
 
 
+def _finish_download(full_dest: str, path: str, artist: str, title: str, video_id: str):
+    if artist or title:
+        tagged = f"{full_dest}.tagged{os.path.splitext(path)[1]}"
+        meta = []
+        if artist:
+            meta += ["-metadata", f"artist={artist}", "-metadata", f"album_artist={artist}"]
+        if title:
+            meta += ["-metadata", f"title={title}"]
+        try:
+            rc = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                 "-i", path, "-map", "0", "-map_metadata", "0", "-codec", "copy",
+                 *meta, tagged],
+                timeout=60, check=False,
+            ).returncode
+            if rc == 0 and os.path.exists(tagged):
+                os.replace(tagged, path)
+            elif os.path.exists(tagged):
+                os.remove(tagged)
+        except Exception as e:
+            log.warning("retag failed for %s: %s", video_id, e)
+    log.info("downloaded %s -> %s", video_id, path)
+    return jsonify(path=path)
+
+
 @app.get("/download")
 def download():
     """Download a YouTube video's audio, tagged, to <dest>.<ext>.
@@ -3114,9 +3752,22 @@ def download():
 
     # Confine writes to the shared music root.
     full_dest = os.path.realpath(dest)
-    if not (full_dest == _DOWNLOAD_ROOT or full_dest.startswith(_DOWNLOAD_ROOT + os.sep)):
+    if not full_dest.startswith(_DOWNLOAD_ROOT + os.sep):
         abort(400, "dest outside download root")
     os.makedirs(os.path.dirname(full_dest) or ".", exist_ok=True)
+
+    if extra_media.is_extra_ref(video_id):
+        _validate_extra_ref(video_id)
+        try:
+            path = extra_media.download(video_id, full_dest, fmt)
+        except GateFull:
+            raise
+        except Exception as e:
+            log.warning("extra download %s failed: %s", video_id, e)
+            path = None
+        if path is None:
+            return jsonify(error="download_failed", expected=full_dest + _DOWNLOAD_FORMATS[fmt]["exts"][0]), 502
+        return _finish_download(full_dest, path, artist, title, video_id)
 
     ytdlp_args = _download_args(fmt, full_dest, video_id)
 
@@ -3170,33 +3821,7 @@ def download():
         _sweep_partials()
         return jsonify(error="download_failed", expected=full_dest + _DOWNLOAD_FORMATS[fmt]["exts"][0]), 502
 
-    # Overwrite yt-dlp's video-derived title/artist with the clean values Octo
-    # passed, so Navidrome groups the track correctly. Codec-copy keeps the audio
-    # and the embedded cover; list args are quoting-safe for spaces. Best-effort:
-    # on failure we keep the original file.
-    if artist or title:
-        tagged = f"{full_dest}.tagged{os.path.splitext(path)[1]}"
-        meta = []
-        if artist:
-            meta += ["-metadata", f"artist={artist}", "-metadata", f"album_artist={artist}"]
-        if title:
-            meta += ["-metadata", f"title={title}"]
-        try:
-            rc = subprocess.run(
-                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                 "-i", path, "-map", "0", "-map_metadata", "0", "-codec", "copy",
-                 *meta, tagged],
-                timeout=60, check=False,
-            ).returncode
-            if rc == 0 and os.path.exists(tagged):
-                os.replace(tagged, path)
-            elif os.path.exists(tagged):
-                os.remove(tagged)
-        except Exception as e:
-            log.warning("retag failed for %s: %s", video_id, e)
-
-    log.info("downloaded %s -> %s", video_id, path)
-    return jsonify(path=path)
+    return _finish_download(full_dest, path, artist, title, video_id)
 
 
 # Runs under gunicorn too, where __main__ never fires. Seeding must happen

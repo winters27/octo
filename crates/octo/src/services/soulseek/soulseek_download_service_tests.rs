@@ -3683,6 +3683,200 @@ async fn a_refused_video_is_not_downloaded_again() {
 /// A video the shim could not save is no reason to give up: the next video is tried, for every
 /// origin, and its copy is kept.
 #[tokio::test]
+async fn a_pinned_soundcloud_ref_downloads_through_the_shim_without_a_you_tube_search() {
+    let root = Root::new("octo-discovery-dl-");
+    let walk = build_with(&root, false, DownloadSource::YouTube, |_| {
+        Arc::new(|_: &str| Vec::new())
+    })
+    .await;
+    let id = walk.songs[3].external_id.clone().expect("an id");
+    {
+        let routing = walk.registry.lookup(&id).expect("known");
+        let mut r = routing.lock();
+        r.stream_ref = Some("sc:123".into());
+        r.discovery_source = Some("SoundCloud".into());
+        r.video_pick = SoulseekRouting::VIDEO_NAMED;
+    }
+
+    let path = acquire(&walk, &id, None)
+        .await
+        .expect("the SoundCloud copy lands");
+
+    assert!(
+        path.ends_with(".mp3") && std::path::Path::new(&path).is_file(),
+        "{path}"
+    );
+    {
+        let state = walk.slskd.state.lock();
+        assert_eq!(state.last_download, "sc:123");
+        assert_eq!(state.you_tube_downloads.len(), 1);
+    }
+    let asked: Vec<String> = walk
+        ._server
+        .received_requests()
+        .await
+        .expect("recording")
+        .iter()
+        .map(|r| r.url.path().to_string())
+        .collect();
+    assert!(
+        asked.iter().all(|p| p != "/search" && p != "/ytm/search"),
+        "{asked:?}"
+    );
+    assert!(!asked.iter().any(|p| p == "/stream"), "{asked:?}");
+    assert!(asked.iter().any(|p| p == "/download"), "{asked:?}");
+}
+
+#[tokio::test]
+async fn a_pinned_bandcamp_ref_downloads_through_the_shim_when_fresh_streams_are_mp3() {
+    let root = Root::new("octo-discovery-dl-bc-");
+    let walk = build_with(&root, false, DownloadSource::YouTube, |_| {
+        Arc::new(|_: &str| Vec::new())
+    })
+    .await;
+    let id = walk.songs[3].external_id.clone().expect("an id");
+    let media_ref = "bc:t:aHR0cHM6Ly9saW5ndWlzdGljcy5iYW5kY2FtcC5jb20vdHJhY2svbGluZ3Vpc3RpY3MtMg";
+    {
+        let routing = walk.registry.lookup(&id).expect("known");
+        let mut r = routing.lock();
+        r.stream_ref = Some(media_ref.into());
+        r.discovery_source = Some("Bandcamp".into());
+        r.video_pick = SoulseekRouting::VIDEO_NAMED;
+    }
+    {
+        let mut state = walk.slskd.state.lock();
+        let mp3 = crate::services::test_support::mp3();
+        state.fresh_streams.insert(251, (mp3.clone(), "audio/mpeg"));
+        state.fresh_streams.insert(140, (mp3, "audio/mpeg"));
+    }
+
+    let path = acquire(&walk, &id, None).await.expect("the Bandcamp copy lands");
+
+    assert!(
+        path.ends_with(".mp3") && std::path::Path::new(&path).is_file(),
+        "{path}"
+    );
+    {
+        let state = walk.slskd.state.lock();
+        assert_eq!(state.last_download, media_ref);
+        assert_eq!(state.you_tube_downloads.len(), 1);
+    }
+    let asked: Vec<String> = walk
+        ._server
+        .received_requests()
+        .await
+        .expect("recording")
+        .iter()
+        .map(|r| r.url.path().to_string())
+        .collect();
+    assert!(!asked.iter().any(|p| p == "/stream"), "{asked:?}");
+    assert!(asked.iter().any(|p| p == "/download"), "{asked:?}");
+}
+
+/// A pinned discovery heart lands from its own SoundCloud or Bandcamp source without a catalog
+/// identity or fingerprint: a heart's gate and an album track's gate both accept it.
+#[tokio::test]
+async fn a_pinned_discovery_heart_lands_without_a_catalog_proof() {
+    for origin in [AcquisitionOrigin::Heart, AcquisitionOrigin::AlbumHeart] {
+        let root = Root::new("octo-discovery-heart-");
+        let walk = build_with(&root, false, DownloadSource::YouTube, |_| {
+            Arc::new(|_: &str| Vec::new())
+        })
+        .await;
+        let id = walk.songs[3].external_id.clone().expect("an id");
+        {
+            let routing = walk.registry.lookup(&id).expect("known");
+            let mut r = routing.lock();
+            r.stream_ref = Some("sc:321".into());
+            r.discovery_source = Some("SoundCloud".into());
+            r.video_pick = SoulseekRouting::VIDEO_NAMED;
+        }
+        let mut gate = started_gate();
+        gate.origin = origin;
+        let path = tokio::time::timeout(
+            Duration::from_secs(60),
+            walk.service.execute_acquisition_to(
+                "soulseek",
+                &id,
+                false,
+                true,
+                Some(DownloadSource::YouTube),
+                &CancellationToken::new(),
+                None,
+                false,
+                None,
+                crate::services::common::AcquisitionPlace {
+                    origin: Some(origin),
+                    gates: vec![gate],
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .expect("within a minute")
+        .expect("the pinned discovery heart lands");
+        assert!(std::path::Path::new(&path).is_file(), "{path}");
+        assert_eq!(walk.slskd.state.lock().last_download, "sc:321");
+        let asked: Vec<String> = walk
+            ._server
+            .received_requests()
+            .await
+            .expect("recording")
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert!(!asked.iter().any(|p| p == "/stream"), "{asked:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_pinned_soundcloud_download_never_falls_back_to_youtube() {
+    let root = Root::new("octo-discovery-dl-fail-");
+    let walk = build_with(&root, false, DownloadSource::YouTube, |_| {
+        Arc::new(|_: &str| Vec::new())
+    })
+    .await;
+    let id = walk.songs[3].external_id.clone().expect("an id");
+    {
+        let routing = walk.registry.lookup(&id).expect("known");
+        let mut r = routing.lock();
+        r.stream_ref = Some("sc:123".into());
+        r.discovery_source = Some("SoundCloud".into());
+        r.video_pick = SoulseekRouting::VIDEO_NAMED;
+    }
+    {
+        let mut state = walk.slskd.state.lock();
+        state.failing_downloads.insert("sc:123".into());
+        state.search_videos = vec!["yt-fallback".into()];
+        state.ytm_tracks = Some(json!([{
+            "videoId": "ytm-fallback", "title": walk.songs[3].title, "artists": [walk.songs[3].artist],
+            "durationSeconds": 180, "videoType": "MUSIC_VIDEO_TYPE_ATV",
+        }]));
+    }
+
+    let error = acquire(&walk, &id, None)
+        .await
+        .expect_err("the pinned copy fails");
+    assert_eq!(
+        error.to_string(),
+        "No playable source found for 'Drake - Started'"
+    );
+    assert_eq!(walk.slskd.state.lock().you_tube_downloads, Vec::<String>::new());
+    let asked: Vec<String> = walk
+        ._server
+        .received_requests()
+        .await
+        .expect("recording")
+        .iter()
+        .map(|r| r.url.path().to_string())
+        .collect();
+    assert!(
+        asked.iter().all(|p| p != "/search" && p != "/ytm/search"),
+        "{asked:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_video_whose_download_fails_gives_way_to_the_next() {
     let root = Root::new("octo-youtube-");
     let walk = build_with(&root, false, DownloadSource::YouTube, |_| {
