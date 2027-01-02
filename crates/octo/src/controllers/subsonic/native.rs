@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use octo_core::common::{dotnet, skipped_takes};
+use octo_core::common::dotnet;
 use octo_core::fingerprint::heart_gate::NATIVE_CLIENT;
 use octo_core::json::datetime::format_utc;
 use octo_core::json::dom::Node;
@@ -737,10 +737,10 @@ async fn try_inject_native_album_search(state: &AppState, request: &NativeReques
         return None;
     }
 
-    let external_albums = skipped_takes::listed_albums(
-        state.metadata_service.search_albums(&term, target as i32).await,
-        state.settings.current().soulseek.skip_covers_and_instrumentals,
-    );
+    let external_albums = state
+        .external_search
+        .get_albums_native(&term, target as i32)
+        .await;
     if external_albums.is_empty() {
         return None;
     }
@@ -770,7 +770,7 @@ async fn try_inject_native_album_search(state: &AppState, request: &NativeReques
         .collect();
 
     let mut added = 0;
-    for album in &external_albums {
+    for album in external_albums.iter() {
         if album_key(Some(&album.artist), Some(&album.title)).is_some_and(|key| local_keys.contains(&key)) {
             continue;
         }

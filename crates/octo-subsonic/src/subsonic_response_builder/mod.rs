@@ -1682,11 +1682,14 @@ impl SubsonicResponseBuilder {
         let entries = song
             .credited_artists
             .iter()
-            .map(|name| {
-                let id = self.id_registry.register(SoulseekRouting {
-                    kind: RoutingKind::Artist,
-                    artist: Some(name.clone()),
-                    ..Default::default()
+            .enumerate()
+            .map(|(index, name)| {
+                let id = if index == 0 { song.artist_id.clone() } else { None }.unwrap_or_else(|| {
+                    self.id_registry.register(SoulseekRouting {
+                        kind: RoutingKind::Artist,
+                        artist: Some(name.clone()),
+                        ..Default::default()
+                    })
                 });
                 json!({ "id": id, "name": name })
             })

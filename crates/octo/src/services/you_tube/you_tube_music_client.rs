@@ -24,6 +24,8 @@ pub struct YtmRow {
     pub album: Option<String>,
     pub duration_seconds: Option<i32>,
     pub video_type: Option<String>,
+    pub artwork_url: Option<String>,
+    pub artist_ref: Option<String>,
 }
 
 pub struct YouTubeMusicClient {
@@ -227,6 +229,10 @@ pub fn rows(root: &Value) -> ElementResult<Vec<YtmRow>> {
             Some(value @ Value::Number(_)) => Some(get_int32(value)?),
             _ => None,
         };
+        let artwork_url =
+            text(row, "artworkUrl")?.filter(|url| crate::services::cover_art::valid_artwork_url(url));
+        let artist_ref = text(row, "artistRef")?
+            .filter(|reference| crate::services::discovery_sources::is_extra_artist_ref(reference));
         rows.push(YtmRow {
             video_id: id,
             title,
@@ -234,6 +240,8 @@ pub fn rows(root: &Value) -> ElementResult<Vec<YtmRow>> {
             album: text(row, "album")?,
             duration_seconds: seconds,
             video_type: text(row, "videoType")?,
+            artwork_url,
+            artist_ref,
         });
     }
     Ok(rows)
@@ -255,6 +263,8 @@ pub fn song_and_routing(row: &YtmRow) -> (Song, SoulseekRouting) {
         title: Some(row.title.clone()),
         album: row.album.clone(),
         duration: row.duration_seconds,
+        artwork_url: row.artwork_url.clone(),
+        artist_ref: row.artist_ref.clone(),
         ..Default::default()
     };
     (
@@ -263,6 +273,8 @@ pub fn song_and_routing(row: &YtmRow) -> (Song, SoulseekRouting) {
             title: row.title.clone(),
             album: row.album.clone().unwrap_or_default(),
             duration: row.duration_seconds,
+            cover_art_url: row.artwork_url.clone(),
+            cover_art_url_large: row.artwork_url.clone(),
             is_local: false,
             ..Default::default()
         },
@@ -358,6 +370,8 @@ mod tests {
             album: None,
             duration_seconds: seconds,
             video_type: kind.map(str::to_string),
+            artwork_url: None,
+            artist_ref: None,
         }
     }
 

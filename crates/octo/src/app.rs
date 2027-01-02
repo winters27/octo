@@ -62,7 +62,7 @@ use crate::services::common::IAcquisitionActivity;
 use crate::services::common::TopSongsService;
 use crate::services::common::album_gates::AlbumGates;
 use crate::services::config_folder::ConfigFolder;
-use crate::services::cover_art::{AnimatedArt, ArtworkHints, HintedArtwork};
+use crate::services::cover_art::{AnimatedArt, ArtworkHints, HintedArtwork, SourceArtworkLookup};
 use crate::services::family::LibraryWriteGate as FamilyWriteGate;
 use crate::services::family::family_playlist_store::FamilyKept;
 use crate::services::family::pool::MemberStars;
@@ -2815,7 +2815,9 @@ impl MetadataClients {
         let artwork_hints = Arc::new(ArtworkHints::new());
         let last_fm_key = Arc::new(LastFmKey::new(Arc::clone(settings)));
         let sources: Vec<Arc<dyn ICoverArtSource>> = vec![
-            // A chart's own artwork first: it names the cover exactly; the rest search by name.
+            // A discovery row's own source artwork first: it names the exact cover.
+            Arc::new(SourceArtworkLookup::new()) as Arc<dyn ICoverArtSource>,
+            // A chart's own artwork next: it names the cover exactly; the rest search by name.
             Arc::new(HintedArtwork::new(Arc::clone(&artwork_hints))) as Arc<dyn ICoverArtSource>,
             Arc::new(DeezerCoverArtLookup::new(
                 Arc::clone(&deezer_client),

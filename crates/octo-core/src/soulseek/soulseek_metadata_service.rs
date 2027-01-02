@@ -107,6 +107,10 @@ pub struct SoulseekRouting {
     pub album_external_id: Option<String>,
     /// The discovery source label a row came from (`SoundCloud`, `Bandcamp`, YouTube Music).
     pub discovery_source: Option<String>,
+    /// Source artwork URL for a discovery song, album or artist.
+    pub artwork_url: Option<String>,
+    /// Primary source artist reference for a discovery song or album.
+    pub artist_ref: Option<String>,
     pub artist: Option<String>,
     /// The names `artist` joins, when the source that minted a song listed its artists apart.
     /// Served as one artist entry each; not part of the id, which stays the joined name's.
@@ -739,6 +743,8 @@ impl Serialize for SoulseekRouting {
             self.not_provable,
             self.song_row_video,
             !self.artists.is_empty(),
+            self.artwork_url.is_some(),
+            self.artist_ref.is_some(),
         ]
         .into_iter()
         .filter(|known| *known)
@@ -759,6 +765,12 @@ impl Serialize for SoulseekRouting {
         }
         if let Some(discovery_source) = &self.discovery_source {
             s.serialize_field("DiscoverySource", discovery_source)?;
+        }
+        if let Some(artwork_url) = &self.artwork_url {
+            s.serialize_field("ArtworkUrl", artwork_url)?;
+        }
+        if let Some(artist_ref) = &self.artist_ref {
+            s.serialize_field("ArtistRef", artist_ref)?;
         }
         s.serialize_field("Artist", &self.artist)?;
         s.serialize_field("Title", &self.title)?;

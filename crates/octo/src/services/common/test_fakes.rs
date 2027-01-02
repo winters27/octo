@@ -458,6 +458,7 @@ pub(crate) struct FakeMetadata {
     /// What every album search answers, and how many were made.
     pub album_hits: Mutex<Vec<Album>>,
     pub album_searches: Mutex<usize>,
+    pub artist_hits: Mutex<Vec<Artist>>,
     /// What the catalog's own track search answers; None is "could not answer".
     pub catalog_tracks: Mutex<Option<Vec<(String, String)>>>,
     /// How long an album listing takes to answer.
@@ -534,7 +535,7 @@ impl IMusicMetadataService for FakeMetadata {
     }
 
     async fn search_artists(&self, _: &str, _: i32) -> Vec<Artist> {
-        Vec::new()
+        self.artist_hits.lock().clone()
     }
 
     async fn search_all(&self, _: &str, _: i32, _: i32, _: i32) -> SearchResult {

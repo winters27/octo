@@ -671,9 +671,17 @@ impl ExternalIdRegistry {
             let p = previous.lock();
             (p.clone(), p.pending.clone(), p.song_row_video)
         };
+        let prev_artwork_url = previous.lock().artwork_url.clone();
+        let prev_artist_ref = previous.lock().artist_ref.clone();
         let prev_proven = previous.lock().proven.clone();
         let prev_artists = previous.lock().artists.clone();
         let mut r = routing.lock();
+        if r.artwork_url.is_none() {
+            r.artwork_url = prev_artwork_url;
+        }
+        if r.artist_ref.is_none() {
+            r.artist_ref = prev_artist_ref;
+        }
         // A song row mints an album routing with no Deezer id (`convert_song_to_json`), and
         // it hashes to the same id as the one an album search already resolved. Registering
         // it must not erase that id. Best-effort only: this is an optimization, and losing
@@ -869,6 +877,12 @@ impl ExternalIdRegistry {
         }
         if k.artists.is_empty() {
             k.artists = n.artists.clone();
+        }
+        if k.artwork_url.is_none() {
+            k.artwork_url = n.artwork_url.clone();
+        }
+        if k.artist_ref.is_none() {
+            k.artist_ref = n.artist_ref.clone();
         }
         if k.external_artist_id.is_none() {
             k.external_artist_id = n.external_artist_id.clone();
@@ -2835,6 +2849,7 @@ impl ExternalIdRegistry {
         let seed = match r.kind {
             RoutingKind::Album if !stream_ref.is_empty() => format!("k:album|sr:{stream_ref}"),
             RoutingKind::Album => format!("k:album|a:{}|al:{}", text(&r.artist), text(&r.album)),
+            RoutingKind::Artist if !stream_ref.is_empty() => format!("k:artist|sr:{stream_ref}"),
             RoutingKind::Artist => format!("k:artist|a:{}", text(&r.artist)),
             RoutingKind::Song if !stream_ref.is_empty() => format!("k:song|sr:{stream_ref}"),
             RoutingKind::Song => format!(

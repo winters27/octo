@@ -77,6 +77,7 @@ async fn labeled_discovery() -> (MockServer, octo_gate_ticket::Guarded<AppState>
                 url: Some(navidrome.uri()),
                 auto_detect_download_path: false,
                 wait_for_search_durations: false,
+                enable_deep_search: true,
                 ..Default::default()
             },
             ..Default::default()
@@ -132,6 +133,116 @@ async fn a_search3_answer_labels_its_discovery_rows_by_service() {
     assert_eq!(rows[video]["duration"], 619);
     // The song row is its own row beside it, the release's album on it.
     assert_eq!(rows[song]["album"], "Weightless Orbit");
+}
+
+/// Search3 returns discovery album and artist cards from all three sources with artwork ids
+/// and source links, beside an empty library.
+#[tokio::test]
+async fn search3_answers_with_discovery_album_and_artist_cards() {
+    let (shim, _state, app) = labeled_discovery().await;
+    Mock::given(path("/bc/search"))
+        .and(query_param("kind", "albums"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"albums":[{"albumRef":"bc:a:social","title":"Social Introduction",
+                "artists":["Def Letter"],"artistRef":"bc:b:def",
+                "coverArtUrl":"https://f4.bcbits.com/img/a.jpg"}]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/ytm/search"))
+        .and(query_param("filter", "albums"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"albums":[{"albumRef":"ytm:album:M1","title":"Ytm Album","artists":["Def Letter"],
+                "artistRef":"ytm:artist:U1","coverArtUrl":"https://i/ytm"}]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/sc/search"))
+        .and(query_param("kind", "albums"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"albums":[{"albumRef":"sc:p:9","title":"SC Set","artists":["Def Letter"],
+                "artistRef":"sc:u:9","coverArtUrl":"https://i/sc","trackCount":4}]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/bc/search"))
+        .and(query_param("kind", "artists"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"artists":[{"artistRef":"bc:b:def","name":"Def Letter",
+                "imageUrl":"https://f4.bcbits.com/img/b.jpg"}]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/ytm/search"))
+        .and(query_param("filter", "artists"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"artists":[{"artistRef":"ytm:artist:U1","name":"Ytm Artist","imageUrl":"https://i/a"}]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/sc/search"))
+        .and(query_param("kind", "artists"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"artists":[{"artistRef":"sc:u:9","name":"SC Artist","imageUrl":"https://i/sca"}]}"#,
+        ))
+        .mount(&shim)
+        .await;
+
+    let reply = get(
+        &app,
+        "/rest/search3?query=Def%20Letter&songCount=20&songOffset=0&albumCount=5&artistCount=5\
+         &u=tester&t=token&s=salt&v=1.16.1&c=test&f=json",
+    )
+    .await;
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let body = &reply.json()["subsonic-response"]["searchResult3"];
+    let album_names: Vec<&str> = body["album"]
+        .as_array()
+        .unwrap_or_else(|| panic!("album rows: {}", reply.body))
+        .iter()
+        .filter_map(|album| album["name"].as_str())
+        .collect();
+    assert!(album_names.contains(&"Social Introduction"), "{album_names:?}");
+    assert!(album_names.contains(&"Ytm Album"), "{album_names:?}");
+    assert!(album_names.contains(&"SC Set"), "{album_names:?}");
+    let bandcamp = body["album"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|album| album["name"] == "Social Introduction")
+        .expect("bandcamp album card");
+    assert_eq!(bandcamp["artist"], "Def Letter");
+    assert!(bandcamp["coverArt"].as_str().is_some_and(|id| !id.is_empty()));
+
+    let artist_names: Vec<&str> = body["artist"]
+        .as_array()
+        .unwrap_or_else(|| panic!("artist rows: {}", reply.body))
+        .iter()
+        .filter_map(|artist| artist["name"].as_str())
+        .collect();
+    assert!(artist_names.contains(&"Def Letter"), "{artist_names:?}");
+    assert!(artist_names.contains(&"Ytm Artist"), "{artist_names:?}");
+    assert!(artist_names.contains(&"SC Artist"), "{artist_names:?}");
+    let artist = body["artist"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|artist| artist["name"] == "Def Letter")
+        .expect("bandcamp artist card");
+    assert!(artist["coverArt"].as_str().is_some_and(|id| !id.is_empty()));
+
+    let xml = get(
+        &app,
+        "/rest/search3?query=Def%20Letter&songCount=20&songOffset=0&albumCount=5&artistCount=5\
+         &u=tester&t=token&s=salt&v=1.16.1&c=test&f=xml",
+    )
+    .await;
+    assert_eq!(xml.status, StatusCode::OK, "{}", xml.body);
+    let text = &xml.body;
+    assert!(text.contains("Social Introduction"), "{text}");
+    assert!(text.contains("Ytm Artist"), "{text}");
+    assert!(text.contains("coverArt="), "{text}");
 }
 
 /// SoundCloud and Bandcamp rows carry their source badge, the shim's duration, and a Bandcamp
@@ -301,6 +412,7 @@ async fn a_search3_page_one_reserves_soundcloud_and_bandcamp_rows_under_youtube_
                 url: Some(navidrome.uri()),
                 auto_detect_download_path: false,
                 wait_for_search_durations: false,
+                enable_deep_search: true,
                 ..Default::default()
             },
             ..Default::default()

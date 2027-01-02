@@ -1418,7 +1418,7 @@ On its own server Octo answers apps itself, with nothing behind it. These are th
 
 | Endpoint | Why |
 |---|---|
-| `search3` | merge local + Last.fm-driven external songs and Deezer-driven external albums; later pages carry on through the outside songs page one started; an outside album the library holds whole (by its songs, under any album name) or by its very name is listed as the library's album, and one held in part carries `ownedCount` beside `songCount` |
+| `search3` | merge local + Last.fm-driven external songs and Deezer-driven external albums; with Deep Search on, add SoundCloud, Bandcamp and YouTube Music songs, albums and artists with their source artwork; later pages carry on through the outside songs page one started; an outside album the library holds whole (by its songs, under any album name) or by its very name is listed as the library's album, and one held in part carries `ownedCount` beside `songCount` |
 | `getSimilarSongs2` | radio queue blended from the Octo Music Graph, Last.fm, YouTube Music, ListenBrainz and Sounds alike, local first; a song the catalogs cannot place is led by its album and genre; each song carries `octoSuggestedBy` |
 | `getPlaylists`, `getPlaylist` | append authenticated per-user read-only Radio snapshots, mixes and Popular right now, and materialize tracks local-first |
 | `createPlaylist`, `updatePlaylist`, `deletePlaylist` | protect reserved Radio IDs while relaying ordinary mutations |

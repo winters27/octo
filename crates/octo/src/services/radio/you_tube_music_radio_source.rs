@@ -454,6 +454,8 @@ mod tests {
             album: None,
             duration_seconds: Some(seconds),
             video_type: Some(ATV.into()),
+            artwork_url: None,
+            artist_ref: None,
         }
     }
 

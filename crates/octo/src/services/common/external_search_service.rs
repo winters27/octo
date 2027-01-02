@@ -11,7 +11,7 @@ use octo_core::fingerprint::name_check::fold_every_form;
 use octo_core::last_fm::SimilarTrack;
 use octo_core::last_fm::last_fm_search_cleanup::LastFmSearchCleanup;
 use octo_core::last_fm::last_fm_search_ranking::LastFmSearchRanking;
-use octo_core::models::domain::{Album, Song};
+use octo_core::models::domain::{Album, Artist, Song};
 use octo_core::settings::{SettingsStore, SubsonicSettings};
 use octo_core::soulseek::catalog_length::CatalogSource;
 use octo_core::soulseek::{RoutingKind, SoulseekRouting};
@@ -21,13 +21,15 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 use crate::services::discovery_sources::{
-    BANDCAMP_LABEL, DiscoveryRow, DiscoverySourcesClient, SOUNDCLOUD_LABEL, same_discovery_track,
+    BANDCAMP_LABEL, DiscoveryAlbumRow, DiscoveryArtistRow, DiscoveryRow, DiscoverySourcesClient,
+    SOUNDCLOUD_LABEL, YOUTUBE_MUSIC_LABEL, same_discovery_track,
 };
 use crate::services::i_music_metadata_service::{CatalogHit, IMusicMetadataService};
 use crate::services::last_fm::LastFmService;
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::soulseek::soulseek_metadata_service::{
-    discovery_placeholder_album_id, register_discovery_album, register_discovery_row,
+    SoulseekMetadataService, discovery_placeholder_album_id, register_discovery_album,
+    register_discovery_artist, register_discovery_row,
 };
 use crate::services::you_tube::you_tube_music_client::{YouTubeMusicClient, YtmRow, song_and_routing};
 
@@ -96,6 +98,7 @@ pub struct ExternalSearchService {
     /// The last finished builds, by query.
     recent_songs: Arc<RecentResults<Song>>,
     recent_albums: RecentResults<Album>,
+    recent_artists: RecentResults<Artist>,
     /// Last.fm answers that came too late for their search, for the next one.
     last_fm_answers: Arc<RecentResults<SimilarTrack>>,
     row_signals: RowSignals,
@@ -123,6 +126,7 @@ impl ExternalSearchService {
             id_registry,
             recent_songs: Arc::new(RecentResults::new(RECENT_RESULTS_TTL, RECENT_RESULTS_MAX)),
             recent_albums: RecentResults::new(RECENT_RESULTS_TTL, RECENT_RESULTS_MAX),
+            recent_artists: RecentResults::new(RECENT_RESULTS_TTL, RECENT_RESULTS_MAX),
             last_fm_answers: Arc::new(RecentResults::new(RECENT_RESULTS_TTL, RECENT_RESULTS_MAX)),
             row_signals: RowSignals::default(),
         }
@@ -133,7 +137,7 @@ impl ExternalSearchService {
     /// karaoke and instrumentals is on, cover, karaoke and instrumental takes are left out; the build itself
     /// keeps them, so switching the setting changes the next answer at once.
     pub async fn get(&self, query: &str) -> Arc<Vec<Song>> {
-        let key = recent_key(query);
+        let key = self.query_key(query);
         let songs = self.songs(query, &key).await;
         // However the songs were had, nothing more of this query's rows will be looked up.
         self.row_signals.done(&key);
@@ -152,11 +156,27 @@ impl ExternalSearchService {
             .is_some_and(|settings| settings.current().soulseek.skip_covers_and_instrumentals)
     }
 
+    fn deep_search_on(&self) -> bool {
+        self.settings
+            .as_ref()
+            .is_some_and(|settings| settings.current().subsonic.deep_search_on())
+    }
+
+    fn query_key(&self, query: &str) -> String {
+        let key = recent_key(query);
+        if self.deep_search_on() {
+            key
+        } else {
+            format!("off|{key}")
+        }
+    }
+
     /// Resolves once the song build for `query` has looked its rows up on Deezer (at once
     /// when there is nothing to wait for, and after [`ROWS_WAIT`] at the latest). Taken before
     /// [`Self::get`] is called for the query, so the build cannot finish unseen.
     pub fn rows_looked_up(&self, query: &str) -> impl Future<Output = ()> + Send + 'static {
-        let mut done = self.row_signals.subscribe(&recent_key(query));
+        let key = self.query_key(query);
+        let mut done = self.row_signals.subscribe(&key);
         async move {
             #[allow(
                 clippy::disallowed_methods,
@@ -198,6 +218,12 @@ impl ExternalSearchService {
             .map_or_else(SubsonicSettings::default, |s| s.current().subsonic.clone());
         let wait = subsonic.effective_search_duration_wait();
         let last_fm_wait = subsonic.effective_search_last_fm_wait();
+        let deep_search = subsonic.deep_search_on();
+        let build_key = if deep_search {
+            format!("on|{}", query.trim())
+        } else {
+            format!("off|{}", query.trim())
+        };
         let query_text = query.to_string();
         let you_tube = YouTubeSources {
             music: Arc::clone(&self.you_tube_music),
@@ -219,10 +245,10 @@ impl ExternalSearchService {
         let (songs, source) = self
             .song_builds
             .run(
-                query.trim(),
+                &build_key,
                 move |token: CancellationToken| async move {
                     tokio::select! {
-                        (built, source) = build(query_text, last_fm, metadata, wait, last_fm_wait, you_tube, extra, shared, rows_done) => Ok((Arc::new(built), source)),
+                        (built, source) = build(query_text, last_fm, metadata, wait, last_fm_wait, you_tube, extra, deep_search, shared, rows_done) => Ok((Arc::new(built), source)),
                         () = token.cancelled() => Err(anyhow::anyhow!("The operation was canceled.")),
                     }
                 },
@@ -264,13 +290,19 @@ impl ExternalSearchService {
         if dotnet::is_blank(query) || limit <= 0 {
             return Arc::new(Vec::new());
         }
-        let key = format!("{}|{limit}", recent_key(query));
+        let deep = self.deep_search_on();
+        let key = format!("{}|{limit}|deep={deep}", recent_key(query));
         if let Some(cached) = self.recent_albums.get(&key, Instant::now()) {
             return cached;
         }
+        let discovery_task = deep.then(|| {
+            let discovery = Arc::clone(&self.discovery);
+            let q = query.to_string();
+            tokio::spawn(async move { discovery_album_rows_for(&discovery, &q).await })
+        });
         let metadata = self.metadata.clone();
         let query_text = query.to_string();
-        let (albums, from_apple) = self
+        let (catalog, from_apple) = self
             .album_builds
             .run(
                 query,
@@ -287,6 +319,16 @@ impl ExternalSearchService {
                 |q: &str, e: &anyhow::Error| debug!("external album search '{q}' failed: {e}"),
             )
             .await;
+        let discovery = match discovery_task {
+            Some(task) => task.await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let albums = Arc::new(compose_albums(
+            &self.id_registry,
+            catalog.as_ref().clone(),
+            discovery,
+            limit,
+        ));
         // Rows Apple's catalog gave while Deezer was quiet answer this search only: the next
         // search asks Deezer again.
         if !albums.is_empty() && !from_apple {
@@ -294,6 +336,262 @@ impl ExternalSearchService {
         }
         albums
     }
+
+    /// Up to `limit` external albums for native album search: the catalog stays Deezer-only and
+    /// discovery album cards are added when Deep Search is on.
+    pub async fn get_albums_native(&self, query: &str, limit: i32) -> Arc<Vec<Album>> {
+        if dotnet::is_blank(query) || limit <= 0 {
+            return Arc::new(Vec::new());
+        }
+        let deep = self.deep_search_on();
+        let discovery_task = deep.then(|| {
+            let discovery = Arc::clone(&self.discovery);
+            let q = query.to_string();
+            tokio::spawn(async move { discovery_album_rows_for(&discovery, &q).await })
+        });
+        let catalog = self.metadata.search_albums(query, limit).await;
+        let discovery = match discovery_task {
+            Some(task) => task.await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let albums = Arc::new(compose_albums(&self.id_registry, catalog, discovery, limit));
+        if self.skips_covers_and_instrumentals()
+            && albums.iter().any(|album| skipped_takes::hides_album(album, true))
+        {
+            return Arc::new(skipped_takes::listed_albums(albums.as_ref().clone(), true));
+        }
+        albums
+    }
+
+    /// Up to `limit` external artists for this query. Catalog artists stay in order and
+    /// discovery artist cards are appended with reserved places when Deep Search is on.
+    pub async fn get_artists(&self, query: &str, limit: i32) -> Arc<Vec<Artist>> {
+        if dotnet::is_blank(query) || limit <= 0 {
+            return Arc::new(Vec::new());
+        }
+        let deep = self.deep_search_on();
+        let key = format!("{}|{limit}|deep={deep}", recent_key(query));
+        if let Some(cached) = self.recent_artists.get(&key, Instant::now()) {
+            return cached;
+        }
+        let metadata = Arc::clone(&self.metadata);
+        let catalog_query = query.to_string();
+        let catalog_task =
+            tokio::spawn(async move { metadata.search_artists_raced(&catalog_query, limit).await });
+        let discovery_task = deep.then(|| {
+            let discovery = Arc::clone(&self.discovery);
+            let q = query.to_string();
+            tokio::spawn(async move { discovery_artist_rows_for(&discovery, &q).await })
+        });
+        let catalog = catalog_task.await.unwrap_or_default();
+        let discovery = match discovery_task {
+            Some(task) => task.await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let artists = Arc::new(compose_artists(&self.id_registry, catalog, discovery, limit));
+        if !artists.is_empty() {
+            self.recent_artists.put(key, artists.clone(), Instant::now());
+        }
+        artists
+    }
+}
+
+const DISCOVERY_CARDS_PER_SOURCE: i32 = 3;
+
+async fn discovery_album_rows_for(
+    discovery: &Arc<DiscoverySourcesClient>,
+    query: &str,
+) -> Vec<DiscoveryAlbumRow> {
+    let (bandcamp, you_tube, soundcloud) = tokio::join!(
+        extra_source(
+            "Bandcamp albums",
+            discovery.search_bandcamp_albums(query, DISCOVERY_CARDS_PER_SOURCE)
+        ),
+        extra_source(
+            "YouTube Music albums",
+            discovery.search_youtube_music_albums(query, DISCOVERY_CARDS_PER_SOURCE)
+        ),
+        extra_source(
+            "SoundCloud albums",
+            discovery.search_soundcloud_albums(query, DISCOVERY_CARDS_PER_SOURCE)
+        ),
+    );
+    let mut seen = HashSet::new();
+    let mut rows = Vec::new();
+    for row in bandcamp
+        .into_iter()
+        .take(DISCOVERY_CARDS_PER_SOURCE as usize)
+        .chain(you_tube.into_iter().take(DISCOVERY_CARDS_PER_SOURCE as usize))
+        .chain(soundcloud.into_iter().take(DISCOVERY_CARDS_PER_SOURCE as usize))
+    {
+        if seen.insert(row.album_ref.clone()) {
+            rows.push(row);
+        }
+    }
+    let mut exact = Vec::new();
+    let mut rest = Vec::new();
+    for row in rows {
+        if names_query(query, &row.artists, &row.title) {
+            exact.push(row);
+        } else {
+            rest.push(row);
+        }
+    }
+    exact.extend(rest);
+    exact
+}
+
+async fn discovery_artist_rows_for(
+    discovery: &Arc<DiscoverySourcesClient>,
+    query: &str,
+) -> Vec<DiscoveryArtistRow> {
+    let (bandcamp, you_tube, soundcloud) = tokio::join!(
+        extra_source(
+            "Bandcamp artists",
+            discovery.search_bandcamp_artists(query, DISCOVERY_CARDS_PER_SOURCE)
+        ),
+        extra_source(
+            "YouTube Music artists",
+            discovery.search_youtube_music_artists(query, DISCOVERY_CARDS_PER_SOURCE)
+        ),
+        extra_source(
+            "SoundCloud artists",
+            discovery.search_soundcloud_artists(query, DISCOVERY_CARDS_PER_SOURCE)
+        ),
+    );
+    let mut seen = HashSet::new();
+    let mut rows = Vec::new();
+    for row in bandcamp
+        .into_iter()
+        .take(DISCOVERY_CARDS_PER_SOURCE as usize)
+        .chain(you_tube.into_iter().take(DISCOVERY_CARDS_PER_SOURCE as usize))
+        .chain(soundcloud.into_iter().take(DISCOVERY_CARDS_PER_SOURCE as usize))
+    {
+        if seen.insert(row.artist_ref.clone()) {
+            rows.push(row);
+        }
+    }
+    let query_key = SongIdentity::key(query);
+    let matches_query = |row: &DiscoveryArtistRow| {
+        let name_key = SongIdentity::key(&row.name);
+        name_key.len() >= 2 && (query_key.contains(&name_key) || name_key.contains(&query_key))
+    };
+    let (mut exact, rest): (Vec<_>, Vec<_>) = rows.into_iter().partition(matches_query);
+    exact.extend(rest);
+    exact
+}
+
+fn discovery_album_model(registry: &ExternalIdRegistry, row: DiscoveryAlbumRow) -> Option<Album> {
+    let artist = row.artists.join(", ");
+    if artist.trim().is_empty() || row.title.trim().is_empty() {
+        return None;
+    }
+    let id = register_discovery_album(
+        registry,
+        row.source,
+        Some(&artist),
+        row.artist_ref.as_deref(),
+        &row.title,
+        &row.album_ref,
+        row.cover_art_url.as_deref(),
+    );
+    let artist_id = register_discovery_artist(registry, row.source, &artist, row.artist_ref.as_deref(), None);
+    Some(Album {
+        id: id.clone(),
+        title: row.title,
+        artist,
+        artist_id: Some(artist_id),
+        year: row.year,
+        song_count: row.track_count,
+        cover_art_url: row.cover_art_url,
+        release_types: row.release_type.into_iter().collect(),
+        is_local: false,
+        external_provider: Some(SoulseekMetadataService::PROVIDER_NAME.to_string()),
+        external_id: Some(id),
+        ..Default::default()
+    })
+}
+
+fn discovery_artist_model(registry: &ExternalIdRegistry, row: DiscoveryArtistRow) -> Option<Artist> {
+    if row.name.trim().is_empty() {
+        return None;
+    }
+    let id = register_discovery_artist(
+        registry,
+        row.source,
+        &row.name,
+        Some(&row.artist_ref),
+        row.image_url.as_deref(),
+    );
+    Some(Artist {
+        id: id.clone(),
+        name: row.name,
+        image_url: row.image_url,
+        album_count: None,
+        is_local: false,
+        external_provider: Some(SoulseekMetadataService::PROVIDER_NAME.to_string()),
+        external_id: Some(id),
+    })
+}
+
+fn compose_albums(
+    registry: &ExternalIdRegistry,
+    catalog: Vec<Album>,
+    discovery: Vec<DiscoveryAlbumRow>,
+    limit: i32,
+) -> Vec<Album> {
+    let mut seen: HashSet<(String, String)> = catalog
+        .iter()
+        .map(|album| (SongIdentity::key(&album.artist), SongIdentity::key(&album.title)))
+        .collect();
+    let mut discovered = Vec::new();
+    for row in discovery {
+        if discovered.len() as i32 >= limit {
+            break;
+        }
+        let artist = row.artists.join(", ");
+        let key = (SongIdentity::key(&artist), SongIdentity::key(&row.title));
+        if key.0.is_empty() || key.1.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        if let Some(album) = discovery_album_model(registry, row) {
+            discovered.push(album);
+        }
+    }
+    let catalog_keep = (limit - discovered.len() as i32).max(0) as usize;
+    let mut albums: Vec<Album> = catalog.into_iter().take(catalog_keep).collect();
+    albums.extend(discovered);
+    albums
+}
+
+fn compose_artists(
+    registry: &ExternalIdRegistry,
+    catalog: Vec<Artist>,
+    discovery: Vec<DiscoveryArtistRow>,
+    limit: i32,
+) -> Vec<Artist> {
+    let mut seen: HashSet<String> = catalog
+        .iter()
+        .map(|artist| SongIdentity::key(&artist.name))
+        .filter(|key| !key.is_empty())
+        .collect();
+    let mut discovered = Vec::new();
+    for row in discovery {
+        if discovered.len() as i32 >= limit {
+            break;
+        }
+        let key = SongIdentity::key(&row.name);
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        if let Some(artist) = discovery_artist_model(registry, row) {
+            discovered.push(artist);
+        }
+    }
+    let catalog_keep = (limit - discovered.len() as i32).max(0) as usize;
+    let mut artists: Vec<Artist> = catalog.into_iter().take(catalog_keep).collect();
+    artists.extend(discovered);
+    artists
 }
 
 /// How long a finished build answers the same query again.
@@ -436,6 +734,7 @@ async fn build(
     last_fm_wait: Duration,
     you_tube: YouTubeSources,
     extra: ExtraSources,
+    deep_search: bool,
     shared: BuildShared,
     rows_done: RowsDone,
 ) -> (Vec<Song>, SongSource) {
@@ -449,11 +748,17 @@ async fn build(
             let _ = catalog_search(&metadata, &query).await;
         })
     });
-    let ((mut collected, source), (querys_own_rows, rest_rows), (extra_own_rows, extra_rest_rows)) = tokio::join!(
-        song_rows(&query, last_fm.as_ref(), &metadata, last_fm_wait, &shared),
-        you_tube_songs(&query, &you_tube),
-        extra_songs(&query, &extra),
-    );
+    let ((mut collected, source), (querys_own_rows, rest_rows), (extra_own_rows, extra_rest_rows)) =
+        if deep_search {
+            tokio::join!(
+                song_rows(&query, last_fm.as_ref(), &metadata, last_fm_wait, &shared),
+                you_tube_songs(&query, &you_tube),
+                extra_songs(&query, &extra),
+            )
+        } else {
+            let songs = song_rows(&query, last_fm.as_ref(), &metadata, last_fm_wait, &shared).await;
+            (songs, (Vec::new(), Vec::new()), (Vec::new(), Vec::new()))
+        };
     let searched = started.elapsed();
 
     // The YouTube half: rows registered with its video and its length at once, deduped
@@ -802,10 +1107,10 @@ async fn catalog_search(metadata: &Arc<dyn IMusicMetadataService>, query: &str) 
     }
 }
 
-async fn extra_source(
+async fn extra_source<T>(
     label: &'static str,
-    search: impl Future<Output = anyhow::Result<Option<Vec<DiscoveryRow>>>>,
-) -> Vec<DiscoveryRow> {
+    search: impl Future<Output = anyhow::Result<Option<Vec<T>>>>,
+) -> Vec<T> {
     match tokio::time::timeout(EXTRA_SOURCE_WAIT, search).await {
         Ok(Ok(Some(rows))) => rows,
         Ok(Ok(None)) => {
@@ -861,6 +1166,8 @@ fn extra_song(registry: &ExternalIdRegistry, query: &str, row: DiscoveryRow) -> 
         album,
         duration_seconds,
         track_number: _,
+        artwork_url,
+        artist_ref,
     } = row;
     let artist = artists.join(", ");
     if artist.trim().is_empty()
@@ -876,14 +1183,25 @@ fn extra_song(registry: &ExternalIdRegistry, query: &str, row: DiscoveryRow) -> 
         .filter(|album| !dotnet::is_blank(album))
         .unwrap_or_else(|| title.clone());
     let album_id = album_ref.as_deref().map(|album_link| {
-        register_discovery_album(registry, source, Some(&artist), &display_album, album_link)
+        register_discovery_album(
+            registry,
+            source,
+            Some(&artist),
+            artist_ref.as_deref(),
+            &display_album,
+            album_link,
+            artwork_url.as_deref(),
+        )
     });
+    let artist_id = register_discovery_artist(registry, source, &artist, artist_ref.as_deref(), None);
     let routing = SoulseekRouting {
         kind: RoutingKind::Song,
         stream_ref: Some(media_ref),
         album_stream_ref: album_ref,
         album_external_id: album_id.clone(),
         discovery_source: Some(source.to_string()),
+        artwork_url: artwork_url.clone(),
+        artist_ref,
         artist: Some(artist.clone()),
         artists,
         title: Some(title.clone()),
@@ -894,9 +1212,12 @@ fn extra_song(registry: &ExternalIdRegistry, query: &str, row: DiscoveryRow) -> 
     };
     let song = Song {
         artist,
+        artist_id: Some(artist_id),
         title: title.clone(),
         album: display_album,
         duration: duration_seconds,
+        cover_art_url: artwork_url.clone(),
+        cover_art_url_large: artwork_url,
         is_local: false,
         ..Default::default()
     };
@@ -998,6 +1319,15 @@ async fn you_tube_songs(query: &str, sources: &YouTubeSources) -> (Vec<YouTubeSo
             routing.discovery_source = Some(origin.label().to_string());
             let you_tube_id = routing.you_tube_id.clone();
             let mut song = register_discovery_row(&sources.registry, song, routing);
+            if let Some(artist_ref) = row.artist_ref.as_deref() {
+                song.artist_id = Some(register_discovery_artist(
+                    &sources.registry,
+                    YOUTUBE_MUSIC_LABEL,
+                    &row.artists.join(", "),
+                    Some(artist_ref),
+                    None,
+                ));
+            }
             song.suggested_by = Some(origin.label().to_string());
             if dotnet::is_blank(&song.album) {
                 song.album = song.title.clone();

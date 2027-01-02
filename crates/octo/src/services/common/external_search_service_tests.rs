@@ -112,6 +112,7 @@ fn waiting(wait_for_search_durations: bool) -> Option<Arc<SettingsStore>> {
     Some(Arc::new(SettingsStore::for_tests(AppSettings {
         subsonic: SubsonicSettings {
             wait_for_search_durations,
+            enable_deep_search: true,
             ..Default::default()
         },
         ..Default::default()
@@ -122,6 +123,7 @@ fn waiting_ms(search_duration_wait_ms: i32) -> Option<Arc<SettingsStore>> {
     Some(Arc::new(SettingsStore::for_tests(AppSettings {
         subsonic: SubsonicSettings {
             search_duration_wait_ms,
+            enable_deep_search: true,
             ..Default::default()
         },
         ..Default::default()
@@ -798,6 +800,8 @@ fn ytm_row(id: &str, title: &str, artist: &str, seconds: Option<i32>) -> YtmRow 
         album: None,
         duration_seconds: seconds,
         video_type: None,
+        artwork_url: None,
+        artist_ref: None,
     }
 }
 
@@ -1842,6 +1846,310 @@ async fn both_failed_extra_sources_leave_the_catalog_answer_unchanged() {
     assert_eq!(songs.len(), 1);
     assert_eq!(songs[0].title, "Catalog Song");
     assert_eq!(songs[0].suggested_by, None);
+}
+
+fn card_service(metadata: Arc<FakeMetadata>, shim_uri: &str, deep: bool) -> ExternalSearchService {
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        subsonic: SubsonicSettings {
+            enable_deep_search: deep,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    ExternalSearchService::new(
+        metadata,
+        None,
+        Some(settings),
+        Arc::new(YouTubeMusicClient::with_shim_url(Some(shim_uri))),
+        Arc::new(DiscoverySourcesClient::with_shim_url(Some(shim_uri))),
+        Arc::new(ExternalIdRegistry::in_memory()),
+    )
+}
+
+fn catalog_album(title: &str, artist: &str) -> Album {
+    Album {
+        id: format!("catalog-{title}"),
+        title: title.into(),
+        artist: artist.into(),
+        ..Default::default()
+    }
+}
+
+fn catalog_artist(name: &str) -> Artist {
+    Artist {
+        id: format!("catalog-{name}"),
+        name: name.into(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn deep_search_off_makes_no_discovery_calls_and_returns_only_catalog_cards() {
+    let shim = MockServer::start().await;
+    let metadata = Arc::new(FakeMetadata::default());
+    *metadata.album_hits.lock() = vec![catalog_album("Catalog Album", "Catalog Artist")];
+    *metadata.artist_hits.lock() = vec![catalog_artist("Catalog Artist")];
+    let search = card_service(metadata, &shim.uri(), false);
+
+    let songs = search.get("Def Letter").await;
+    let albums = search.get_albums("Def Letter", 5).await;
+    let native = search.get_albums_native("Def Letter", 5).await;
+    let artists = search.get_artists("Def Letter", 5).await;
+
+    assert!(songs.is_empty());
+    assert_eq!(albums.len(), 1);
+    assert_eq!(albums[0].title, "Catalog Album");
+    assert_eq!(native.len(), 1);
+    assert_eq!(artists.len(), 1);
+    assert_eq!(artists[0].name, "Catalog Artist");
+    assert!(
+        shim.received_requests().await.unwrap_or_default().is_empty(),
+        "Deep Search off must not call the shim"
+    );
+}
+
+#[tokio::test]
+async fn deep_search_on_merges_album_and_artist_cards_with_caps_and_dedupe() {
+    let shim = MockServer::start().await;
+    Mock::given(path("/bc/search"))
+        .and(query_param("kind", "albums"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"albums":[
+                {"albumRef":"bc:a:one","title":"Social Introduction","artists":["Def Letter"],
+                 "artistRef":"bc:b:def","coverArtUrl":"https://f4.bcbits.com/img/a.jpg"},
+                {"albumRef":"bc:a:two","title":"Second","artists":["Def Letter"],
+                 "artistRef":"bc:b:def"}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/ytm/search"))
+        .and(query_param("filter", "albums"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"albums":[{"albumRef":"ytm:album:M1","title":"Ytm Album","artists":["Def Letter"],
+                "artistRef":"ytm:artist:U1","coverArtUrl":"https://i/ytm"}]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/sc/search"))
+        .and(query_param("kind", "albums"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"albums":[{"albumRef":"sc:p:9","title":"SC Set","artists":["Def Letter"],
+                "artistRef":"sc:u:9","coverArtUrl":"https://i/sc","trackCount":4}]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/bc/search"))
+        .and(query_param("kind", "artists"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"artists":[{"artistRef":"bc:b:def","name":"Def Letter",
+                "imageUrl":"https://f4.bcbits.com/img/b.jpg"}]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/ytm/search"))
+        .and(query_param("filter", "artists"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"artists":[{"artistRef":"ytm:artist:U1","name":"Ytm Artist","imageUrl":"https://i/a"}]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/sc/search"))
+        .and(query_param("kind", "artists"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"artists":[{"artistRef":"sc:u:9","name":"SC Artist","imageUrl":"https://i/sca"}]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    let metadata = Arc::new(FakeMetadata::default());
+    *metadata.album_hits.lock() = vec![
+        catalog_album("Social Introduction", "Def Letter"),
+        catalog_album("Catalog Two", "Def Letter"),
+    ];
+    *metadata.artist_hits.lock() = vec![catalog_artist("Def Letter"), catalog_artist("Catalog Artist")];
+    let search = card_service(metadata, &shim.uri(), true);
+
+    let albums = search.get_albums("Def Letter", 5).await;
+    let titles: Vec<&str> = albums.iter().map(|a| a.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        vec![
+            "Social Introduction",
+            "Catalog Two",
+            "Second",
+            "Ytm Album",
+            "SC Set"
+        ],
+        "catalog first, discovery after with catalog duplicate dropped"
+    );
+    assert_eq!(albums[2].id.len(), 22);
+    assert_eq!(albums[4].song_count, Some(4));
+
+    let native = search.get_albums_native("Def Letter", 5).await;
+    assert_eq!(
+        native.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(),
+        titles,
+        "native album search adds the same discovery cards beside the catalog rows"
+    );
+
+    let limited = search.get_albums("Def Letter", 3).await;
+    assert_eq!(
+        limited.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(),
+        vec!["Second", "Ytm Album", "SC Set"],
+        "discovery cards reserve the whole limit and catalog rows trim from the tail"
+    );
+
+    let artists = search.get_artists("Def Letter", 4).await;
+    assert_eq!(
+        artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+        vec!["Def Letter", "Catalog Artist", "Ytm Artist", "SC Artist"]
+    );
+    assert_eq!(artists[3].image_url.as_deref(), Some("https://i/sca"));
+    assert_eq!(
+        artists[3].external_provider.as_deref(),
+        Some(SoulseekMetadataService::PROVIDER_NAME)
+    );
+}
+
+#[tokio::test]
+async fn discovery_card_failure_keeps_catalog_cards_and_native_album_search_keeps_catalog_off_when_deep_is_off()
+ {
+    let shim = MockServer::start().await;
+    Mock::given(path("/bc/search"))
+        .respond_with(ResponseTemplate::new(502).set_body_string(r#"{"error":"bc_failed"}"#))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/ytm/search"))
+        .respond_with(ResponseTemplate::new(502).set_body_string(r#"{"error":"ytm_failed"}"#))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/sc/search"))
+        .respond_with(ResponseTemplate::new(502).set_body_string(r#"{"error":"sc_failed"}"#))
+        .mount(&shim)
+        .await;
+    let metadata = Arc::new(FakeMetadata::default());
+    *metadata.album_hits.lock() = vec![catalog_album("Catalog Album", "Catalog Artist")];
+    let search = card_service(metadata.clone(), &shim.uri(), true);
+    let albums = search.get_albums("x", 5).await;
+    assert_eq!(albums.len(), 1);
+    assert_eq!(albums[0].title, "Catalog Album");
+
+    let native = search.get_albums_native("x", 5).await;
+    assert_eq!(native.len(), 1);
+    assert_eq!(native[0].title, "Catalog Album");
+    assert_eq!(
+        *metadata.album_searches.lock(),
+        2,
+        "get_albums and native album search each asked the catalog once"
+    );
+
+    let off_metadata = Arc::new(FakeMetadata::default());
+    *off_metadata.album_hits.lock() = vec![catalog_album("Only Catalog", "Catalog Artist")];
+    let off = card_service(off_metadata, &shim.uri(), false);
+    let native_off = off.get_albums_native("x", 5).await;
+    assert_eq!(native_off.len(), 1);
+    assert_eq!(native_off[0].title, "Only Catalog");
+}
+
+#[tokio::test]
+async fn discovery_cards_are_capped_per_source_and_exact_matches_lead_in_source_order() {
+    let shim = MockServer::start().await;
+    let query = "Def Letter Bc Exact Ytm Exact Sc Exact Bc Artist Ytm Artist Sc Artist";
+    Mock::given(path("/bc/search"))
+        .and(query_param("kind", "albums"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"albums":[
+                {"albumRef":"bc:a:other","title":"Bc Other","artists":["Def Letter"]},
+                {"albumRef":"bc:a:exact","title":"Bc Exact","artists":["Def Letter"]},
+                {"albumRef":"bc:a:two","title":"Bc Two","artists":["Def Letter"]},
+                {"albumRef":"bc:a:dropped","title":"Bc Dropped","artists":["Def Letter"]}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/ytm/search"))
+        .and(query_param("filter", "albums"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"albums":[
+                {"albumRef":"ytm:album:other","title":"Ytm Other","artists":["Def Letter"]},
+                {"albumRef":"ytm:album:exact","title":"Ytm Exact","artists":["Def Letter"]}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/sc/search"))
+        .and(query_param("kind", "albums"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"albums":[
+                {"albumRef":"sc:p:1","title":"Sc Other","artists":["Def Letter"]},
+                {"albumRef":"sc:p:2","title":"Sc Exact","artists":["Def Letter"]}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/bc/search"))
+        .and(query_param("kind", "artists"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"artists":[
+                {"artistRef":"bc:b:other","name":"Bc Other"},
+                {"artistRef":"bc:b:artist","name":"Bc Artist"},
+                {"artistRef":"bc:b:two","name":"Bc Two"},
+                {"artistRef":"bc:b:dropped","name":"Bc Dropped"}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/ytm/search"))
+        .and(query_param("filter", "artists"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"artists":[
+                {"artistRef":"ytm:artist:other","name":"Ytm Other"},
+                {"artistRef":"ytm:artist:artist","name":"Ytm Artist"}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/sc/search"))
+        .and(query_param("kind", "artists"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"artists":[
+                {"artistRef":"sc:u:1","name":"Sc Other"},
+                {"artistRef":"sc:u:2","name":"Sc Artist"}
+            ]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    let metadata = Arc::new(FakeMetadata::default());
+    let search = card_service(metadata, &shim.uri(), true);
+
+    let albums = search.get_albums(query, 20).await;
+    assert_eq!(
+        albums.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(),
+        vec![
+            "Bc Exact",
+            "Ytm Exact",
+            "Sc Exact",
+            "Bc Other",
+            "Bc Two",
+            "Ytm Other",
+            "Sc Other"
+        ],
+        "exact matches first, source order Bandcamp, YouTube Music, SoundCloud, three per source"
+    );
+
+    let artists = search.get_artists(query, 20).await;
+    assert_eq!(
+        artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+        vec![
+            "Bc Artist",
+            "Ytm Artist",
+            "Sc Artist",
+            "Bc Other",
+            "Bc Two",
+            "Ytm Other",
+            "Sc Other"
+        ]
+    );
 }
 
 #[test]

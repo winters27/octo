@@ -1371,6 +1371,23 @@ mod keep {
     }
 
     #[tokio::test]
+    async fn choose_a_source_artwork_url_is_the_catalog_cover() {
+        let hosts = sources(Some(catalog_art()), None, None, "Dandelion").await;
+        let song = with_catalog(
+            Song {
+                album: "Dandelion".into(),
+                ..song("Ella Langley", "Choosin' Texas")
+            },
+            &hosts,
+        );
+
+        let choice = choose(&resolver(&hosts, None), &song, CoversOnHand::new(None)).await;
+
+        assert_eq!(choice.source, "the catalog");
+        assert_eq!(cover_image::measure(&choice.bytes), Some((1000, 1000)));
+    }
+
+    #[tokio::test]
     async fn choose_no_cover_of_its_own_says_so() {
         let hosts = sources(Some(catalog_art()), Some(art(1, 3000)), None, "Dandelion").await;
 

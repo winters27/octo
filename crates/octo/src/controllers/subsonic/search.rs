@@ -187,13 +187,13 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
         && !is_type_ahead_probe
         && subsonic.search_discovery_on())
     .then(|| {
-        let metadata = Arc::clone(&state.metadata_service);
+        let external_search = Arc::clone(&state.external_search);
         let query = clean_query.clone();
         tokio::spawn(async move {
-            let artists = metadata
-                .search_artists_raced(&query, requested_artists.min(20))
+            let artists = external_search
+                .get_artists(&query, requested_artists.min(20))
                 .await;
-            (artists, started.elapsed())
+            (artists.as_ref().clone(), started.elapsed())
         })
     });
 

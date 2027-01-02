@@ -1321,6 +1321,91 @@ async fn get_cover_art_answers_each_kind_of_id() {
     assert_eq!(unreachable.header("content-type"), Some("image/jpeg"));
 }
 
+struct FallbackPicture;
+
+#[async_trait::async_trait]
+impl crate::services::cover_art::ICoverArtSource for FallbackPicture {
+    fn name(&self) -> &str {
+        "fallback"
+    }
+
+    async fn try_fetch(&self, _: &SoulseekRouting, _: bool) -> Option<bytes::Bytes> {
+        Some(bytes::Bytes::from_static(b"fallback"))
+    }
+}
+
+/// Discovery song, album and artist ids serve their source artwork first; a failed source
+/// image falls through to the next cover source.
+#[tokio::test]
+async fn get_cover_art_serves_discovery_source_artwork_before_fallback_sources() {
+    let artwork = MockServer::start().await;
+    Mock::given(wiremock::matchers::path("/art.jpg"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(vec![9, 8, 7], "image/jpeg"))
+        .mount(&artwork)
+        .await;
+    Mock::given(wiremock::matchers::path("/missing.jpg"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&artwork)
+        .await;
+    let navidrome = ping_ok().await;
+    let state = state_with(settings(&navidrome.uri()), |inner| {
+        inner.cover_art_aggregator = Arc::new(crate::services::cover_art::CoverArtAggregator::new(vec![
+            Arc::new(crate::services::cover_art::SourceArtworkLookup::new()),
+            Arc::new(FallbackPicture),
+        ]));
+    });
+    let art_url = format!("{}/art.jpg", artwork.uri());
+    let missing_url = format!("{}/missing.jpg", artwork.uri());
+    let registry = &state.external_id_registry;
+    let song_id = registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        stream_ref: Some("sc:101".into()),
+        discovery_source: Some("SoundCloud".into()),
+        artist: Some("Artist".into()),
+        artist_ref: Some("sc:u:1".into()),
+        title: Some("Song".into()),
+        artwork_url: Some(art_url.clone()),
+        ..Default::default()
+    });
+    let album_id = registry.register(SoulseekRouting {
+        kind: RoutingKind::Album,
+        stream_ref: Some("bc:a:album".into()),
+        discovery_source: Some("Bandcamp".into()),
+        artist: Some("Artist".into()),
+        artist_ref: Some("bc:b:band".into()),
+        album: Some("Album".into()),
+        artwork_url: Some(art_url.clone()),
+        ..Default::default()
+    });
+    let artist_id = registry.register(SoulseekRouting {
+        kind: RoutingKind::Artist,
+        stream_ref: Some("ytm:artist:UC1".into()),
+        discovery_source: Some("YouTube Music".into()),
+        artist: Some("Artist".into()),
+        artwork_url: Some(art_url),
+        ..Default::default()
+    });
+    let failed_id = registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        stream_ref: Some("sc:102".into()),
+        discovery_source: Some("SoundCloud".into()),
+        artist: Some("Artist".into()),
+        title: Some("Missing".into()),
+        artwork_url: Some(missing_url),
+        ..Default::default()
+    });
+    let app = app(&state);
+
+    for id in [&song_id, &album_id, &artist_id] {
+        let reply = get(&app, &format!("/rest/getCoverArt?id={id}&size=300&c=Octo")).await;
+        assert_eq!(reply.status, StatusCode::OK, "{id}");
+        assert_eq!(reply.body.as_ref(), [9, 8, 7], "{id}");
+    }
+    let fallback = get(&app, &format!("/rest/getCoverArt?id={failed_id}&size=300&c=Octo")).await;
+    assert_eq!(fallback.status, StatusCode::OK);
+    assert_eq!(fallback.body.as_ref(), b"fallback");
+}
+
 /// A local file served for an outside id under WaitForLosslessOnPlay honors one byte range,
 /// and types the file by its extension.
 #[tokio::test]
