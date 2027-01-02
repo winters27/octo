@@ -71,17 +71,23 @@ def test_search_maps_playable_rows_and_converts_milliseconds(monkeypatch):
              "media": _transcodings("cbc-encrypted-hls", "hls")},
         ]
     }
-    session = FakeSession([FakeResponse(payload=payload)])
+    playlists = {"collection": [{
+        "id": 560825, "title": "Sunken Gardens", "track_count": 3,
+        "permalink_url": "https://soundcloud.com/kmacg4b/sets/sunken-gardens",
+        "artwork_url": "https://i1.sndcdn.com/set.jpg",
+        "user": {"id": 640692, "username": "KMAC (G4B)"},
+    }]}
+    session = FakeSession([FakeResponse(payload=payload), FakeResponse(payload=playlists)])
     monkeypatch.setattr(soundcloud, "_session", lambda: session)
     monkeypatch.setattr(soundcloud, "_client", lambda: "cid123")
 
     rows = soundcloud.search("KMAC White Rhino", 5)
 
     assert rows == [
-        {"mediaRef": "sc:133642975", "title": "White Rhino (Higher)", "artists": ["KMAC (G4B)"],
-         "artistRef": "sc:u:640692", "album": None, "durationSeconds": 151,
-         "url": "https://soundcloud.com/kmacg4b/white-rhino-higher",
-         "artworkUrl": "https://i1.sndcdn.com/a.jpg"},
+        {"mediaRef": "sc:133642975", "albumRef": "sc:p:560825",
+         "title": "White Rhino (Higher)", "artists": ["KMAC (G4B)"],
+         "artistRef": "sc:u:640692", "album": "Sunken Gardens", "durationSeconds": 151,
+         "artworkUrl": "https://i1.sndcdn.com/set.jpg"},
         {"mediaRef": "sc:4", "title": "No duration", "artists": ["X"],
          "artistRef": "sc:u:8", "album": None,
          "durationSeconds": None, "url": "https://soundcloud.com/x/no-duration",
@@ -93,8 +99,41 @@ def test_search_maps_playable_rows_and_converts_milliseconds(monkeypatch):
     ]
     assert session.calls == [
         ("https://api-v2.soundcloud.com/search/tracks",
-         {"q": "KMAC White Rhino", "limit": 15, "offset": 0, "client_id": "cid123"})
+         {"q": "KMAC White Rhino", "limit": 15, "offset": 0, "client_id": "cid123"}),
+        ("https://api-v2.soundcloud.com/tracks/133642975/playlists",
+         {"limit": 10, "client_id": "cid123"})
     ]
+
+
+def test_search_uses_only_the_artists_own_playlist_for_the_query_row(monkeypatch):
+    payload = {"collection": [
+        {"id": 31, "title": "White Rhino", "duration": 150000, "streamable": True,
+         "permalink_url": "https://soundcloud.com/white-rhino/white-rhino",
+         "artwork_url": "https://i1.sndcdn.com/track.jpg",
+         "user": {"id": 77, "username": "White Rhino"},
+         "media": _transcodings("hls")},
+    ]}
+    playlists = {"collection": [
+        {"id": 900, "title": "Fan Mix", "track_count": 2,
+         "permalink_url": "https://soundcloud.com/fan/sets/fan-mix",
+         "artwork_url": "https://i1.sndcdn.com/fan.jpg",
+         "user": {"id": 1, "username": "Fan"}},
+        {"id": 901, "title": "White Rhino", "track_count": 2,
+         "permalink_url": "https://soundcloud.com/white-rhino/sets/white-rhino",
+         "artwork_url": "https://i1.sndcdn.com/own.jpg",
+         "user": {"id": 77, "username": "White Rhino"}},
+    ]}
+    session = FakeSession([FakeResponse(payload=payload), FakeResponse(payload=playlists)])
+    monkeypatch.setattr(soundcloud, "_session", lambda: session)
+    monkeypatch.setattr(soundcloud, "_client", lambda: "cid")
+
+    rows = soundcloud.search("White Rhino", 5)
+
+    assert rows == [{
+        "mediaRef": "sc:31", "albumRef": "sc:p:901", "title": "White Rhino",
+        "artists": ["White Rhino"], "artistRef": "sc:u:77", "album": "White Rhino",
+        "durationSeconds": 150, "artworkUrl": "https://i1.sndcdn.com/own.jpg",
+    }]
 
 
 def test_search_playlists_maps_album_rows_and_skips_empty_sets(monkeypatch):
@@ -173,7 +212,11 @@ def test_search_refreshes_client_id_once_on_401(monkeypatch):
                                "duration": 195000, "permalink_url": "https://soundcloud.com/l/free-speech",
                                "user": {"id": 5, "username": "Linguistics"},
                                "media": _transcodings("hls")}]}
-    session = FakeSession([FakeResponse(status=401), FakeResponse(payload=payload)])
+    session = FakeSession([
+        FakeResponse(status=401),
+        FakeResponse(payload=payload),
+        FakeResponse(payload={"collection": []}),
+    ])
     seen = []
     monkeypatch.setattr(soundcloud, "_session", lambda: session)
     monkeypatch.setattr(soundcloud, "_client_id", "old")
@@ -191,8 +234,8 @@ def test_search_refreshes_client_id_once_on_401(monkeypatch):
 
     assert [r["mediaRef"] for r in rows] == ["sc:1"]
     assert rows[0]["artistRef"] == "sc:u:5"
-    assert seen == ["old", "new"]
-    assert [call[1]["client_id"] for call in session.calls] == ["old", "new"]
+    assert seen == ["old", "new", "new"]
+    assert [call[1]["client_id"] for call in session.calls] == ["old", "new", "new"]
 
 
 def test_soundcloud_album_returns_ordered_playable_tracks(monkeypatch):

@@ -175,7 +175,8 @@ def _track_row(item: dict, album: str | None = None, album_ref: str | None = Non
     }
     if album_ref is not None:
         row["albumRef"] = album_ref
-        row["trackNumber"] = track_number
+        if track_number is not None:
+            row["trackNumber"] = track_number
     else:
         row["url"] = url
     return row
@@ -223,6 +224,37 @@ def _artist_row(item: dict) -> dict | None:
     }
 
 
+def _query_words(value: str) -> set[str]:
+    return {word for word in re.findall(r"[a-z0-9]+", (value or "").lower()) if len(word) >= 2}
+
+
+def _row_matches_query(query: str, row: dict) -> bool:
+    words = _query_words(query)
+    if not words:
+        return False
+    artists = _query_words(" ".join(row.get("artists") or []))
+    title = _query_words(row.get("title") or "")
+    return bool(words & artists) and bool(words & title)
+
+
+def _own_playlist(user_ref: str | None, track_id) -> dict | None:
+    if not user_ref or track_id is None:
+        return None
+    try:
+        data = _get_json(f"/tracks/{track_id}/playlists", {"limit": 10})
+    except Exception:
+        return None
+    for item in (data or {}).get("collection") or []:
+        if not isinstance(item, dict):
+            continue
+        if _user_ref((item.get("user") or {}).get("id")) != user_ref:
+            continue
+        playlist = _album_row(item)
+        if playlist is not None:
+            return playlist
+    return None
+
+
 def search(query: str, limit: int = 5) -> list[dict]:
     if not query.strip():
         return []
@@ -238,6 +270,20 @@ def search(query: str, limit: int = 5) -> list[dict]:
         if row is None or row["mediaRef"] in seen:
             continue
         seen.add(row["mediaRef"])
+        if _row_matches_query(query, row):
+            playlist = _own_playlist(row.get("artistRef"), item.get("id"))
+            if playlist is not None:
+                linked = _track_row(
+                    item,
+                    album=playlist["title"],
+                    album_ref=playlist["albumRef"],
+                    track_number=None,
+                    fallback_art=playlist.get("coverArtUrl"),
+                )
+                if linked is not None:
+                    if playlist.get("coverArtUrl"):
+                        linked["artworkUrl"] = playlist["coverArtUrl"]
+                    row = linked
         rows.append(row)
         if len(rows) >= wanted:
             break
