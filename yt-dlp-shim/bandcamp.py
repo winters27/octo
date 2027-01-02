@@ -19,6 +19,7 @@ _PAGE_CACHE_LIMIT = 256
 
 _local = threading.local()
 _lock = threading.Lock()
+_B64URL = re.compile(r"[A-Za-z0-9_-]+")
 _track_pages: "collections.OrderedDict[str, dict]" = collections.OrderedDict()
 _album_pages: "collections.OrderedDict[str, dict]" = collections.OrderedDict()
 
@@ -50,6 +51,8 @@ def _b64e(value: str) -> str:
 
 
 def _b64d(value: str) -> str:
+    if not value or len(value) > 4096 or not _B64URL.fullmatch(value):
+        raise InvalidRef("bad media ref")
     try:
         raw = base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
         return raw.decode()
@@ -113,8 +116,8 @@ def _band_url(url: str) -> str:
     cleaned = _check_page_url(url)
     parsed = urllib.parse.urlsplit(cleaned)
     host = (parsed.hostname or "").lower()
-    if host == "bandcamp.com":
-        raise BandcampError("not a band page")
+    if host == "bandcamp.com" or host in ("www.bandcamp.com", "daily.bandcamp.com"):
+        raise InvalidRef("not a band page")
     return f"https://{host}"
 
 

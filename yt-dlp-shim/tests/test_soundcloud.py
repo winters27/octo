@@ -412,16 +412,49 @@ def test_sc_search_kind_switches_payload_and_cache_key(client, monkeypatch):
 
 
 def test_route_album_and_artist_pages_cache_and_validate(client, monkeypatch):
-    monkeypatch.setattr(app.soundcloud, "album", lambda ref: {
+    calls = []
+    monkeypatch.setattr(app.soundcloud, "album", lambda ref: calls.append(("album", ref)) or {
         "title": "Set", "artist": "A", "artistRef": "sc:u:1", "coverArtUrl": None,
         "tracks": [{"mediaRef": "sc:9"}],
     })
-    monkeypatch.setattr(app.soundcloud, "artist", lambda ref: {"name": "A", "imageUrl": None, "albums": []})
+    monkeypatch.setattr(app.soundcloud, "artist", lambda ref: calls.append(("artist", ref)) or {
+        "name": "A", "imageUrl": None, "albums": [],
+    })
     assert client.get("/sc/album?ref=sc:p:2").get_json()["title"] == "Set"
     assert client.get("/sc/album?ref=sc:p:2").get_json()["title"] == "Set"
     assert client.get("/sc/artist?ref=sc:u:1").get_json() == {"name": "A", "imageUrl": None, "albums": []}
+    assert client.get("/sc/artist?ref=sc:u:1").status_code == 200
+    assert calls == [("album", "sc:p:2"), ("artist", "sc:u:1")]
     assert client.get("/sc/album").status_code == 400
     assert client.get("/sc/artist").status_code == 400
+
+    monkeypatch.setattr(app.soundcloud, "album",
+                        lambda ref: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(app.soundcloud, "artist",
+                        lambda ref: (_ for _ in ()).throw(RuntimeError("boom")))
+    for path in ("/sc/album?ref=sc:p:404", "/sc/artist?ref=sc:u:404"):
+        response = client.get(path)
+        assert response.status_code == 502, path
+        assert response.get_json() == {"error": "sc_failed"}
+
+
+def test_soundcloud_refs_validate_and_canonicalize(monkeypatch):
+    with pytest.raises(soundcloud.InvalidRef):
+        soundcloud._digits("sc:p: 2", "sc:p:")
+    with pytest.raises(soundcloud.InvalidRef):
+        soundcloud._digits("sc:p:\u00b2", "sc:p:")
+    assert soundcloud._digits("sc:p:0007", "sc:p:") == "7"
+    payload = {
+        "id": 7, "title": "Set",
+        "user": {"id": 8, "username": "U", "avatar_url": None},
+        "tracks": [{"id": 9, "title": "T", "duration": 60000, "streamable": True,
+                    "permalink_url": "https://soundcloud.com/u/t", "user": {"id": 8, "username": "U"},
+                    "media": _transcodings("hls")}],
+    }
+    monkeypatch.setattr(soundcloud, "_session", lambda: FakeSession([FakeResponse(payload=payload)]))
+    monkeypatch.setattr(soundcloud, "_client", lambda: "cid")
+    album = soundcloud.album("sc:p:0007")
+    assert album["tracks"][0]["albumRef"] == "sc:p:7"
 
 
 def test_sc_album_no_tracks_answers_404(client, monkeypatch):
@@ -448,8 +481,9 @@ def test_route_answers_busy_when_gate_is_held(client, monkeypatch):
     monkeypatch.setattr(app, "_SC_GATE", gate)
     monkeypatch.setattr(app, "_SC_GATE_WAIT", 0.05)
     try:
-        response = client.get("/sc/search?q=busy")
-        assert response.status_code == 503
-        assert response.get_json() == {"error": "busy"}
+        for path in ("/sc/search?q=busy", "/sc/album?ref=sc:p:99", "/sc/artist?ref=sc:u:99"):
+            response = client.get(path)
+            assert response.status_code == 503, path
+            assert response.get_json() == {"error": "busy"}
     finally:
         gate.release()

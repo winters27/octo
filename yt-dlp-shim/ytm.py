@@ -150,11 +150,11 @@ def search(query, filter_name="songs", limit=10):
 
 
 def _ref_id(ref, prefix):
-    ref = (ref or "").strip()
+    ref = ref or ""
     if not ref.startswith(prefix):
         raise InvalidRef("bad media ref")
-    body = ref[len(prefix):].strip()
-    if not _BROWSE_ID.match(body):
+    body = ref[len(prefix):]
+    if not _BROWSE_ID.fullmatch(body):
         raise InvalidRef("bad media ref")
     return body
 

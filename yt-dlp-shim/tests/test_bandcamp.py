@@ -312,6 +312,11 @@ def test_bad_hosts_and_redirects_are_refused(monkeypatch):
     assert session.calls == [("GET", TRACK_URL)]
     with pytest.raises(bandcamp.InvalidRef):
         bandcamp.validate_ref("bc:t:" + bandcamp._b64e("https://bandcamp.com:99999/x"))
+    for bad in ("!!!", "YQ==", "a+b", "a/b"):
+        with pytest.raises(bandcamp.InvalidRef):
+            bandcamp.validate_ref("bc:t:" + bad)
+    with pytest.raises(bandcamp.InvalidRef):
+        bandcamp.validate_ref("bc:t:" + "A" * 4097)
 
 
 def test_get_page_stops_at_its_deadline(monkeypatch):
@@ -506,8 +511,13 @@ def test_artist_ref_validates_band_root():
     ref = bandcamp.artist_ref("https://linguistics.bandcamp.com")
     assert ref == "bc:b:" + bandcamp._b64e("https://linguistics.bandcamp.com")
     assert bandcamp.validate_ref(ref) == "b"
-    with pytest.raises(bandcamp.BandcampError):
-        bandcamp.artist_ref("https://bandcamp.com")
+    for url in ("https://bandcamp.com", "https://www.bandcamp.com", "https://daily.bandcamp.com"):
+        with pytest.raises(bandcamp.BandcampError):
+            bandcamp.artist_ref(url)
+        with pytest.raises(bandcamp.InvalidRef):
+            bandcamp.validate_ref("bc:b:" + bandcamp._b64e(url))
+        with pytest.raises(bandcamp.InvalidRef):
+            bandcamp.artist("bc:b:" + bandcamp._b64e(url))
     with pytest.raises(bandcamp.InvalidRef):
         bandcamp.validate_ref("bc:b:!!!")
 
@@ -527,11 +537,33 @@ def test_bc_search_kind_and_artist_routes(client, monkeypatch):
     assert client.get("/bc/search?q=Roads&kind=bad").status_code == 400
 
     album = {"name": "Linguistics", "imageUrl": None, "albums": []}
-    monkeypatch.setattr(app.bandcamp, "artist", lambda ref: album)
-    assert client.get("/bc/artist?ref=bc:b:x").get_json() == album
+    artist_calls = []
+    monkeypatch.setattr(app.bandcamp, "artist",
+                        lambda ref: artist_calls.append(ref) or album)
+    assert client.get("/bc/artist?ref=bc:b:cached").get_json() == album
+    assert client.get("/bc/artist?ref=bc:b:cached").get_json() == album
+    assert artist_calls == ["bc:b:cached"]
     monkeypatch.setattr(app.bandcamp, "artist",
                         lambda ref: (_ for _ in ()).throw(app.bandcamp.InvalidRef("bad")))
     assert client.get("/bc/artist?ref=bad").status_code == 400
     monkeypatch.setattr(app.bandcamp, "artist",
                         lambda ref: (_ for _ in ()).throw(app.bandcamp.BandcampError("challenge")))
     assert client.get("/bc/artist?ref=bc:b:missing").status_code == 502
+
+
+def test_bc_artist_busy_gate_and_invalid_band_ref(client, monkeypatch):
+    gate = threading.BoundedSemaphore(1)
+    gate.acquire()
+    monkeypatch.setattr(app, "_BC_GATE", gate)
+    monkeypatch.setattr(app, "_BC_GATE_WAIT", 0.05)
+    try:
+        for path in ("/bc/search?q=busy", "/bc/artist?ref=bc:b:busy"):
+            response = client.get(path)
+            assert response.status_code == 503, path
+            assert response.get_json() == {"error": "busy"}
+    finally:
+        gate.release()
+    apex = "bc:b:" + bandcamp._b64e("https://bandcamp.com")
+    response = client.get(f"/bc/artist?ref={apex}")
+    assert response.status_code == 400
+    assert response.get_json() == {"error": "bc_bad_ref"}

@@ -331,23 +331,52 @@ def test_ytm_search_album_artist_filters_and_routes(client, monkeypatch):
 
 
 def test_ytm_album_and_artist_routes_cache_and_errors(client, monkeypatch):
-    monkeypatch.setattr(ytm, "album", lambda ref: {"title": "T", "tracks": [{"youTubeId": "v"}]})
+    album_calls = []
+    artist_calls = []
+    monkeypatch.setattr(ytm, "album", lambda ref: album_calls.append(ref) or {
+        "title": "T", "tracks": [{"youTubeId": "v"}],
+    })
     assert client.get("/ytm/album?ref=ytm:album:MPREb_1").get_json()["title"] == "T"
+    assert client.get("/ytm/album?ref=ytm:album:MPREb_1").get_json()["title"] == "T"
+    assert album_calls == ["ytm:album:MPREb_1"]
     assert client.get("/ytm/album").status_code == 400
     monkeypatch.setattr(ytm, "album", lambda ref: (_ for _ in ()).throw(ytm.InvalidRef("bad")))
     assert client.get("/ytm/album?ref=bad").status_code == 400
+    for bad in ("ytm:album: MPREb_1", "ytm:album:MPREb_1\n"):
+        with pytest.raises(ytm.InvalidRef):
+            ytm._ref_id(bad, "ytm:album:")
     monkeypatch.setattr(ytm, "album", lambda ref: (_ for _ in ()).throw(ytm.NoTracks("no_tracks")))
     assert client.get("/ytm/album?ref=ytm:album:empty").status_code == 404
     assert client.get("/ytm/album?ref=ytm:album:empty").get_json() == {"error": "no_tracks"}
     monkeypatch.setattr(ytm, "album", lambda ref: (_ for _ in ()).throw(RuntimeError("boom")))
     assert client.get("/ytm/album?ref=ytm:album:fail").status_code == 502
 
-    monkeypatch.setattr(ytm, "artist", lambda ref: {"name": "A", "imageUrl": None, "albums": []})
+    monkeypatch.setattr(ytm, "artist", lambda ref: artist_calls.append(ref) or {
+        "name": "A", "imageUrl": None, "albums": [],
+    })
     assert client.get("/ytm/artist?ref=ytm:artist:UC_1").get_json() == {
         "name": "A", "imageUrl": None, "albums": []}
+    assert client.get("/ytm/artist?ref=ytm:artist:UC_1").status_code == 200
+    assert artist_calls == ["ytm:artist:UC_1"]
     assert client.get("/ytm/artist").status_code == 400
     monkeypatch.setattr(ytm, "artist", lambda ref: (_ for _ in ()).throw(ytm.InvalidRef("bad")))
     assert client.get("/ytm/artist?ref=bad").status_code == 400
+    monkeypatch.setattr(ytm, "artist", lambda ref: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert client.get("/ytm/artist?ref=ytm:artist:UC_broken").status_code == 502
+
+
+def test_ytm_page_routes_answer_busy_when_gate_is_held(client, monkeypatch):
+    gate = threading.BoundedSemaphore(1)
+    gate.acquire()
+    monkeypatch.setattr(app, "_YTM_GATE", gate)
+    monkeypatch.setattr(app, "_YTM_GATE_WAIT", 0.05)
+    try:
+        for path in ("/ytm/album?ref=ytm:album:MPREb_busy", "/ytm/artist?ref=ytm:artist:UC_busy"):
+            response = client.get(path)
+            assert response.status_code == 503, path
+            assert response.get_json() == {"error": "busy"}
+    finally:
+        gate.release()
 
 
 def test_search_answers_rows_and_is_cached(client, monkeypatch):

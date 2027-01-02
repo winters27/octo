@@ -115,10 +115,14 @@ def _artist(item: dict) -> str:
 
 
 def _user_ref(user_id) -> str | None:
+    if isinstance(user_id, bool):
+        return None
     if isinstance(user_id, int) and user_id > 0:
         return f"sc:u:{user_id}"
-    if isinstance(user_id, str) and user_id.strip().isdigit():
-        return f"sc:u:{int(user_id.strip())}"
+    if isinstance(user_id, str):
+        body = user_id.strip()
+        if body and body.isascii() and body.isdigit() and int(body) > 0:
+            return f"sc:u:{body.lstrip('0') or '0'}"
     return None
 
 
@@ -274,10 +278,10 @@ def search_users(query: str, limit: int = 5) -> list[dict]:
 def _digits(value: str, prefix: str) -> str:
     if not value.startswith(prefix):
         raise InvalidRef("bad media ref")
-    body = value[len(prefix):].strip()
-    if not body.isdigit():
+    body = value[len(prefix):]
+    if not body or not body.isascii() or not body.isdigit():
         raise InvalidRef("bad media ref")
-    return body
+    return body.lstrip("0") or "0"
 
 
 def _album_tracks(items, album: str, album_ref: str, fallback_art: str | None) -> list[dict]:
@@ -301,6 +305,7 @@ def album(ref: str) -> dict:
     ref = (ref or "").strip()
     if ref.startswith("sc:p:"):
         playlist_id = _digits(ref, "sc:p:")
+        canonical = f"sc:p:{playlist_id}"
         data = _get_json(f"/playlists/{playlist_id}")
         title = (data.get("title") or "").strip()
         user = data.get("user") or {}
@@ -308,7 +313,7 @@ def album(ref: str) -> dict:
         if not title or not artist:
             raise SoundCloudError("playlist has no title or artist")
         art = data.get("artwork_url") or user.get("avatar_url")
-        rows = _album_tracks(data.get("tracks"), title, ref, art)
+        rows = _album_tracks(data.get("tracks"), title, canonical, art)
         if not rows:
             raise NoTracks("no_tracks")
         return {
@@ -320,13 +325,14 @@ def album(ref: str) -> dict:
         }
     if ref.startswith("sc:ua:"):
         user_id = _digits(ref, "sc:ua:")
+        canonical = f"sc:ua:{user_id}"
         user = _get_json(f"/users/{user_id}")
         artist = (user.get("username") or "").strip()
         if not artist:
             raise SoundCloudError("user has no name")
         art = user.get("avatar_url")
         tracks = _get_json(f"/users/{user_id}/tracks", {"limit": _TRACK_LIMIT, "offset": 0})
-        rows = _album_tracks((tracks or {}).get("collection"), "All tracks", ref, art)
+        rows = _album_tracks((tracks or {}).get("collection"), "All tracks", canonical, art)
         if not rows:
             raise NoTracks("no_tracks")
         return {
