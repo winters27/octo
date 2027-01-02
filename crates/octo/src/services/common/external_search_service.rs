@@ -278,8 +278,8 @@ impl ExternalSearchService {
         self.albums_result(query, limit, None).await
     }
 
-    /// [`Self::get_albums`] for a search page with its own deadline: discovery cards past it
-    /// are left out, so the catalog rows still answer in time.
+    /// [`Self::get_albums`] for a search page with a deadline: discovery cards past it are left
+    /// out, so the catalog rows still answer in time.
     pub(crate) async fn get_albums_until(
         &self,
         query: &str,
@@ -407,8 +407,8 @@ impl ExternalSearchService {
         self.artists(query, limit, None).await
     }
 
-    /// [`Self::get_artists`] for a search page with its own deadline: discovery cards past it
-    /// are left out, so the catalog artists still answer in time.
+    /// [`Self::get_artists`] for a search page with a deadline: discovery cards past it are left
+    /// out, so the catalog artists still answer in time.
     pub(crate) async fn get_artists_until(
         &self,
         query: &str,

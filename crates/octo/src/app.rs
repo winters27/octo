@@ -2815,9 +2815,9 @@ impl MetadataClients {
         let artwork_hints = Arc::new(ArtworkHints::new());
         let last_fm_key = Arc::new(LastFmKey::new(Arc::clone(settings)));
         let sources: Vec<Arc<dyn ICoverArtSource>> = vec![
-            // A discovery row's own source artwork first: it names the exact cover.
+            // A discovery row's source artwork first: it names the exact cover.
             Arc::new(SourceArtworkLookup::new()) as Arc<dyn ICoverArtSource>,
-            // A chart's own artwork next: it names the cover exactly; the rest search by name.
+            // A chart's artwork next: it names the cover exactly; the rest search by name.
             Arc::new(HintedArtwork::new(Arc::clone(&artwork_hints))) as Arc<dyn ICoverArtSource>,
             Arc::new(DeezerCoverArtLookup::new(
                 Arc::clone(&deezer_client),
