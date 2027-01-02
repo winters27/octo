@@ -81,6 +81,20 @@ fn a_titled_flac_reads_back_its_title_and_length() {
     );
 }
 
+/// A FLAC of `seconds` whose own tags name `artist` and `title`.
+fn credited_titled_flac(seconds: u64, print: &str, title: &str, artist: &str) -> Vec<u8> {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("credited.flac");
+    let mut sound = sound_bytes(print, print, print);
+    sound.extend(std::iter::repeat_n(0u8, 64 * 1024));
+    sound_flac(&path, seconds, &sound, None);
+    let mut file = octo_media::tags::TagFile::open(&path).expect("the FLAC opens");
+    file.set_title(Some(title));
+    file.set_performers(&[artist.to_string()]);
+    file.save_fixture().expect("the tags are saved");
+    std::fs::read(&path).expect("the credited file")
+}
+
 /// A peer offering one file of the track named `title`.
 fn track_peer(
     user: &'static str,
@@ -382,6 +396,79 @@ async fn a_tagged_album_whose_files_carry_their_own_isrc_lands_every_clear_track
             .rejected
             .is_denied_for_heart(&started, &r, Some("startedpeer"), Some(FIRST))
     );
+}
+
+/// A hearted album's track found by a title-only search whose own tags name another artist is
+/// refused by its tags, not held, and the next peer's file waits for the album's chain.
+#[tokio::test]
+async fn an_album_hearts_title_only_file_by_another_artist_is_refused_not_held() {
+    const WRONG: &str = r"X\Drake\01 - Intro.flac";
+    const RIGHT: &str = r"Y\Drake\01 - Intro.flac";
+    let root = Root::new("octo-album-gate-title-only-");
+    let g = gated_with(
+        &root,
+        DownloadSource::Soulseek,
+        vec![
+            Peer {
+                speed: 2_000_000,
+                ..track_peer(
+                    "bobaflex",
+                    WRONG,
+                    credited_titled_flac(90, "other", "Intro", "Bobaflex"),
+                    "Intro",
+                    90,
+                )
+            },
+            track_peer(
+                "drakepeer",
+                RIGHT,
+                credited_titled_flac(90, "intro", "Intro", "Drake"),
+                "Intro",
+                90,
+            ),
+        ],
+        Options {
+            key: "off",
+            verify: true,
+            title_only: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut album = album_gate(&g, "brandon", AcquisitionOrigin::AlbumHeart);
+    for track in &mut album.tracks {
+        track.r.ids.clear();
+        track.r.duplicates.clear();
+    }
+    let intro = album.gate_for(&album.tracks[0]);
+
+    let held = acquire_track(&g, 0, intro)
+        .await
+        .expect_err("the fitting right peer waits");
+
+    let users = g.batch_users();
+    assert_eq!(
+        users,
+        names(&["bobaflex", "drakepeer"]),
+        "the other artist is refused and the next peer tried"
+    );
+    let intro_song = &g.walk.songs[0];
+    let scope = SongScope::of(
+        "soulseek",
+        intro_song.external_id.as_deref().expect("an id"),
+        &intro_song.artist,
+        &intro_song.title,
+        Some(&intro_song.album),
+        intro_song.duration,
+    );
+    assert!(
+        g.walk
+            .rejected
+            .is_denied_for_song(Some(&scope), Some("bobaflex"), Some(WRONG))
+    );
+    let held = held.downcast_ref::<AcquisitionHeld>().expect("a hold");
+    assert_eq!(held.waiting_for, WaitingFor::NotYetProven);
+    assert_eq!(placed_flacs(&root), 0);
 }
 
 /// With AcoustID off nothing reads an album heart's track file: it is unknown, held when its own

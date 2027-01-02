@@ -521,6 +521,9 @@ pub(crate) fn title_only_says(
     if verdict.verdict == VerificationVerdict::Confirmed {
         return TitleOnlySays::Keep(verdict);
     }
+    if title_only_names_another(own_artist, artist, title, identity) {
+        return TitleOnlySays::Refuse(verdict);
+    }
     let decision = match own_artist {
         Some(own) => octo_core::fingerprint::name_check::artist_decision(
             identity,
@@ -544,6 +547,27 @@ pub(crate) fn title_only_says(
             ..verdict
         })),
     }
+}
+
+/// Whether a title-only hit's own artist names another artist than the song's `artist`.
+fn title_only_names_another(
+    own_artist: Option<&str>,
+    artist: &str,
+    title: &str,
+    identity: &AskedIdentity,
+) -> bool {
+    let Some(own) = own_artist else {
+        return false;
+    };
+    octo_core::fingerprint::name_check::artist_decision(
+        identity,
+        artist,
+        title,
+        own,
+        &[],
+        &[],
+        ArtistTest::Shipped,
+    ) == NameDecision::Differ
 }
 
 /// The artist a file's own tags name: its artist, else its album artist, a placeholder read as
@@ -1040,6 +1064,35 @@ impl SoulseekDownloadService {
                 download.song.music_brainz_recording_id = None;
             }
             return FileJudged::Keep(kept);
+        }
+
+        let gate_identity = asked_identity(download.origin, &download.gates);
+        if download.artist_free
+            && self.verification.remembers_rejections()
+            && title_only_names_another(
+                own_artist(path, &candidate.labels).as_deref(),
+                &download.song.artist,
+                &download.song.title,
+                &gate_identity,
+            )
+        {
+            warn!(
+                "The file of {track_key} came from a search by its title alone and its own tags name another artist; refusing it: {path}"
+            );
+            base.log_step(
+                &track_key,
+                acquisition_event_kinds::CHECK,
+                "Another artist; thrown away",
+                Some("Its own tags name another artist than the song's"),
+            );
+            let mut verdict = checks[0].1.verification.clone();
+            verdict.deny_reason = ANOTHER_ARTIST_BY_TAGS.to_string();
+            return FileJudged::Refuse {
+                reason: ANOTHER_ARTIST_BY_TAGS.to_string(),
+                shared: true,
+                verdict,
+                refused: Vec::new(),
+            };
         }
 
         let holding: Vec<&(HeartGate, _)> = checks

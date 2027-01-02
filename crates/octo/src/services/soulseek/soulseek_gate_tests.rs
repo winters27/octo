@@ -87,6 +87,8 @@ struct Options {
     clip_host: bool,
     /// The length of "Started" in the walk's routing and song, in seconds, when it is not `TITLES`'s 180.
     started_seconds: Option<i32>,
+    /// Search answers come only from a query that names no artist, so every hit is title-only.
+    title_only: bool,
 }
 
 /// A 180 s FLAC whose sound is named, with `isrc` as its own tag.
@@ -195,12 +197,13 @@ async fn gated_with(root: &Root, source: DownloadSource, peers: Vec<Peer>, optio
             )
         })
         .collect();
+    let title_only = options.title_only;
     let slskd = FakeSlskd {
         root: root.path(),
         responses_for: Arc::new(move |text: &str| {
             listed
                 .iter()
-                .filter(|(title, _)| text.contains(title))
+                .filter(|(title, _)| text.contains(title) && (!title_only || !text.contains("Drake")))
                 .map(|(_, listing)| listing.clone())
                 .collect()
         }),
