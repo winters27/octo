@@ -291,6 +291,36 @@ def _digits(value: str, prefix: str) -> str:
     return body.lstrip("0") or "0"
 
 
+def _resolve_playlist_tracks(items) -> list[dict]:
+    items = [item for item in (items or []) if isinstance(item, dict)]
+    missing = list(dict.fromkeys(
+        str(item["id"])
+        for item in items
+        if item.get("id") is not None and not item.get("title") and not _playable(item)
+    ))
+    if not missing:
+        return items
+    resolved = {}
+    for start in range(0, len(missing), 50):
+        chunk = missing[start:start + 50]
+        try:
+            data = _get_json("/tracks", {"ids": ",".join(chunk)})
+        except Exception:
+            continue
+        for track in data or []:
+            if isinstance(track, dict) and track.get("id") is not None:
+                resolved[str(track["id"])] = track
+    rows = []
+    for item in items:
+        if item.get("title") or _playable(item):
+            rows.append(item)
+            continue
+        full = resolved.get(str(item.get("id")))
+        if full is not None:
+            rows.append(full)
+    return rows
+
+
 def _album_tracks(items, album: str, album_ref: str, fallback_art: str | None) -> list[dict]:
     rows = []
     seen = set()
@@ -320,7 +350,7 @@ def album(ref: str) -> dict:
         if not title or not artist:
             raise SoundCloudError("playlist has no title or artist")
         art = _art_url(data.get("artwork_url") or user.get("avatar_url"))
-        rows = _album_tracks(data.get("tracks"), title, canonical, art)
+        rows = _album_tracks(_resolve_playlist_tracks(data.get("tracks")), title, canonical, art)
         if not rows:
             raise NoTracks("no_tracks")
         return {

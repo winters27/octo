@@ -243,6 +243,47 @@ def test_soundcloud_album_returns_ordered_playable_tracks(monkeypatch):
     assert session.calls[0][0] == "https://api-v2.soundcloud.com/playlists/560825"
 
 
+def test_soundcloud_album_resolves_playlist_track_stubs_in_order(monkeypatch):
+    payload = {
+        "id": 560825,
+        "title": "Free Speech EP",
+        "artwork_url": "https://i1.sndcdn.com/set.jpg",
+        "user": {"id": 640692, "username": "Linguistics", "avatar_url": "https://i1.sndcdn.com/av.jpg"},
+        "tracks": [
+            {"id": 101, "title": "First", "duration": 120000, "streamable": True,
+             "permalink_url": "https://soundcloud.com/linguistics/first",
+             "user": {"id": 640692, "username": "Linguistics"},
+             "media": _transcodings("hls")},
+            {"id": 102, "kind": "track", "policy": "MONETIZE"},
+            {"id": 103, "kind": "track", "policy": "MONETIZE"},
+        ],
+    }
+    resolved = [
+        {"id": 103, "title": "Third", "duration": 180000, "streamable": True,
+         "permalink_url": "https://soundcloud.com/linguistics/third",
+         "user": {"id": 640692, "username": "Linguistics"},
+         "media": _transcodings("hls")},
+        {"id": 102, "title": "Second", "duration": 150000, "streamable": True,
+         "permalink_url": "https://soundcloud.com/linguistics/second",
+         "user": {"id": 640692, "username": "Linguistics"},
+         "media": _transcodings("hls")},
+    ]
+    session = FakeSession([
+        FakeResponse(payload=payload),
+        FakeResponse(payload=resolved),
+    ])
+    monkeypatch.setattr(soundcloud, "_session", lambda: session)
+    monkeypatch.setattr(soundcloud, "_client", lambda: "cid")
+
+    album = soundcloud.album("sc:p:560825")
+
+    assert [track["title"] for track in album["tracks"]] == ["First", "Second", "Third"]
+    assert [track["mediaRef"] for track in album["tracks"]] == ["sc:101", "sc:102", "sc:103"]
+    assert [track["trackNumber"] for track in album["tracks"]] == [1, 2, 3]
+    assert session.calls[1] == ("https://api-v2.soundcloud.com/tracks",
+                                {"ids": "102,103", "client_id": "cid"})
+
+
 def test_soundcloud_album_all_tracks_uses_user_tracks_and_caps_100(monkeypatch):
     tracks = [
         {"id": 1000 + i, "title": f"Track {i}", "duration": 60000, "streamable": True,
