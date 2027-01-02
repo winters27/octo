@@ -57,7 +57,7 @@ class FakeSession:
 
 ALBUM_URL = "https://linguistics.bandcamp.com/album/free-speech-ep"
 TRACK_URL = "https://linguistics.bandcamp.com/track/linguistics-2"
-ART = "https://f4.bcbits.com/img/3718120825_3.jpg"
+ART = "https://f4.bcbits.com/img/a3718120825_3.jpg"
 ALBUM_TITLE = "Free Speech EP"
 ALBUM_ARTIST = "Linguistics & Charlie P"
 
@@ -158,18 +158,18 @@ def test_album_returns_ordered_tracks(monkeypatch):
     assert album == {
         "title": ALBUM_TITLE, "artist": ALBUM_ARTIST,
         "artistRef": "bc:b:" + bandcamp._b64e("https://linguistics.bandcamp.com"),
-        "coverArtUrl": "https://f4.bcbits.com/img/3718120825_10.jpg",
+        "coverArtUrl": "https://f4.bcbits.com/img/a3718120825_10.jpg",
         "tracks": [
             {"mediaRef": "bc:t:" + bandcamp._b64e(TRACK_URL), "albumRef": ref,
              "title": "Linguistics", "artists": [ALBUM_ARTIST],
              "artistRef": "bc:b:" + bandcamp._b64e("https://linguistics.bandcamp.com"),
              "album": ALBUM_TITLE, "durationSeconds": 193, "trackNumber": 1,
-             "artworkUrl": "https://f4.bcbits.com/img/3718120825_10.jpg"},
+             "artworkUrl": "https://f4.bcbits.com/img/a3718120825_10.jpg"},
             {"mediaRef": "bc:t:" + bandcamp._b64e("https://linguistics.bandcamp.com/track/free-speech-ep"),
              "albumRef": ref, "title": "Free Speech EP", "artists": [ALBUM_ARTIST],
              "artistRef": "bc:b:" + bandcamp._b64e("https://linguistics.bandcamp.com"),
              "album": ALBUM_TITLE, "durationSeconds": 195, "trackNumber": 2,
-             "artworkUrl": "https://f4.bcbits.com/img/3718120825_10.jpg"},
+             "artworkUrl": "https://f4.bcbits.com/img/a3718120825_10.jpg"},
         ],
     }
 
@@ -422,6 +422,17 @@ def test_search_albums_maps_autocomplete_albums_without_page_fetch(monkeypatch):
          "coverArtUrl": None, "url": "https://relative.bandcamp.com/album/relative"},
     ]
     assert [method for method, _ in session.calls] == ["POST"]
+
+
+def test_album_and_band_art_urls_add_the_a_prefix_only_for_artwork():
+    assert bandcamp._album_art_url("https://f4.bcbits.com/img/3718120825_3.jpg") == \
+        "https://f4.bcbits.com/img/a3718120825_3.jpg"
+    assert bandcamp._album_art_url("https://f4.bcbits.com/img/a3718120825_3.jpg") == \
+        "https://f4.bcbits.com/img/a3718120825_3.jpg"
+    assert bandcamp._band_image_url("https://f4.bcbits.com/img/3917135213_23.jpg") == \
+        "https://f4.bcbits.com/img/a3917135213_23.jpg"
+    assert bandcamp._band_image_url("https://f4.bcbits.com/img/0024377663_23.jpg") == \
+        "https://f4.bcbits.com/img/0024377663_23.jpg"
 
 
 def test_search_artists_maps_bands_and_skips_labels(monkeypatch):

@@ -75,6 +75,23 @@ def _https_host(parsed, allowed) -> bool:
     )
 
 
+def _album_art_url(url: str | None) -> str | None:
+    value = (url or "").strip()
+    if not value:
+        return None
+    return re.sub(r"(/img/)(?!a)(\d+_)", r"\1a\2", value)
+
+
+def _band_image_url(url: str | None) -> str | None:
+    value = (url or "").strip()
+    if not value:
+        return None
+    match = re.search(r"/img/(\d+)_", value)
+    if match and match.group(1).startswith("0"):
+        return value
+    return _album_art_url(value)
+
+
 def _check_page_url(url: str) -> str:
     parsed = urllib.parse.urlsplit(url)
     if not _https_host(parsed, ("bandcamp.com",)):
@@ -278,14 +295,14 @@ def _track_row(
         raise BandcampError("track has no artist")
     album_url = _album_url_for(url, data.get("album_url"))
     album = (album_hint or "").strip() or None
-    cover = (artwork_hint or "").strip() or None
+    cover = _album_art_url(artwork_hint)
     if album_url and album is None:
         try:
             album_data = _album_page(album_url, timeout=timeout, deadline=deadline)
             album = ((album_data.get("current") or {}).get("title") or "").strip() or None
             if cover is None:
                 art_id = album_data.get("art_id")
-                cover = f"https://f4.bcbits.com/img/{art_id}_10.jpg" if art_id else None
+                cover = _album_art_url(f"https://f4.bcbits.com/img/a{art_id}_10.jpg") if art_id else None
         except BandcampError:
             album = None
     return {
@@ -408,7 +425,7 @@ def search_albums(query: str, limit: int = 5) -> list[dict]:
             "title": title,
             "artists": [artist],
             "artistRef": "bc:b:" + _b64e(band),
-            "coverArtUrl": (item.get("img") or "").strip() or None,
+            "coverArtUrl": _album_art_url(item.get("img")),
             "url": url,
         })
         if len(rows) >= wanted:
@@ -442,7 +459,7 @@ def search_artists(query: str, limit: int = 5) -> list[dict]:
         rows.append({
             "artistRef": ref,
             "name": name,
-            "imageUrl": (item.get("img") or "").strip() or None,
+            "imageUrl": _band_image_url(item.get("img")),
             "url": band,
         })
         if len(rows) >= wanted:
@@ -493,7 +510,7 @@ def artist(ref: str) -> dict:
             name = re.split(r"\s+[|\u2014-]\s+", html.unescape(title.group(1)).strip())[0].strip() or None
     if not name:
         raise BandcampError("artist has no name")
-    image = _meta_content(text, "og:image")
+    image = _band_image_url(_meta_content(text, "og:image"))
     albums = []
     seen = set()
     for match in re.finditer(r'<li[^>]*music-grid-item[^>]*>(.*?)</li>', text, re.S):
@@ -529,7 +546,7 @@ def artist(ref: str) -> dict:
             "title": title,
             "artists": [name],
             "artistRef": "bc:b:" + _b64e(band_url),
-            "coverArtUrl": cover,
+            "coverArtUrl": _album_art_url(cover),
             "url": album_url,
         })
         if len(albums) >= 50:
@@ -548,7 +565,7 @@ def album(ref: str) -> dict:
     if not title or not artist:
         raise BandcampError("album has no title or artist")
     art_id = data.get("art_id")
-    cover_url = f"https://f4.bcbits.com/img/{art_id}_10.jpg" if art_id else None
+    cover_url = _album_art_url(f"https://f4.bcbits.com/img/a{art_id}_10.jpg") if art_id else None
     album_artist_ref = artist_ref(album_url)
     tracks = []
     seen = set()

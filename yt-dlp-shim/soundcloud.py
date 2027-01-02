@@ -114,6 +114,13 @@ def _artist(item: dict) -> str:
     return (user.get("username") or "").strip()
 
 
+def _art_url(url) -> str | None:
+    value = (url or "").strip()
+    if not value:
+        return None
+    return re.sub(r"-(?:large|small|mini|tiny|t\d+x\d+)\.(jpg|jpeg|png)$", r"-t500x500.\1", value, flags=re.I)
+
+
 def _user_ref(user_id) -> str | None:
     if isinstance(user_id, bool):
         return None
@@ -164,7 +171,7 @@ def _track_row(item: dict, album: str | None = None, album_ref: str | None = Non
         "artistRef": _user_ref(user.get("id")),
         "album": album,
         "durationSeconds": _seconds(item.get("duration")),
-        "artworkUrl": item.get("artwork_url") or fallback_art or user.get("avatar_url"),
+        "artworkUrl": _art_url(item.get("artwork_url") or fallback_art or user.get("avatar_url")),
     }
     if album_ref is not None:
         row["albumRef"] = album_ref
@@ -185,7 +192,7 @@ def _album_row(item: dict) -> dict | None:
         return None
     if isinstance(track_count, int) and track_count <= 0:
         return None
-    artwork = item.get("artwork_url") or user.get("avatar_url")
+    artwork = _art_url(item.get("artwork_url") or user.get("avatar_url"))
     return {
         "albumRef": f"sc:p:{playlist_id}",
         "title": title,
@@ -210,7 +217,7 @@ def _artist_row(item: dict) -> dict | None:
     return {
         "artistRef": f"sc:u:{user_id}",
         "name": name,
-        "imageUrl": item.get("avatar_url"),
+        "imageUrl": _art_url(item.get("avatar_url")),
         "trackCount": tracks if isinstance(tracks, int) else None,
         "url": url,
     }
@@ -312,7 +319,7 @@ def album(ref: str) -> dict:
         artist = (user.get("username") or "").strip()
         if not title or not artist:
             raise SoundCloudError("playlist has no title or artist")
-        art = data.get("artwork_url") or user.get("avatar_url")
+        art = _art_url(data.get("artwork_url") or user.get("avatar_url"))
         rows = _album_tracks(data.get("tracks"), title, canonical, art)
         if not rows:
             raise NoTracks("no_tracks")
@@ -330,7 +337,7 @@ def album(ref: str) -> dict:
         artist = (user.get("username") or "").strip()
         if not artist:
             raise SoundCloudError("user has no name")
-        art = user.get("avatar_url")
+        art = _art_url(user.get("avatar_url"))
         tracks = _get_json(f"/users/{user_id}/tracks", {"limit": _TRACK_LIMIT, "offset": 0})
         rows = _album_tracks((tracks or {}).get("collection"), "All tracks", canonical, art)
         if not rows:
@@ -351,7 +358,7 @@ def artist(ref: str) -> dict:
     name = (user.get("username") or "").strip()
     if not name:
         raise SoundCloudError("user has no name")
-    image = user.get("avatar_url")
+    image = _art_url(user.get("avatar_url"))
     data = _get_json(f"/users/{user_id}/playlists", {"limit": 20, "offset": 0})
     albums = []
     seen = set()
@@ -390,5 +397,5 @@ def track(track_id: str) -> dict:
         "artists": [artist],
         "durationSeconds": _seconds(item.get("duration")),
         "url": item.get("permalink_url") or "",
-        "artworkUrl": item.get("artwork_url"),
+        "artworkUrl": _art_url(item.get("artwork_url")),
     }

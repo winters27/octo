@@ -129,6 +129,18 @@ def test_search_playlists_maps_album_rows_and_skips_empty_sets(monkeypatch):
     ]
 
 
+def test_soundcloud_artwork_urls_upgrade_to_t500x500():
+    assert soundcloud._art_url("https://i1.sndcdn.com/artworks-1-large.jpg") == \
+        "https://i1.sndcdn.com/artworks-1-t500x500.jpg"
+    assert soundcloud._art_url("https://i1.sndcdn.com/avatars-1-large.jpg") == \
+        "https://i1.sndcdn.com/avatars-1-t500x500.jpg"
+    assert soundcloud._art_url("https://i1.sndcdn.com/artworks-1-t300x300.jpg") == \
+        "https://i1.sndcdn.com/artworks-1-t500x500.jpg"
+    assert soundcloud._art_url("https://i1.sndcdn.com/artworks-1-t500x500.jpg") == \
+        "https://i1.sndcdn.com/artworks-1-t500x500.jpg"
+    assert soundcloud._art_url(None) is None
+
+
 def test_search_users_maps_artist_rows_and_skips_empty_users(monkeypatch):
     payload = {
         "collection": [
