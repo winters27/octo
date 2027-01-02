@@ -2361,16 +2361,25 @@ pub async fn get_cover_art(State(state): State<AppState>, req: Request) -> AppRe
 /// one of them is looked up bare; any other id keeps its prefix, which Navidrome reads.
 fn without_navidrome_kind(state: &AppState, id: &str) -> String {
     const KINDS: [&str; 4] = ["mf-", "al-", "ar-", "pl-"];
-    KINDS
-        .iter()
-        .find_map(|kind| id.strip_prefix(kind))
-        .filter(|bare| {
-            state.external_id_registry.knows(bare)
-                || playlist_id_helper::is_external_playlist(Some(bare))
-                || dotnet::starts_with_ignore_case(bare, "ext-")
-        })
-        .unwrap_or(id)
-        .to_string()
+    let known = |bare: &str| {
+        state.external_id_registry.knows(bare)
+            || playlist_id_helper::is_external_playlist(Some(bare))
+            || dotnet::starts_with_ignore_case(bare, "ext-")
+    };
+    for kind in KINDS {
+        let Some(bare) = id.strip_prefix(kind) else {
+            continue;
+        };
+        if known(bare) {
+            return bare.to_string();
+        }
+        if let Some((base, _)) = bare.rsplit_once('_')
+            && known(base)
+        {
+            return base.to_string();
+        }
+    }
+    id.to_string()
 }
 
 /// Whose generated covers a cover request asks for: `u` when sent, else, for a station or

@@ -23,6 +23,7 @@ use octo_subsonic::subsonic_model_mapper::album_key;
 use octo_subsonic::subsonic_response_builder::IdRegistry;
 use octo_subsonic::subsonic_response_builder::{genres_with_source, source_genre_for};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::action_helpers::{
     error_object, file_reply, int_try_parse, is_octo_playlist_id, materialize_station, native_username,
@@ -1031,6 +1032,17 @@ pub(crate) fn native_album_object_with(album: &Album, library_id: i32, duration:
     let fields = object.as_object_mut().expect("an object");
     if let Some(genre) = album.genre.as_deref().filter(|genre| !genre.is_empty()) {
         fields.insert("genre".into(), genre.into());
+    }
+    if let Some(art) = album
+        .cover_art_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|art| !art.is_empty())
+    {
+        let digest = Sha256::digest(art.as_bytes());
+        fields.insert("imageHash".into(), hex::encode(&digest[..8]).into());
+        fields.insert("imageWidth".into(), 500.into());
+        fields.insert("imageHeight".into(), 500.into());
     }
     // Navidrome's own album JSON carries the release types among its tags, in the tag's
     // lowercase words, and a Navidrome-mode client groups an artist's page by them.

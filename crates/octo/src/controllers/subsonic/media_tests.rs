@@ -1401,6 +1401,14 @@ async fn get_cover_art_serves_discovery_source_artwork_before_fallback_sources()
         assert_eq!(reply.status, StatusCode::OK, "{id}");
         assert_eq!(reply.body.as_ref(), [9, 8, 7], "{id}");
     }
+    let versioned_album = format!("al-{album_id}_9cd43115f8df3b88");
+    let reply = get(
+        &app,
+        &format!("/rest/getCoverArt?id={versioned_album}&size=300&c=Octo"),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.body.as_ref(), [9, 8, 7]);
     let fallback = get(&app, &format!("/rest/getCoverArt?id={failed_id}&size=300&c=Octo")).await;
     assert_eq!(fallback.status, StatusCode::OK);
     assert_eq!(fallback.body.as_ref(), b"fallback");

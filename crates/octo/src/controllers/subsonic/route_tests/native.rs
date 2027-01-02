@@ -592,6 +592,21 @@ fn native_album_objects_keep_their_wire_shape() {
 }
 
 #[test]
+fn native_album_with_source_art_carries_the_cover_hash_and_size() {
+    let album = Album {
+        id: "7V1gslZ00Bu1sJRDw31GV7".into(),
+        title: "Sunken Gardens".into(),
+        artist: "KMAC (G4B)".into(),
+        cover_art_url: Some("https://i/art.jpg".into()),
+        ..Default::default()
+    };
+    let object = crate::controllers::subsonic::native::native_album_object_with(&album, 1, 0);
+    assert_eq!(object["imageHash"], "9cd43115f8df3b88");
+    assert_eq!(object["imageWidth"], 500);
+    assert_eq!(object["imageHeight"], 500);
+}
+
+#[test]
 fn a_native_album_the_catalog_calls_a_compilation_says_so() {
     let object = |artist: &str, types: &[&str]| {
         let album = Album {
