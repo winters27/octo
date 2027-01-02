@@ -418,6 +418,36 @@ impl ExternalSearchService {
         self.artists(query, limit, Some(deadline)).await
     }
 
+    /// Discovery artist cards alone for a library artist with no picture, without repeating the
+    /// catalog search its page already made. Past `deadline` no cards answer and the lookup is
+    /// dropped.
+    pub(crate) async fn discovery_artists_until(
+        &self,
+        query: &str,
+        limit: i32,
+        deadline: tokio::time::Instant,
+    ) -> Vec<Artist> {
+        if !self.deep_search_on() || dotnet::is_blank(query) || limit <= 0 {
+            return Vec::new();
+        }
+        let discovery = Arc::clone(&self.discovery);
+        let q = query.to_string();
+        let mut task = tokio::spawn(async move { discovery_artist_rows_for(&discovery, &q).await });
+        let rows = match tokio::time::timeout_at(deadline, &mut task).await {
+            Ok(Ok(rows)) => rows,
+            Ok(Err(error)) => {
+                debug!("discovery artist search failed: {error}");
+                Vec::new()
+            }
+            Err(_) => {
+                task.abort();
+                debug!("discovery artist search missed the wait");
+                Vec::new()
+            }
+        };
+        compose_artists(&self.id_registry, Vec::new(), rows, limit)
+    }
+
     async fn artists(
         &self,
         query: &str,

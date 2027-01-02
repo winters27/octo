@@ -397,6 +397,170 @@ fn merge_search_results_xml_deduplicates_artists() {
 }
 
 #[test]
+fn merge_gives_a_library_artist_or_album_without_art_the_external_art_in_json() {
+    let local_artists = json_rows(vec![
+        json!({"id": "local-artist", "name": "KMAC (G4B)"}),
+        json!({"id": "local-painted", "name": "Painted", "coverArt": "local-cover"}),
+    ]);
+    let local_albums = json_rows(vec![
+        json!({"id": "local-album", "name": "White Rhino (Higher)", "artist": "KMAC (G4B)"}),
+        json!({
+            "id": "local-painted-album",
+            "name": "Painted Album",
+            "artist": "Painted",
+            "coverArt": "local-album-cover"
+        }),
+    ]);
+    let result = external(
+        vec![],
+        vec![
+            Album {
+                id: "ext-album".into(),
+                title: "White Rhino (Higher)".into(),
+                artist: "KMAC (G4B)".into(),
+                ..Default::default()
+            },
+            Album {
+                id: "ext-painted-album".into(),
+                title: "Painted Album".into(),
+                artist: "Painted".into(),
+                ..Default::default()
+            },
+        ],
+        vec![
+            Artist {
+                id: "ext-artist".into(),
+                name: "KMAC (G4B)".into(),
+                image_url: Some("https://i/sc-avatar.jpg".into()),
+                ..Default::default()
+            },
+            Artist {
+                id: "ext-painted".into(),
+                name: "Painted".into(),
+                ..Default::default()
+            },
+        ],
+    );
+    let merged = mapper().merge_search_results(
+        vec![],
+        local_albums,
+        local_artists,
+        &result,
+        &[],
+        true,
+        None,
+        AlbumShape::Id3,
+    );
+    assert_eq!(merged.2.len(), 2);
+    assert_eq!(merged.2[0].as_json().unwrap()["id"], "local-artist");
+    assert_eq!(merged.2[0].as_json().unwrap()["coverArt"], "ext-artist");
+    assert_eq!(
+        merged.2[0].as_json().unwrap()["artistImageUrl"],
+        "https://i/sc-avatar.jpg"
+    );
+    assert_eq!(merged.2[1].as_json().unwrap()["coverArt"], "local-cover");
+    assert_eq!(merged.1.len(), 2);
+    assert_eq!(merged.1[0].as_json().unwrap()["id"], "local-album");
+    assert_eq!(merged.1[0].as_json().unwrap()["coverArt"], "ext-album");
+    assert_eq!(merged.1[1].as_json().unwrap()["coverArt"], "local-album-cover");
+}
+
+#[test]
+fn merge_gives_a_library_artist_or_album_without_art_the_external_art_in_xml() {
+    let local_artists = vec![
+        xml_row("artist", &[("id", "local-artist"), ("name", "KMAC (G4B)")]),
+        xml_row(
+            "artist",
+            &[
+                ("id", "local-painted"),
+                ("name", "Painted"),
+                ("coverArt", "local-cover"),
+            ],
+        ),
+    ];
+    let local_albums = vec![
+        xml_row(
+            "album",
+            &[
+                ("id", "local-album"),
+                ("name", "White Rhino (Higher)"),
+                ("artist", "KMAC (G4B)"),
+            ],
+        ),
+        xml_row(
+            "album",
+            &[
+                ("id", "local-painted-album"),
+                ("name", "Painted Album"),
+                ("artist", "Painted"),
+                ("coverArt", "local-album-cover"),
+            ],
+        ),
+    ];
+    let result = external(
+        vec![],
+        vec![
+            Album {
+                id: "ext-album".into(),
+                title: "White Rhino (Higher)".into(),
+                artist: "KMAC (G4B)".into(),
+                ..Default::default()
+            },
+            Album {
+                id: "ext-painted-album".into(),
+                title: "Painted Album".into(),
+                artist: "Painted".into(),
+                ..Default::default()
+            },
+        ],
+        vec![
+            Artist {
+                id: "ext-artist".into(),
+                name: "KMAC (G4B)".into(),
+                image_url: Some("https://i/sc-avatar.jpg".into()),
+                ..Default::default()
+            },
+            Artist {
+                id: "ext-painted".into(),
+                name: "Painted".into(),
+                ..Default::default()
+            },
+        ],
+    );
+    let merged = mapper().merge_search_results(
+        vec![],
+        local_albums,
+        local_artists,
+        &result,
+        &[],
+        false,
+        None,
+        AlbumShape::Id3,
+    );
+    let cover = |row: &Row| {
+        row.as_xml()
+            .and_then(|element| element.attribute("coverArt"))
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert_eq!(merged.2.len(), 2);
+    assert_eq!(
+        merged.2[0].as_xml().unwrap().attribute("id"),
+        Some("local-artist")
+    );
+    assert_eq!(cover(&merged.2[0]), "ext-artist");
+    assert_eq!(
+        merged.2[0].as_xml().unwrap().attribute("artistImageUrl"),
+        Some("https://i/sc-avatar.jpg")
+    );
+    assert_eq!(cover(&merged.2[1]), "local-cover");
+    assert_eq!(merged.1.len(), 2);
+    assert_eq!(merged.1[0].as_xml().unwrap().attribute("id"), Some("local-album"));
+    assert_eq!(cover(&merged.1[0]), "ext-album");
+    assert_eq!(cover(&merged.1[1]), "local-album-cover");
+}
+
+#[test]
 fn merge_search_results_empty_local_results_returns_only_external() {
     let result = external(
         vec![Song {

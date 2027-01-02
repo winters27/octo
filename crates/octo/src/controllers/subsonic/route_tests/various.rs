@@ -1810,11 +1810,13 @@ fn navidrome_artist_info(request: &wiremock::Request) -> ResponseTemplate {
         .query_pairs()
         .any(|(name, value)| name == "f" && value == "json");
     if json {
-        json_reply(ok_json(&format!(r#""{key}":{{"biography":"From Navidrome"}}"#)))
+        json_reply(ok_json(&format!(
+            r#""{key}":{{"biography":"From Navidrome","smallImageUrl":"https://img/artist.jpg"}}"#
+        )))
     } else {
         ResponseTemplate::new(200).set_body_raw(
             format!(
-                "<subsonic-response xmlns=\"http://subsonic.org/restapi\" status=\"ok\" version=\"1.16.1\"><{key}><biography>From Navidrome</biography></{key}></subsonic-response>"
+                "<subsonic-response xmlns=\"http://subsonic.org/restapi\" status=\"ok\" version=\"1.16.1\"><{key}><biography>From Navidrome</biography><smallImageUrl>https://img/artist.jpg</smallImageUrl></{key}></subsonic-response>"
             ),
             "application/xml",
         )

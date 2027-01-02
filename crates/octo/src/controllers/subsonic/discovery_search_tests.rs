@@ -450,6 +450,172 @@ async fn a_search3_page_one_reserves_soundcloud_and_bandcamp_rows_under_youtube_
     );
 }
 
+/// Navidrome holding one library artist without a picture, and answering its artist info with
+/// no image links.
+#[derive(Clone, Default)]
+struct ArtistArtLibrary;
+
+impl Respond for ArtistArtLibrary {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let path = request.url.path();
+        let json = request
+            .url
+            .query_pairs()
+            .any(|(name, value)| name == "f" && value == "json");
+        if path == "/search/artist" {
+            return ResponseTemplate::new(200).set_body_raw(r#"{"data":[]}"#, "application/json");
+        }
+        if path.ends_with("/rest/search3") || path.ends_with("/rest/search2") {
+            return ResponseTemplate::new(200).set_body_raw(
+                r#"{"subsonic-response":{"status":"ok","version":"1.16.1","searchResult3":{
+                    "song":[],"album":[],
+                    "artist":[{"id":"ar-local","name":"KMAC (G4B)","albumCount":1}]
+                }}}"#,
+                "application/json",
+            );
+        }
+        if path.ends_with("/rest/getArtist") {
+            return ResponseTemplate::new(200).set_body_raw(
+                r#"{"subsonic-response":{"status":"ok","version":"1.16.1","artist":{
+                    "id":"ar-local","name":"KMAC (G4B)","albumCount":0,"album":[]
+                }}}"#,
+                "application/json",
+            );
+        }
+        if path.ends_with("/rest/getArtistInfo2") || path.ends_with("/rest/getArtistInfo") {
+            let key = if path.ends_with("getArtistInfo2") {
+                "artistInfo2"
+            } else {
+                "artistInfo"
+            };
+            if json {
+                return ResponseTemplate::new(200).set_body_raw(
+                    format!(r#"{{"subsonic-response":{{"status":"ok","version":"1.16.1","{key}":{{}}}}}}"#),
+                    "application/json",
+                );
+            }
+            return ResponseTemplate::new(200).set_body_raw(
+                format!(
+                    "<subsonic-response xmlns=\"http://subsonic.org/restapi\" status=\"ok\" version=\"1.16.1\"><{key}></{key}></subsonic-response>"
+                ),
+                "application/xml",
+            );
+        }
+        ResponseTemplate::new(404)
+    }
+}
+
+/// A local artist card with no picture takes the SoundCloud artist card's artwork, and its
+/// artist page and artist info answer with the source picture too.
+async fn local_artist_art_fixture() -> (MockServer, MockServer, octo_gate_ticket::Guarded<AppState>, App) {
+    let navidrome = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ArtistArtLibrary)
+        .mount(&navidrome)
+        .await;
+    let shim = MockServer::start().await;
+    Mock::given(path("/bc/search"))
+        .and(query_param("kind", "artists"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"artists":[]}"#))
+        .mount(&shim)
+        .await;
+    Mock::given(path("/ytm/search"))
+        .and(query_param("filter", "artists"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"artists":[]}"#))
+        .mount(&shim)
+        .await;
+    let art = MockServer::start().await;
+    Mock::given(path("/avatar.jpg"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(vec![7, 8, 9], "image/jpeg"))
+        .mount(&art)
+        .await;
+    let art_url = format!("{}/avatar.jpg", art.uri());
+    Mock::given(path("/sc/search"))
+        .and(query_param("kind", "artists"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            r#"{{"artists":[{{"artistRef":"sc:u:9","name":"KMAC (G4B)","imageUrl":"{art_url}"}}]}}"#
+        )))
+        .mount(&shim)
+        .await;
+    let state = AppState::for_tests_with(
+        AppSettings {
+            subsonic: SubsonicSettings {
+                url: Some(navidrome.uri()),
+                auto_detect_download_path: false,
+                wait_for_search_durations: false,
+                enable_deep_search: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        TestServices {
+            deezer_base_url: Some(navidrome.uri()),
+            apple_catalog_base_url: Some(navidrome.uri()),
+            raw_settings: vec![("YouTube:ShimUrl".into(), shim.uri())],
+            ..Default::default()
+        },
+    );
+    let app = app((*state).clone());
+    (art, shim, state, app)
+}
+
+#[tokio::test]
+async fn a_library_artist_without_a_picture_shows_the_discovery_artist_art() {
+    let (art, _shim, _state, app) = local_artist_art_fixture().await;
+    let art_url = format!("{}/avatar.jpg", art.uri());
+    let auth = "u=tester&t=token&s=salt&v=1.16.1&c=test";
+    let reply = get(
+        &app,
+        &format!(
+            "/rest/search3?query=KMAC%20(G4B)&songCount=0&songOffset=0&albumCount=0&artistCount=5&{auth}&f=json"
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let artists = reply.json()["subsonic-response"]["searchResult3"]["artist"]
+        .as_array()
+        .expect("artist rows")
+        .clone();
+    assert_eq!(artists.len(), 1, "{artists:?}");
+    assert_eq!(artists[0]["id"], "ar-local");
+    let cover = artists[0]["coverArt"]
+        .as_str()
+        .expect("the local card takes the source artwork id");
+    assert_ne!(cover, "ar-local");
+    let image = get(
+        &app,
+        &format!("/rest/getCoverArt?id={cover}&size=300&c=Octo&{auth}"),
+    )
+    .await;
+    assert_eq!(image.status, StatusCode::OK);
+    assert_eq!(image.body.as_ref(), [7, 8, 9]);
+
+    let artist = get(&app, &format!("/rest/getArtist?id=ar-local&{auth}&f=json"))
+        .await
+        .json();
+    let artist = &artist["subsonic-response"]["artist"];
+    assert_eq!(artist["name"], "KMAC (G4B)");
+    let cover = artist["coverArt"].as_str().expect("artist page cover");
+    assert_ne!(cover, "ar-local");
+    assert_eq!(artist["artistImageUrl"], art_url);
+
+    let info = get(&app, &format!("/rest/getArtistInfo2?id=ar-local&{auth}&f=json"))
+        .await
+        .json();
+    let info = &info["subsonic-response"]["artistInfo2"];
+    assert_eq!(info["smallImageUrl"], art_url);
+    assert_eq!(info["mediumImageUrl"], art_url);
+    assert_eq!(info["largeImageUrl"], art_url);
+
+    let xml = get(&app, &format!("/rest/getArtistInfo2?id=ar-local&{auth}")).await;
+    assert!(
+        xml.body
+            .contains(&format!("<smallImageUrl>{art_url}</smallImageUrl>")),
+        "{}",
+        xml.body
+    );
+}
+
 /// The native `/api/song?title=...` search answers with the same labeled rows under the same
 /// field name, the same order, from the same core (one build shared by both protocols).
 #[tokio::test]

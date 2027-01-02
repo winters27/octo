@@ -479,7 +479,7 @@ WantedBy=multi-user.target
 
 Every setting has a form, every backing service has a live status indicator, and the **Raw Config** tab lets you edit the whole effective configuration as a JSON file if you'd rather work that way. Changes hot-reload: no rebuild, and no restart for most settings. The few that only apply after a restart are marked **Restart** where you edit them, and anything saved but still waiting on a restart is listed at the top of every page until you restart Octo.
 
-The Search page's **Deep Search** switch (`ENABLE_DEEP_SEARCH`, off by default) adds SoundCloud, Bandcamp and YouTube Music songs, albums and artists to search and carries their artwork. It says "Searches more sources to find obscure or hard-to-find music. May harm search results overall".
+The Search page's **Deep Search** switch (`ENABLE_DEEP_SEARCH`, off by default) adds SoundCloud, Bandcamp and YouTube Music songs, albums and artists to search and carries their artwork. A library artist or album with no picture of its own shows the matching outside card's artwork. It says "Searches more sources to find obscure or hard-to-find music. May harm search results overall".
 
 ### Signing in
 

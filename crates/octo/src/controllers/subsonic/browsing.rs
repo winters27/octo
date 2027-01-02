@@ -2,6 +2,7 @@
 //! artist or album is Navidrome's merged with what the catalog has that the library lacks.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
@@ -11,7 +12,7 @@ use octo_core::common::playlist_id_helper;
 use octo_core::common::{AlbumFillIn, LibraryTrack, SongIdentity};
 use octo_core::fingerprint::heart_gate::AlbumContext;
 use octo_core::metadata::apple_as_deezer::code_apple_id;
-use octo_core::models::domain::{Album, Song};
+use octo_core::models::domain::{Album, Artist, Song};
 use serde_json::Value;
 use tracing::{debug, error};
 
@@ -27,6 +28,77 @@ use crate::services::soulseek::next_up_lists::ListKind;
 
 /// The library album's ISRCs asked of the catalog for the album they are on.
 const FILL_IN_ISRCS: usize = 3;
+
+/// How long a library artist's missing picture waits for discovery artist cards.
+const ARTIST_ART_WAIT: Duration = Duration::from_secs(3);
+
+pub(super) struct ArtistArtwork {
+    pub cover_art: String,
+    pub image_url: Option<String>,
+}
+
+fn nonempty_text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+/// The artwork a library artist card can take from catalog and discovery artists of its name.
+/// `catalog_artist` is the catalog match the page already found; when none is passed,
+/// `search_catalog` asks the catalog. Discovery cards are asked only with Deep Search on.
+pub(super) async fn artist_artwork(
+    state: &AppState,
+    name: &str,
+    catalog_artist: Option<&Artist>,
+    search_catalog: bool,
+) -> Option<ArtistArtwork> {
+    let catalog = match catalog_artist {
+        Some(artist) => Some(artist.clone()),
+        None if search_catalog => state
+            .metadata_service
+            .search_artists(name, 5)
+            .await
+            .into_iter()
+            .find(|found| SongIdentity::same_artist_name(&found.name, name)),
+        None => None,
+    };
+    let catalog_art = catalog.and_then(|artist| {
+        let cover_art = artist.id.trim().to_string();
+        let image_url = artist
+            .image_url
+            .map(|url| url.trim().to_string())
+            .filter(|url| !url.is_empty());
+        (!cover_art.is_empty()).then_some(ArtistArtwork { cover_art, image_url })
+    });
+    if catalog_art.as_ref().is_some_and(|art| art.image_url.is_some()) {
+        return catalog_art;
+    }
+    if state.settings.current().subsonic.deep_search_on() {
+        let deadline = tokio::time::Instant::now() + ARTIST_ART_WAIT;
+        let artists = state
+            .external_search
+            .discovery_artists_until(name, 8, deadline)
+            .await;
+        if let Some(artist) = artists
+            .into_iter()
+            .find(|artist| !artist.id.trim().is_empty() && SongIdentity::same_artist_name(&artist.name, name))
+        {
+            let art = ArtistArtwork {
+                cover_art: artist.id.trim().to_string(),
+                image_url: artist
+                    .image_url
+                    .map(|url| url.trim().to_string())
+                    .filter(|url| !url.is_empty()),
+            };
+            if art.image_url.is_some() || catalog_art.is_none() {
+                return Some(art);
+            }
+        }
+    }
+    catalog_art
+}
 
 /// The first catalog album that holds the library album's songs.
 fn album_holding(library: &[LibraryTrack], albums: Vec<Album>) -> Option<Album> {
@@ -337,6 +409,7 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
         metadata.link_catalog_artists(deezer_id, apple_id);
     }
 
+    let mut catalog_artist: Option<Artist> = None;
     let mut outside: ArtistPage = if !shows_outside {
         ArtistPage::default()
     } else if let Some(deezer_id) = mb_links
@@ -361,6 +434,7 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
         if let Some(deezer_artist) = deezer_artists.first()
             && SongIdentity::same_artist_name(&deezer_artist.name, &artist_name)
         {
+            catalog_artist = Some(deezer_artist.clone());
             let provider = deezer_artist.external_provider.as_deref().unwrap_or_default();
             let external_id = deezer_artist.external_id.as_deref().unwrap_or_default();
             if let Some(links) = mb_links.as_ref().filter(|l| !l.release_titles.is_empty()) {
@@ -391,6 +465,20 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
             ArtistPage::default()
         }
     };
+    let missing_cover = nonempty_text(&artist_data, "coverArt").is_none();
+    let missing_image = nonempty_text(&artist_data, "artistImageUrl").is_none();
+    if shows_outside
+        && (missing_cover || missing_image)
+        && let Some(art) = artist_artwork(&state, &artist_name, catalog_artist.as_ref(), false).await
+        && let Some(dict) = artist_data.as_object_mut()
+    {
+        if missing_cover && !art.cover_art.is_empty() {
+            dict.insert("coverArt".into(), Value::String(art.cover_art));
+        }
+        if missing_image && let Some(url) = art.image_url {
+            dict.insert("artistImageUrl".into(), Value::String(url));
+        }
+    }
     if outside.albums.is_empty()
         && shows_outside
         && let Some(links) = mb_links.as_ref().filter(|links| links.deezer_artist_id.is_none())
