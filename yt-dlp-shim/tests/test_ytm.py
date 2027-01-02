@@ -201,6 +201,28 @@ def test_album_returns_ordered_tracks_and_artist_refs():
     }
 
 
+def test_album_caps_tracks_at_100():
+    class Fake:
+        def get_album(self, browse_id):
+            return {
+                "title": "Long Player", "artists": [{"name": "Artist"}],
+                "tracks": [
+                    {"videoId": f"v{i}", "title": f"Track {i}", "duration_seconds": 100}
+                    for i in range(105)
+                ],
+            }
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(ytm, "client", lambda: Fake())
+    try:
+        album = ytm.album("ytm:album:MPREb_long")
+    finally:
+        monkeypatch.undo()
+    assert len(album["tracks"]) == 100
+    assert album["tracks"][0]["youTubeId"] == "v0"
+    assert album["tracks"][99]["trackNumber"] == 100
+
+
 def test_album_top_songs_uses_get_artist_songs():
     class Fake:
         def get_artist(self, browse_id):

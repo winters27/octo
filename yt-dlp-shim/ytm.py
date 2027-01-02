@@ -8,6 +8,7 @@ from ytmusicapi import YTMusic
 # from 32 threads.
 _local = threading.local()
 _BROWSE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_ALBUM_TRACK_LIMIT = 100
 
 
 class InvalidRef(Exception):
@@ -192,6 +193,8 @@ def _top_songs(browse_id):
         row = _video_track(item, None, [name], artist_ref, cover, len(tracks) + 1)
         if row is not None:
             tracks.append(row)
+        if len(tracks) >= _ALBUM_TRACK_LIMIT:
+            break
     if not tracks:
         raise NoTracks("no_tracks")
     return {
@@ -222,6 +225,8 @@ def album(ref):
         row = _video_track(item, title, artists, artist_ref, cover, len(tracks) + 1)
         if row is not None:
             tracks.append(row)
+        if len(tracks) >= _ALBUM_TRACK_LIMIT:
+            break
     if not tracks:
         raise NoTracks("no_tracks")
     return {
