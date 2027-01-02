@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::StreamExt;
 use octo_core::soulseek::soulseek_metadata_service::SoulseekRouting;
 
 use super::i_cover_art_source::ICoverArtSource;
@@ -92,11 +93,19 @@ impl ICoverArtSource for SourceArtworkLookup {
         if response.content_length().is_some_and(|len| len > self.max_bytes) {
             return None;
         }
-        let bytes = response.bytes().await.ok()?;
-        if bytes.is_empty() || bytes.len() as u64 > self.max_bytes {
+        let mut bytes = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.ok()?;
+            if bytes.len() as u64 + chunk.len() as u64 > self.max_bytes {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.is_empty() {
             return None;
         }
-        Some(bytes)
+        Some(Bytes::from(bytes))
     }
 }
 

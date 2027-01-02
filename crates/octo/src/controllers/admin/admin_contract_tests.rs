@@ -149,6 +149,46 @@ async fn get_raw_config_exposes_every_settings_property() {
     assert_eq!(missing_from(&reply.json()), Vec::<String>::new());
 }
 
+#[tokio::test]
+async fn deep_search_setting_is_exposed_saved_and_in_raw_config() {
+    let (state, router) = factory();
+    for path in ["/api/admin/settings", "/api/admin/raw-config"] {
+        let document = get(&router, path).await.json();
+        assert_eq!(
+            document["Subsonic"]["EnableDeepSearch"],
+            Value::Bool(false),
+            "{path}"
+        );
+    }
+    let reply = admin_write(
+        &router,
+        Method::POST,
+        "/api/admin/settings",
+        Some(r#"{"Subsonic":{"EnableDeepSearch":true}}"#),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(
+        reply.json()["persisted"]["Subsonic"]["EnableDeepSearch"],
+        Value::Bool(true)
+    );
+    let saved = std::fs::read_to_string(state.settings_writer.file_path()).expect("the file was written");
+    assert!(saved.contains("\"EnableDeepSearch\": true"), "{saved}");
+
+    let mut on = factory_settings();
+    on.subsonic.enable_deep_search = true;
+    let _guarded_on = AppState::for_tests(on);
+    let on = app((*_guarded_on).clone());
+    for path in ["/api/admin/settings", "/api/admin/raw-config"] {
+        let document = get(&on, path).await.json();
+        assert_eq!(
+            document["Subsonic"]["EnableDeepSearch"],
+            Value::Bool(true),
+            "{path}"
+        );
+    }
+}
+
 /// With Family at its defaults neither document lists it; once it is on (or saved in
 /// settings.json) both list every Family property, so a save never drops it.
 #[tokio::test]
@@ -1432,7 +1472,8 @@ async fn config_sources_masks_secrets_and_shows_lists() {
     // Subsonic:OutsideMusic beside Subsonic:ExplicitFilter, and the own server's keys
     // (Server:Mode, OwnLibrary, Gate, Backup and the Open Music Graph's RadioSources keys),
     // ListenBrainz:Url beside ListenBrainz:Token, then Soulseek:PreferHigherResolution and
-    // Metadata:OwnLanguageNames, listed last, with Lidarr:KeepsAlbums in its section.
+    // Metadata:OwnLanguageNames, then Subsonic:EnableDeepSearch listed last, with
+    // Lidarr:KeepsAlbums in its section.
     assert_eq!(rows.len(), 245);
     assert!(!rows.iter().any(|r| {
         r["Key"]
@@ -1516,6 +1557,9 @@ async fn config_sources_masks_secrets_and_shows_lists() {
     assert_eq!(row("Soulseek:PreferHigherResolution")["IsSecret"], false);
     assert_eq!(rows[243]["Key"], "Metadata:OwnLanguageNames");
     assert_eq!(rows[243]["Value"], "false");
+    assert_eq!(rows[244]["Key"], "Subsonic:EnableDeepSearch");
+    assert_eq!(row("Subsonic:EnableDeepSearch")["Value"], "false");
+    assert_eq!(row("Subsonic:EnableDeepSearch")["IsSecret"], false);
     assert_eq!(row("Subsonic:FolderTemplate")["IsSecret"], false);
     assert_eq!(row("Subsonic:FolderTemplateSingles")["IsSecret"], false);
     assert_eq!(row("Subsonic:FolderTemplateCompilations")["IsSecret"], false);

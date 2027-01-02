@@ -98,7 +98,6 @@ pub struct ExternalSearchService {
     /// The last finished builds, by query.
     recent_songs: Arc<RecentResults<Song>>,
     recent_albums: RecentResults<Album>,
-    recent_artists: RecentResults<Artist>,
     /// Last.fm answers that came too late for their search, for the next one.
     last_fm_answers: Arc<RecentResults<SimilarTrack>>,
     row_signals: RowSignals,
@@ -126,7 +125,6 @@ impl ExternalSearchService {
             id_registry,
             recent_songs: Arc::new(RecentResults::new(RECENT_RESULTS_TTL, RECENT_RESULTS_MAX)),
             recent_albums: RecentResults::new(RECENT_RESULTS_TTL, RECENT_RESULTS_MAX),
-            recent_artists: RecentResults::new(RECENT_RESULTS_TTL, RECENT_RESULTS_MAX),
             last_fm_answers: Arc::new(RecentResults::new(RECENT_RESULTS_TTL, RECENT_RESULTS_MAX)),
             row_signals: RowSignals::default(),
         }
@@ -165,7 +163,7 @@ impl ExternalSearchService {
     fn query_key(&self, query: &str) -> String {
         let key = recent_key(query);
         if self.deep_search_on() {
-            key
+            format!("on|{key}")
         } else {
             format!("off|{key}")
         }
@@ -277,7 +275,27 @@ impl ExternalSearchService {
     /// [`ExternalSearchService::get`]. Needs no Last.fm key: Deezer's album catalog is keyless.
     /// While Skip covers and instrumentals is on, an album named as covers, karaoke or instrumentals is left out.
     pub async fn get_albums(&self, query: &str, limit: i32) -> Arc<Vec<Album>> {
-        let albums = self.albums(query, limit).await;
+        self.albums_result(query, limit, None).await
+    }
+
+    /// [`Self::get_albums`] for a search page with its own deadline: discovery cards past it
+    /// are left out, so the catalog rows still answer in time.
+    pub(crate) async fn get_albums_until(
+        &self,
+        query: &str,
+        limit: i32,
+        deadline: tokio::time::Instant,
+    ) -> Arc<Vec<Album>> {
+        self.albums_result(query, limit, Some(deadline)).await
+    }
+
+    async fn albums_result(
+        &self,
+        query: &str,
+        limit: i32,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Arc<Vec<Album>> {
+        let albums = self.albums(query, limit, deadline).await;
         if self.skips_covers_and_instrumentals()
             && albums.iter().any(|album| skipped_takes::hides_album(album, true))
         {
@@ -286,7 +304,12 @@ impl ExternalSearchService {
         albums
     }
 
-    async fn albums(&self, query: &str, limit: i32) -> Arc<Vec<Album>> {
+    async fn albums(
+        &self,
+        query: &str,
+        limit: i32,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Arc<Vec<Album>> {
         if dotnet::is_blank(query) || limit <= 0 {
             return Arc::new(Vec::new());
         }
@@ -319,9 +342,23 @@ impl ExternalSearchService {
                 |q: &str, e: &anyhow::Error| debug!("external album search '{q}' failed: {e}"),
             )
             .await;
-        let discovery = match discovery_task {
-            Some(task) => task.await.unwrap_or_default(),
-            None => Vec::new(),
+        let mut discovery_cut = false;
+        let discovery = match (discovery_task, deadline) {
+            (Some(mut task), Some(deadline)) => match tokio::time::timeout_at(deadline, &mut task).await {
+                Ok(Ok(rows)) => rows,
+                Ok(Err(error)) => {
+                    debug!("discovery album search failed: {error}");
+                    Vec::new()
+                }
+                Err(_) => {
+                    task.abort();
+                    discovery_cut = true;
+                    debug!("discovery album search missed the search's wait");
+                    Vec::new()
+                }
+            },
+            (Some(task), None) => task.await.unwrap_or_default(),
+            (None, _) => Vec::new(),
         };
         let albums = Arc::new(compose_albums(
             &self.id_registry,
@@ -330,8 +367,9 @@ impl ExternalSearchService {
             limit,
         ));
         // Rows Apple's catalog gave while Deezer was quiet answer this search only: the next
-        // search asks Deezer again.
-        if !albums.is_empty() && !from_apple {
+        // search asks Deezer again. A cut discovery wait is not kept either, so the next search
+        // can still show the cards.
+        if !albums.is_empty() && !from_apple && !discovery_cut {
             self.recent_albums.put(key, albums.clone(), Instant::now());
         }
         albums
@@ -366,14 +404,30 @@ impl ExternalSearchService {
     /// Up to `limit` external artists for this query. Catalog artists stay in order and
     /// discovery artist cards are appended with reserved places when Deep Search is on.
     pub async fn get_artists(&self, query: &str, limit: i32) -> Arc<Vec<Artist>> {
+        self.artists(query, limit, None).await
+    }
+
+    /// [`Self::get_artists`] for a search page with its own deadline: discovery cards past it
+    /// are left out, so the catalog artists still answer in time.
+    pub(crate) async fn get_artists_until(
+        &self,
+        query: &str,
+        limit: i32,
+        deadline: tokio::time::Instant,
+    ) -> Arc<Vec<Artist>> {
+        self.artists(query, limit, Some(deadline)).await
+    }
+
+    async fn artists(
+        &self,
+        query: &str,
+        limit: i32,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Arc<Vec<Artist>> {
         if dotnet::is_blank(query) || limit <= 0 {
             return Arc::new(Vec::new());
         }
         let deep = self.deep_search_on();
-        let key = format!("{}|{limit}|deep={deep}", recent_key(query));
-        if let Some(cached) = self.recent_artists.get(&key, Instant::now()) {
-            return cached;
-        }
         let metadata = Arc::clone(&self.metadata);
         let catalog_query = query.to_string();
         let catalog_task =
@@ -384,15 +438,23 @@ impl ExternalSearchService {
             tokio::spawn(async move { discovery_artist_rows_for(&discovery, &q).await })
         });
         let catalog = catalog_task.await.unwrap_or_default();
-        let discovery = match discovery_task {
-            Some(task) => task.await.unwrap_or_default(),
-            None => Vec::new(),
+        let discovery = match (discovery_task, deadline) {
+            (Some(mut task), Some(deadline)) => match tokio::time::timeout_at(deadline, &mut task).await {
+                Ok(Ok(rows)) => rows,
+                Ok(Err(error)) => {
+                    debug!("discovery artist search failed: {error}");
+                    Vec::new()
+                }
+                Err(_) => {
+                    task.abort();
+                    debug!("discovery artist search missed the search's wait");
+                    Vec::new()
+                }
+            },
+            (Some(task), None) => task.await.unwrap_or_default(),
+            (None, _) => Vec::new(),
         };
-        let artists = Arc::new(compose_artists(&self.id_registry, catalog, discovery, limit));
-        if !artists.is_empty() {
-            self.recent_artists.put(key, artists.clone(), Instant::now());
-        }
-        artists
+        Arc::new(compose_artists(&self.id_registry, catalog, discovery, limit))
     }
 }
 
@@ -1193,7 +1255,15 @@ fn extra_song(registry: &ExternalIdRegistry, query: &str, row: DiscoveryRow) -> 
             artwork_url.as_deref(),
         )
     });
-    let artist_id = register_discovery_artist(registry, source, &artist, artist_ref.as_deref(), None);
+    let artist_name = if artist_ref
+        .as_deref()
+        .is_some_and(crate::services::discovery_sources::is_extra_artist_ref)
+    {
+        artist.as_str()
+    } else {
+        artists.first().map(String::as_str).unwrap_or(artist.as_str())
+    };
+    let artist_id = register_discovery_artist(registry, source, artist_name, artist_ref.as_deref(), None);
     let routing = SoulseekRouting {
         kind: RoutingKind::Song,
         stream_ref: Some(media_ref),

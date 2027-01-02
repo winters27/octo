@@ -231,8 +231,14 @@ pub fn rows(root: &Value) -> ElementResult<Vec<YtmRow>> {
         };
         let artwork_url =
             text(row, "artworkUrl")?.filter(|url| crate::services::cover_art::valid_artwork_url(url));
-        let artist_ref = text(row, "artistRef")?
-            .filter(|reference| crate::services::discovery_sources::is_extra_artist_ref(reference));
+        let artist_ref = text(row, "artistRef")?.filter(|reference| {
+            let reference = reference.as_str();
+            crate::services::discovery_sources::is_extra_artist_ref(reference)
+                && crate::services::discovery_sources::artist_ref_fits(
+                    crate::services::discovery_sources::YOUTUBE_MUSIC_LABEL,
+                    reference,
+                )
+        });
         rows.push(YtmRow {
             video_id: id,
             title,
@@ -354,6 +360,13 @@ mod tests {
         assert_eq!(read[0].duration_seconds, Some(200));
         assert_eq!(read[0].album.as_deref(), Some("X"));
         assert_eq!(read[1].duration_seconds, None);
+        let refs = rows(&json!({"tracks": [
+            {"videoId": "v4", "title": "Cross source", "artistRef": "bc:b:band"},
+            {"videoId": "v5", "title": "Same source", "artistRef": "ytm:artist:UC_1"}
+        ]}))
+        .expect("reads");
+        assert_eq!(refs[0].artist_ref, None);
+        assert_eq!(refs[1].artist_ref.as_deref(), Some("ytm:artist:UC_1"));
         assert!(rows(&json!({"tracks": [{"videoId": "v", "title": "T", "durationSeconds": 1.5}]})).is_err());
         assert!(rows(&json!({"tracks": "none"})).expect("reads").is_empty());
         assert!(rows(&json!([])).is_err());

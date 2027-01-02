@@ -2152,6 +2152,109 @@ async fn discovery_cards_are_capped_per_source_and_exact_matches_lead_in_source_
     );
 }
 
+#[tokio::test]
+async fn discovery_past_the_page_deadline_keeps_catalog_cards_and_does_not_cache_the_cut() {
+    let shim = MockServer::start().await;
+    Mock::given(path("/bc/search"))
+        .and(query_param("kind", "albums"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(
+                    r#"{"albums":[{"albumRef":"bc:a:card","title":"BC Card","artists":["Def Letter"]}]}"#,
+                )
+                .set_delay(Duration::from_millis(400)),
+        )
+        .mount(&shim)
+        .await;
+    Mock::given(path("/bc/search"))
+        .and(query_param("kind", "artists"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"{"artists":[{"artistRef":"bc:b:card","name":"BC Artist"}]}"#)
+                .set_delay(Duration::from_millis(400)),
+        )
+        .mount(&shim)
+        .await;
+    let metadata = Arc::new(FakeMetadata::default());
+    *metadata.album_hits.lock() = vec![catalog_album("Catalog Album", "Catalog Artist")];
+    *metadata.artist_hits.lock() = vec![catalog_artist("Catalog Artist")];
+    let search = card_service(metadata, &shim.uri(), true);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(30);
+    let albums = search.get_albums_until("Def Letter", 5, deadline).await;
+    assert_eq!(
+        albums.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(),
+        vec!["Catalog Album"],
+        "a discovery wait past the page deadline still returns the catalog album"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(30);
+    let artists = search.get_artists_until("Def Letter", 5, deadline).await;
+    assert_eq!(
+        artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+        vec!["Catalog Artist"],
+        "a discovery wait past the page deadline still returns the catalog artist"
+    );
+
+    let albums = search.get_albums("Def Letter", 5).await;
+    assert_eq!(
+        albums.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(),
+        vec!["Catalog Album", "BC Card"],
+        "the cut answer was not cached, so the next search has its discovery card"
+    );
+    let artists = search.get_artists("Def Letter", 5).await;
+    assert_eq!(
+        artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+        vec!["Catalog Artist", "BC Artist"]
+    );
+}
+
+#[tokio::test]
+async fn deep_on_and_deep_off_song_caches_never_collide_on_an_off_prefix_query() {
+    let shim = MockServer::start().await;
+    Mock::given(path("/sc/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"tracks":[{"mediaRef":"sc:700","title":"Found","artists":["Seeker"],
+                "durationSeconds":120}]}"#,
+        ))
+        .mount(&shim)
+        .await;
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        subsonic: SubsonicSettings {
+            wait_for_search_durations: false,
+            enable_deep_search: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    let search = ExternalSearchService::new(
+        Arc::new(FakeMetadata::default()),
+        None,
+        Some(Arc::clone(&settings)),
+        Arc::new(YouTubeMusicClient::with_shim_url(Some(&shim.uri()))),
+        Arc::new(DiscoverySourcesClient::with_shim_url(Some(&shim.uri()))),
+        Arc::new(ExternalIdRegistry::in_memory()),
+    );
+
+    let on = search.get("off|foo").await;
+    assert_eq!(on.len(), 1);
+    assert_eq!(on[0].suggested_by.as_deref(), Some(SOUNDCLOUD_LABEL));
+
+    let mut off = (*settings.current()).clone();
+    off.subsonic.enable_deep_search = false;
+    settings.set(off);
+    let requests_before = shim.received_requests().await.unwrap_or_default().len();
+    let off_songs = search.get("foo").await;
+    assert!(
+        off_songs.is_empty(),
+        "the deep-off query never reads the deep-on rows cached under the colliding key"
+    );
+    assert_eq!(
+        shim.received_requests().await.unwrap_or_default().len(),
+        requests_before,
+        "deep off makes no discovery request"
+    );
+}
+
 #[test]
 fn extra_sources_carry_their_genre_badges() {
     assert_eq!(source_genre_for(SOUNDCLOUD_LABEL), Some("SoundCloud"));

@@ -99,7 +99,7 @@ fn album_ref_fits(source: &str, reference: &str) -> bool {
     }
 }
 
-fn artist_ref_fits(source: &str, reference: &str) -> bool {
+pub(crate) fn artist_ref_fits(source: &str, reference: &str) -> bool {
     match source {
         SOUNDCLOUD_LABEL => reference.starts_with("sc:u:"),
         BANDCAMP_LABEL => reference.starts_with("bc:b:"),
@@ -112,7 +112,7 @@ fn media_ref_fits(source: &str, reference: &str) -> bool {
     match source {
         SOUNDCLOUD_LABEL => reference.starts_with("sc:") && is_extra_media_ref(reference),
         BANDCAMP_LABEL => reference.starts_with("bc:t:") && is_extra_media_ref(reference),
-        _ => is_extra_media_ref(reference),
+        _ => false,
     }
 }
 

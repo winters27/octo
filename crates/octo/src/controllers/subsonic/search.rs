@@ -23,7 +23,7 @@ use super::action_helpers::{
     SubsonicCall, extract_local_song_ids, int_param, int_try_parse, is_failed_subsonic_body,
     queue_refresh_if_stale, visible_stations,
 };
-use super::album_ownership::{judge_albums, scope_of, settle_search_albums};
+use super::album_ownership::{OWNERSHIP_WAIT, judge_albums, scope_of, settle_search_albums};
 use super::caller_checks::listener_name_of;
 use super::media::draws_its_own_marks_in;
 use crate::app::AppState;
@@ -154,6 +154,10 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
     // repeated the same suggestions on every page the client scrolled to.
     let album_offset = int_param(&call.parameters, "albumOffset", 0);
     let artist_offset = int_param(&call.parameters, "artistOffset", 0);
+    let discovery_budget = state.outside_wait.budget(DISCOVERY_WAIT, started);
+    let discovery_by = tokio::time::Instant::from_std(started) + discovery_budget;
+    let album_cards_by =
+        tokio::time::Instant::from_std(started + discovery_budget.saturating_sub(OWNERSHIP_WAIT));
 
     // Album discovery runs concurrently with the song fan-out below so it costs no
     // serial latency. It needs no Last.fm key (Deezer's catalog is keyless), so albums
@@ -169,12 +173,17 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
                 let rows_looked_up = (external_target > 0).then(|| external_search.rows_looked_up(&query));
                 let judging = state.clone();
                 tokio::spawn(async move {
-                    let albums = external_search.get_albums(&query, requested_albums.min(20)).await;
+                    let albums = external_search
+                        .get_albums_until(&query, requested_albums.min(20), album_cards_by)
+                        .await;
                     let found = started.elapsed();
                     if let Some(rows_looked_up) = rows_looked_up {
-                        rows_looked_up.await;
+                        let _ = tokio::time::timeout_at(discovery_by, rows_looked_up).await;
                     }
-                    let standings = judge_albums(&judging, &albums, scope).await;
+                    let standings =
+                        tokio::time::timeout_at(discovery_by, judge_albums(&judging, &albums, scope))
+                            .await
+                            .unwrap_or_default();
                     (albums, standings, found, started.elapsed())
                 })
             });
@@ -189,9 +198,10 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
     .then(|| {
         let external_search = Arc::clone(&state.external_search);
         let query = clean_query.clone();
+        let deadline = discovery_by;
         tokio::spawn(async move {
             let artists = external_search
-                .get_artists(&query, requested_artists.min(20))
+                .get_artists_until(&query, requested_artists.min(20), deadline)
                 .await;
             (artists.as_ref().clone(), started.elapsed())
         })
@@ -217,8 +227,6 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
     local_params.insert("artistCount".into(), requested_artists.to_string());
     let local_result = call.proxy.relay_safe(search_endpoint, &local_params).await;
     let library_done = started.elapsed();
-    let discovery_by =
-        tokio::time::Instant::from_std(started) + state.outside_wait.budget(DISCOVERY_WAIT, started);
     let asked_outside = external_task.is_some() || album_task.is_some() || artist_task.is_some();
     let had_song_task = external_task.is_some();
     let mut songs_missed = false;

@@ -504,7 +504,9 @@ async fn youtube_music_album_and_artist_endpoints_map_rows() {
                 "coverArtUrl":"https://i/544","year":2014,"releaseType":"album",
                 "tracks":[{"youTubeId":"v1","title":"minipops","artists":["Aphex Twin"],
                   "artistRef":"ytm:artist:UC_1","album":"Syro","durationSeconds":288,
-                  "trackNumber":1,"artworkUrl":"https://i/544","videoType":"MUSIC_VIDEO_TYPE_ATV"}]}"#,
+                  "trackNumber":1,"artworkUrl":"https://i/544","videoType":"MUSIC_VIDEO_TYPE_ATV"},
+                  {"mediaRef":"sc:99","title":"Wrong source","artists":["Aphex Twin"],
+                  "durationSeconds":100}]}"#,
         ))
         .mount(&server)
         .await;
@@ -541,6 +543,7 @@ async fn youtube_music_album_and_artist_endpoints_map_rows() {
         .await
         .expect("ok")
         .expect("album");
+    assert_eq!(album.tracks.len(), 1);
     assert_eq!(album.tracks[0].you_tube_id.as_deref(), Some("v1"));
     assert_eq!(album.tracks[0].media_ref, None);
     assert_eq!(
